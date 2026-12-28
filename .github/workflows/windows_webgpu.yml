@@ -200,7 +200,7 @@ jobs:
         shell: cmd
         run: |
           node js/scripts/prepare-onnx-node-tests.js || exit /b 1
-          tar -cf js/node-tests.tar js/node/bin js/node/dist js/node/test js/common/dist js/test/data/node
+          tar -cf js/node-tests.tar js/node/bin js/node/dist js/node/lib js/node/test js/common/dist js/test/data/node
 
       - name: Upload build artifacts
         id: upload
@@ -280,7 +280,7 @@ jobs:
         shell: cmd
         run: |
           tar -xf js/node-tests.tar || exit /b 1
-          node -e "require('./js/node'); require.resolve('./js/node/test/test-main'); require('fs').accessSync('js/test/data/node/__generated_onnx_node_tests')"
+          node -e "require('./js/node'); require('./js/node/lib/backend'); require.resolve('./js/node/test/test-main'); require('fs').accessSync('js/test/data/node/__generated_onnx_node_tests')"
 
       - name: Verify GPU access
         shell: pwsh

@@ -198,7 +198,7 @@ jobs:
             --exclude='CMakeFiles' --exclude='*.o' --exclude='*.a' --exclude='*.dSYM' \
             --exclude='*/vcpkg_installed/vcpkg/blds' --exclude='*/vcpkg_installed/vcpkg/pkgs' \
             --exclude='*/_deps/dawn-src' --exclude='*/_deps/dawn-build' \
-            "build/${{ matrix.build_config }}" js/node/bin js/node/dist js/node/test js/common/dist js/test/data/node
+            "build/${{ matrix.build_config }}" js/node/bin js/node/dist js/node/lib js/node/test js/common/dist js/test/data/node
 
       - name: Upload WebGPU test inputs
         if: inputs.use_webgpu && matrix.machine == matrix.target
@@ -286,7 +286,7 @@ jobs:
           test -x "$build_dir/onnxruntime_provider_test"
           test -x "$build_dir/onnxruntime_test_all"
           (cd "$build_dir" && python -c 'import onnxruntime as ort; print(ort.get_ep_devices())')
-          node -e "require('./js/node'); require.resolve('./js/node/test/test-main'); require('fs').accessSync('js/test/data/node/__generated_onnx_node_tests')"
+          node -e "require('./js/node'); require('./js/node/lib/backend'); require.resolve('./js/node/test/test-main'); require('fs').accessSync('js/test/data/node/__generated_onnx_node_tests')"
 
       - name: Restore test resume state
         if: matrix.machine == matrix.target
@@ -311,11 +311,7 @@ jobs:
         working-directory: js/node
         env:
           ORT_REQUIRE_ENCRYPTED_EP_CONTEXT: '1'
-        run: |
-          python ../../tools/ci_build/test_resume.py run-step --step-id nodejs \
-            --state-file "$RUNNER_TEMP/test-resume/test-resume-state.json" \
-            --job-key "macos-webgpu-${{ matrix.target }}-${{ matrix.build_config }}" \
-            -- node ../node_modules/mocha/bin/mocha ./test/test-main --timeout=90000
+        run: node ../node_modules/mocha/bin/mocha ./test/test-main --timeout=90000
 
       - name: WebGPU GEMV correctness (Metal)
         if: ${{ inputs.use_webgpu && matrix.machine == matrix.target }}

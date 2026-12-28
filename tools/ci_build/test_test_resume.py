@@ -474,8 +474,7 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
                         self.assertIn(f"matrix.vcpkg_option == '{option}'", producer["outputs"][option])
                         self.assertIn("steps.upload.outputs.artifact-id", producer["outputs"][option])
                     self.assertIn("js/node-tests.tar", upload["with"]["path"])
-                    self.assertIn("js/node/dist", str(producer["steps"]))
-                    self.assertIn("mocha ./test/test-main --timeout=90000", str(job["steps"]))
+                    self._check_node_inputs(producer, job)
                     self.assertNotIn("npm test", str(job["steps"]))
 
         for check, gate in (
@@ -485,6 +484,21 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
             self.assertIn(check, jobs[gate]["needs"])
             self.assertIn(f"needs.{check}.result", str(jobs[gate]["steps"]))
             self.assertNotIn("--build ", str(jobs[check]["steps"]))
+
+    def _check_node_inputs(self, build, test):
+        archive = next(step["run"] for step in build["steps"] if "tar -cf" in step.get("run", ""))
+        for path in (
+            "js/node/bin",
+            "js/node/dist",
+            "js/node/lib",
+            "js/node/test",
+            "js/common/dist",
+            "js/test/data/node",
+        ):
+            self.assertIn(path, archive.split())
+        self.assertTrue(any("require('./js/node/lib/backend')" in step.get("run", "") for step in test["steps"]))
+        node = next(step for step in test["steps"] if step.get("name") == "Run Node.js tests")
+        self.assertEqual(node["run"], "node ../node_modules/mocha/bin/mocha ./test/test-main --timeout=90000")
 
     def _check_test_job(self, jobs, job_id):
         job = jobs[job_id]
@@ -509,6 +523,7 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
         )["jobs"]
         self._check_test_job(jobs, "webgpu-test")
         build, test = jobs["build-and-test"], jobs["webgpu-test"]
+        self._check_node_inputs(build, test)
         self.assertEqual(build["strategy"], test["strategy"])
         self.assertIn("inputs.use_webgpu", test["if"])
         self.assertIn("!inputs.use_webgpu", build["steps"][-1]["if"])
@@ -520,7 +535,6 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
         for required in (
             "update_ctest_path.py",
             "build.py --test --skip_nodejs_tests",
-            "mocha ./test/test-main",
             "test_webgpu_matmul.py",
         ):
             self.assertIn(required, str(test["steps"]))
