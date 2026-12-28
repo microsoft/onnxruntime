@@ -4,6 +4,8 @@
 
 #include <cuda_runtime.h>
 
+#include "core/providers/cuda/cuda_per_device_flag.h"
+
 namespace onnxruntime {
 namespace cuda {
 
@@ -29,17 +31,17 @@ __device__ __forceinline__ void PrefetchL2(const void* address) {
 }
 
 // Asks for the largest shared memory share of the on-chip memory. An SM changes that split only while it is idle, so
-// kernels that should overlap each other need the same preference. Set once per kernel; a failure only costs overlap.
+// kernels that should overlap each other need the same preference. Set once per kernel and device; a failure only costs
+// overlap.
 template <auto kKernel>
 void PreferSharedMemory() {
-  static const bool set = [] {
-    if (cudaFuncSetAttribute(kKernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared) !=
-        cudaSuccess) {
-      static_cast<void>(cudaGetLastError());
-    }
-    return true;
-  }();
-  static_cast<void>(set);
+  static CudaPerDeviceFlag is_set;
+  static_cast<void>(is_set.Get([](int /*device*/) {
+    const bool ok = cudaFuncSetAttribute(kKernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                         cudaSharedmemCarveoutMaxShared) == cudaSuccess;
+    if (!ok) static_cast<void>(cudaGetLastError());
+    return ok;
+  }));
 }
 
 // Launches `kernel`, with programmatic dependent launch when `programmatic` is set. The caller must have checked that
@@ -58,7 +60,10 @@ cudaError_t LaunchKernel(void (*kernel)(KernelArgs...), dim3 grid, dim3 block, c
   if (programmatic) {
     config.numAttrs = 1;
     const cudaError_t status = cudaLaunchKernelEx(&config, kernel, static_cast<KernelArgs>(args)...);
-    if (status != cudaErrorInvalidValue && status != cudaErrorNotSupported) return status;
+    if (status != cudaErrorInvalidValue && status != cudaErrorNotSupported &&
+        status != cudaErrorCallRequiresNewerDriver) {
+      return status;
+    }
     // An older driver can reject the attribute; a plain launch is always correct.
     static_cast<void>(cudaGetLastError());
   }

@@ -1103,7 +1103,8 @@ __global__ void __launch_bounds__(128, 4) MoeGemvTcNvfp4PersistentKernel(
   };
   __shared__ Chunk s_chunks[kMaxRoutes];
   __shared__ int s_source_row[kMaxRoutes];
-  __shared__ float s_red[2][4][MT * 16][8];
+  // A padding of the routes would avoid bank conflicts of the sums, but the kernel is 2% slower with it on SM 12.0.
+  __shared__ float s_red[2][4][MT * 16][kRoutesPerChunk];
 
   // Programmatic dependent launch, as in MoeGemvFp4DecodeKernel: FC1 waits for the routing kernel, then lets FC2 start.
   // FC2 reads the expert maps and its first weights before it waits for the FC1 output.
