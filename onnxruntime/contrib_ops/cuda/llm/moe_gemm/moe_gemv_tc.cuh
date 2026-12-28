@@ -62,6 +62,7 @@ struct Params {
   float beta;
   float limit;
   bool swiglu_limit_after_activation = false;
+  bool is_situ = false;
   int64_t weight_expert_stride;  // bytes
   int64_t scale_expert_stride;   // elements
   int num_experts;
@@ -209,9 +210,9 @@ __global__ void __launch_bounds__(kThreads, MinCtasPerSm(kM)) MoeGemvTcInt4Kerne
   // `members`, one byte per route.
   uint64_t members = 0;
   if constexpr (kCompact80) {
-    const int e0 = p.permuted_row_to_expert[lane];
-    const int e1 = p.permuted_row_to_expert[32 + lane];
-    const int e2 = (64 + lane < 80) ? p.permuted_row_to_expert[64 + lane] : -1;
+    const int e0 = (lane < p.expanded_num_rows) ? p.permuted_row_to_expert[lane] : -1;
+    const int e1 = (32 + lane < p.expanded_num_rows) ? p.permuted_row_to_expert[32 + lane] : -1;
+    const int e2 = (64 + lane < p.expanded_num_rows) ? p.permuted_row_to_expert[64 + lane] : -1;
     const int p0 = __shfl_up_sync(0xffffffffu, e0, 1);
     const int e0_last = __shfl_sync(0xffffffffu, e0, 31);
     const int p1 = __shfl_up_sync(0xffffffffu, e1, 1);
@@ -448,6 +449,13 @@ __global__ void __launch_bounds__(kThreads, MinCtasPerSm(kM)) MoeGemvTcInt4Kerne
       if constexpr (kSwiglu) {
         float gate = even;
         float linear = odd;
+        if (p.is_situ) {
+          const float act_g = (alpha * tanhf(gate / alpha)) * (1.0f / (1.0f + expf(-gate)));
+          const float act_u = (beta > 0.0f) ? (beta * tanhf(linear / beta)) : linear;
+          p.out[static_cast<int64_t>(out_row) * (n / 2) + col / 2] =
+              __float2bfloat16_rn(act_g * act_u);
+          continue;
+        }
         if (isfinite(limit)) {
           if (!p.swiglu_limit_after_activation) {
             gate = fminf(gate, limit);
@@ -517,7 +525,7 @@ inline bool DeviceSupportsBf16Mma() {
 
 // Compact leader scheduling finds the expert runs of the sorted routes, so it needs expert_first_token_offset.
 inline bool UsesCompact80(const Params& p, int64_t expanded_num_rows) {
-  return p.expert_first_token_offset != nullptr && expanded_num_rows == 80 &&
+  return p.expert_first_token_offset != nullptr && expanded_num_rows > 0 && expanded_num_rows <= 80 &&
          (p.num_rows == 0 || p.num_rows <= kMaxRoutes);
 }
 
@@ -525,7 +533,7 @@ template <bool kSwiglu, int kWarpsK, int kM>
 inline void Launch(const Params& p, int64_t expanded_num_rows, cudaStream_t stream) {
   constexpr int kTileN = (kWarps / kWarpsK) * kM * kMmaM;
   const unsigned n_tiles = static_cast<unsigned>(p.n / kTileN);
-  if constexpr (!kSwiglu && kM == 2 && kWarpsK == 1) {
+  if constexpr ((!kSwiglu && kM == 2 && kWarpsK == 1) || (kSwiglu && kM == 4 && kWarpsK == 4)) {
     if (UsesCompact80(p, expanded_num_rows)) {
       const dim3 grid(n_tiles, static_cast<unsigned>(expanded_num_rows));
       MoeGemvTcInt4Kernel<kSwiglu, kWarpsK, kM, true><<<grid, kThreads, 0, stream>>>(p);
@@ -549,19 +557,20 @@ inline bool TryLaunchInt4Bf16(bool swiglu, const __nv_bfloat16* act, const uint8
                               const float* swiglu_alpha, const float* swiglu_beta, const float* swiglu_limit,
                               float alpha, float beta, float limit, const int* permuted_row_to_source_row,
                               int64_t num_rows, cudaStream_t stream, int tensor_core_min_rows,
-                              bool swiglu_limit_after_activation = false) {
+                              bool swiglu_limit_after_activation = false, bool is_situ = false) {
   if (group_size != 32 || permuted_row_to_expert == nullptr ||
       (expert_first_token_offset == nullptr && expanded_num_rows > 256) ||
       expanded_num_rows < tensor_core_min_rows || tensor_core_min_rows == 0 || !DeviceSupportsBf16Mma()) {
     return false;
   }
-  const bool shape_ok = swiglu ? (n % 64 == 0 && k % 512 == 0) : (n % 128 == 0 && k % 128 == 0);
+  const bool shape_ok = swiglu ? (n % 64 == 0 && (k % 512 == 0 || k % 256 == 0)) : (n % 128 == 0 && k % 128 == 0);
   if (!shape_ok) {
     return false;
   }
 
   cudaFuncAttributes attributes{};
-  const auto kernel = swiglu ? MoeGemvTcInt4Kernel<true, 4, 4> : MoeGemvTcInt4Kernel<false, 1, 1>;
+  const auto kernel = swiglu ? ((k % 512 == 0) ? MoeGemvTcInt4Kernel<true, 4, 4> : MoeGemvTcInt4Kernel<true, 2, 2>)
+                             : MoeGemvTcInt4Kernel<false, 1, 1>;
   if (cudaFuncGetAttributes(&attributes, kernel) != cudaSuccess || attributes.ptxVersion < 80) {
     (void)cudaGetLastError();
     return false;
@@ -583,6 +592,7 @@ inline bool TryLaunchInt4Bf16(bool swiglu, const __nv_bfloat16* act, const uint8
   p.beta = beta;
   p.limit = limit;
   p.swiglu_limit_after_activation = swiglu_limit_after_activation;
+  p.is_situ = is_situ;
   p.weight_expert_stride = n * k / 2;
   p.scale_expert_stride = (k / group_size) * n;
   p.num_experts = num_experts;
@@ -595,7 +605,9 @@ inline bool TryLaunchInt4Bf16(bool swiglu, const __nv_bfloat16* act, const uint8
   // (expanded_num_rows == 80), each warp owns two 16-column m-blocks (n_tiles = 20, 80 registers, 6 CTAs/SM = 792
   // CTAs/wave) so all active CTAs fit in Wave 1; otherwise each warp owns one 16-column m-block.
   if (swiglu) {
-    if (expert_first_token_offset == nullptr && (n % 32 == 0)) {
+    if (k % 512 != 0) {
+      Launch<true, 2, 2>(p, expanded_num_rows, stream);
+    } else if (expert_first_token_offset == nullptr && (n % 32 == 0)) {
       Launch<true, 4, 2>(p, expanded_num_rows, stream);
     } else {
       Launch<true, 4, 4>(p, expanded_num_rows, stream);

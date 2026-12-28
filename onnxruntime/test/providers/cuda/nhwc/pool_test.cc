@@ -2,6 +2,7 @@
 // Copyright (c) 2023 NVIDIA Corporation.
 // Licensed under the MIT License.
 
+#include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/providers/cuda/nhwc/nhwc_cuda_helper.h"
 
 namespace onnxruntime {
@@ -10,6 +11,7 @@ namespace test {
 template <typename T>
 struct PoolOp {
   std::string pooling_type;
+  int opset = 14;
   std::vector<int64_t> input_dims;
   std::vector<int64_t> kernel_shape;
   int64_t channels;
@@ -20,7 +22,7 @@ struct PoolOp {
   std::unique_ptr<CompareOpTester> get_test() {
     RandomValueGenerator random{};
 
-    auto test = std::make_unique<CompareOpTester>(pooling_type.c_str(), 14);
+    auto test = std::make_unique<CompareOpTester>(pooling_type.c_str(), opset);
     std::vector<T> input_data = random.Uniform<T>(input_dims, 0.0f, 0.3f);
 
     test->AddInput<T>("X", input_dims, input_data);
@@ -53,10 +55,39 @@ TYPED_TEST(CudaNhwcTypedTest, AveragePoolNhwc) {
 TYPED_TEST(CudaNhwcTypedTest, MaxPoolNhwc) {
   auto op = PoolOp<TypeParam>{};
   op.pooling_type = "MaxPool";
+  op.opset = 22;
   op.input_dims = {1, 16, 64, 64};
   op.kernel_shape = {3, 3};
   op.channels = 16;
   MAKE_PROVIDERS()
+}
+
+// CompareEPs only compares outputs, so also check that MaxPool(22) runs on the CUDA NHWC path without CPU fallback.
+TYPED_TEST(CudaNhwcTypedTest, MaxPoolNhwcOpset22NoCpuFallback) {
+  OrtCUDAProviderOptionsV2 nhwc{};
+  nhwc.prefer_nhwc = true;
+  auto cuda_ep = CudaExecutionProviderWithOptions(&nhwc);
+  if (!cuda_ep) {
+    GTEST_SKIP() << "CUDA EP is not available.";
+  }
+
+  OpTester test("MaxPool", 22);
+  test.AddAttribute("kernel_shape", std::vector<int64_t>{2, 2});
+  test.AddAttribute("strides", std::vector<int64_t>{2, 2});
+
+  const std::vector<int64_t> input_dims = {1, 2, 4, 4};
+  std::vector<float> input(32);
+  for (size_t i = 0; i < input.size(); ++i) {
+    input[i] = static_cast<float>(i);
+  }
+  const std::vector<float> expected = {5.0f, 7.0f, 13.0f, 15.0f, 21.0f, 23.0f, 29.0f, 31.0f};
+
+  test.AddInput<TypeParam>("X", input_dims, GetTypedArray<TypeParam>(input));
+  test.AddOutput<TypeParam>("Y", {1, 2, 2, 2}, GetTypedArray<TypeParam>(expected));
+
+  SessionOptions options;
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  test.Config(options).ConfigEp(std::move(cuda_ep)).RunWithConfig();
 }
 
 TYPED_TEST(CudaNhwcTypedTest, GlobalMaxPoolNhwc) {

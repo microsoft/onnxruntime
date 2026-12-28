@@ -1,0 +1,5 @@
+#define TILE_STRIDE 16u
+
+fn shared_helper(base: u32) -> u32 {
+  return base + TILE_STRIDE;
+}

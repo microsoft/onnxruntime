@@ -28,6 +28,7 @@ class CudaEp : public onnxruntime::ep::adapter::Ep {
     bool use_tf32 = true;                            ///< Enable TF32 math on Ampere+ GPUs.
     int device_id = 0;                               ///< CUDA device ordinal.
     int cudnn_conv_algo = 0;                         ///< cuDNN convolution algorithm selection.
+    int conv_plan_cache_size = 8;                    ///< Maximum cached frontend plans per Conv node.
     bool cudnn_conv_use_max_workspace = true;        ///< Use maximum workspace for cuDNN conv algo search.
     bool cudnn_conv1d_pad_to_nc1d = false;           ///< Pad 1D convolutions to NC1D format.
     bool enable_cudnn = true;                        ///< Enable runtime loading and use of cuDNN-backed kernels.

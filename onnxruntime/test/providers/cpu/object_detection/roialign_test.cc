@@ -3,6 +3,7 @@
 
 #include <limits>
 
+#include "core/session/onnxruntime_session_options_config_keys.h"
 #include "gtest/gtest.h"
 #include "test/common/tensor_op_test_utils.h"
 #include "test/providers/provider_test_utils.h"
@@ -224,8 +225,8 @@ TEST(RoiAlignTest, AvgModePositive) {
   test.Run();
 }
 
-TEST(RoiAlignTest, AvgModePositive_half_pixel) {
-  OpTester test("RoiAlign", 16);
+static void RunAvgModePositiveHalfPixelTest(int opset) {
+  OpTester test("RoiAlign", opset);
   test.AddAttribute<int64_t>("output_height", 3);
   test.AddAttribute<int64_t>("output_width", 4);
   test.AddAttribute<int64_t>("sampling_ratio", 2);
@@ -243,6 +244,15 @@ TEST(RoiAlignTest, AvgModePositive_half_pixel) {
   test.AddInput<int64_t>("batch_indices", {5}, {0, 0, 0, 0, 0});
   test.AddOutput<float>("Y", {5, 3, 3, 4}, {0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 25.0000000f, 25.0000000f, 25.0000000f, 25.0000000f, 25.0000000f, 25.0000000f, 25.0000000f, 25.0000000f, 25.0000000f, 25.0000000f, 25.0000000f, 25.0000000f, 50.0000000f, 50.0000000f, 50.0000000f, 50.0000000f, 50.0000000f, 50.0000000f, 50.0000000f, 50.0000000f, 50.0000000f, 50.0000000f, 50.0000000f, 50.0000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.312500000f, 0.312500000f, 0.312500000f, 0.312500000f, 0.312500000f, 0.312500000f, 0.312500000f, 0.312500000f, 0.312500000f, 0.312500000f, 0.312500000f, 0.312500000f, 25.3125000f, 25.3125000f, 25.3125000f, 25.3125000f, 25.3125000f, 25.3125000f, 25.3125000f, 25.3125000f, 25.3125000f, 25.3125000f, 25.3125000f, 25.3125000f, 50.3125000f, 50.3125000f, 50.3125000f, 50.3125000f, 50.3125000f, 50.3125000f, 50.3125000f, 50.3125000f, 50.3125000f, 50.3125000f, 50.3125000f, 50.3125000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000});
   test.Run();
+}
+
+TEST(RoiAlignTest, AvgModePositive_half_pixel) {
+  RunAvgModePositiveHalfPixelTest(16);
+}
+
+// RoiAlign-22 only widens T1 (bfloat16), so an opset-22 model must still find the float kernel.
+TEST(RoiAlignTest, AvgModePositive_half_pixel_Opset22) {
+  RunAvgModePositiveHalfPixelTest(22);
 }
 
 TEST(RoiAlignTest, AvgModePositive_output_half_pixel) {
@@ -874,6 +884,108 @@ TEST(RoiAlignTest, RoiCoordinatesMustBeFinite) {
   execution_providers.push_back(DefaultCpuExecutionProvider());
   test.Run(OpTester::ExpectResult::kExpectFailure, "All 'rois' values must be finite.",
            {}, nullptr, &execution_providers);
+}
+
+class RoiAlignInputValidationTest : public testing::TestWithParam<bool> {
+ protected:
+  std::unique_ptr<IExecutionProvider> CreateProvider() const {
+    return GetParam() ? DefaultCudaExecutionProvider() : DefaultCpuExecutionProvider();
+  }
+
+  void SetUp() override {
+    if (GetParam()) {
+      if (!DefaultCudaExecutionProvider()) {
+        GTEST_SKIP() << "CUDA execution provider is not available.";
+      }
+      ASSERT_STATUS_OK(options_.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    }
+  }
+
+  SessionOptions options_;
+};
+
+INSTANTIATE_TEST_SUITE_P(CpuAndCuda, RoiAlignInputValidationTest, testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) { return info.param ? "Cuda" : "Cpu"; });
+
+TEST_P(RoiAlignInputValidationTest, InvalidInputRanks) {
+  struct TestCase {
+    std::vector<int64_t> x_shape;
+    std::vector<int64_t> rois_shape;
+    std::vector<float> rois;
+    std::vector<int64_t> batch_shape;
+    const char* error;
+  };
+  const std::vector<TestCase> cases{
+      {{}, {1, 4}, {0.f, 0.f, 1.f, 1.f}, {1}, "Input 'X' must be a 4-D tensor"},
+      {{1}, {1, 4}, {0.f, 0.f, 1.f, 1.f}, {1}, "Input 'X' must be a 4-D tensor"},
+      {{1, 1, 1}, {1, 4}, {0.f, 0.f, 1.f, 1.f}, {1}, "Input 'X' must be a 4-D tensor"},
+      {{1, 1, 1, 1, 1}, {1, 4}, {0.f, 0.f, 1.f, 1.f}, {1}, "Input 'X' must be a 4-D tensor"},
+      {{1, 1, 1, 1}, {}, {0.f}, {1}, "Number of dimensions for rois should be exactly 2"},
+      {{1, 1, 1, 1}, {4}, {0.f, 0.f, 1.f, 1.f}, {1}, "Number of dimensions for rois should be exactly 2"},
+      {{1, 1, 1, 1}, {1, 4, 1}, {0.f, 0.f, 1.f, 1.f}, {1}, "Number of dimensions for rois should be exactly 2"},
+      {{1, 1, 1, 1}, {1, 4}, {0.f, 0.f, 1.f, 1.f}, {}, "Number of dimensions for batch indices should be exactly 1"},
+      {{1, 1, 1, 1}, {1, 4}, {0.f, 0.f, 1.f, 1.f}, {1, 1}, "Number of dimensions for batch indices should be exactly 1"},
+  };
+
+  for (int opset : {10, 16}) {
+    for (const auto& test_case : cases) {
+      SCOPED_TRACE(opset);
+      SCOPED_TRACE(test_case.error);
+      OpTester test("RoiAlign", opset);
+      test.AddShapeToTensorData(false);
+      test.AddInput<float>("X", test_case.x_shape, {1.f});
+      test.AddInput<float>("rois", test_case.rois_shape, test_case.rois);
+      test.AddInput<int64_t>("batch_indices", test_case.batch_shape, {0});
+      test.AddOutput<float>("Y", {1, 1, 1, 1}, {0.f});
+
+      test.Config(options_)
+          .ConfigEp(CreateProvider())
+          .Config(OpTester::ExpectResult::kExpectFailure, test_case.error)
+          .RunWithConfig();
+    }
+  }
+}
+
+TEST_P(RoiAlignInputValidationTest, EmptySpatialDimensions) {
+  for (int opset : {10, 16}) {
+    for (const auto& x_shape : std::vector<std::vector<int64_t>>{{1, 1, 0, 1}, {1, 1, 1, 0}, {1, 1, 0, 0}}) {
+      SCOPED_TRACE(opset);
+      SCOPED_TRACE(TensorShape(x_shape).ToString());
+      OpTester test("RoiAlign", opset);
+      test.AddShapeToTensorData(false);
+      test.AddAttribute<int64_t>("sampling_ratio", 1);
+      test.AddInput<float>("X", x_shape, std::vector<float>{});
+      test.AddInput<float>("rois", {1, 4}, {0.f, 0.f, 1.f, 1.f});
+      test.AddInput<int64_t>("batch_indices", {1}, {0});
+      test.AddOutput<float>("Y", {1, 1, 1, 1}, {0.f});
+
+      test.Config(options_)
+          .ConfigEp(CreateProvider())
+          .Config(OpTester::ExpectResult::kExpectFailure, "Input 'X' spatial dimensions must be positive")
+          .RunWithConfig();
+    }
+  }
+}
+
+TEST_P(RoiAlignInputValidationTest, EmptyRoisAndChannels) {
+  for (bool empty_rois : {false, true}) {
+    for (int64_t spatial_width : {0, 1}) {
+      SCOPED_TRACE(empty_rois);
+      SCOPED_TRACE(spatial_width);
+      OpTester test("RoiAlign", 16);
+      const int64_t channels = empty_rois ? 1 : 0;
+      test.AddInput<float>("X", {1, channels, 1, spatial_width},
+                           std::vector<float>(static_cast<size_t>(channels * spatial_width), 1.f));
+      test.AddInput<float>("rois", empty_rois ? std::vector<int64_t>{0, 4} : std::vector<int64_t>{1, 4},
+                           empty_rois ? std::vector<float>{} : std::vector<float>{0.f, 0.f, 1.f, 1.f});
+      test.AddInput<int64_t>("batch_indices", empty_rois ? std::vector<int64_t>{0} : std::vector<int64_t>{1},
+                             empty_rois ? std::vector<int64_t>{} : std::vector<int64_t>{0});
+      test.AddOutput<float>("Y", empty_rois ? std::vector<int64_t>{0, 1, 1, 1} : std::vector<int64_t>{1, 0, 1, 1},
+                            std::vector<float>{});
+
+      test.Config(options_).ConfigEp(CreateProvider()).RunWithConfig();
+    }
+  }
 }
 
 TEST(RoiAlignTest, BatchIndicesOutOfRange_CUDA) {

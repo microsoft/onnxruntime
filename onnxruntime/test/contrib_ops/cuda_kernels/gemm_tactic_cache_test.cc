@@ -1281,6 +1281,48 @@ TEST(GemmTacticCacheTest, NormalRetuneNormalKeepsRetunedTacticWithoutChangingLiv
   CleanUp(file);
 }
 
+TEST(GemmTacticCacheTest, LargeMReuseSkipsLazyProfilingAboveThreshold) {
+  int device_count = 0;
+  if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
+    GTEST_SKIP() << "CUDA events are required for the profiling-loop test.";
+  }
+  using namespace onnxruntime::llm::kernels::weight_only;
+  const auto dtype = onnxruntime::llm::nvinfer::DataType::kHALF;
+  const GemmIdCore id(3072, 4096, dtype);
+  // The initial profile range must reach M=64, otherwise GetInitialProfileMBuckets clamps the {64} override down.
+  const GemmDims dims(1, 64, id.n, id.k);
+  const auto allocator = std::make_shared<CPUAllocator>();
+
+  // Returns the number of launches spent resolving M=4096 after the initial {1, 64} profile.
+  auto launches_for_large_m = [&](int reuse_min_m) {
+    GemmPluginProfilerManager<CacheTestProfiler> manager;
+    auto profiler = manager.createGemmPluginProfiler(false);
+    profiler->setQuant(4, false, true);
+    profiler->setGroupSize(64);
+    profiler->setCudaKernelType(KernelType::FP16Int4Groupwise, 80);
+    profiler->setProfileMOverride({64});
+    profiler->setAllocator(allocator);
+    profiler->setLargeMReuseMinM(reuse_min_m);
+    profiler->profileTactics(nullptr, dtype, dims, id, true);
+    EXPECT_TRUE(profiler->getBestConfig(64, id).has_value());
+    const size_t launches_before = profiler->launches;
+    EXPECT_TRUE(profiler->getBestConfigOrProfile(4096, id).has_value());
+    const size_t launches = profiler->launches - launches_before;
+    // CUDA graph capture uses getBestConfig after a warmup resolved M=4096, so the warmup's tactic must be found.
+    const auto warmup_config = profiler->getBestConfigOrProfile(4096, id);
+    const auto capture_config = profiler->getBestConfig(4096, id);
+    EXPECT_TRUE(capture_config.has_value());
+    if (warmup_config.has_value() && capture_config.has_value()) {
+      ExpectConfigEqual(*capture_config, *warmup_config);
+    }
+    return launches;
+  };
+
+  EXPECT_GT(launches_for_large_m(0), 0u);    // Default: lazy profiling of the new bucket.
+  EXPECT_EQ(launches_for_large_m(64), 0u);   // Largest profiled bucket (64) meets the threshold.
+  EXPECT_GT(launches_for_large_m(128), 0u);  // Largest profiled bucket is below the threshold.
+}
+
 TEST(GemmTacticCacheTest, ShutdownFlushAvoidsLockedMutexesAndSavesBeforeStop) {
   const std::string file = UniqueTempPrefix("shutdown_flush") + ".matmulnbits_fpa_intb.tsv";
   const auto sig = MakeSignature();

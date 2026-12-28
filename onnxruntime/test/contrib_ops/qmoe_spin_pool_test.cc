@@ -217,6 +217,22 @@ TEST(QMoESpinPoolRegistryTest, DestroyingTheRegistryJoinsWorkerThreads) {
 }
 #endif
 
+#if defined(_WIN32)
+TEST(QMoESpinPoolRegistryTest, NameCurrentThreadSetsTheCallingThreadDescription) {
+  std::wstring name;
+  std::thread worker([&name] {
+    qmoe::NameCurrentThread("qmoe-test-name");
+    PWSTR description = nullptr;
+    if (SUCCEEDED(GetThreadDescription(GetCurrentThread(), &description))) {
+      name = description;
+      LocalFree(description);
+    }
+  });
+  worker.join();
+  EXPECT_EQ(name, L"qmoe-test-name");
+}
+#endif
+
 }  // namespace test
 }  // namespace onnxruntime
 

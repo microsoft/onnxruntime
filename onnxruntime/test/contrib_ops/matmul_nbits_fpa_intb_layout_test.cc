@@ -12,8 +12,11 @@
 // and passes a tolerance-based comparison on some shapes.
 #if !defined(ORT_MINIMAL_BUILD) && defined(USE_CUDA)
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
+#include <random>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -199,6 +202,75 @@ std::string BuildInt8MatMulNBitsModel(int64_t n, int64_t k, const std::vector<ui
 #endif  // USE_FPA_INTB_GEMM
 
 }  // namespace
+
+#if USE_FPA_INTB_GEMM
+TEST(MatMulNBitsFpAIntBLayout, W8A8PreservesNonFiniteProjection) {
+  if (GetCudaArchitecture() != 1200 && GetCudaArchitecture() != 890) {
+    GTEST_SKIP() << "W8A8 prefill requires SM 12.0 or SM 8.9";
+  }
+  auto ep = DefaultCudaExecutionProvider();
+  if (!ep) GTEST_SKIP() << "CUDA EP is unavailable";
+
+  constexpr int64_t kRows = 512;
+  constexpr int64_t kBlockSize = 32;
+  constexpr int64_t kGroups = kK / kBlockSize;
+  const MLFloat16 zero(0.0f);
+  const MLFloat16 nan(std::numeric_limits<float>::quiet_NaN());
+  const MLFloat16 inf(std::numeric_limits<float>::infinity());
+  std::vector<MLFloat16> a(kRows * kK, zero);
+  std::fill_n(a.begin(), kK, nan);
+  a[kK] = nan;
+  // The large activation has zero weight in ordinary columns; the unit activations are rounded away by W8A8.
+  std::fill_n(a.begin() + 2 * kK, kBlockSize, MLFloat16(1.0f));
+  a[2 * kK] = MLFloat16(1024.0f);
+  a[3 * kK] = a[3 * kK + 1] = inf;
+  a[4 * kK + 1] = inf;
+  std::vector<uint8_t> b(kN * kK, 136);
+  for (int64_t i = 0; i < kN; ++i) {
+    b[i * kK] = 128;
+  }
+  // Column 1 gives the two infinite activations opposite signs; columns 4 and 5 have infinite weights.
+  b[kK] = b[4 * kK] = b[5 * kK] = 136;
+  b[kK + 1] = 120;
+  std::vector<MLFloat16> scales(kN * kGroups, MLFloat16(1.0f));
+  std::fill_n(scales.begin() + 2 * kGroups, kGroups, nan);
+  scales[3 * kGroups + 2] = nan;
+  scales[4 * kGroups] = inf;
+  scales[5 * kGroups] = MLFloat16(16384.0f);
+  std::vector<MLFloat16> expected(kRows * kN, zero);
+  std::fill_n(expected.begin(), 2 * kN, nan);
+  for (int64_t row = 2; row < kRows; ++row) {
+    std::fill_n(expected.begin() + row * kN + 2, 4, nan);
+  }
+  expected[2 * kN + 1] = MLFloat16(8192.0f);
+  expected[2 * kN + 4] = expected[2 * kN + 5] = inf;
+  std::fill_n(expected.begin() + 3 * kN, kN, nan);
+  std::fill_n(expected.begin() + 4 * kN, kN, inf);
+  expected[4 * kN + 1] = MLFloat16(-std::numeric_limits<float>::infinity());
+  std::fill_n(expected.begin() + 4 * kN + 2, 4, nan);
+
+  OpTester test("MatMulNBits", 1, kMSDomain);
+  test.AddAttribute<int64_t>("K", kK);
+  test.AddAttribute<int64_t>("N", kN);
+  test.AddAttribute<int64_t>("block_size", kBlockSize);
+  test.AddAttribute<int64_t>("bits", 8);
+  test.AddInput<MLFloat16>("A", {kRows, kK}, a);
+  test.AddInput<uint8_t>("B", {kN, kK / kBlockSize, kBlockSize}, b, true);
+  test.AddInput<MLFloat16>("scales", {kN, kK / kBlockSize}, scales, true);
+  test.AddOutput<MLFloat16>("Y", {kRows, kN}, expected);
+
+  SessionOptions options;
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBGemm, "1"));
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsCudaMatMulNBitsW8A8Prefill, "1"));
+  ScopedEnvironmentVariables env{EnvVarMap{{"ORT_FPA_INTB_W8A8_MIN_M", "512"}}};
+  std::vector<std::unique_ptr<IExecutionProvider>> eps;
+  eps.emplace_back(std::move(ep));
+  test.Config(options);
+  test.ConfigEps(std::move(eps));
+  test.RunWithConfig();
+}
+#endif
 
 TEST(MatMulNBitsFpAIntBLayout, TensorCoreSessionOptions) {
   if (!HasCudaEnvironment(900)) GTEST_SKIP() << "Tensor-core INT8 GEMV requires SM90";
@@ -415,6 +487,94 @@ TEST(MatMulNBitsFpAIntBLayout, Int8LargeMDequantGemmCudaGraphCapture) {
     ASSERT_NO_FATAL_FAILURE(run_and_verify("1", alpha));
   }
 #endif
+}
+
+// Covers BF16/INT8 LaunchBf16Int8ShortGemm (9 <= M <= 32): M = 9/16/17/32, group sizes 32/64/128,
+// both K-warp counts (N <= 4096 -> 8 K-warps, N > 4096 -> 4 K-warps), partial K-warp iterations
+// (K = 384, 640), plus M = 8 / M = 33 and deterministic-compute fallbacks against float64 reference.
+TEST(MatMulNBitsFpAIntBLayoutTest, Bf16Int8ShortGemmParityAndFallbacks) {
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "BF16 INT8 short GEMM requires CUDA SM80+.";
+  }
+
+  struct Case {
+    const char* name;
+    int64_t n;
+    int64_t k;
+    int64_t block_size;
+    std::vector<int64_t> ms;
+    bool deterministic;
+  };
+  const std::vector<Case> cases = {
+      {"gs32_kw8_partial_k", 256, 384, 32, {8, 9, 16, 17, 32, 33}, false},
+      {"gs64_kw8_partial_k", 256, 640, 64, {9, 16, 32}, false},
+      {"gs128_kw8", 256, 512, 128, {9, 17, 32}, false},
+      {"gs32_kw4_wide_n", 4224, 512, 32, {9, 16, 32}, false},
+      {"gs32_deterministic", 256, 512, 32, {16, 32}, true},
+  };
+
+  std::mt19937 rng(20261128u);
+  for (const auto& c : cases) {
+    const int64_t n_blocks = c.k / c.block_size;
+    std::vector<uint8_t> b_codes(static_cast<size_t>(c.n * n_blocks * c.block_size));
+    for (auto& code : b_codes) code = static_cast<uint8_t>(rng() & 0xFFu);
+    std::vector<BFloat16> scales(static_cast<size_t>(c.n * n_blocks));
+    for (auto& sc : scales) {
+      const float sign = (rng() & 1u) ? 1.0f : -1.0f;
+      sc = BFloat16(sign * (0.002f + 0.001f * static_cast<float>(rng() % 15)));
+    }
+    std::vector<double> dequant(static_cast<size_t>(c.n * c.k));
+    for (int64_t col = 0; col < c.n; ++col) {
+      for (int64_t kk = 0; kk < c.k; ++kk) {
+        const int code = static_cast<int>(b_codes[static_cast<size_t>(col * c.k + kk)]) - 128;
+        const float sc = scales[static_cast<size_t>(col * n_blocks + kk / c.block_size)].ToFloat();
+        dequant[static_cast<size_t>(col * c.k + kk)] =
+            static_cast<double>(BFloat16(static_cast<float>(code) * sc).ToFloat());
+      }
+    }
+
+    for (int64_t m : c.ms) {
+      SCOPED_TRACE(MakeString(c.name, " M=", m, " N=", c.n, " K=", c.k, " bs=", c.block_size));
+      std::vector<BFloat16> a(static_cast<size_t>(m * c.k));
+      for (auto& v : a) {
+        v = BFloat16(static_cast<float>(static_cast<int>(rng() % 33) - 16) * 0.125f);
+      }
+      std::vector<BFloat16> expected(static_cast<size_t>(m * c.n));
+      for (int64_t row = 0; row < m; ++row) {
+        for (int64_t col = 0; col < c.n; ++col) {
+          double acc = 0.0;
+          for (int64_t kk = 0; kk < c.k; ++kk) {
+            acc += static_cast<double>(a[static_cast<size_t>(row * c.k + kk)].ToFloat()) *
+                   dequant[static_cast<size_t>(col * c.k + kk)];
+          }
+          expected[static_cast<size_t>(row * c.n + col)] = BFloat16(static_cast<float>(acc));
+        }
+      }
+
+      OpTester tester("MatMulNBits", 1, kMSDomain);
+      tester.AddAttribute<int64_t>("K", c.k);
+      tester.AddAttribute<int64_t>("N", c.n);
+      tester.AddAttribute<int64_t>("bits", 8);
+      tester.AddAttribute<int64_t>("block_size", c.block_size);
+      tester.AddInput<BFloat16>("A", {m, c.k}, a);
+      tester.AddInput<uint8_t>("B", {c.n, n_blocks, c.block_size}, b_codes, /*is_initializer=*/true);
+      tester.AddInput<BFloat16>("scales", {c.n, n_blocks}, scales, /*is_initializer=*/true);
+      tester.AddOutput<BFloat16>("Y", {m, c.n}, expected);
+      // Tensor-core INT8 paths (FP32 accumulation) run on SM89+ for non-deterministic M <= 32;
+      // SM80/SM86 and fallback paths accumulate in BF16 and need wider tolerance across K=384..640.
+      const bool runs_tc = (GetCudaArchitecture() >= 890) && !c.deterministic && (m <= 32);
+      tester.SetOutputTolerance(runs_tc ? 2e-2f : 5e-1f, runs_tc ? 2e-2f : 5e-2f);
+
+      std::vector<std::unique_ptr<IExecutionProvider>> eps;
+      eps.push_back(DefaultCudaExecutionProvider());
+      SessionOptions so;
+      so.use_deterministic_compute = c.deterministic;
+      ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+      ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBGemm, "1"));
+      ASSERT_STATUS_OK(so.config_options.AddConfigEntry("ep.cuda.fpa_intb_profile_m", "16,32"));
+      tester.Run(so, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+    }
+  }
 }
 
 }  // namespace test
