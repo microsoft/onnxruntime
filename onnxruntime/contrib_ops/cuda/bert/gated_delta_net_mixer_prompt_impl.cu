@@ -75,17 +75,21 @@ __device__ __forceinline__ void MultiplyBySigmoid(const float (&x)[4], float (&y
   float d[4];
 #pragma unroll
   for (int c = 0; c < 4; ++c) {
-    // 2^z with z clamped to keep the product of four denominators finite: sigmoid(x) >= 2^-30.
-    const float z = fminf(fmaxf(-x[c] * reg16::kLog2E, -60.0f), 30.0f);
+    // The denominator 1 + 2^z with z = n + f. To keep the product of four denominators finite, n counts up to 30 in it.
+    // Beyond that the sigmoid is 2^-z up to a rounding error, so the rest of the power of two goes to y.
+    const float z = fminf(fmaxf(-x[c] * reg16::kLog2E, -60.0f), 150.0f);
     const float shifted = z + 12582912.0f;  // rounds to an integer in the low mantissa bits
     const float f = z - (shifted - 12582912.0f);
+    const int n = __float_as_int(shifted) - 0x4B400000;
+    const int in_denominator = min(n, 30);
+    y[c] *= __int_as_float((127 + in_denominator - n) << 23);
     float e = 1.321867248e-03f;
     e = fmaf(e, f, 9.671697938e-03f);
     e = fmaf(e, f, 5.550892952e-02f);
     e = fmaf(e, f, 2.402223800e-01f);
     e = fmaf(e, f, 6.931468559e-01f);
     e = fmaf(e, f, 1.0f);
-    d[c] = 1.0f + __uint_as_float(__float_as_uint(e) + (__float_as_uint(shifted) << 23));
+    d[c] = 1.0f + __uint_as_float(__float_as_uint(e) + (static_cast<uint32_t>(in_denominator) << 23));
   }
   const float d01 = d[0] * d[1];
   const float d23 = d[2] * d[3];

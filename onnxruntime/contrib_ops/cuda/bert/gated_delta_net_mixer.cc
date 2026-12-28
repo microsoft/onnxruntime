@@ -330,24 +330,26 @@ Status GatedDeltaNetMixer<T>::ComputeInternal(OpKernelContext* context) const {
                          state_update_capacity_ * static_cast<int64_t>(num_heads_v) % 4 == 0));
   bool prompt_kernel = false;
   if constexpr (std::is_same_v<T, BFloat16>) {
-    gdn::Descriptor recurrence;
-    ORT_RETURN_IF_ERROR(GetRecurrenceDescriptor(layout, recurrence));
-    const cudaDeviceProp& prop = GetDeviceProp();
-    const auto address = [](const Tensor* tensor) {
-      return tensor != nullptr ? reinterpret_cast<uintptr_t>(tensor->DataRaw()) : uintptr_t{0};
-    };
-    // The kernel loads the projections and stores the captured keys 16 bytes at a time, and has the operand precision of
-    // the bf16 setting. It runs one thread block per value head, so where GatedDeltaNet selects its split engine, which
-    // fills a large GPU, the composition is faster.
-    prompt_kernel = aligned && ((address(projected) | address(capsule)) & 15u) == 0 &&
-                    (address(conv_update) & 7u) == 0 && projected_width % 8 == 0 &&
-                    state_update_capacity_ * static_cast<int64_t>(num_heads_v) % 4 == 0 &&
-                    recurrence.bf16_precision == gdn::Bf16Precision::kBf16 &&
-                    forced_engine_ == gdn::Engine::kAuto && active_rows == nullptr &&
-                    mixer::SupportsPromptKernel(prop.major, prop.sharedMemPerBlockOptin, batch, seq_len, num_heads_qk,
-                                                num_heads_v, head_size_qk, head_size_v, kernel_size, state_length,
-                                                state_update_capacity_) &&
-                    gdn::SelectPlan(recurrence, prop.sharedMemPerBlockOptin).engine != gdn::Engine::kChunkedSplit;
+    if (seq_len >= gdn::kChunkedMinTokens) {
+      gdn::Descriptor recurrence;
+      ORT_RETURN_IF_ERROR(GetRecurrenceDescriptor(layout, recurrence));
+      const cudaDeviceProp& prop = GetDeviceProp();
+      const auto address = [](const Tensor* tensor) {
+        return tensor != nullptr ? reinterpret_cast<uintptr_t>(tensor->DataRaw()) : uintptr_t{0};
+      };
+      // The kernel loads the projections and stores the captured keys 16 bytes at a time, and has the operand precision of
+      // the bf16 setting. It runs one thread block per value head, so where GatedDeltaNet selects its split engine, which
+      // fills a large GPU, the composition is faster.
+      prompt_kernel = aligned && ((address(projected) | address(capsule)) & 15u) == 0 &&
+                      (address(conv_update) & 7u) == 0 && projected_width % 8 == 0 &&
+                      state_update_capacity_ * static_cast<int64_t>(num_heads_v) % 4 == 0 &&
+                      recurrence.bf16_precision == gdn::Bf16Precision::kBf16 &&
+                      forced_engine_ == gdn::Engine::kAuto && active_rows == nullptr &&
+                      mixer::SupportsPromptKernel(prop.major, prop.sharedMemPerBlockOptin, batch, seq_len, num_heads_qk,
+                                                  num_heads_v, head_size_qk, head_size_v, kernel_size, state_length,
+                                                  state_update_capacity_) &&
+                      gdn::SelectPlan(recurrence, prop.sharedMemPerBlockOptin).engine != gdn::Engine::kChunkedSplit;
+    }
   }
   if (!aligned || (!prompt_kernel && !mixer::SupportsFused(batch, seq_len, num_heads_qk, num_heads_v, head_size_qk,
                                                            head_size_v, kernel_size, state_length, sizeof(T)))) {
