@@ -114,6 +114,12 @@ class MoeGemmProfiler {
   // Number of profiling runs started by all profilers in this process. For tests.
   static size_t ProfilingRunCountForTesting();
 
+  // The backend that profiles gemmId, set up as profileTactics does it. For tests.
+  const GemmProfilerBackend& BackendForTesting(CutlassMoeFCRunnerInterface* runner, const MoeGemmId& gemmId) {
+    initBackend(runner, gemmId);
+    return backend_;
+  }
+
  private:
   // Initialize backend for profiling
   void initBackend(CutlassMoeFCRunnerInterface* runner, const MoeGemmId& gemmId);

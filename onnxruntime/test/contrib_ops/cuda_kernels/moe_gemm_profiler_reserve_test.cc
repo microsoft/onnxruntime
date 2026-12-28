@@ -4,7 +4,9 @@
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <memory>
+#include <utility>
 
 #include "contrib_ops/cuda/llm/common/cuda_runtime_utils.h"
 #include "contrib_ops/cuda/llm/moe_gemm/moe_gemm_profiler.h"
@@ -160,28 +162,46 @@ TEST(MoeGemmProfilerTest, ReserveFailureFallsBackWithoutGrowingArena) {
 }
 
 // The NVFP4 kernels read one block scale per 16 values of the weights and of the activations, and FC1 has the outputs of
-// both halves of a gated activation. A read past a buffer that is too small need not fault, so this checks the sizes.
+// both halves of a gated activation. A read past a buffer that is too small need not fault, so this checks the sizes in
+// the backend that the profiler sets up for the FP4 x FP4 GEMMs, as QMoE profiles them for the native NVFP4 runner.
 TEST(MoeGemmProfilerTest, Nvfp4BlockScalesCoverTheirTensors) {
   using llm::kernels::cutlass_kernels::GemmProfilerBackend;
+  using llm::kernels::cutlass_kernels::TmaWarpSpecializedGroupedGemmInput;
+  using llm::nvinfer::DataType;
   const int sm = llm::common::getSMVersion();
   if (sm < 80) {
     GTEST_SKIP() << "MoE GEMM requires SM80 or later";
   }
   constexpr int kExperts = 4;
-  constexpr int64_t kHiddenSize = 2048;
-  constexpr int64_t kInterSize = 512;
-  constexpr int kRows = 64;
+  // Enough rows that the padding of the rows of each expert to the scale tile does not hide a short scale buffer.
+  constexpr int kRows = 1024;
+  constexpr int64_t kBlockSize = 16;
+  constexpr int64_t kRoutes = kRows * kTopK;
   Runner runner(sm, ActivationType::Swiglu, /*normalize_routing_weights=*/true, /*use_sparse_mixer=*/false);
-  for (const auto gemm : {GemmProfilerBackend::GemmToProfile::GEMM_1, GemmProfilerBackend::GemmToProfile::GEMM_2}) {
-    GemmProfilerBackend backend;
-    backend.init(runner, gemm, llm::nvinfer::DataType::kFP4, llm::nvinfer::DataType::kFP4,
-                 llm::nvinfer::DataType::kBF16, kExperts, kTopK, kHiddenSize, kInterSize, /*group_size=*/-1,
-                 ActivationType::Swiglu, /*bias=*/false, /*need_weights=*/true, MOEParallelismConfig{});
-    backend.mSM = 120;  // the sizes do not depend on the device
-    const auto workspaces = backend.getProfilerWorkspaces(kRows, /*is_tma_ws=*/false);
-    EXPECT_GE(workspaces.at("quant_2").first, static_cast<size_t>(kExperts * 2 * kInterSize * kHiddenSize / 16));
-    EXPECT_GE(workspaces.at("quant_5").first, static_cast<size_t>(kExperts * kHiddenSize * kInterSize / 16));
-    EXPECT_GE(workspaces.at("fp4_act_scale_flat").first, static_cast<size_t>(kRows * kTopK * kHiddenSize / 16));
+  // fp4_act_scale_flat holds the scales of the FC1 activations (hidden_size wide) or of the FC2 ones (inter_size wide).
+  constexpr std::pair<int64_t, int64_t> kShapes[] = {{2048, 512}, {512, 2048}};
+  for (const auto& [hidden_size, inter_size] : kShapes) {
+    MoeGemmProfiler profiler;
+    profiler.setProfilerParams(kExperts, kTopK, hidden_size, inter_size, kBlockSize, ActivationType::Swiglu,
+                               /*bias=*/false, /*need_weights=*/true, MOEParallelismConfig{}, sm);
+    const MoeGemmId fc1(static_cast<int>(2 * inter_size), static_cast<int>(hidden_size), DataType::kFP4,
+                        DataType::kFP4, MoeGemmId::GemmType::Gemm1);
+    const MoeGemmId fc2(static_cast<int>(hidden_size), static_cast<int>(inter_size), DataType::kFP4, DataType::kFP4,
+                        MoeGemmId::GemmType::Gemm2);
+    for (const MoeGemmId& id : {fc1, fc2}) {
+      GemmProfilerBackend backend = profiler.BackendForTesting(&runner, id);
+      EXPECT_EQ(backend.mDType, DataType::kFP4);
+      EXPECT_EQ(backend.mScalingType, TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NVFP4);
+      EXPECT_TRUE(backend.mOType == DataType::kHALF || backend.mOType == DataType::kBF16)
+          << "FP4 x FP4 GEMMs output FP16 or BF16, not " << static_cast<int>(backend.mOType);
+      backend.mSM = 120;  // The native NVFP4 runner's device. Below SM 9.0 the backend sizes the W4A16 scales instead.
+      const auto workspaces = backend.getProfilerWorkspaces(kRows, /*is_tma_ws=*/true);
+      EXPECT_GE(workspaces.at("quant_2").first,
+                static_cast<size_t>(kExperts * 2 * inter_size * hidden_size / kBlockSize));
+      EXPECT_GE(workspaces.at("quant_5").first, static_cast<size_t>(kExperts * hidden_size * inter_size / kBlockSize));
+      EXPECT_GE(workspaces.at("fp4_act_scale_flat").first,
+                static_cast<size_t>(kRoutes * std::max(hidden_size, inter_size) / kBlockSize));
+    }
   }
 }
 
