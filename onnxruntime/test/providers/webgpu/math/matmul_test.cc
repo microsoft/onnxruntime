@@ -655,11 +655,6 @@ TEST_F(WebGpuMatMulGemvTest, SmallKNAccumulatesAndAppliesEpilogueInFp32) {
   options.forced_matmul_algorithm = webgpu::MatMulAlgorithm::SmallKN;
   auto ep = WebGpuExecutionProviderWithTestOptions(provider_options, options);
   ASSERT_NE(ep, nullptr);
-#if !defined(ORT_USE_EP_API_ADAPTERS)
-  if (!webgpu::WebGpuContextFactory::GetContext(ep->GetDeviceId()).DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
-    GTEST_SKIP() << "WebGPU adapter does not support shader-f16.";
-  }
-#endif
   SessionOptions session_options;
   ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
 
@@ -689,11 +684,6 @@ TEST_F(WebGpuMatMulGemvTest, SmallKNSupportsLargeDimensionsAndPaddedDispatch) {
   options.forced_matmul_algorithm = webgpu::MatMulAlgorithm::SmallKN;
   auto ep = WebGpuExecutionProviderWithTestOptions(options);
   ASSERT_NE(ep, nullptr);
-#if !defined(ORT_USE_EP_API_ADAPTERS)
-  if (!webgpu::WebGpuContextFactory::GetContext(ep->GetDeviceId()).DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
-    GTEST_SKIP() << "WebGPU adapter does not support shader-f16.";
-  }
-#endif
   SessionOptions session_options;
   ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
 
