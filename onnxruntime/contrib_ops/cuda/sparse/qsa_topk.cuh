@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include <cub/block/block_merge_sort.cuh>
+#include "core/providers/cuda/cu_inc/cub.cuh"
 #include "core/providers/cuda/cu_inc/topk_warp_sort.cuh"
 
 namespace onnxruntime::contrib::cuda::qsa_topk {

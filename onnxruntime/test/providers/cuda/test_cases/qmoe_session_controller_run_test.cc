@@ -5,6 +5,7 @@
 // These tests drive the records directly, so they need neither a model nor a stream nor a GPU.
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -14,6 +15,7 @@
 
 #include "core/common/status.h"
 #include "core/providers/cuda/cuda_vmm_buffer.h"
+#include "core/providers/cuda/kv_block_store.h"
 #include "core/providers/cuda/qmoe_session_controller.h"
 
 namespace onnxruntime {
@@ -507,6 +509,92 @@ TEST(CudaVmmMultiBankBufferTest, RetainsHandleAndBudgetChargeOnMapAndAccessFailu
     EXPECT_EQ(buf->MappedBytes(), 0u);
     EXPECT_EQ(physical->GetStats().committed, 0u);
     FakeVmmState::Current() = nullptr;
+  }
+}
+
+namespace {
+std::function<std::string(const char*)> KvConfigGetter(std::map<std::string, std::string> values) {
+  return [values = std::move(values)](const char* key) {
+    const auto it = values.find(key);
+    return it == values.end() ? std::string() : it->second;
+  };
+}
+}  // namespace
+
+TEST(KvBlockStoreConfigTest, ParsesBothSettings) {
+  KvBlockStoreConfig cfg;
+  std::string err;
+  ASSERT_TRUE(ParseKvBlockStoreConfig(KvConfigGetter({{kKvStreamHostPinnedBytesKey, "18446744073709551615"},
+                                                      {kKvStreamHotCacheTokensKey, "2147483647"}}),
+                                      cfg, err, /*env_hot_cache_tokens=*/""))
+      << err;
+  EXPECT_EQ(cfg.host_pinned_bytes, UINT64_MAX);
+  EXPECT_EQ(cfg.hot_cache_tokens, 2147483647);
+
+  ASSERT_TRUE(ParseKvBlockStoreConfig(KvConfigGetter({}), cfg, err, ""));
+  EXPECT_EQ(cfg.host_pinned_bytes, 0u);
+  EXPECT_EQ(cfg.hot_cache_tokens, 0);
+}
+
+TEST(KvBlockStoreConfigTest, RejectsMalformedAndOverflowingIntegers) {
+  for (const char* bad : {"-1", "1e3", " 12", "12 ", "0x10", "18446744073709551616"}) {
+    SCOPED_TRACE(bad);
+    KvBlockStoreConfig cfg;
+    std::string err;
+    EXPECT_FALSE(ParseKvBlockStoreConfig(KvConfigGetter({{kKvStreamHostPinnedBytesKey, bad}}), cfg, err, ""));
+    EXPECT_NE(err.find(kKvStreamHostPinnedBytesKey), std::string::npos) << err;
+    err.clear();
+    EXPECT_FALSE(ParseKvBlockStoreConfig(KvConfigGetter({{kKvStreamHotCacheTokensKey, bad}}), cfg, err, ""));
+    EXPECT_NE(err.find(kKvStreamHotCacheTokensKey), std::string::npos) << err;
+  }
+}
+
+TEST(KvBlockStoreConfigTest, HotCacheTokensMustFitInInt) {
+  KvBlockStoreConfig cfg;
+  std::string err;
+  EXPECT_FALSE(ParseKvBlockStoreConfig(KvConfigGetter({{kKvStreamHotCacheTokensKey, "2147483648"}}), cfg, err, ""));
+  EXPECT_NE(err.find("out of range"), std::string::npos) << err;
+  err.clear();
+  EXPECT_FALSE(ParseKvBlockStoreConfig(KvConfigGetter({}), cfg, err, "2147483648"));
+  EXPECT_NE(err.find(kKvStreamHotCacheTokensEnv), std::string::npos) << err;
+}
+
+TEST(KvBlockStoreConfigTest, SessionConfigTakesPrecedenceOverEnvironment) {
+  KvBlockStoreConfig cfg;
+  std::string err;
+  ASSERT_TRUE(ParseKvBlockStoreConfig(KvConfigGetter({{kKvStreamHotCacheTokensKey, "64"}}), cfg, err, "128")) << err;
+  EXPECT_EQ(cfg.hot_cache_tokens, 64);
+  // A valid session value wins even when the environment value is malformed.
+  ASSERT_TRUE(ParseKvBlockStoreConfig(KvConfigGetter({{kKvStreamHotCacheTokensKey, "32"}}), cfg, err, "bad")) << err;
+  EXPECT_EQ(cfg.hot_cache_tokens, 32);
+  ASSERT_TRUE(ParseKvBlockStoreConfig(KvConfigGetter({}), cfg, err, "128")) << err;
+  EXPECT_EQ(cfg.hot_cache_tokens, 128);
+}
+
+// Whichever of Configure / ConfigureHostPinnedBytes runs first sets the pinned bytes forwarded to QMoE.
+TEST(KvBlockStoreTest, ForwardsPinnedBytesOnceInEitherOrder) {
+  {
+    auto qmoe = std::make_shared<QMoESessionController>(/*device_id=*/0);
+    KvBlockStore store(/*device_id=*/0, qmoe);
+    store.Configure(KvBlockStoreConfig{/*hot_cache_tokens=*/16, /*host_pinned_bytes=*/1024});
+    store.ConfigureHostPinnedBytes(2048);
+    EXPECT_TRUE(store.IsConfigured());
+    EXPECT_EQ(store.Config().hot_cache_tokens, 16);
+    EXPECT_EQ(store.Config().host_pinned_bytes, 1024u);
+    EXPECT_EQ(qmoe->StreamedHostKvBytes(), 1024u);
+  }
+  {
+    auto qmoe = std::make_shared<QMoESessionController>(/*device_id=*/0);
+    KvBlockStore store(/*device_id=*/0, qmoe);
+    store.ConfigureHostPinnedBytes(2048);
+    EXPECT_FALSE(store.IsConfigured());
+    EXPECT_EQ(qmoe->StreamedHostKvBytes(), 2048u);
+    store.Configure(KvBlockStoreConfig{/*hot_cache_tokens=*/16, /*host_pinned_bytes=*/1024});
+    store.Configure(KvBlockStoreConfig{/*hot_cache_tokens=*/32, /*host_pinned_bytes=*/4096});
+    EXPECT_TRUE(store.IsConfigured());
+    EXPECT_EQ(store.Config().hot_cache_tokens, 16);
+    EXPECT_EQ(store.Config().host_pinned_bytes, 2048u);
+    EXPECT_EQ(qmoe->StreamedHostKvBytes(), 2048u);
   }
 }
 

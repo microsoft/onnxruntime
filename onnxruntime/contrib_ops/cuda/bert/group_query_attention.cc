@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -197,6 +198,13 @@ GroupQueryAttention<T, U>::GroupQueryAttention(const OpKernelInfo& info)
   // cuDNN SDPA (cudnn_frontend) supports FP16 and BF16 and is auto-preferred on SM>=90.
   enable_cudnn_flash_attention_ = kIsFp16OrBf16 && kernel_options_->UseCudnnFlashAttention();
   auto_enable_cudnn_flash_attention_ = kIsFp16OrBf16 && kernel_options_->AllowCudnnFlashAttentionAuto();
+  if (const auto value = info.GetConfigOptions().GetConfigEntry(kOrtSessionOptionsCudaGqaCudnnMaxQueryLength)) {
+    const auto result = std::from_chars(value->data(), value->data() + value->size(), cudnn_max_query_length_);
+    ORT_ENFORCE(result.ec == std::errc{} && result.ptr == value->data() + value->size() &&
+                    cudnn_max_query_length_ >= 0,
+                kOrtSessionOptionsCudaGqaCudnnMaxQueryLength,
+                " must be an integer in [0, INT_MAX], got '", *value, "'.");
+  }
 
   if (!disable_flash_attention_) {
     zeros_ = this->GetScratchBuffer<int>(kZerosCount, nullptr);
@@ -390,6 +398,21 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
                            "GroupQueryAttention (CUDA): query_seqlens requires causal=1.");
   }
 
+  constexpr bool is_quantized_cache = !std::is_same_v<T, U>;
+  if constexpr (is_quantized_cache) {
+    if (k_quant_type_ == KVQuantizationType::NONE || v_quant_type_ == KVQuantizationType::NONE) {
+      return ORT_MAKE_STATUS(
+          ONNXRUNTIME, INVALID_ARGUMENT,
+          "GroupQueryAttention (CUDA): quantized KV cache requires both k_quant_type and v_quant_type to be set (not NONE).");
+    }
+  } else {
+    if (k_quant_type_ != KVQuantizationType::NONE || v_quant_type_ != KVQuantizationType::NONE) {
+      return ORT_MAKE_STATUS(
+          ONNXRUNTIME, INVALID_ARGUMENT,
+          "GroupQueryAttention (CUDA): unquantized KV cache requires both k_quant_type and v_quant_type to be NONE.");
+    }
+  }
+
   if (k_quant_type_ != KVQuantizationType::NONE) {
     if (k_scale == nullptr) {
       return ORT_MAKE_STATUS(
@@ -462,6 +485,41 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
                                                                 sliding_window_cache_,
                                                                 local_window_size_,
                                                                 query_seqlens));
+
+  // Validate KV quantization scale shapes once head_size is known so per-channel kernels
+  // (which index scale[kv_head * head_size + d] contiguously) cannot read out of bounds
+  // or misindex wrong-axis broadcastable shapes.
+  auto validate_kv_scale = [&](const Tensor* scale_tensor, KVQuantizationType quant_type, const char* name) -> Status {
+    if (quant_type == KVQuantizationType::NONE) {
+      return Status::OK();
+    }
+    const TensorShape& shape = scale_tensor->Shape();
+    if (quant_type == KVQuantizationType::PER_TENSOR) {
+      if (shape.Size() != 1) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                               "GroupQueryAttention (CUDA): ", name,
+                               " with PER_TENSOR quantization must contain 1 element, got shape ", shape, ".");
+      }
+      return Status::OK();
+    }
+    const int64_t kv_heads = static_cast<int64_t>(kv_num_heads_);
+    const int64_t head_dim = static_cast<int64_t>(parameters.head_size);
+    const bool valid_per_channel_shape =
+        (shape.NumDimensions() == 4 && shape[0] == 1 && shape[1] == kv_heads && shape[2] == 1 && shape[3] == head_dim) ||
+        (shape.NumDimensions() == 3 && shape[0] == kv_heads && shape[1] == 1 && shape[2] == head_dim) ||
+        (shape.NumDimensions() == 2 && shape[0] == kv_heads && shape[1] == head_dim) ||
+        (shape.NumDimensions() == 1 && shape[0] == kv_heads * head_dim);
+    if (!valid_per_channel_shape) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "GroupQueryAttention (CUDA): ", name,
+                             " with PER_CHANNEL quantization must have shape [1, ", kv_heads, ", 1, ", head_dim,
+                             "], [", kv_heads, ", 1, ", head_dim, "], [", kv_heads, ", ", head_dim,
+                             "], or [", kv_heads * head_dim, "], got ", shape, ".");
+    }
+    return Status::OK();
+  };
+  ORT_RETURN_IF_ERROR(validate_kv_scale(k_scale, k_quant_type_, "k_scale"));
+  ORT_RETURN_IF_ERROR(validate_kv_scale(v_scale, v_quant_type_, "v_scale"));
 
   // Explicit lengths also distinguish idle (Q=0) from active (Q=1) single-token entries.
   const int* query_seqlens_data = query_seqlens != nullptr ? query_seqlens->Data<int>() : nullptr;
@@ -879,6 +937,7 @@ Status GroupQueryAttention<T, U>::ComputeInternal(OpKernelContext* context) cons
   // cuDNN only receives valid Q lengths for the first prompt, not for right-padded chunks (query_seqlens).
   // In auto mode, short shared-buffer steps (decode and speculative verify, R <= 16) prefer FlashAttention.
   bool use_cudnn_sdpa = !data.use_xqa && query_seqlens_data == nullptr &&
+                        (cudnn_max_query_length_ == 0 || parameters.sequence_length <= cudnn_max_query_length_) &&
                         IsGQABackendPermitted(execution_phase, GQAReachableBackend::Cudnn) &&
                         (enable_cudnn_flash_attention_ ||
                          !parameters.past_present_share_buffer ||

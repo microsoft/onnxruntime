@@ -17,6 +17,7 @@
 #include "core/common/float8.h"
 #include "cutlass/numeric_types.h"
 #include "core/common/safeint.h"
+#include "core/providers/cuda/decode_active_rows.h"
 #include "core/providers/cuda/math/unary_elementwise_ops_impl.h"
 #include "contrib_ops/cuda/moe/qmoe_kernels.h"
 #include "contrib_ops/cuda/moe/qmoe_offload_plan.h"
@@ -3380,6 +3381,7 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
 #else
     constexpr bool routing_snapshot_active = false;
 #endif
+    const int64_t* d_active_rows = (num_rows <= 8) ? onnxruntime::cuda::CapturedDecodeActiveRows(stream) : nullptr;
     if (!has_offload_full_view && routing_type_ == 0 && fp4_gemv_fused_route && use_raw_nvfp4_gemv &&
         nvfp4_weights_row_major_ && sm_ >= 90 &&
         !routing_snapshot_active && router_probs->DataType() == input->DataType() && (is_fp16 || is_bf16)) {
@@ -3387,12 +3389,12 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
         fused_route_launched = LaunchFusedRouteMaps(
             static_cast<const half*>(router_probs->DataRaw()), expert_scales, expert_indices, p_r2u,
             unpermuted_row_to_permuted_row, p_exp, p_efto, static_cast<int>(num_rows), num_experts,
-            static_cast<int>(k_), normalize_routing_weights_, fp4_gemv_pdl, stream);
+            static_cast<int>(k_), normalize_routing_weights_, fp4_gemv_pdl, stream, d_active_rows);
       } else {
         fused_route_launched = LaunchFusedRouteMaps(
             static_cast<const __nv_bfloat16*>(router_probs->DataRaw()), expert_scales, expert_indices, p_r2u,
             unpermuted_row_to_permuted_row, p_exp, p_efto, static_cast<int>(num_rows), num_experts,
-            static_cast<int>(k_), normalize_routing_weights_, fp4_gemv_pdl, stream);
+            static_cast<int>(k_), normalize_routing_weights_, fp4_gemv_pdl, stream, d_active_rows);
       }
     }
     IAllocatorUniquePtr<int> blocked_expert_counts;

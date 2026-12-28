@@ -411,6 +411,7 @@ Status GatedDeltaNetMixer<T>::ComputeUnfused(OpKernelContext* context, const Lay
   }
   const cudaDeviceProp& prop = GetDeviceProp();
   desc.sm_major = prop.major;
+  desc.sm_minor = prop.minor;
 
   gdn::Plan plan = gdn::SelectPlan(desc, prop.sharedMemPerBlockOptin);
   if (forced_engine_ == gdn::Engine::kChunked || forced_engine_ == gdn::Engine::kChunkedSplit) {

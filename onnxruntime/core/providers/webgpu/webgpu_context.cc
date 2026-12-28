@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <chrono>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -387,9 +388,10 @@ void WebGpuContext::Initialize(const WebGpuContextConfig& config, bool uses_bund
                                         wgpu::StringView message) noexcept {
             {
               std::lock_guard<std::mutex> lock{state->mutex};
+              state->lost_status = ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "WebGPU device lost (", int(reason),
+                                                   "): ", std::string_view{message});
               if (state->status.IsOK()) {
-                state->status = ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "WebGPU device lost (", int(reason),
-                                                "): ", std::string_view{message});
+                state->status = state->lost_status;
               }
             }
             if (logging::LoggingManager::HasDefaultLogger()) {
@@ -424,6 +426,10 @@ void WebGpuContext::Initialize(const WebGpuContextConfig& config, bool uses_bund
                   "Failed to get a WebGPU device: ", device_result.message);
       device_ = std::move(device_result.device);
       ORT_ENFORCE(device_ != nullptr, "Failed to get a WebGPU device.");
+#if defined(__EMSCRIPTEN__)
+      // Only a device created here has a lost future: an imported JS device does not.
+      device_lost_future_ = device_.GetLostFuture();
+#endif
     }
 
 #if defined(_WIN32) && defined(ENABLE_D3D12_FILE_LOADING)
@@ -459,10 +465,18 @@ void WebGpuContext::Initialize(const WebGpuContextConfig& config, bool uses_bund
                   "maxStorageBuffersPerShaderStage exceeds the device limit");
       device_limits_.maxStorageBuffersPerShaderStage = max_storage_buffers_per_shader_stage_;
     }
-    // Test-only logical cap: the device keeps its real limit, only dispatch normalization sees the lower one.
+    // Test-only logical caps: the device keeps its real limits, only EP limit checks see the lower ones.
     if (test_only_max_compute_workgroups_per_dimension_ != 0) {
       device_limits_.maxComputeWorkgroupsPerDimension =
           std::min(device_limits_.maxComputeWorkgroupsPerDimension, test_only_max_compute_workgroups_per_dimension_);
+    }
+    if (test_only_max_compute_workgroup_size_x_ != 0) {
+      device_limits_.maxComputeWorkgroupSizeX =
+          std::min(device_limits_.maxComputeWorkgroupSizeX, test_only_max_compute_workgroup_size_x_);
+    }
+    if (test_only_max_compute_invocations_per_workgroup_ != 0) {
+      device_limits_.maxComputeInvocationsPerWorkgroup =
+          std::min(device_limits_.maxComputeInvocationsPerWorkgroup, test_only_max_compute_invocations_per_workgroup_);
     }
     // Align maxStorageBufferBindingSize down to minStorageBufferOffsetAlignment so that
     // buffer segment offsets are always properly aligned for WebGPU bind group creation.
@@ -510,10 +524,11 @@ void WebGpuContext::Initialize(const WebGpuContextConfig& config, bool uses_bund
                                                config.buffer_cache_config.query_resolve.mode,
                                                config.buffer_cache_config.default_entry.mode);
 
-    // create initializer buffer manager.
+    // create initializer buffer manager. Initializers are not reused, and releases that unsubmitted work
+    // may still use wait in the releasing recording's pending list, so they need no lazy release.
     initializer_buffer_mgr_ = BufferManagerFactory::Create(*this,
-                                                           BufferCacheMode::LazyRelease,
-                                                           BufferCacheMode::LazyRelease,
+                                                           BufferCacheMode::Disabled,
+                                                           BufferCacheMode::Disabled,
                                                            BufferCacheMode::Disabled,
                                                            BufferCacheMode::Disabled);
 
@@ -587,6 +602,25 @@ ID3D12Device* WebGpuContext::WeightLoadingD3D12Device() const {
 
 Status WebGpuContext::Wait(wgpu::Future f) {
   const auto profile_start = StartCpuProfileEvent();
+#if defined(__EMSCRIPTEN__)
+  // A browser may never settle a pending GPU promise (mapAsync, onSubmittedWorkDone, ...) once the device is lost, for
+  // example when its GPU process crashes. Wait for the loss of the device too, so that the wait fails instead of
+  // hanging forever.
+  if (device_lost_future_.id != 0) {
+    wgpu::FutureWaitInfo wait_infos[2] = {{f}, {device_lost_future_}};
+    const auto wait_status = instance_.WaitAny(2, wait_infos, UINT64_MAX);
+    RecordCpuProfileEvent("WebGPU::Wait", profile_start);
+    ORT_RETURN_IF_NOT(wait_status == wgpu::WaitStatus::Success,
+                      "Failed to wait for the operation:", uint32_t(wait_status));
+    if (wait_infos[0].completed) {
+      return Status::OK();
+    }
+    // The operation's callback may still run later, so callers must not let it reference their stack frame.
+    std::lock_guard<std::mutex> lock{device_error_state_->mutex};
+    ORT_RETURN_IF_ERROR(device_error_state_->lost_status);
+    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "WebGPU device lost.");
+  }
+#endif
   auto status = instance_.WaitAny(f, UINT64_MAX);
   RecordCpuProfileEvent("WebGPU::Wait", profile_start);
   if (status == wgpu::WaitStatus::Success) {
@@ -644,7 +678,8 @@ Status WebGpuContext::WaitForDeferredPipelineBuilds(CommandRecordingState& recor
     if (artifact == nullptr) {
       ProgramArtifact completed_artifact{std::move(build.name), std::move(build.callback_context->pipeline),
                                          std::move(build.bind_group_layout),
-                                         std::move(build.shape_uniform_ranks)};
+                                         std::move(build.shape_uniform_ranks),
+                                         std::move(build.view_offset_alignments)};
       artifact = program_mgr_->Set(dispatch.program_key, std::move(completed_artifact));
     }
     dispatch.compute_pipeline = artifact->compute_pipeline;
@@ -819,7 +854,9 @@ Status WebGpuContext::Run(ComputeContextBase& context, const ProgramBase& progra
   // of starting another build for the same key.
   std::optional<PendingPipelineBuild> pending_build;
   const std::vector<int>* deferred_ranks = nullptr;
+  const std::vector<uint32_t>* deferred_view_offset_alignments = nullptr;
   const wgpu::BindGroupLayout* bind_group_layout = nullptr;
+  bool validate_cached_shader = false;
   if (program_artifact == nullptr) {
     PendingPipelineBuild* in_flight_build = FindPendingPipelineBuild(recording, key);
 
@@ -833,16 +870,18 @@ Status WebGpuContext::Run(ComputeContextBase& context, const ProgramBase& progra
                                               build.bind_group_layout,
                                               build.shape_uniform_ranks,
                                               build.future,
-                                              build.callback_context));
+                                              build.callback_context,
+                                              &build.view_offset_alignments));
       in_flight_build = &*pending_build;
     } else if (program_mgr_->IsShaderCacheValidationEnabled()) {
-      ORT_RETURN_IF_ERROR(program_mgr_->ValidateShaderCache(program, inputs_segments, outputs_segments, key, x, y, z));
+      validate_cached_shader = true;
     }
     deferred_ranks = &in_flight_build->shape_uniform_ranks;
+    deferred_view_offset_alignments = &in_flight_build->view_offset_alignments;
     bind_group_layout = &in_flight_build->bind_group_layout;
   } else {
     if (program_mgr_->IsShaderCacheValidationEnabled()) {
-      ORT_RETURN_IF_ERROR(program_mgr_->ValidateShaderCache(program, inputs_segments, outputs_segments, key, x, y, z));
+      validate_cached_shader = true;
     }
     bind_group_layout = &program_artifact->bind_group_layout;
   }
@@ -852,6 +891,9 @@ Status WebGpuContext::Run(ComputeContextBase& context, const ProgramBase& progra
   // use the cached artifact's ranks.
   const std::vector<int>& shape_uniform_ranks = deferred_ranks ? *deferred_ranks
                                                                : program_artifact->shape_uniform_ranks;
+  const std::vector<uint32_t>& view_offset_alignments =
+      deferred_view_offset_alignments ? *deferred_view_offset_alignments
+                                      : program_artifact->view_offset_alignments;
   std::vector<ProgramUniformVariableValue> shape_uniforms;
   shape_uniforms.reserve(shape_uniform_ranks.size() * 2);
   if (ValidationMode() >= ValidationMode::Basic) {
@@ -900,15 +942,30 @@ Status WebGpuContext::Run(ComputeContextBase& context, const ProgramBase& progra
 
   std::vector<ProgramUniformVariableValue> buffer_view_offset_uniforms;
   buffer_view_offset_uniforms.reserve(inputs.size() + outputs.size());
-  for (const auto& input : inputs) {
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    const auto& input = inputs[i];
     if (input.is_buffer_view) {
+      const uint32_t alignment = i < view_offset_alignments.size() ? view_offset_alignments[i] : 1u;
+      ORT_RETURN_IF(alignment > 1u && input.buffer_offset_in_elements % alignment != 0,
+                    "WebGPU input[", i, "] buffer view offset (", input.buffer_offset_in_elements,
+                    ") must be a multiple of ", alignment, " elements.");
       buffer_view_offset_uniforms.emplace_back(input.buffer_offset_in_elements);
     }
   }
-  for (const auto& output : outputs) {
+  for (size_t i = 0; i < outputs.size(); ++i) {
+    const auto& output = outputs[i];
     if (output.is_buffer_view) {
+      const size_t idx = inputs.size() + i;
+      const uint32_t alignment = idx < view_offset_alignments.size() ? view_offset_alignments[idx] : 1u;
+      ORT_RETURN_IF(alignment > 1u && output.buffer_offset_in_elements % alignment != 0,
+                    "WebGPU output[", i, "] buffer view offset (", output.buffer_offset_in_elements,
+                    ") must be a multiple of ", alignment, " elements.");
       buffer_view_offset_uniforms.emplace_back(output.buffer_offset_in_elements);
     }
+  }
+
+  if (validate_cached_shader) {
+    ORT_RETURN_IF_ERROR(program_mgr_->ValidateShaderCache(program, inputs_segments, outputs_segments, key, x, y, z));
   }
 
   const size_t uniform_count =
@@ -1266,6 +1323,14 @@ void WebGpuContext::RecordCpuProfileEventImpl(const char* name, TimePoint start,
                            std::move(args));
 }
 
+void WebGpuContext::SetProfilingStartTime(TimePoint profiling_start_time) {
+  profiling_start_time_ = profiling_start_time;
+  if (query_type_ == TimestampQueryType::None) {
+    // Emit once per profiling session/run rather than on every OnRunStart/ReplayGraph.
+    LOGS_DEFAULT(WARNING) << "TimestampQuery is not supported in this device.";
+  }
+}
+
 void WebGpuContext::StartProfiling() {
   if (query_type_ == TimestampQueryType::None) {
     return;
@@ -1310,8 +1375,10 @@ void WebGpuContext::StartProfiling() {
   RecordCpuProfileEvent("WebGPU::StartProfiling", profile_start);
 }
 
-void WebGpuContext::CollectProfilingData(profiling::Events& events) {
+Status WebGpuContext::CollectProfilingData(profiling::Events& events) {
   const auto profile_start = StartCpuProfileEvent();
+  // End the profiling window on failure too: the next run must not see its queries.
+  const auto end_window = gsl::finally([this]() { DiscardProfilingData(); });
   if (!pending_queries_.empty()) {
     // The fallback anchors the first GPU event at CPU submission, so it cannot
     // represent queueing delay. Native calibration preserves that delay.
@@ -1326,28 +1393,34 @@ void WebGpuContext::CollectProfilingData(profiling::Events& events) {
       struct MapAsyncResult {
         wgpu::MapAsyncStatus status{};
         std::string message{};
-      } map_async_result;
+      };
+      // The callback may still run after a failed wait (e.g. on device loss), so it must not
+      // reference this stack frame.
+      auto map_async_result = std::make_shared<MapAsyncResult>();
 
-      ORT_THROW_IF_ERROR(Wait(query_read_buffer.MapAsync(
+      ORT_RETURN_IF_ERROR(Wait(query_read_buffer.MapAsync(
           wgpu::MapMode::Read,
           0,
           static_cast<size_t>(query_read_buffer.GetSize()),
           wgpu::CallbackMode::WaitAnyOnly,
           // Note: Don't throw from a Dawn callback.
-          [](wgpu::MapAsyncStatus status, wgpu::StringView message, MapAsyncResult* result) noexcept {
+          [result = map_async_result](wgpu::MapAsyncStatus status, wgpu::StringView message) noexcept {
             result->status = status;
             if (auto message_sv = static_cast<std::string_view>(message);
                 !message_sv.empty()) {
               result->message = std::string{message_sv};
             }
-          },
-          &map_async_result)));
+          })));
 
-      ORT_ENFORCE(map_async_result.status == wgpu::MapAsyncStatus::Success,
-                  "Failed to download data from buffer. wgpu::MapAsyncStatus value: ",
-                  static_cast<int>(map_async_result.status), ", message: ", map_async_result.message);
+      ORT_RETURN_IF_NOT(map_async_result->status == wgpu::MapAsyncStatus::Success,
+                        "Failed to download data from buffer. wgpu::MapAsyncStatus value: ",
+                        static_cast<int>(map_async_result->status), ", message: ", map_async_result->message);
 
       auto mapped_data = static_cast<const uint64_t*>(query_read_buffer.GetConstMappedRange());
+      if (mapped_data == nullptr) {
+        query_read_buffer.Unmap();
+        return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Failed to get mapped range for the timestamp query buffer.");
+      }
 
       for (size_t i = 0; i < pending_kernels.size(); i++) {
         const PendingKernelInfo& pending_kernel_info = pending_kernels[i];
@@ -1390,18 +1463,21 @@ void WebGpuContext::CollectProfilingData(profiling::Events& events) {
       query_read_buffer.Unmap();
       query_read_buffer.Destroy();
     }
-
-    pending_queries_.clear();
   }
 
   RecordCpuProfileEvent("WebGPU::ProfileReadback", profile_start);
   events.insert(events.end(), std::make_move_iterator(cpu_events_.begin()), std::make_move_iterator(cpu_events_.end()));
-  cpu_events_.clear();
-  is_profiling_ = false;
+  return Status::OK();
 }
 
-void WebGpuContext::CollectProfilingData() {
-  CollectProfilingData(events_);
+Status WebGpuContext::CollectProfilingData() {
+  return CollectProfilingData(events_);
+}
+
+void WebGpuContext::DiscardProfilingData() {
+  pending_queries_.clear();
+  cpu_events_.clear();
+  is_profiling_ = false;
 }
 
 void WebGpuContext::EndProfiling(TimePoint /* tp */, profiling::Events& events) {
@@ -1416,8 +1492,6 @@ void WebGpuContext::EndProfiling(TimePoint /* tp */, profiling::Events& events) 
                   std::make_move_iterator(events_.begin()),
                   std::make_move_iterator(events_.end()));
     events_.clear();
-  } else {
-    LOGS_DEFAULT(WARNING) << "TimestampQuery is not supported in this device.";
   }
 }
 
@@ -1538,12 +1612,15 @@ Status WebGpuContext::RunAndWaitChecked(const webgpu::BufferManager& buffer_mgr,
 
 Status WebGpuContext::Flush(const webgpu::BufferManager& buffer_mgr,
                             CommandRecordingState& recording) {
-  // Graph runs and prepacking can release allocator/uniform buffers into the shared manager.
-  // Retire this recording in both managers, keeping graph cache policy local to the active one.
+  // Graph runs and prepacking can release allocator/uniform buffers into the shared manager, and any
+  // run can release initializers. Retire this recording in all of them, keeping graph cache policy
+  // local to the active one.
   const auto refresh_pending_buffers = [&]() {
     buffer_mgr.RefreshPendingBuffers(recording, recording.graph_capture_state);
-    if (&buffer_mgr != buffer_mgr_.get()) {
-      buffer_mgr_->RefreshPendingBuffers(recording, GraphCaptureState::Default);
+    for (const auto* shared_mgr : {buffer_mgr_.get(), initializer_buffer_mgr_.get()}) {
+      if (&buffer_mgr != shared_mgr) {
+        shared_mgr->RefreshPendingBuffers(recording, GraphCaptureState::Default);
+      }
     }
   };
 
@@ -1553,8 +1630,10 @@ Status WebGpuContext::Flush(const webgpu::BufferManager& buffer_mgr,
       refresh_pending_buffers();
     } else {
       buffer_mgr.DiscardPendingBuffers(recording);
-      if (&buffer_mgr != buffer_mgr_.get()) {
-        buffer_mgr_->DiscardPendingBuffers(recording);
+      for (const auto* shared_mgr : {buffer_mgr_.get(), initializer_buffer_mgr_.get()}) {
+        if (&buffer_mgr != shared_mgr) {
+          shared_mgr->DiscardPendingBuffers(recording);
+        }
       }
     }
     return status;
@@ -1730,11 +1809,12 @@ void WebGpuContext::CaptureBegin(std::vector<webgpu::CapturedCommand>* captured_
   recording.graph_capture_state = GraphCaptureState::Capturing;
 }
 
-void WebGpuContext::Replay(const std::vector<webgpu::CapturedCommand>& captured_commands,
-                           const webgpu::BufferManager& buffer_manager,
-                           CommandRecordingState& recording) {
+Status WebGpuContext::Replay(const std::vector<webgpu::CapturedCommand>& captured_commands,
+                             const webgpu::BufferManager& buffer_manager,
+                             CommandRecordingState& recording) {
   LOGS_DEFAULT(VERBOSE) << "Replay with external storage";
   recording.graph_capture_state = GraphCaptureState::Replaying;
+  const auto end_replay = gsl::finally([&recording]() { recording.graph_capture_state = GraphCaptureState::Default; });
   auto profile_start = StartCpuProfileEvent();
   // Replay all captured commands from the provided vector
   const size_t command_count = captured_commands.size();
@@ -1753,17 +1833,17 @@ void WebGpuContext::Replay(const std::vector<webgpu::CapturedCommand>& captured_
     // to have profiling data in this mode to keep pending_kernels_ consistent
     // with num_pending_dispatches_.
     if (is_profiling_) {
-      ORT_ENFORCE(command.pending_kernel_info.has_value(),
-                  "WebGpuContext::Replay: profiling is enabled but captured command at index ",
-                  i,
-                  " is missing pending_kernel_info.");
+      ORT_RETURN_IF_NOT(command.pending_kernel_info.has_value(),
+                        "WebGpuContext::Replay: profiling is enabled but captured command at index ",
+                        i,
+                        " is missing pending_kernel_info.");
       recording.pending_kernels.emplace_back(*command.pending_kernel_info);
     }
 
     DispatchCommand(command, recording);
     if (recording.num_pending_dispatches >= max_num_pending_dispatches_) {
       RecordCpuProfileEvent("WebGPU::Encode", profile_start);
-      ORT_THROW_IF_ERROR(Flush(buffer_manager, recording));
+      ORT_RETURN_IF_ERROR(Flush(buffer_manager, recording));
       profile_start = StartCpuProfileEvent();
     }
   }
@@ -1772,9 +1852,7 @@ void WebGpuContext::Replay(const std::vector<webgpu::CapturedCommand>& captured_
   if (recording.command_encoder != nullptr) {
     RecordCpuProfileEvent("WebGPU::Encode", profile_start);
   }
-  ORT_THROW_IF_ERROR(Flush(buffer_manager, recording));
-
-  recording.graph_capture_state = GraphCaptureState::Default;
+  return Flush(buffer_manager, recording);
 }
 
 void WebGpuContext::CaptureEnd(CommandRecordingState& recording) {
@@ -1806,15 +1884,6 @@ WebGpuContext& WebGpuContextFactory::CreateContextImpl(const WebGpuContextConfig
   const int context_id = config.context_id;
   WGPUInstance instance = config.instance;
   WGPUDevice device = config.device;
-
-  // Allocators retain the configured context without requesting a configuration change.
-  if (retain_existing && contexts_ != nullptr) {
-    auto it = contexts_->find(context_id);
-    if (it != contexts_->end()) {
-      ++it->second.ref_count;
-      return *it->second.context;
-    }
-  }
 
   std::call_once(init_default_flag_, [
 #if !defined(__wasm__)
@@ -1868,6 +1937,17 @@ WebGpuContext& WebGpuContextFactory::CreateContextImpl(const WebGpuContextConfig
   }
 
   auto it = contexts_->find(context_id);
+  // Only independent tests using the same defaults can share a healthy idle test device.
+  if (it != contexts_->end() && it->second.test_only_default_device && it->second.ref_count == 0 &&
+      (!config.test_only_default_device || !it->second.context->CheckDeviceStatus().IsOK())) {
+    contexts_->erase(it);
+    it = contexts_->end();
+  }
+  if (retain_existing && it != contexts_->end()) {
+    ++it->second.ref_count;
+    return *it->second.context;
+  }
+
   if (it == contexts_->end()) {
     GSL_SUPPRESS(r.11)
     auto context = std::unique_ptr<WebGpuContext>(new WebGpuContext(instance,
@@ -1878,8 +1958,10 @@ WebGpuContext& WebGpuContextFactory::CreateContextImpl(const WebGpuContextConfig
                                                                     config.max_storage_buffer_binding_size,
                                                                     config.test_only_max_storage_buffer_binding_size,
                                                                     config.max_storage_buffers_per_shader_stage,
-                                                                    config.test_only_max_compute_workgroups_per_dimension));
-    it = contexts_->emplace(context_id, WebGpuContextFactory::WebGpuContextInfo{std::move(context), 0}).first;
+                                                                    config.test_only_max_compute_workgroups_per_dimension,
+                                                                    config.test_only_max_compute_workgroup_size_x,
+                                                                    config.test_only_max_compute_invocations_per_workgroup));
+    it = contexts_->emplace(context_id, WebGpuContextInfo{std::move(context), 0, config.test_only_default_device}).first;
 #if !defined(__wasm__)
     it->second.dawn_cache_interface = config.dawn_cache_interface;
 #endif

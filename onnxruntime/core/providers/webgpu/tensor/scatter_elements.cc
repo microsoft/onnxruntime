@@ -14,7 +14,7 @@ Status ScatterElementsProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseShapeAndStride);
 
   // Helper lambda for atomic reduction operations
-  auto atomic_reduction_snippet = [](ScatterElementsReduction reduction, const std::string& base_ptr, const std::string& offset_var, const std::string& value, const std::string& data_type) -> std::string {
+  auto atomic_reduction_snippet = [](ScatterElementsReduction reduction, const ShaderVariableHelper& output, const std::string& offset_var, const std::string& value, const std::string& data_type) -> std::string {
     std::ostringstream ss;
     bool is_32_bit_integer = data_type == "i32" || data_type == "u32";
     bool is_unsigned_integer = data_type == "u32";
@@ -51,7 +51,7 @@ Status ScatterElementsProgram::GenerateShaderCode(ShaderHelper& shader) const {
                    << "          is_lower_half\n"
                    << "        );\n"
                    << "        let newValue = pack2x16float(updatedVec);\n"
-                   << "        let res = atomicCompareExchangeWeak(&" << base_ptr << "[u32_offset], oldValue, newValue);\n"
+                   << "        let res = atomicCompareExchangeWeak(" << output.AtomicPointer("u32_offset") << ", oldValue, newValue);\n"
                    << "        if res.exchanged {\n"
                    << "          break;\n"
                    << "        }\n"
@@ -61,7 +61,7 @@ Status ScatterElementsProgram::GenerateShaderCode(ShaderHelper& shader) const {
     } else {
       ss_float_end << ";\n"
                    << "        let newValue = bitcast<" << (is_unsigned_integer ? "u32" : "i32") << ">(newValueF32);\n"
-                   << "        let res = atomicCompareExchangeWeak(&" << base_ptr << "[" << offset_var << "], oldValue, newValue);\n"
+                   << "        let res = atomicCompareExchangeWeak(" << output.AtomicPointer(offset_var) << ", oldValue, newValue);\n"
                    << "        if res.exchanged {\n"
                    << "          break;\n"
                    << "        }\n"
@@ -73,7 +73,7 @@ Status ScatterElementsProgram::GenerateShaderCode(ShaderHelper& shader) const {
     switch (reduction) {
       case ScatterElementsReduction::Add:
         if (is_32_bit_integer) {
-          ss << "    atomicAdd(&" << base_ptr << "[" << offset_var << "], bitcast<" << data_type << ">(" << value << "));\n";
+          ss << "    atomicAdd(" << output.AtomicPointer(offset_var) << ", bitcast<" << data_type << ">(" << value << "));\n";
         } else if (is_float16) {
           ss << ss_float_start.str() << "oldF16 + (" << value << ")" << ss_float_end.str();
         } else {
@@ -89,7 +89,7 @@ Status ScatterElementsProgram::GenerateShaderCode(ShaderHelper& shader) const {
         break;
       case ScatterElementsReduction::Min:
         if (is_32_bit_integer) {
-          ss << "    atomicMin(&" << base_ptr << "[" << offset_var << "], bitcast<" << data_type << ">(" << value << "));\n";
+          ss << "    atomicMin(" << output.AtomicPointer(offset_var) << ", bitcast<" << data_type << ">(" << value << "));\n";
         } else if (is_float16) {
           ss << ss_float_start.str() << "min(oldF16, (" << value << "))" << ss_float_end.str();
         } else {
@@ -98,7 +98,7 @@ Status ScatterElementsProgram::GenerateShaderCode(ShaderHelper& shader) const {
         break;
       case ScatterElementsReduction::Max:
         if (is_32_bit_integer) {
-          ss << "    atomicMax(&" << base_ptr << "[" << offset_var << "], bitcast<" << data_type << ">(" << value << "));\n";
+          ss << "    atomicMax(" << output.AtomicPointer(offset_var) << ", bitcast<" << data_type << ">(" << value << "));\n";
         } else if (is_float16) {
           ss << ss_float_start.str() << "max(oldF16, (" << value << "))" << ss_float_end.str();
         } else {
@@ -171,7 +171,7 @@ Status ScatterElementsProgram::GenerateShaderCode(ShaderHelper& shader) const {
     shader.MainFunctionBody() << "  " << output.SetByOffset("output_offset", "update_value") << ";\n";
   } else {
     // Reduction path: use atomic operations
-    shader.MainFunctionBody() << atomic_reduction_snippet(reduction_, "output", "output_offset", "update_value", data_type_str);
+    shader.MainFunctionBody() << atomic_reduction_snippet(reduction_, output, "output_offset", "update_value", data_type_str);
   }
 
   return Status::OK();

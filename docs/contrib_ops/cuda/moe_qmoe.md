@@ -13,7 +13,7 @@ and have been significantly modified for ONNX Runtime — see
 ## Table of Contents
 
 1. [Overview & Operator Set](#1-overview--operator-set)
-2. [Operator Schema](#2-operator-schema)
+2. [Operator Schema](#2-qmoe-operator-schema)
 3. [Quantization Modes](#3-quantization-modes)
 4. [Architecture Dispatch & Kernel Paths](#4-architecture-dispatch--kernel-paths)
 5. [PrePack Transformations](#5-prepack-transformations)

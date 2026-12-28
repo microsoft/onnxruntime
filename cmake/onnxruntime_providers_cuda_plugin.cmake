@@ -42,6 +42,12 @@ if(MSVC AND onnxruntime_target_platform STREQUAL "x64")
     PROPERTIES COMPILE_FLAGS "/arch:AVX512"
   )
 endif()
+if(NOT MSVC AND (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$"))
+  set_source_files_properties(
+    "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/moe/moe_packed_cptc_cpu_neon.cc"
+    PROPERTIES COMPILE_FLAGS "-march=armv8.2-a+dotprod"
+  )
+endif()
 
 file(GLOB_RECURSE CUDA_CONTRIB_OPS_CU_SRCS CONFIGURE_DEPENDS
     "${ONNXRUNTIME_ROOT}/contrib_ops/cuda/*.cu"

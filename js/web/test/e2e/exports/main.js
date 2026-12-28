@@ -3,7 +3,7 @@
 
 'use strict';
 
-const { runDevTest, runProdTest, verifyAssets } = require('./test');
+const { runDevTest, runProdTest, runCrossOriginSpaFallbackTest, verifyAssets } = require('./test');
 const { installOrtPackages } = require('./utils');
 
 /**
@@ -38,5 +38,7 @@ module.exports = async function main(PRESERVE, PACKAGES_TO_INSTALL) {
         success: globby.globbySync('dist/assets/**/ort.*.mjs', { cwd }).length === 0,
       };
     });
+
+    await runCrossOriginSpaFallbackTest('vite-default');
   }
 };

@@ -49,6 +49,7 @@
 
 #include "contrib_ops/cuda/bert/gated_delta_net_impl.h"
 #include "contrib_ops/cuda/bert/gated_delta_net_mma.cuh"
+#include "contrib_ops/cuda/bert/gated_delta_net_reg16_impl.cuh"
 #include "core/providers/cuda/cuda_common.h"
 
 namespace onnxruntime {
@@ -1711,6 +1712,11 @@ Status LaunchGatedDeltaNetSplit(const Descriptor& desc, const Plan& plan,
                                 const VariantPack<T>& pack, float scale, cudaStream_t stream) {
   if (desc.decay_per_key_dim) {
     return LaunchGatedDeltaNetKdaSplit<T>(desc, plan, pack, scale, stream);
+  }
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    if (reg16::CanUseReg16Split(desc, plan, pack)) {
+      return reg16::LaunchGatedDeltaNetReg16Split(desc, plan, pack, scale, stream);
+    }
   }
   if (plan.chunk_size == 32) {
     return LaunchGatedDeltaNetSplitBT<T, 32>(desc, plan, pack, scale, stream);

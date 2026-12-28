@@ -277,8 +277,8 @@ class GatedDeltaNetChunkPrepareProgram final : public Program<GatedDeltaNetChunk
 class GatedDeltaNetChunkScanProgram final : public Program<GatedDeltaNetChunkScanProgram> {
  public:
   GatedDeltaNetChunkScanProgram(uint32_t head_size, bool has_cu_seqlens, bool has_initial_state,
-                                bool state_alias, bool output_final_state)
-      : Program{"GatedDeltaNetChunkScan"}, head_size_(head_size), has_cu_seqlens_(has_cu_seqlens), has_initial_state_(has_initial_state), state_alias_(state_alias), output_final_state_(output_final_state) {}
+                                bool state_alias, bool output_final_state, uint32_t lanes)
+      : Program{"GatedDeltaNetChunkScan"}, head_size_(head_size), has_cu_seqlens_(has_cu_seqlens), has_initial_state_(has_initial_state), state_alias_(state_alias), output_final_state_(output_final_state), lanes_(lanes) {}
   Status GenerateShaderCode(ShaderHelper& shader) const override;
   WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES(
       {"total_tokens", ProgramUniformVariableDataType::Uint32},
@@ -296,6 +296,7 @@ class GatedDeltaNetChunkScanProgram final : public Program<GatedDeltaNetChunkSca
   bool has_initial_state_;
   bool state_alias_;
   bool output_final_state_;
+  uint32_t lanes_;
 };
 
 class GatedDeltaNet final : public WebGpuKernel {

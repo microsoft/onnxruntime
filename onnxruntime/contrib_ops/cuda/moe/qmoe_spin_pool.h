@@ -583,6 +583,8 @@ class SpinPool final {
     _mm_pause();
 #elif defined(__x86_64__) || defined(__i386__)
     __builtin_ia32_pause();
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+    __yield();
 #elif defined(__aarch64__) && defined(__GNUC__)
     __asm__ __volatile__("yield" ::: "memory");
 #endif

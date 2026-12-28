@@ -17,15 +17,16 @@ namespace cuda {
 
 using namespace onnxruntime::cuda;  // CudaKernel, Stream, GetDeviceProp, ToCudaType
 
-#define REGISTER_KERNEL_TYPED(T)                                  \
-  ONNX_OPERATOR_TYPED_KERNEL_EX(                                  \
-      CausalConvWithState,                                        \
-      kMSDomain,                                                  \
-      1,                                                          \
-      T,                                                          \
-      kCudaExecutionProvider,                                     \
-      (*KernelDefBuilder::Create())                               \
-          .TypeConstraint("T", DataTypeImpl::GetTensorType<T>()), \
+#define REGISTER_KERNEL_TYPED(T)                                         \
+  ONNX_OPERATOR_TYPED_KERNEL_EX(                                         \
+      CausalConvWithState,                                               \
+      kMSDomain,                                                         \
+      1,                                                                 \
+      T,                                                                 \
+      kCudaExecutionProvider,                                            \
+      (*KernelDefBuilder::Create())                                      \
+          .TypeConstraint("T", DataTypeImpl::GetTensorType<T>())         \
+          .TypeConstraint("TI", DataTypeImpl::GetTensorType<int32_t>()), \
       CausalConvWithState<T>);
 
 REGISTER_KERNEL_TYPED(float)
@@ -65,8 +66,9 @@ template <typename T>
 Status CausalConvWithState<T>::ComputeInternal(OpKernelContext* context) const {
   const Tensor* input_tensor = context->Input<Tensor>(0);
   const Tensor* weight_tensor = context->Input<Tensor>(1);
-  const Tensor* bias_tensor = context->Input<Tensor>(2);        // optional
-  const Tensor* past_state_tensor = context->Input<Tensor>(3);  // optional
+  const Tensor* bias_tensor = context->Input<Tensor>(2);                                            // optional
+  const Tensor* past_state_tensor = context->Input<Tensor>(3);                                      // optional
+  const Tensor* tree_parent_ids = context->InputCount() > 4 ? context->Input<Tensor>(4) : nullptr;  // optional
 
   ORT_RETURN_IF_NOT(input_tensor != nullptr, "input is required");
   ORT_RETURN_IF_NOT(weight_tensor != nullptr, "weight is required");
@@ -104,6 +106,11 @@ Status CausalConvWithState<T>::ComputeInternal(OpKernelContext* context) const {
                                                : TensorShape({batch, channels, state_length});
     ORT_RETURN_IF_NOT(past_state_tensor == nullptr || past_state_tensor->Shape() == state_shape,
                       "past_state must match configured state layout and length");
+    ORT_RETURN_IF_NOT(tree_parent_ids == nullptr ||
+                          tree_parent_ids->Shape() == TensorShape({static_cast<int64_t>(batch) * length}),
+                      "tree_parent_ids must have shape (batch_size * sequence_length)");
+    // A step longer than any tree (prefill chunks, all -2) keeps the specialized linear kernels.
+    if (length > 32) tree_parent_ids = nullptr;
     Tensor* output = context->Output(0, TensorShape({batch, length, channels}));
     Tensor* present = context->Output(1, state_shape);
     Tensor* state_update = state_update_capacity_ > 0 && has_state_update_output_
@@ -120,8 +127,11 @@ Status CausalConvWithState<T>::ComputeInternal(OpKernelContext* context) const {
         batch, channels, length, kernel, dilation_, width, input_channel_offset_, state_length,
         state_last, activation_ != "none",
         state_update ? reinterpret_cast<CudaT*>(state_update->MutableData<T>()) : nullptr,
-        state_update_capacity_);
+        state_update_capacity_, /*active_rows=*/nullptr,
+        tree_parent_ids ? tree_parent_ids->Data<int32_t>() : nullptr);
   }
+  ORT_RETURN_IF_NOT(tree_parent_ids == nullptr,
+                    "CausalConvWithState: tree_parent_ids requires the extended (channels-last projection) path");
 
   // Validate input rank and weight rank
   if (channels_last_) {

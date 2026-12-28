@@ -6,6 +6,7 @@
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <string>
 #include <type_traits>
@@ -2949,6 +2950,145 @@ TEST(MoETest, QMoETest_Int2CudaPackedDecodeMultiRowExpertParity) {
   ASSERT_EQ(packed_output.size(), dense_output.size());
   for (size_t i = 0; i < packed_output.size(); ++i) {
     EXPECT_NEAR(packed_output[i], dense_output[i], 0.02f) << "mismatch at index " << i;
+  }
+}
+
+// Single-token INT8 per-channel QMoE against a host reference, on the shapes of the decode fast paths
+// (ORT_QMOE_DECODE_FAST, on by default): the fused routing for 64 < num_experts <= 256 and, for top-8
+// with intermediate size 768 and no expert biases, the INT8 FC2 decode kernel. Every weight row has two
+// nonzero codes at expert-dependent columns, so a wrong expert, routing weight or weight layout changes
+// the output; all intermediate values are exact in fp16.
+static void RunQMoEInt8DecodeFastCase(int64_t num_experts, int64_t k, int64_t hidden_size, int64_t inter_size) {
+  uint32_t rng_state = 2463534242u;
+  auto next_rand = [&rng_state]() {
+    rng_state = rng_state * 1103515245u + 12345u;
+    return (rng_state >> 8) & 0xffffu;
+  };
+
+  std::vector<float> input(static_cast<size_t>(hidden_size));
+  for (float& value : input) {
+    value = static_cast<float>(next_rand() % 9) * 0.25f - 1.0f;
+  }
+
+  // Distinct logits (37 is coprime with every expert count used), so the top k has no ties.
+  std::vector<float> router_logits(static_cast<size_t>(num_experts));
+  for (int64_t e = 0; e < num_experts; ++e) {
+    router_logits[static_cast<size_t>(e)] = static_cast<float>((e * 37) % num_experts) * 0.25f;
+  }
+
+  constexpr uint8_t zero_code = 128;
+  auto make_weights = [&](int64_t rows, int64_t columns) {
+    std::vector<uint8_t> weights(static_cast<size_t>(num_experts * rows * columns), zero_code);
+    for (int64_t row = 0; row < num_experts * rows; ++row) {
+      for (int i = 0; i < 2; ++i) {
+        const int64_t column = next_rand() % columns;
+        constexpr int values[4] = {-2, -1, 1, 2};
+        weights[static_cast<size_t>(row * columns + column)] = static_cast<uint8_t>(zero_code + values[next_rand() % 4]);
+      }
+    }
+    return weights;
+  };
+  auto make_scales = [&](int64_t rows) {
+    std::vector<float> scales(static_cast<size_t>(num_experts * rows));
+    for (float& scale : scales) {
+      scale = next_rand() % 2 == 0 ? 0.5f : 1.0f;
+    }
+    return scales;
+  };
+  const std::vector<uint8_t> fc1_weights = make_weights(inter_size, hidden_size);
+  const std::vector<float> fc1_scales = make_scales(inter_size);
+  const std::vector<uint8_t> fc2_weights = make_weights(hidden_size, inter_size);
+  const std::vector<float> fc2_scales = make_scales(hidden_size);
+
+  // Reference: softmax over the top-k logits, then sum_e w_e * FC2_e(FC1_e(input)).
+  std::vector<int64_t> order(static_cast<size_t>(num_experts));
+  std::iota(order.begin(), order.end(), int64_t{0});
+  std::sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
+    return router_logits[static_cast<size_t>(a)] > router_logits[static_cast<size_t>(b)];
+  });
+  order.resize(static_cast<size_t>(k));
+  double weight_sum = 0.0;
+  for (int64_t e : order) {
+    weight_sum += std::exp(static_cast<double>(router_logits[static_cast<size_t>(e)]));
+  }
+  auto dense = [&](const std::vector<uint8_t>& weights, const std::vector<float>& scales, int64_t e, int64_t rows,
+                   int64_t columns, const std::vector<double>& x) {
+    std::vector<double> y(static_cast<size_t>(rows));
+    for (int64_t row = 0; row < rows; ++row) {
+      double sum = 0.0;
+      const uint8_t* codes = weights.data() + (e * rows + row) * columns;
+      for (int64_t column = 0; column < columns; ++column) {
+        sum += (static_cast<int>(codes[column]) - zero_code) * x[static_cast<size_t>(column)];
+      }
+      y[static_cast<size_t>(row)] = sum * scales[static_cast<size_t>(e * rows + row)];
+    }
+    return y;
+  };
+  const std::vector<double> input_double(input.begin(), input.end());
+  std::vector<double> expected_double(static_cast<size_t>(hidden_size), 0.0);
+  for (int64_t e : order) {
+    const double routing_weight = std::exp(static_cast<double>(router_logits[static_cast<size_t>(e)])) / weight_sum;
+    const auto hidden = dense(fc1_weights, fc1_scales, e, inter_size, hidden_size, input_double);
+    const auto out = dense(fc2_weights, fc2_scales, e, hidden_size, inter_size, hidden);
+    for (size_t i = 0; i < expected_double.size(); ++i) {
+      expected_double[i] += routing_weight * out[i];
+    }
+  }
+  std::vector<float> expected(expected_double.size());
+  for (size_t i = 0; i < expected.size(); ++i) {
+    expected[i] = static_cast<float>(expected_double[i]);
+  }
+
+  OpTester tester("QMoE", 1, onnxruntime::kMSDomain);
+  tester.AddAttribute<int64_t>("k", k);
+  tester.AddAttribute<std::string>("activation_type", "identity");
+  tester.AddAttribute<int64_t>("normalize_routing_weights", 1);
+  tester.AddAttribute<int64_t>("expert_weight_bits", 8);
+  tester.AddAttribute<int64_t>("weights_prepacked", 0);
+
+  tester.AddInput<MLFloat16>("input", {1, hidden_size}, ToFloat16(input));
+  tester.AddInput<MLFloat16>("router_probs", {1, num_experts}, ToFloat16(router_logits));
+  tester.AddInput<uint8_t>("fc1_experts_weights", {num_experts, inter_size, hidden_size}, fc1_weights,
+                           /*is_initializer=*/true);
+  tester.AddInput<MLFloat16>("fc1_scales", {num_experts, inter_size}, ToFloat16(fc1_scales),
+                             /*is_initializer=*/true);
+  tester.AddOptionalInputEdge<MLFloat16>();
+  tester.AddInput<uint8_t>("fc2_experts_weights", {num_experts, hidden_size, inter_size}, fc2_weights,
+                           /*is_initializer=*/true);
+  tester.AddInput<MLFloat16>("fc2_scales", {num_experts, hidden_size}, ToFloat16(fc2_scales),
+                             /*is_initializer=*/true);
+  tester.AddOptionalInputEdge<MLFloat16>();
+  tester.AddOptionalInputEdge<uint8_t>();
+  tester.AddOptionalInputEdge<MLFloat16>();
+  tester.AddOptionalInputEdge<MLFloat16>();
+
+  tester.AddOutput<MLFloat16>("output", {1, hidden_size}, ToFloat16(expected));
+  tester.SetOutputAbsErr("output", 0.02f);
+  tester.SetOutputRelErr("output", 0.005f);
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCudaExecutionProvider());
+  SessionOptions session_options;
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  tester.Run(session_options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
+TEST(MoETest, QMoETest_Int8CudaDecodeFast) {
+  if (!HasCudaEnvironment(kMoEMinCudaArch)) {
+    GTEST_SKIP() << "CUDA device with compute capability 8.0 or newer is required.";
+  }
+  struct Case {
+    int64_t num_experts;
+    int64_t k;
+    int64_t hidden_size;
+    int64_t inter_size;
+  };
+  // The first case takes both fast paths; the others the fused routing only, with k below the
+  // per-lane capacity of the warp top-k (4 up to 128 experts, 8 above).
+  for (const Case& c : {Case{128, 8, 512, 768}, Case{65, 2, 512, 512}, Case{200, 5, 512, 512}}) {
+    SCOPED_TRACE(testing::Message() << "num_experts=" << c.num_experts << " k=" << c.k
+                                    << " hidden_size=" << c.hidden_size << " inter_size=" << c.inter_size);
+    RunQMoEInt8DecodeFastCase(c.num_experts, c.k, c.hidden_size, c.inter_size);
   }
 }
 

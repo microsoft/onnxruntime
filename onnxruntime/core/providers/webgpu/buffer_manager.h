@@ -52,8 +52,6 @@ class IBufferCacheManager {
  public:
   virtual ~IBufferCacheManager() = default;
 
-  virtual bool SupportsBufferReuse() const { return true; }
-
   // calculate actual buffer size to allocate based on the requested size.
   virtual size_t CalculateBufferSize(size_t request_size) = 0;
 

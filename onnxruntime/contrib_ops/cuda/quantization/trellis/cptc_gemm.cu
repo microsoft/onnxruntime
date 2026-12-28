@@ -46,6 +46,13 @@ inline size_t AlignUp256(size_t bytes) {
   return (bytes + size_t{255}) & ~size_t{255};
 }
 
+__device__ __forceinline__ float CptcFastIntToFloatScaled(int32_t c) {
+  // Exact for |c| < 2^21; multiplying by kCptcInvScale (1/32 = 2^-5) shifts the exponent bias from
+  // 0x4B400000 (1.5 * 2^23) to 0x48C00000 (1.5 * 2^18 = 393216.0f), keeping tiny activation scales exact.
+  static_assert(kCptcInvScale == 1.0f / 32.0f, "CptcFastIntToFloatScaled assumes kCptcInvScale == 1/32");
+  return __uint_as_float(static_cast<uint32_t>(c) + 0x48C00000u) - 393216.0f;
+}
+
 template <int kRateCode, int kRowsPerBlock, int kBlocksPerSm>
 struct CptcGemmStagePlan {
   static constexpr int kTileWords = RateTraits<kRateCode>::kTileWords;
@@ -397,10 +404,10 @@ __global__ void __launch_bounds__(kCptcThreadsPerBlock, kBlocksPerSm) CptcGemmKe
               MmaM16N8K32S8(gacc, af0, bb0.x, bb0.y);
               MmaM16N8K32S8(gacc, af1, bb1.x, bb1.y);
               const float2 s2 = *reinterpret_cast<const float2*>(scales + 8 * r + 2 * q);
-              acc[r][0] = fmaf(static_cast<float>(gacc[0]) * kCptcInvScale, s2.x, acc[r][0]);
-              acc[r][1] = fmaf(static_cast<float>(gacc[1]) * kCptcInvScale, s2.y, acc[r][1]);
-              acc[r][2] = fmaf(static_cast<float>(gacc[2]) * kCptcInvScale, s2.x, acc[r][2]);
-              acc[r][3] = fmaf(static_cast<float>(gacc[3]) * kCptcInvScale, s2.y, acc[r][3]);
+              acc[r][0] = fmaf(CptcFastIntToFloatScaled(gacc[0]), s2.x, acc[r][0]);
+              acc[r][1] = fmaf(CptcFastIntToFloatScaled(gacc[1]), s2.y, acc[r][1]);
+              acc[r][2] = fmaf(CptcFastIntToFloatScaled(gacc[2]), s2.x, acc[r][2]);
+              acc[r][3] = fmaf(CptcFastIntToFloatScaled(gacc[3]), s2.y, acc[r][3]);
             }
           }
         }
@@ -441,10 +448,10 @@ __global__ void __launch_bounds__(kCptcThreadsPerBlock, kBlocksPerSm) CptcGemmKe
         for (int r = 0; r < kGroupsPerBlock; ++r) {
           if (kFullGroups || r < active_groups) {
             const float2 s2 = *reinterpret_cast<const float2*>(scales + 8 * r + 2 * q);
-            acc[r][0] = fmaf(static_cast<float>(gacc[r][0]) * kCptcInvScale, s2.x, acc[r][0]);
-            acc[r][1] = fmaf(static_cast<float>(gacc[r][1]) * kCptcInvScale, s2.y, acc[r][1]);
-            acc[r][2] = fmaf(static_cast<float>(gacc[r][2]) * kCptcInvScale, s2.x, acc[r][2]);
-            acc[r][3] = fmaf(static_cast<float>(gacc[r][3]) * kCptcInvScale, s2.y, acc[r][3]);
+            acc[r][0] = fmaf(CptcFastIntToFloatScaled(gacc[r][0]), s2.x, acc[r][0]);
+            acc[r][1] = fmaf(CptcFastIntToFloatScaled(gacc[r][1]), s2.y, acc[r][1]);
+            acc[r][2] = fmaf(CptcFastIntToFloatScaled(gacc[r][2]), s2.x, acc[r][2]);
+            acc[r][3] = fmaf(CptcFastIntToFloatScaled(gacc[r][3]), s2.y, acc[r][3]);
           }
         }
       }

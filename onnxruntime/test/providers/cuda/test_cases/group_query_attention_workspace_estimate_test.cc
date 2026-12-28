@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/framework/op_kernel.h"
@@ -301,6 +302,7 @@ struct GQAPolicyRunConfig {
   int64_t redeclared_sequence_bound = 0;
   bool declare_envelope = true;
   bool dynamic_sequence = false;
+  const char* cudnn_max_query_length = nullptr;
   std::optional<float> head_sink;
   GQAReachableBackend required_permitted = GQAReachableBackend::None;
   GQAReachableBackend forbidden_permitted = GQAReachableBackend::None;
@@ -333,6 +335,10 @@ class GroupQueryAttentionDispatchPolicyTest : public testing::Test {
     session_options.graph_optimization_level = TransformerLevel::Default;
     ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(
         kOrtSessionOptionsKernelDispatchPolicy, test_case.policy));
+    if (test_case.cudnn_max_query_length != nullptr) {
+      ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(
+          kOrtSessionOptionsCudaGqaCudnnMaxQueryLength, test_case.cudnn_max_query_length));
+    }
     if (test_case.declare_envelope) {
       const std::string envelope = std::to_string(test_case.capacity);
       ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(
@@ -2083,7 +2089,84 @@ TEST_F(GroupQueryAttentionDispatchPolicyTest, SafeExcludesCudnnWhileAutoUsesIt) 
     }
   }
 }
+
+TEST_F(GroupQueryAttentionDispatchPolicyTest, CudnnMaxQueryLengthSelectsFallback) {
+  AttentionKernelOptions options;
+  options.InitializeOnce(kCudnn, true, /*check_cudnn_version=*/true);
+  if (!options.UseCudnnFlashAttention()) {
+    GTEST_SKIP() << "The cuDNN SDPA control requires a supported device and cuDNN version.";
+  }
+  for (const auto& test_case : {std::pair<const char*, const char*>{nullptr, "cudnn"},
+                                {"0", "cudnn"},
+                                {"1", "flash"},
+                                {"3", "flash"},
+                                {"4", "cudnn"},
+                                {"5", "cudnn"},
+                                {"2147483647", "cudnn"}}) {
+    SCOPED_TRACE(test_case.first ? test_case.first : "default");
+    GQAPolicyRunConfig config;
+    config.policy = "auto";
+    config.head = 128;
+    config.capacity = 4;
+    config.kernel_selection = kCudnn | kFlash | kMath;
+    config.cudnn_max_query_length = test_case.first;
+    config.expected_backend = test_case.second;
+    ASSERT_NO_FATAL_FAILURE(RunCase(config));
+  }
+
+  GQAPolicyRunConfig decode;
+  decode.policy = "auto";
+  decode.phase = GQAExecutionPhase::Decode;
+  decode.head = 128;
+  decode.kernel_selection = kCudnn | kFlash | kMath;
+  decode.cudnn_max_query_length = "1";
+  decode.expected_backend = "cudnn";
+  ASSERT_NO_FATAL_FAILURE(RunCase(decode));
+
+  GQAPolicyRunConfig cudnn_only;
+  cudnn_only.policy = "auto";
+  cudnn_only.head = 128;
+  cudnn_only.capacity = 4;
+  cudnn_only.kernel_selection = kCudnn;
+  cudnn_only.cudnn_max_query_length = "1";
+  cudnn_only.expected_backend = "unfused";
+  ASSERT_NO_FATAL_FAILURE(RunCase(cudnn_only));
+
+  cudaDeviceProp device{};
+  ASSERT_EQ(cudaGetDeviceProperties(&device, 0), cudaSuccess);
+  if (device.major >= 9) {
+    ScopedEnvironmentVariables env{{{"ORT_ENABLE_CUDNN_FLASH_ATTENTION", std::nullopt},
+                                    {"ORT_DISABLE_FLASH_ATTENTION", std::nullopt}}};
+    GQAPolicyRunConfig automatic;
+    automatic.policy = "auto";
+    automatic.head = 128;
+    automatic.capacity = 4;
+    automatic.kernel_selection = 0;
+    automatic.cudnn_max_query_length = "1";
+    automatic.expected_backend = "flash";
+    ASSERT_NO_FATAL_FAILURE(RunCase(automatic));
+    automatic.cudnn_max_query_length = "0";
+    automatic.expected_backend = "cudnn";
+    ASSERT_NO_FATAL_FAILURE(RunCase(automatic));
+  }
+}
 #endif
+
+TEST_F(GroupQueryAttentionDispatchPolicyTest, CudnnMaxQueryLengthRejectsInvalidValues) {
+  for (const char* value : {"", "-1", "1x", "2147483648"}) {
+    SCOPED_TRACE(value);
+    SessionOptions options;
+    ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsCudaGqaCudnnMaxQueryLength, value));
+    InferenceSessionWrapper session(options, GetEnvironment());
+    ASSERT_STATUS_OK(session.RegisterExecutionProvider(std::make_shared<CUDAExecutionProvider>(
+        CUDAExecutionProviderInfo{})));
+    const std::string model = BuildGroupQueryAttentionKernelModel(false, false);
+    ASSERT_STATUS_OK(session.Load(model.data(), static_cast<int>(model.size())));
+    const auto status = session.Initialize();
+    ASSERT_FALSE(status.IsOK());
+    EXPECT_NE(status.ErrorMessage().find(kOrtSessionOptionsCudaGqaCudnnMaxQueryLength), std::string::npos);
+  }
+}
 
 TEST_F(GroupQueryAttentionDispatchPolicyTest, MemoryInitializationExplainsMissingEnvelope) {
   SessionOptions session_options;

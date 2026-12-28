@@ -145,6 +145,7 @@ def _build_dsa_model(
     value_scale=None,
     num_heads: int = NUM_HEADS,
     kv_num_heads: int = KV_HEADS,
+    output_gate: bool = False,
 ):
     def vi(name, elem_type, shape):
         return helper.make_tensor_value_info(name, elem_type, shape)
@@ -173,6 +174,10 @@ def _build_dsa_model(
         )
 
     cache_shape = [1, kv_num_heads, cache_capacity, HEAD_SIZE]
+    gate_inputs = []
+    if output_gate:
+        inputs.extend([""] * (20 - len(inputs)) + ["output_gate"])
+        gate_inputs.append(vi("output_gate", TensorProto.BFLOAT16, [1, "rows", num_heads * HEAD_SIZE]))
     graph = helper.make_graph(
         [
             helper.make_node(
@@ -196,6 +201,7 @@ def _build_dsa_model(
             vi("selected_indices", TensorProto.INT32, ["rows", max_selected]),
             vi("selected_counts", TensorProto.INT32, ["rows"]),
             vi("seqlens_k", TensorProto.INT32, [1]),
+            *gate_inputs,
         ],
         [
             vi("output", TensorProto.BFLOAT16, [1, "rows", num_heads * HEAD_SIZE]),
@@ -796,6 +802,59 @@ class TestDynamicSparseAttentionKvStreaming(unittest.TestCase):
         dut_k_map.close()
         dut_v_map.close()
 
+    def test_int8_decode_replay_zeros_inactive_rows_with_nan_gate(self):
+        rows, active_count = 8, 2
+        cache_capacity, max_selected = 1024, 512
+        scales = np.ones(KV_HEADS * HEAD_SIZE, dtype=np.float32)
+        model_bytes = _build_dsa_model(cache_capacity, max_selected, TensorProto.INT8, scales, scales, output_gate=True)
+        sess = _create_session(
+            model_bytes,
+            {"ep.cuda.dsa_decode_int8_tc": "1", "ep.cuda.dsa_decode_int8_tc_tiles_per_split": "1"},
+            enable_cuda_graph=True,
+        )
+
+        cache_shape = (1, KV_HEADS, cache_capacity, HEAD_SIZE)
+        q = torch.zeros((1, rows, NUM_HEADS * HEAD_SIZE), dtype=torch.bfloat16, device="cuda")
+        kv = torch.zeros((1, rows, KV_HEADS * HEAD_SIZE), dtype=torch.bfloat16, device="cuda")
+        pk = torch.zeros(cache_shape, dtype=torch.int8, device="cuda")
+        pv = torch.full_like(pk, 8)
+        indices = torch.zeros((rows, max_selected), dtype=torch.int32, device="cuda")
+        counts = torch.ones(rows, dtype=torch.int32, device="cuda")
+        seqlens = torch.tensor([cache_capacity - 1], dtype=torch.int32, device="cuda")
+        gate, out = torch.zeros_like(q), torch.empty_like(q)
+        active_word = torch.tensor([rows], dtype=torch.int64, device="cuda")
+        ro = ort.RunOptions()
+        ro.add_run_config_entry("ep.cuda.decode_active_rows_ptr", str(active_word.data_ptr()))
+        binding = sess.io_binding()
+        for name, tensor, dtype in (
+            ("query", q, TensorProto.BFLOAT16),
+            ("key", kv, TensorProto.BFLOAT16),
+            ("value", kv, TensorProto.BFLOAT16),
+            ("past_key", pk, TensorProto.INT8),
+            ("past_value", pv, TensorProto.INT8),
+            ("selected_indices", indices, TensorProto.INT32),
+            ("selected_counts", counts, TensorProto.INT32),
+            ("seqlens_k", seqlens, TensorProto.INT32),
+            ("output_gate", gate, TensorProto.BFLOAT16),
+        ):
+            binding.bind_input(name, "cuda", 0, dtype, tuple(tensor.shape), tensor.data_ptr())
+        binding.bind_output("output", "cuda", 0, TensorProto.BFLOAT16, tuple(out.shape), out.data_ptr())
+        binding.bind_output("present_key", "cuda", 0, TensorProto.INT8, cache_shape, pk.data_ptr())
+        binding.bind_output("present_value", "cuda", 0, TensorProto.INT8, cache_shape, pv.data_ptr())
+        torch.cuda.synchronize()
+        for _ in range(2):
+            sess.run_with_iobinding(binding, ro)
+        torch.cuda.synchronize()
+        self.assertTrue(torch.all(out == 4).item())
+
+        active_word.fill_(active_count)
+        gate[:, active_count:, :].fill_(float("nan"))
+        torch.cuda.synchronize()
+        sess.run_with_iobinding(binding, ro)
+        torch.cuda.synchronize()
+        self.assertTrue(torch.all(out[:, :active_count, :] == 4).item())
+        self.assertTrue(torch.all(out[:, active_count:, :] == 0).item())
+
     def test_concurrent_runs_share_hot_cache_safely(self):
         rng = np.random.default_rng(9001)
         torch.manual_seed(9001)
@@ -1114,9 +1173,10 @@ class TestDynamicSparseAttentionKvStreaming(unittest.TestCase):
             # differ by ~1 BF16 ULP on some GPUs; stale hot-cache blocks would produce much larger errors.
             torch.testing.assert_close(dut_out.float(), ref_out.float(), atol=1e-2, rtol=1e-2)
 
-        # 1. Warmup + capture on this thread, after the PyTorch-created inputs are ready.
+        # 1. Warmup + capture on this thread, after the PyTorch-created inputs are ready. The CUDA EP runs two regular
+        # warmup runs before it captures, so the third run captures the graph before the eager update below.
         torch.cuda.synchronize()
-        for _ in range(2):
+        for _ in range(3):
             ref_sess.run_with_iobinding(b_ref)
             dut_sess.run_with_iobinding(b_dut)
         torch.cuda.synchronize()

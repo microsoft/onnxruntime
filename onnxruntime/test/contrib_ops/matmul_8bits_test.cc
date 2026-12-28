@@ -569,6 +569,29 @@ TEST(MatMulNBits, Fp16_Int8_Cuda) {
   TestMatMul8BitsTyped<MLFloat16, 32, 1024, 1024, 128>(abs_error, rel_error);
 }
 
+// fp16 single-row decode (M = 1) with K a multiple of 512: the wide M1 kernel. Covers both column
+// counts, and K with and without a remainder after the 4-step unroll.
+// TryMatMul8Bits only forwards N % 8 == 0 to the M1 kernels (other N take the dequantize + GEMM
+// path), so every case below is a multiple of 8; the small N cover grids of a few warps.
+// Outputs are O(1) (sums of K products of N(0, 0.25) values); the tolerance is a few fp16 ulps of that.
+TEST(MatMulNBits, Fp16_8b_M1_Cuda) {
+  constexpr float abs_error = 0.02f;
+  constexpr float rel_error = 0.005f;
+  // The kernel unrolls 4 steps of 512 elements of K, then runs the remaining 0 to 3 steps one at a time.
+  // K >= 4096: one column per warp.
+  TestMatMul8BitsTyped<MLFloat16, 1, 64, 4096, 32>(abs_error, rel_error);
+  TestMatMul8BitsTyped<MLFloat16, 1, 8, 8192, 128>(abs_error, rel_error);
+  TestMatMul8BitsTyped<MLFloat16, 1, 40, 4608, 256>(abs_error, rel_error);
+  TestMatMul8BitsTyped<MLFloat16, 1, 16, 5120, 64>(abs_error, rel_error);
+  // K < 4096: two columns per warp.
+  TestMatMul8BitsTyped<MLFloat16, 1, 128, 2048, 16>(abs_error, rel_error);
+  TestMatMul8BitsTyped<MLFloat16, 1, 96, 1024, 64>(abs_error, rel_error);
+  TestMatMul8BitsTyped<MLFloat16, 1, 64, 1536, 128>(abs_error, rel_error);
+  TestMatMul8BitsTyped<MLFloat16, 1, 8, 512, 32>(abs_error, rel_error);
+  TestMatMul8BitsTyped<MLFloat16, 1, 24, 1024, 32>(abs_error, rel_error);
+  TestMatMul8BitsTyped<MLFloat16, 1, 32, 3584, 128>(abs_error, rel_error);
+}
+
 TEST(MatMulNBits, BFloat16_8bits) {
   if (!HasCudaEnvironment(800)) {
     GTEST_SKIP() << "Skipping BFloat16 8-bit MatMul tests on CUDA < 8.0";
@@ -644,8 +667,8 @@ TEST(MatMulNBits, BFloat16_Int8_LargeM_DequantGemm_Cuda) {
 // outlier lose their other elements when rounded to INT8, so a tight tolerance on them shows a run kept 16-bit
 // activations; the cases on the W8A8 side use ordinary activations and a looser tolerance.
 TEST(MatMulNBits, Fp16_Int8_W8A8Prefill_Cutoffs_Cuda) {
-  if (!HasCudaEnvironment(1200)) {
-    GTEST_SKIP() << "W8A8 prefill dispatch is tested on SM120+";
+  if (!HasCudaEnvironment(1200) && GetCudaArchitecture() != 890) {
+    GTEST_SKIP() << "W8A8 prefill dispatch is tested on SM120+ and SM 8.9";
   }
 
   ScopedEnvironmentVariables scoped_env_vars{

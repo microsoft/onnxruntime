@@ -331,6 +331,9 @@ Status GatedDeltaNet<T>::ComputeInternal(OpKernelContext* context) const {
   const Tensor* pending_state_update = context->Input<Tensor>(11);
   const Tensor* pending_count = context->Input<Tensor>(12);
   const Tensor* tree_parent_ids = context->InputCount() > 13 ? context->Input<Tensor>(13) : nullptr;
+  // Equal-length sequences longer than any tree (32 rows) can only be linear, e.g. the prefill chunks of a
+  // tree-capable graph: run the linear engines so prefill keeps the chunked algorithm and its numerics.
+  if (tree_parent_ids != nullptr && cu_seqlens == nullptr && total_tokens > 32LL * batch) tree_parent_ids = nullptr;
   ORT_RETURN_IF_NOT((pending_state_update == nullptr) == (pending_count == nullptr),
                     "pending_state_update and pending_count must be provided together");
   if (tree_parent_ids != nullptr) {
@@ -338,10 +341,13 @@ Status GatedDeltaNet<T>::ComputeInternal(OpKernelContext* context) const {
                   "GatedDeltaNet: tree_parent_ids requires state_update_capacity <= 32, got ", state_update_capacity_);
     ORT_RETURN_IF_NOT(tree_parent_ids->Shape() == TensorShape({total_tokens}),
                       "tree_parent_ids must have shape [total_tokens]");
+    bool has_tree_rows = true;
     ORT_RETURN_IF_ERROR(ValidateTreeParentIdsCuda(
         Stream(context), "GatedDeltaNet", tree_parent_ids->Data<int32_t>(),
         cu_seqlens != nullptr ? cu_seqlens->Data<int32_t>() : nullptr,
-        batch, total_tokens, cu_seqlens == nullptr ? (total_tokens / batch) : 0));
+        batch, total_tokens, cu_seqlens == nullptr ? (total_tokens / batch) : 0, &has_tree_rows));
+    // An eager step whose sequences are all linear (-2) runs the linear engines too.
+    if (!has_tree_rows) tree_parent_ids = nullptr;
   }
   if (pending_count != nullptr) {
     ORT_RETURN_IF_NOT(state_update_capacity_ > 0,

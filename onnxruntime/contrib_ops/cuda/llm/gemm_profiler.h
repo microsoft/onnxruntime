@@ -288,7 +288,34 @@ class GemmPluginProfiler {
     mMaxProfileM = std::min(max_m, kMaxProfileM);
   }
 
+  // 0 disables. See kOrtSessionOptionsCudaFpAIntBLargeMReuseMinM.
+  void setLargeMReuseMinM(int min_m) {
+    mLargeMReuseMinM = std::max(0, min_m);
+  }
+
  protected:
+  // Large-M reuse: a runtime bucket above every profiled bucket reuses the tactic of the largest profiled bucket
+  // when that bucket is >= mLargeMReuseMinM. The tactic is returned without being recorded, so it never enters the
+  // persistent cache as a tuned row. Host-only, so it is safe during CUDA graph capture. Caller holds the map lock.
+  std::optional<Config> findLargeMReuseConfig(MProfileMap const& profileMap, int target) const {
+    if (mLargeMReuseMinM <= 0 || !mDims.isInitialized()) {
+      return std::nullopt;
+    }
+    int largest_m = 0;
+    std::optional<Config> const* largest_config = nullptr;
+    for (auto const& [bucket_m, config] : profileMap) {
+      if (bucket_m > largest_m && config.has_value()) {
+        largest_m = bucket_m;
+        largest_config = &config;
+      }
+    }
+    if (largest_config != nullptr && largest_m >= mLargeMReuseMinM && largest_m < target &&
+        checkTactic(target, static_cast<int>(mDims.n), static_cast<int>(mDims.k), **largest_config)) {
+      return *largest_config;
+    }
+    return std::nullopt;
+  }
+
   // An untimed launch checks the runner's problem-specific constraints and compiled kernel support.
   // This is used only during construction, before a disk tactic can enter the shared profile map.
   virtual bool validatePersistentTactic(int m, int n, int k, Config const& tactic) {
@@ -409,6 +436,8 @@ class GemmPluginProfiler {
   bool mSkip{false};
 
   int mMaxProfileM{kMaxProfileM};
+
+  int mLargeMReuseMinM{0};
 
   // Remembered from the initial profileTactics call so lazy single-bucket profiling can
   // reproduce the same tactic candidate set and cache key.
@@ -590,6 +619,9 @@ std::optional<Config> GemmPluginProfiler<Config, RunnerPtr, GemmIdType, GemmIdHa
     return mMNKProfileMap->getMProfileMap(gemmId)->at(m);
   } else if (mMNKProfileMap->getMProfileMap(gemmId)->count(mRounded) > 0) {
     return mMNKProfileMap->getMProfileMap(gemmId)->at(mRounded);
+  } else if (auto reused = findLargeMReuseConfig(*mMNKProfileMap->getMProfileMap(gemmId), mRounded)) {
+    // Same reuse as getBestConfigOrProfile, so a capture after a warmup that reused a tactic finds it too.
+    return reused;
   } else {
     std::ostringstream msg;
     msg << "Cannot find best tactic for m=" << m << " and GEMM ID " << gemmId;
@@ -640,6 +672,9 @@ std::optional<Config> GemmPluginProfiler<Config, RunnerPtr, GemmIdType, GemmIdHa
       }
       if (mProfileMap->count(target) > 0) {
         return mProfileMap->at(target);
+      }
+      if (auto reused = findLargeMReuseConfig(*mProfileMap, target)) {
+        return reused;
       }
     }
   }

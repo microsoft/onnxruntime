@@ -44,6 +44,9 @@ struct PackedSparseAttentionIndexerParams {
   // offload computes); a value in [1, total_tokens) makes the decode selection skip the later tokens, whose
   // selected_indices / selected_counts are then left unwritten. Null otherwise.
   const int64_t* active_rows = nullptr;
+  // Speculative tree verification (tree_parent_ids given): selection at each tree request's root position, then a
+  // per-row merge of the blocks the row's ancestor path closes (see QsaTreeFixupKernel).
+  bool tree_verify = false;
 
   // policy_mode = "csa"
   int index_topk = 0;
@@ -96,7 +99,8 @@ Status LaunchQsaPackedSparseAttentionIndexer(
     T* state_update,
     float* float_workspace,
     int32_t* overflow_flags,
-    const QsaSideLane* side_lane = nullptr);
+    const QsaSideLane* side_lane = nullptr,
+    const int32_t* tree_parent_ids = nullptr);
 
 template <typename T>
 Status LaunchCsaPackedSparseAttentionIndexer(

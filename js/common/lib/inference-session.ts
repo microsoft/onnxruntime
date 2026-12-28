@@ -412,6 +412,26 @@ export declare namespace InferenceSession {
     enableMatmulFp32Accumulation?: boolean;
 
     /**
+     * Bit width for WebGPU KV cache quantization in WebGPU `ApplyFlashAttention` (not solely
+     * `GroupQueryAttention`).
+     * - `0`: Disabled.
+     * - `4`: 4-bit TurboQuant KV cache (requires `head_size >= 8` and a power of 2).
+     * - `8`: 8-bit block-quantized KV cache (requires `head_size >= 4` and divisible by 4).
+     *
+     * When set to `4` or `8` (not `0`), `MultiHeadAttentionFusion` is disabled, `PagedAttention`
+     * and `SparsePagedAttention` currently reject non-zero values, and callers that preallocate
+     * `present_key`/`present_value` must size the last dimension to
+     * `((1 + head_size * bits / 32) * 4) / sizeof(element)` rather than the uncompressed shape
+     * reported by shape inference.
+     *
+     * This option is forwarded by ONNX Runtime Web and ONNX Runtime (Node.js binding) and read by
+     * the native WebGPU execution provider only. Builds using the JSEP WebGPU backend ignore it.
+     *
+     * @default 0
+     */
+    kvCacheQuantizationBits?: 0 | 4 | 8;
+
+    /**
      * Specify an optional WebGPU device to be used by the WebGPU execution provider.
      */
     device?: TryGetGlobalType<'GPUDevice'>;

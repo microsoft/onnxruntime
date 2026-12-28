@@ -3,6 +3,7 @@
 #include "core/graph/onnx_protobuf.h"
 #include "core/framework/utils.h"
 
+#include <algorithm>
 #include <iomanip>
 
 #include "core/graph/graph_viewer.h"
@@ -349,12 +350,47 @@ static common::Status CalculateStaticCopyInfoForFeed(const SessionState& session
   return Status::OK();
 }
 
+#ifdef ORT_ENABLE_STREAM
+// Set has_streamless_nested_consumer for the feeds of a subgraph.
+// SessionState::GetInputNodeInfo can't be used for this as it drops implicit consumers if there are other consumers.
+static void FindStreamlessNestedConsumersOfFeeds(const SessionState& session_state,
+                                                 gsl::span<const std::string> feed_names,
+                                                 std::vector<MLValueCopyInfo>& copy_info) {
+  const auto& plan = *session_state.GetExecutionPlan();
+  const auto& stream_handle_registry = session_state.GetStreamHandleRegistryInstance();
+  for (const auto& node : session_state.GetGraphViewer().Nodes()) {
+    if (node.ImplicitInputDefs().empty()) {
+      continue;
+    }
+
+    const auto& logic_stream = plan.execution_plan[plan.node_stream_map_[node.Index()]];
+    if (stream_handle_registry.GetCreateStreamFn(logic_stream->device_.Type())) {
+      continue;
+    }
+
+    for (const auto* implicit_input : node.ImplicitInputDefs()) {
+      const auto it = std::find(feed_names.begin(), feed_names.end(), implicit_input->Name());
+      if (it != feed_names.end()) {
+        copy_info[it - feed_names.begin()].has_streamless_nested_consumer = true;
+      }
+    }
+  }
+}
+#endif
+
 static common::Status CalculateStaticCopyInfoForFeeds(const SessionState& session_state,
                                                       gsl::span<const std::string> feed_names,
                                                       std::vector<MLValueCopyInfo>& copy_info) {
   for (size_t idx = 0, end = feed_names.size(); idx < end; ++idx) {
     ORT_RETURN_IF_ERROR(CalculateStaticCopyInfoForFeed(session_state, feed_names[idx], copy_info[idx]));
   }
+
+#ifdef ORT_ENABLE_STREAM
+  // Only a subgraph has a parent stream.
+  if (session_state.GetGraphViewer().ParentNode() != nullptr) {
+    FindStreamlessNestedConsumersOfFeeds(session_state, feed_names, copy_info);
+  }
+#endif
 
   return Status::OK();
 }
@@ -501,13 +537,45 @@ static void FinalizeFeedFetchCopyInfo(FeedsFetchesManager& feeds_fetches_manager
   FinalizeFeedFetchCopyInfo(feeds_fetches_manager, feed_locations, fetch_alloc_info);
 }
 
+#ifdef ORT_ENABLE_STREAM
+static bool IsDeviceMemoryOfStream(const Stream& stream, const OrtDevice& device) {
+  const OrtDevice& stream_device = stream.GetDevice();
+  return !device.UsesCpuMemory() &&
+         stream_device.Type() == device.Type() &&
+         stream_device.Vendor() == device.Vendor() &&
+         stream_device.Id() == device.Id();
+}
+
+// A subgraph feed or fetch is copied at the boundary between a control flow node (If, Loop, Scan) and its subgraph.
+// If the subgraph node on the other side of the copy runs on an EP without a stream (e.g. CPU), the copy has no
+// stream from the subgraph. The parent graph side of the copy is ordered on the control flow node's stream: a feed is
+// produced there and a fetch is written into an output allocated there. A copy without that stream can run before
+// pending work on it, e.g. read a feed before it is computed, or have a fetch overwritten by a deferred clear.
+// Return the parent stream when the parent graph side of the copy is on the parent stream's device.
+static Stream* GetParentStreamForCopy(Stream* parent_stream, const MLValueCopyInfo& copy_info,
+                                      const OrtDevice& parent_side_device) {
+  if (parent_stream == nullptr || !IsDeviceMemoryOfStream(*parent_stream, parent_side_device) ||
+      CanSourceSatisfyTarget(copy_info.source_device, copy_info.target_device)) {
+    return nullptr;
+  }
+
+  return parent_stream;
+}
+#endif
+
 static common::Status CopyInputsAcrossDevices(const SessionState& session_state,
                                               gsl::span<const OrtValue> orig_feeds,
                                               std::vector<OrtValue>& new_feeds,
 #ifdef ORT_ENABLE_STREAM
                                               DeviceStreamCollection* device_stream_collection,
+                                              Stream* parent_stream,
 #endif
-                                              gsl::span<const MLValueCopyInfo> copy_info) {
+                                              gsl::span<const MLValueCopyInfo> copy_info
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+                                              ,
+                                              InlinedHashMap<size_t, OrtValue>* retained_device_feeds = nullptr
+#endif
+) {
   size_t num_feeds = orig_feeds.size();
   ORT_ENFORCE(copy_info.size() == num_feeds);
 
@@ -535,6 +603,14 @@ static common::Status CopyInputsAcrossDevices(const SessionState& session_state,
         copy_this_feed = device_stream_collection->GetStream(copy_info[idx].unique_stream_index_consumes_it);
       }
     }
+
+    if (copy_this_feed == nullptr) {
+      copy_this_feed = GetParentStreamForCopy(parent_stream, copy_info[idx], copy_info[idx].source_device);
+      if (copy_this_feed != nullptr) {
+        // The consumer has no stream to order it after the copy, so wait for the copy to complete.
+        stream_to_flush.insert(copy_this_feed);
+      }
+    }
 #endif
 #if !defined(DISABLE_SPARSE_TENSORS)
     ORT_RETURN_IF_ERROR(BatchOrCopyMLValue(session_state, copy_info[idx], orig_feeds[idx], new_feeds[idx],
@@ -544,6 +620,14 @@ static common::Status CopyInputsAcrossDevices(const SessionState& session_state,
     ORT_RETURN_IF_ERROR(BatchOrCopyMLValue(session_state, copy_info[idx], orig_feeds[idx], new_feeds[idx],
                                            copy_this_feed,
                                            &batched_data_transfers));
+#endif
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+    if (retained_device_feeds && orig_feeds[idx].IsAllocated() && orig_feeds[idx].IsTensor() &&
+        !CanSourceSatisfyTarget(copy_info[idx].source_device, copy_info[idx].target_device)) {
+      if (auto it = retained_device_feeds->find(idx); it != retained_device_feeds->end()) {
+        it->second = new_feeds[idx];
+      }
+    }
 #endif
   }
 
@@ -588,6 +672,19 @@ static void UpdateWithParentStream(DeviceStreamCollection& device_stream_collect
       }
     }
   }
+}
+
+// A feed that is read inside the subgraph of a nested control flow node can stay on the parent stream's device here and
+// be copied when the nested subgraph runs. If the nested node is on an EP without a stream (e.g. a CPU Loop in an If
+// branch), it has no parent stream to order that copy on.
+// Return true if there is such a feed, so that the caller can flush the parent stream before running the subgraph.
+static bool HasParentStreamFeedForStreamlessNode(const Stream& parent_stream,
+                                                 gsl::span<const MLValueCopyInfo> feed_copy_info) {
+  return std::any_of(feed_copy_info.begin(), feed_copy_info.end(), [&parent_stream](const MLValueCopyInfo& copy_info) {
+    return copy_info.has_streamless_nested_consumer &&
+           IsDeviceMemoryOfStream(parent_stream, copy_info.source_device) &&
+           CanSourceSatisfyTarget(copy_info.source_device, copy_info.target_device);
+  });
 }
 #endif
 
@@ -651,6 +748,9 @@ static common::Status CopyOutputsAcrossDevices(const SessionState& session_state
                                                gsl::span<const OrtValue> fetches,
                                                std::vector<OrtValue>& user_fetches,
                                                gsl::span<const MLValueCopyInfo> copy_info,
+#ifdef ORT_ENABLE_STREAM
+                                               Stream* parent_stream,
+#endif
                                                gsl::span<Stream* const> fetch_streams) {
   auto num_outputs = fetches.size();
   user_fetches.resize(num_outputs);
@@ -660,16 +760,32 @@ static common::Status CopyOutputsAcrossDevices(const SessionState& session_state
   std::vector<IDataTransfer::SparseSrcDstPair> batched_sparse_data_transfers;
 #endif
 
+#ifdef ORT_ENABLE_STREAM
+  bool flush_parent_stream = false;
+#endif
   for (size_t idx = 0; idx < num_outputs; ++idx) {
     if (fetches[idx].IsTensor() && user_fetches[idx].IsTensor()) {
       ORT_RETURN_IF_ERROR(NormalizePreallocatedOutputShape(fetches[idx].Get<Tensor>().Shape(),
                                                            *user_fetches[idx].GetMutable<Tensor>()));
     }
+    Stream* copy_this_fetch = fetch_streams[idx];
+#ifdef ORT_ENABLE_STREAM
+    if (copy_this_fetch == nullptr) {
+      copy_this_fetch = GetParentStreamForCopy(parent_stream, copy_info[idx], copy_info[idx].target_device);
+      if (copy_this_fetch != nullptr) {
+        // The source was produced without a stream, so its buffer can be freed as soon as this returns.
+        // Wait for the copy to complete.
+        flush_parent_stream = true;
+      }
+    }
+#endif
 #if !defined(DISABLE_SPARSE_TENSORS)
-    ORT_RETURN_IF_ERROR(BatchOrCopyMLValue(session_state, copy_info[idx], fetches[idx], user_fetches[idx], fetch_streams[idx],
+    ORT_RETURN_IF_ERROR(BatchOrCopyMLValue(session_state, copy_info[idx], fetches[idx], user_fetches[idx],
+                                           copy_this_fetch,
                                            &batched_data_transfers, &batched_sparse_data_transfers));
 #else
-    ORT_RETURN_IF_ERROR(BatchOrCopyMLValue(session_state, copy_info[idx], fetches[idx], user_fetches[idx], fetch_streams[idx],
+    ORT_RETURN_IF_ERROR(BatchOrCopyMLValue(session_state, copy_info[idx], fetches[idx], user_fetches[idx],
+                                           copy_this_fetch,
                                            &batched_data_transfers));
 #endif
   }
@@ -681,6 +797,12 @@ static common::Status CopyOutputsAcrossDevices(const SessionState& session_state
 #if !defined(DISABLE_SPARSE_TENSORS)
   if (!batched_sparse_data_transfers.empty()) {
     ORT_RETURN_IF_ERROR(session_state.GetDataTransferMgr().CopySparseTensors(batched_sparse_data_transfers));
+  }
+#endif
+
+#ifdef ORT_ENABLE_STREAM
+  if (flush_parent_stream) {
+    parent_stream->Flush();
   }
 #endif
 
@@ -699,13 +821,23 @@ ExecuteGraphImpl(const SessionState& session_state,
 #endif
                  const bool only_execute_path_to_fetches = false,
                  Stream* parent_stream = nullptr,
-                 profiling::Profiler* run_profiler = nullptr) {
+                 profiling::Profiler* run_profiler = nullptr
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+                 ,
+                 InlinedHashMap<size_t, OrtValue>* retained_device_feeds = nullptr
+#endif
+) {
   const auto& feeds_fetches_info = feeds_fetches_manager.GetFeedsFetchesInfo();
   const auto& device_copy_checks = feeds_fetches_manager.GetDeviceCopyChecks();
 #ifdef ORT_ENABLE_STREAM
   auto* execution_plan = session_state.GetExecutionPlan();
   if (device_stream_collection)
     UpdateWithParentStream(*device_stream_collection, parent_stream);
+
+  if (parent_stream != nullptr &&
+      HasParentStreamFeedForStreamlessNode(*parent_stream, feeds_fetches_manager.GetFeedsDeviceCopyInfo())) {
+    parent_stream->Flush();
+  }
 #else
   ORT_UNUSED_PARAMETER(parent_stream);
 #endif
@@ -744,9 +876,14 @@ ExecuteGraphImpl(const SessionState& session_state,
       const auto& feed_copy_info = feeds_fetches_manager.GetFeedsDeviceCopyInfo();
       auto status = CopyInputsAcrossDevices(session_state, feeds, device_feeds,
 #ifdef ORT_ENABLE_STREAM
-                                            device_stream_collection,
+                                            device_stream_collection, parent_stream,
 #endif
-                                            feed_copy_info);
+                                            feed_copy_info
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+                                            ,
+                                            retained_device_feeds
+#endif
+      );
       ORT_RETURN_IF_ERROR(status);
       feeds_to_use = device_feeds;
     }
@@ -791,7 +928,13 @@ ExecuteGraphImpl(const SessionState& session_state,
 #endif
 
     if (device_copy_checks.output_copy_needed == DeviceCopyCheck::Copy) {
-      ORT_RETURN_IF_ERROR(CopyOutputsAcrossDevices(session_state, *p_fetches, fetches, fetch_copy_info, fetches_streams));
+#ifdef ORT_ENABLE_STREAM
+      ORT_RETURN_IF_ERROR(CopyOutputsAcrossDevices(session_state, *p_fetches, fetches, fetch_copy_info, parent_stream,
+                                                   fetches_streams));
+#else
+      ORT_RETURN_IF_ERROR(CopyOutputsAcrossDevices(session_state, *p_fetches, fetches, fetch_copy_info,
+                                                   fetches_streams));
+#endif
     }
   }
   return Status::OK();
@@ -807,7 +950,12 @@ common::Status ExecuteGraph(const SessionState& session_state,
 #endif
                             bool only_execute_path_to_fetches,
                             Stream* parent_stream,
-                            profiling::Profiler* run_profiler) {
+                            profiling::Profiler* run_profiler
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+                            ,
+                            InlinedHashMap<size_t, OrtValue>* retained_device_feeds
+#endif
+) {
   ORT_RETURN_IF_ERROR(utils::InitializeFeedFetchCopyInfo(session_state, feeds_fetches_manager));
 
   // finalize the copy info using the provided feeds and fetches. will update device_copy_checks in the background
@@ -819,14 +967,24 @@ common::Status ExecuteGraph(const SessionState& session_state,
                                  device_stream_collection,
                                  only_execute_path_to_fetches,
                                  parent_stream,
-                                 run_profiler);
+                                 run_profiler
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+                                 ,
+                                 retained_device_feeds
+#endif
+  );
   return retval;
 #else
   return ExecuteGraphImpl(session_state, feeds_fetches_manager, feeds, fetches, {},
                           execution_mode, terminate_flag, logger,
                           only_execute_path_to_fetches,
                           parent_stream,
-                          run_profiler);
+                          run_profiler
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+                          ,
+                          retained_device_feeds
+#endif
+  );
 #endif
 }
 
@@ -838,7 +996,12 @@ common::Status ExecuteGraph(const SessionState& session_state,
                             DeviceStreamCollectionHolder& device_stream_collection_holder,
 #endif
                             const logging::Logger& logger,
-                            profiling::Profiler* run_profiler) {
+                            profiling::Profiler* run_profiler
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+                            ,
+                            InlinedHashMap<size_t, OrtValue>* retained_device_feeds
+#endif
+) {
   return ExecuteGraph(session_state, feeds_fetches_manager, feeds, fetches,
                       execution_mode, run_options.terminate, logger,
 #ifdef ORT_ENABLE_STREAM
@@ -846,7 +1009,12 @@ common::Status ExecuteGraph(const SessionState& session_state,
 #endif
                       run_options.only_execute_path_to_fetches,
                       nullptr /* parent_stream */,
-                      run_profiler);
+                      run_profiler
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+                      ,
+                      retained_device_feeds
+#endif
+  );
 }
 
 #ifdef ENABLE_TRAINING
@@ -890,7 +1058,8 @@ common::Status ExecutePartialGraphImpl(const SessionState& session_state, FeedsF
 
     if (device_copy_checks.input_copy_needed == DeviceCopyCheck::Copy) {
       const auto& feed_copy_info = feeds_fetches_manager.GetFeedsDeviceCopyInfo();
-      ORT_RETURN_IF_ERROR(CopyInputsAcrossDevices(session_state, feeds, device_feeds, device_stream_collection, feed_copy_info));
+      ORT_RETURN_IF_ERROR(CopyInputsAcrossDevices(session_state, feeds, device_feeds, device_stream_collection,
+                                                  /*parent_stream*/ nullptr, feed_copy_info));
       p_feeds = device_feeds;
     }
 
@@ -928,7 +1097,8 @@ common::Status ExecutePartialGraphImpl(const SessionState& session_state, FeedsF
     }
 
     if (device_copy_checks.output_copy_needed == DeviceCopyCheck::Copy) {
-      ORT_RETURN_IF_ERROR(CopyOutputsAcrossDevices(session_state, *p_fetches, fetches, fetch_copy_info, fetches_streams));
+      ORT_RETURN_IF_ERROR(CopyOutputsAcrossDevices(session_state, *p_fetches, fetches, fetch_copy_info,
+                                                   /*parent_stream*/ nullptr, fetches_streams));
     }
     // training don't want to flush the stream
   }

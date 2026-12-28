@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 import * as React from 'react';
-import { Button, SafeAreaView, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Button, Platform, ScrollView, StyleSheet, Text, View } from 'react-native';
 import MNISTTest from './MNISTTest';
 import BasicTypesTest from './BasicTypesTest';
 import EPContextDataReadTest from './EPContextDataReadTest';
@@ -17,6 +17,9 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: '#f5f5f5',
+    // Use a fixed top inset on iOS instead of SafeAreaView so layout does not jump asynchronously
+    // after device.reloadReactNative() while Detox is sampling visibility for a tap.
+    paddingTop: Platform.OS === 'ios' ? 64 : 0,
   },
   scrollContent: {
     padding: 20,
@@ -79,7 +82,7 @@ export default class App extends React.PureComponent<{}, State> {
 
   renderHome(): React.JSX.Element {
     return (
-      <SafeAreaView style={styles.container}>
+      <View style={styles.container}>
         <ScrollView contentContainerStyle={styles.scrollContent}>
           <Text style={styles.title}>ONNX Runtime E2E Tests</Text>
           <Text style={styles.subtitle}>Select a test to run:</Text>
@@ -118,7 +121,7 @@ export default class App extends React.PureComponent<{}, State> {
             <Text style={styles.description}>Test the epContextDataRead session option and its lifetime</Text>
           </View>
         </ScrollView>
-      </SafeAreaView>
+      </View>
     );
   }
 
@@ -141,12 +144,12 @@ export default class App extends React.PureComponent<{}, State> {
     }
 
     return (
-      <SafeAreaView style={styles.container}>
+      <View style={styles.container}>
         <View style={styles.header}>
           <Button title="← Back to Home" onPress={() => this.navigateTo('home')} accessibilityLabel="back-button" />
         </View>
         <ScrollView style={styles.testContent}>{testComponent}</ScrollView>
-      </SafeAreaView>
+      </View>
     );
   }
 

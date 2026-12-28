@@ -21,6 +21,7 @@
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/common/cuda_op_test_utils.h"
 #include "test/common/tensor_op_test_utils.h"
+#include "test/contrib_ops/matmul_nbits_prepack_sharing_test_util.h"
 #include "test/unittest_util/framework_test_utils.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/unittest_util/graph_transform_test_builder.h"
@@ -834,10 +835,7 @@ TEST(MatMul2Bits, Float32_2b_FloatZP_VaryingPerBlock) {
       .RunWithConfig();
 }
 
-// Dynamic (non-constant) ZP test — verifies that the PrePack dynamic-ZP guard
-// (prefer_lut_gemm_ && has_zp_arg_ && !has_zp_input_) correctly falls back to
-// the unpacked dequant path instead of silently ignoring the zero points.
-TEST(MatMul2Bits, Float32_2b_FloatZP_DynamicZP) {
+static void TestLutGemmRuntimeQuantizationParameters(bool constant_scales, bool constant_zp) {
   const int64_t M = 1, N = 128, K = 128, block_size = 32;
   if (!MlasIsLutGemmAvailable(static_cast<size_t>(N), static_cast<size_t>(K), 2,
                               static_cast<size_t>(block_size))) {
@@ -914,22 +912,29 @@ TEST(MatMul2Bits, Float32_2b_FloatZP_DynamicZP) {
 
   test.AddInput<float>("A", {M, K}, input0_fp32_vals, false);
   test.AddInput<uint8_t>("B", {q_cols, k_blocks, q_rows / k_blocks}, input1_vals, true);
-  test.AddInput<float>("scales", {N, k_blocks}, scales, true);
-  // is_initializer=false: ZP is a dynamic runtime input, not a constant
-  test.AddInput<float>("zero_points", {N, k_blocks}, float_zp, false);
+  test.AddInput<float>("scales", {N, k_blocks}, scales, constant_scales);
+  test.AddInput<float>("zero_points", {N, k_blocks}, float_zp, constant_zp);
 
   test.AddOutput<float>("Y", {M, N}, expected_vals);
   test.SetOutputAbsErr("Y", 0.1f);
   test.SetOutputRelErr("Y", 0.02f);
 
-  // LUT GEMM enabled, but ZP is dynamic — PrePack should skip LUT packing
-  // and fall through to the unpacked dequant path at Compute() time.
   SessionOptions so;
   ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsMlasLutGemm, "1"));
 
+  size_t prepacked_weights = 0;
   test.Config(so)
       .ConfigEp(DefaultCpuExecutionProvider())
-      .RunWithConfig();
+      .RunWithConfig(&prepacked_weights);
+  EXPECT_EQ(prepacked_weights, 0u);
+}
+
+TEST(MatMul2Bits, Float32_2b_FloatZP_DynamicZP) {
+  TestLutGemmRuntimeQuantizationParameters(/*constant_scales=*/true, /*constant_zp=*/false);
+}
+
+TEST(MatMul2Bits, Float32_2b_FloatZP_DynamicScales) {
+  TestLutGemmRuntimeQuantizationParameters(/*constant_scales=*/false, /*constant_zp=*/true);
 }
 
 // Float ZP fallback test — exercises the non-LUT dequant path by NOT enabling the LUT session option
@@ -1321,6 +1326,38 @@ TEST(MatMul2Bits, MLFloat16_2b_Uint8ZP_Accuracy4) {
 
   test.ConfigEp(DefaultCpuExecutionProvider())
       .RunWithConfig();
+}
+
+TEST(MatMul2Bits, RuntimeQuantizationParameters) {
+  constexpr int64_t N = 16;
+  // Include block size 16 to exercise the unpacked fallback even on native INT2 platforms.
+  for (int64_t K : {16, 32, 64, 128}) {
+    const bool native_available = MlasIsQNBitGemmAvailable(QBits, static_cast<size_t>(K), SQNBIT_CompInt8);
+    // One block per column. Each packed weight is 3, so (3 - 1) * 0.5 = 1.
+    std::vector<uint8_t> weights(N * K / 4, 0xFF);
+    for (bool constant_scales : {false, true}) {
+      for (bool constant_zp : {false, true}) {
+        SCOPED_TRACE(testing::Message() << "K=" << K << " constant_scales=" << constant_scales
+                                        << " constant_zp=" << constant_zp);
+        OpTester test("MatMulNBits", 1, kMSDomain);
+        test.AddAttribute<int64_t>("K", K);
+        test.AddAttribute<int64_t>("N", N);
+        test.AddAttribute<int64_t>("block_size", K);
+        test.AddAttribute<int64_t>("bits", QBits);
+        test.AddAttribute<int64_t>("accuracy_level", 4);
+        test.AddInput<float>("A", {1, K}, std::vector<float>(K, 1.0f));
+        test.AddInput<uint8_t>("B", {N, 1, K / 4}, weights, true);
+        test.AddInput<float>("scales", {N, 1}, std::vector<float>(N, 0.5f), constant_scales);
+        test.AddInput<uint8_t>("zero_points", {N, 1}, std::vector<uint8_t>(N, 1), constant_zp);
+        test.AddOutput<float>("Y", {1, N}, std::vector<float>(N, static_cast<float>(K)));
+
+        const auto mode = native_available && constant_scales && constant_zp
+                              ? PrepackSharingMode::kAddInitializer
+                              : PrepackSharingMode::kAddInitializerExpectNoPrepack;
+        CheckSharedPrepackedWeights(test, mode, {N, 1, K / 4}, weights);
+      }
+    }
+  }
 }
 
 TEST(MatMul2Bits, Float32_2b_Accuracy0) {

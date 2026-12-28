@@ -8,6 +8,7 @@
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <string>
@@ -38,6 +39,7 @@
 #ifdef USE_WEBGPU
 #include "contrib_ops/webgpu/bert/gated_delta_net.h"
 #include "core/providers/webgpu/webgpu_provider_options.h"
+#include "test/providers/webgpu/flash_attention_test_utils.h"
 #endif
 
 namespace onnxruntime {
@@ -477,7 +479,8 @@ void RunTypedCase(const Geometry& g, const Options& o, const Inputs& in_raw, flo
                   bool use_webgpu = false, bool omit_final_state = false,
                   [[maybe_unused]] const ConfigOptions* webgpu_config = nullptr,
                   [[maybe_unused]] uint64_t test_max_storage_buffer_binding_size = 0,
-                  bool packed_qkv = false) {
+                  bool packed_qkv = false,
+                  [[maybe_unused]] std::optional<bool> expect_chunkwise_on_apple = std::nullopt) {
   Inputs in = in_raw;
   in.q = RoundToTensorType<T>(in_raw.q);
   in.k = RoundToTensorType<T>(in_raw.k);
@@ -669,6 +672,21 @@ void RunTypedCase(const Geometry& g, const Options& o, const Inputs& in_raw, flo
   } else {
     eps.push_back(DefaultCudaExecutionProvider());
   }
+#if defined(USE_WEBGPU) && !defined(ORT_USE_EP_API_ADAPTERS)
+  if (use_webgpu && expect_chunkwise_on_apple.has_value()) {
+    // Both routes match the reference, so the profile has to show which one ran.
+    const bool is_apple = GetWebGpuTestContext(*eps.front()).AdapterInfo().vendor == std::string_view{"apple"};
+    const FlashAttentionProgramTrace trace{*eps.front()};
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, trace.Options(), &eps);
+    if (is_apple && *expect_chunkwise_on_apple) {
+      trace.Check({"GatedDeltaNetChunkScan"});
+    } else {
+      trace.Check({}, "GatedDeltaNetChunkScan");
+    }
+    if (fetches != nullptr) *fetches = test.GetFetches();
+    return;
+  }
+#endif
   test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
   if (fetches != nullptr) *fetches = test.GetFetches();
 }
@@ -1178,6 +1196,84 @@ TEST(GatedDeltaNetWebGpuTest, ChunkwiseQwenPrefillPartialChunk) {
   }
 }
 
+// chunk_size 1 stays recurrent, and any larger value, given or omitted, takes the chunkwise route on supported Apple
+// GPUs. Every value matches the reference.
+TEST(GatedDeltaNetWebGpuTest, ChunkwiseQwenPrefillDefaultChunkSize) {
+  if (NeedSkipGatedDeltaNetWebGpuTest()) {
+    GTEST_SKIP() << "WebGPU execution provider is not available";
+  }
+  const Geometry geometry{65, 1, 16, 48, 128, 128};
+  Options options;
+  options.gate_activation = "softplus";
+  options.beta_activation = "sigmoid";
+  options.qk_l2_norm = 1;
+  for (int chunk_size : {64, 0, 32, 1}) {  // 0 omits the attribute
+    SCOPED_TRACE(chunk_size == 0 ? "chunk_size omitted" : "chunk_size " + std::to_string(chunk_size));
+    options.chunk_size = chunk_size;
+    Inputs inputs = MakeInputs(geometry, 236);
+    inputs.cu_seqlens = {0, 65};
+    RunTypedCase<MLFloat16>(geometry, options, inputs, 3e-3f, 5e-4f,
+                            /*rank4=*/false, /*fetches=*/nullptr, /*use_webgpu=*/true,
+                            /*omit_final_state=*/false, /*webgpu_config=*/nullptr,
+                            /*test_max_storage_buffer_binding_size=*/0, /*packed_qkv=*/false,
+                            /*expect_chunkwise_on_apple=*/chunk_size != 1);
+  }
+}
+
+// The chunkwise route needs an average of at least 32 tokens per sequence in the batch, so a single sequence of 31
+// tokens stays recurrent and one of 32 takes it.
+TEST(GatedDeltaNetWebGpuTest, ChunkwiseQwenPrefillTokenBoundary) {
+  if (NeedSkipGatedDeltaNetWebGpuTest()) {
+    GTEST_SKIP() << "WebGPU execution provider is not available";
+  }
+  Options options;
+  options.gate_activation = "softplus";
+  options.beta_activation = "sigmoid";
+  options.qk_l2_norm = 1;
+  for (int tokens : {31, 32}) {
+    SCOPED_TRACE(tokens);
+    const Geometry geometry{tokens, 1, 2, 4, 128, 128};
+    Inputs inputs = MakeInputs(geometry, 237);
+    inputs.cu_seqlens = {0, tokens};
+    RunTypedCase<float>(geometry, options, inputs, 5e-4f, 5e-4f,
+                        /*rank4=*/false, /*fetches=*/nullptr, /*use_webgpu=*/true,
+                        /*omit_final_state=*/false, /*webgpu_config=*/nullptr,
+                        /*test_max_storage_buffer_binding_size=*/0, /*packed_qkv=*/false,
+                        /*expect_chunkwise_on_apple=*/tokens >= 32);
+  }
+}
+
+// chunk_size must be positive and fit in int32, as on CPU and CUDA.
+TEST(GatedDeltaNetWebGpuTest, RejectsInvalidChunkSize) {
+  if (NeedSkipGatedDeltaNetWebGpuTest()) {
+    GTEST_SKIP() << "WebGPU execution provider is not available";
+  }
+  const Geometry g{2, 1, 1, 1, 4, 4};
+  const int packed_size = 2 * g.hq * g.dk + g.hv * g.dv;
+  for (int64_t chunk_size : {int64_t{0}, int64_t{-1}, int64_t{std::numeric_limits<int32_t>::max()} + 1}) {
+    SCOPED_TRACE(chunk_size);
+    OpTester test("GatedDeltaNet", 1, onnxruntime::kMSDomain);
+    Options o;
+    o.update_rule = "linear";
+    AddCommonAttrs(test, o);
+    test.AddAttribute("chunk_size", chunk_size);
+    test.AddInput<float>("query", {g.total_tokens, packed_size},
+                         std::vector<float>(static_cast<size_t>(g.total_tokens) * packed_size, 0.0f));
+    test.AddOptionalInputEdge<float>();
+    test.AddOptionalInputEdge<float>();
+    test.AddOptionalInputEdge<int32_t>();
+    test.AddOptionalInputEdge<float>();
+    test.AddOptionalInputEdge<float>();
+    test.AddInput<float>("initial_state", {g.batch, g.hv, g.dv, g.dk},
+                         std::vector<float>(static_cast<size_t>(g.batch) * g.hv * g.dv * g.dk, 0.0f));
+    test.AddOutput<float>("output", {g.total_tokens, g.hv, g.dv},
+                          std::vector<float>(static_cast<size_t>(g.total_tokens) * g.hv * g.dv, 0.0f));
+    std::vector<std::unique_ptr<IExecutionProvider>> eps;
+    eps.push_back(DefaultWebGpuExecutionProvider());
+    test.Run(OpTester::ExpectResult::kExpectFailure, "chunk_size must be positive", {}, nullptr, &eps);
+  }
+}
+
 TEST(GatedDeltaNetWebGpuTest, ChunkwiseQwenPrefillSaturatedGates) {
   if (NeedSkipGatedDeltaNetWebGpuTest()) {
     GTEST_SKIP() << "WebGPU execution provider is not available";
@@ -1275,6 +1371,39 @@ TEST(GatedDeltaNetWebGpuTest, ChunkwiseQwenPrefillPackedAndUniform) {
   RunTypedCase<float>(geometry, options, inputs, 5e-4f, 5e-4f,
                       /*rank4=*/false, /*fetches=*/nullptr, /*use_webgpu=*/true,
                       /*omit_final_state=*/true);
+}
+
+// The chunkwise scan works on groups of 64 value rows and splits each row over two threads if dk is a multiple of 8.
+// A dk that is not a multiple of 4 stays recurrent.
+TEST(GatedDeltaNetWebGpuTest, ChunkwiseQwenPrefillRowGroups) {
+  if (NeedSkipGatedDeltaNetWebGpuTest()) {
+    GTEST_SKIP() << "WebGPU execution provider is not available";
+  }
+  Options options;
+  options.chunk_size = 16;
+  options.gate_activation = "softplus";
+  options.beta_activation = "sigmoid";
+  options.qk_l2_norm = 1;
+  for (int dk : {10, 12, 16}) {
+    for (int dv : {64, 70}) {
+      SCOPED_TRACE("dk " + std::to_string(dk) + " dv " + std::to_string(dv));
+      const Geometry geometry{66, 2, 1, 2, dk, dv};
+      RunTypedCase<float>(geometry, options, MakeInputs(geometry, 236), 5e-4f, 5e-4f,
+                          /*rank4=*/false, /*fetches=*/nullptr, /*use_webgpu=*/true,
+                          /*omit_final_state=*/false, /*webgpu_config=*/nullptr,
+                          /*test_max_storage_buffer_binding_size=*/0, /*packed_qkv=*/false,
+                          /*expect_chunkwise_on_apple=*/dk % 4 == 0);
+    }
+  }
+  // A partly filled second row group with partial chunks and an empty sequence.
+  const Geometry ragged{130, 3, 1, 2, 16, 70};
+  Inputs inputs = MakeInputs(ragged, 237);
+  inputs.cu_seqlens = {0, 33, 33, 130};
+  RunTypedCase<float>(ragged, options, inputs, 5e-4f, 5e-4f,
+                      /*rank4=*/false, /*fetches=*/nullptr, /*use_webgpu=*/true,
+                      /*omit_final_state=*/false, /*webgpu_config=*/nullptr,
+                      /*test_max_storage_buffer_binding_size=*/0, /*packed_qkv=*/false,
+                      /*expect_chunkwise_on_apple=*/true);
 }
 
 TEST(GatedDeltaNetWebGpuTest, CompactStateUpdates) {
@@ -1717,6 +1846,242 @@ TEST(GatedDeltaNetTest, ChunkedSplit_FusedActivationsMatchReference) {
   options.beta_activation = "sigmoid";
   options.qk_l2_norm = 1;
   RunCase(g, options, MakeInputs(g, 137), 3e-2f, 3e-2f);
+}
+
+// BFloat16 I/O with the chunked_split engine and BF16 precision "bf16" on head size 128 is the configuration that
+// dispatches to the Reg16 split prefill (16-token chunks, 4-stage scan ring) on SM80+. Covers GQA ratios 1-4, partial
+// last chunks, zero and nonzero initial state, enough chunks to wrap the ring (and its mbarrier parity) more than
+// once, and uniform and ragged batches.
+TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16PrecisionBf16MatchesReference) {
+  if (NeedSkipGatedDeltaNetSplitTest()) return;
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+
+  for (int ratio : {1, 2, 3, 4}) {
+    for (int total : {33, 64, 149}) {
+      for (bool with_state : {false, true}) {
+        SCOPED_TRACE("ratio=" + std::to_string(ratio) + " total=" + std::to_string(total) +
+                     " with_state=" + std::to_string(with_state));
+        Geometry g{total, 1, 1, ratio, kDim, kDim};
+        Inputs in = MakeInputs(g, static_cast<uint32_t>(1000 + 10 * ratio + total), with_state);
+        if (!with_state) in.cu_seqlens = {0, total};  // batch cannot be inferred from a missing state
+        RunTypedCase<BFloat16>(g, Options{}, in, 3e-2f, 3e-2f);
+      }
+    }
+  }
+
+  {
+    SCOPED_TRACE("uniform batch");
+    Geometry g{298, 2, 2, 8, kDim, kDim};
+    RunTypedCase<BFloat16>(g, Options{}, MakeInputs(g, 1201), 3e-2f, 3e-2f);
+  }
+  {
+    SCOPED_TRACE("ragged batch");
+    Geometry g{200, 3, 1, 3, kDim, kDim};
+    Inputs in = MakeInputs(g, 1202);
+    in.cu_seqlens = {0, 17, 150, 200};
+    RunTypedCase<BFloat16>(g, Options{}, in, 3e-2f, 3e-2f);
+  }
+}
+
+// Reg16 must decay a large state before the Q S and K S products: undecayed, 128 * 1e37 overflows FP32 even though
+// every decayed output is finite.
+TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16DecaysLargeStateBeforeProducts) {
+  if (NeedSkipGatedDeltaNetSplitTest()) return;
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+
+  constexpr float kDecay = -10.0f;
+  constexpr float kState = 1e37f;
+  Geometry g{64, 1, 1, 1, kDim, kDim};
+  Inputs in;
+  in.q.assign(static_cast<size_t>(g.total_tokens) * g.hq * g.dk, 1.0f);
+  in.k.assign(static_cast<size_t>(g.total_tokens) * g.hq * g.dk, 0.0f);
+  in.v.assign(static_cast<size_t>(g.total_tokens) * g.hv * g.dv, 0.0f);
+  in.decay.assign(static_cast<size_t>(g.total_tokens) * g.hv, kDecay);
+  in.beta.assign(static_cast<size_t>(g.total_tokens) * g.hv, 0.0f);
+  in.state0.assign(static_cast<size_t>(g.batch) * g.hv * g.dv * g.dk, kState);
+
+  std::vector<OrtValue> fetches;
+  RunTypedCase<BFloat16>(g, Options{}, in, 3e-2f, 3e-2f, false, &fetches);
+  ASSERT_EQ(fetches.size(), 3u);
+  const BFloat16* out = fetches[0].Get<Tensor>().Data<BFloat16>();
+  const double scale = 1.0 / std::sqrt(static_cast<double>(g.dk));
+  for (int t = 0; t < g.total_tokens; ++t) {
+    const double expected = scale * g.dk * static_cast<double>(kState) * std::exp(static_cast<double>(kDecay) * (t + 1));
+    for (int c = 0; c < g.dv; ++c) {
+      const float actual = out[static_cast<size_t>(t) * g.dv + c].ToFloat();
+      ASSERT_TRUE(std::isfinite(actual)) << "token " << t << " column " << c;
+      ASSERT_NEAR(actual, expected, 3e-2 * expected + 1e-4) << "token " << t << " column " << c;
+    }
+  }
+}
+
+// A small state decayed by exp(G_0) must not round to zero in BF16 before the Q S product: 2e-6 * exp(-80) is below
+// the BF16 range, yet a large query brings the output back to ~0.12.
+TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16KeepsSmallDecayedState) {
+  if (NeedSkipGatedDeltaNetSplitTest()) return;
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+
+  Geometry g{64, 1, 1, 1, kDim, kDim};
+  Inputs in;
+  in.q.assign(static_cast<size_t>(g.total_tokens) * g.hq * g.dk, 3e38f);
+  in.k.assign(static_cast<size_t>(g.total_tokens) * g.hq * g.dk, 0.0f);
+  in.v.assign(static_cast<size_t>(g.total_tokens) * g.hv * g.dv, 0.0f);
+  in.decay.assign(static_cast<size_t>(g.total_tokens) * g.hv, -80.0f);
+  in.beta.assign(static_cast<size_t>(g.total_tokens) * g.hv, 0.0f);
+  in.state0.assign(static_cast<size_t>(g.batch) * g.hv * g.dv * g.dk, 2e-6f);
+
+  std::vector<OrtValue> fetches;
+  RunTypedCase<BFloat16>(g, Options{}, in, 3e-2f, 3e-2f, false, &fetches);
+  ASSERT_EQ(fetches.size(), 3u);
+  const BFloat16* out = fetches[0].Get<Tensor>().Data<BFloat16>();
+  for (int c = 0; c < g.dv; ++c) {
+    ASSERT_NEAR(out[c].ToFloat(), 0.1225f, 4e-3f) << "column " << c;
+  }
+}
+
+TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16PreservesMixedMagnitudeState) {
+  if (NeedSkipGatedDeltaNetSplitTest()) return;
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+
+  Geometry g{64, 1, 1, 1, kDim, kDim};
+  Inputs in;
+  in.q.assign(g.total_tokens * g.dk, 0.0f);
+  for (int t = 0; t < g.total_tokens; ++t) {
+    in.q[t * g.dk + 1] = 1.0f;
+  }
+  in.k.assign(g.total_tokens * g.dk, 0.0f);
+  in.v.assign(g.total_tokens * g.dv, 0.0f);
+  in.decay.assign(g.total_tokens, 0.0f);
+  in.beta.assign(g.total_tokens, 0.0f);
+  in.state0.assign(g.dv * g.dk, 0.0f);
+  in.state0[0] = 0x1p126f;
+  in.state0[1] = 1.0f;
+
+  std::vector<OrtValue> fetches;
+  RunTypedCase<BFloat16>(g, Options{}, in, 3e-2f, 3e-2f, false, &fetches);
+  ASSERT_EQ(fetches.size(), 3u);
+  const BFloat16* out = fetches[0].Get<Tensor>().Data<BFloat16>();
+  const float expected = 1.0f / std::sqrt(static_cast<float>(g.dk));
+  for (int t = 0; t < g.total_tokens; ++t) {
+    EXPECT_NEAR(out[t * g.dv].ToFloat(), expected, 1e-3f) << "token " << t;
+  }
+}
+
+TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16KeepsWideResidualUntilSolve) {
+  if (NeedSkipGatedDeltaNetSplitTest()) return;
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+
+  Geometry g{64, 1, 1, 1, kDim, kDim};
+  for (const bool overflow_prediction : {true, false}) {
+    SCOPED_TRACE(overflow_prediction);
+    Inputs in;
+    in.q.assign(g.total_tokens * g.dk, 0.0f);
+    in.k.assign(g.total_tokens * g.dk, overflow_prediction ? 1.0f : 0.0f);
+    in.v.assign(g.total_tokens * g.dv, 0.0f);
+    in.decay.assign(g.total_tokens, 0.0f);
+    in.beta.assign(g.total_tokens, 0.0f);
+    in.state0.assign(g.dv * g.dk, 0x1p126f);
+    if (!overflow_prediction) {
+      in.k[0] = 2.0f;
+      in.v[0] = -0x1p127f;
+      in.beta[0] = 0x1p-8f;
+    }
+    std::vector<OrtValue> fetches;
+    RunTypedCase<BFloat16>(g, Options{}, in, 3e-2f, 3e-2f, false, &fetches);
+    ASSERT_EQ(fetches.size(), 3u);
+    EXPECT_EQ(fetches[0].Get<Tensor>().Data<BFloat16>()[0].ToFloat(), 0.0f);
+    EXPECT_NEAR(fetches[1].Get<Tensor>().Data<float>()[0] / 0x1p126f,
+                overflow_prediction ? 1.0f : 0.96875f, 1e-4f);
+  }
+}
+
+TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16RestoresTinyHistoryAfterPrefix) {
+  if (NeedSkipGatedDeltaNetSplitTest()) return;
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+
+  Geometry g{64, 1, 1, 1, kDim, kDim};
+  Inputs in;
+  in.q.assign(g.total_tokens * g.dk, 0.0f);
+  in.q[g.dk] = 0x1p-90f;
+  in.k.assign(g.total_tokens * g.dk, 0.0f);
+  in.v.assign(g.total_tokens * g.dv, 0.0f);
+  in.decay.assign(g.total_tokens, 0.0f);
+  in.decay[1] = -80.0f;
+  in.beta.assign(g.total_tokens, 0.0f);
+  in.state0.assign(g.dv * g.dk, 0.0f);
+  in.state0[0] = 0x1p126f;
+  std::vector<OrtValue> fetches;
+  RunTypedCase<BFloat16>(g, Options{}, in, 3e-2f, 3e-2f, false, &fetches);
+  ASSERT_EQ(fetches.size(), 3u);
+  const double expected = 0x1p36 * std::exp(-80.0) / std::sqrt(static_cast<double>(g.dk));
+  EXPECT_NEAR(fetches[0].Get<Tensor>().Data<BFloat16>()[g.dv].ToFloat() / expected, 1.0, 0.01);
+}
+
+TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16RestoresOverflowedHistoryAfterPrefix) {
+  if (NeedSkipGatedDeltaNetSplitTest()) return;
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+
+  Geometry g{64, 1, 1, 1, kDim, kDim};
+  Inputs in;
+  in.q.assign(g.total_tokens * g.dk, 0.0f);
+  in.q[g.dk] = 0x1p33f;
+  in.k.assign(g.total_tokens * g.dk, 0.0f);
+  for (int t = 0; t < g.total_tokens; ++t) {
+    in.k[t * g.dk + 1] = 1.0f;
+  }
+  in.v.assign(g.total_tokens * g.dv, 0.0f);
+  in.decay.assign(g.total_tokens, 0.0f);
+  in.decay[0] = -80.0f;
+  in.decay[1] = 80.0f;
+  in.beta.assign(g.total_tokens, 0.0f);
+  in.state0.assign(g.dv * g.dk, 0.0f);
+  in.state0[0] = 0x1p33f;
+
+  std::vector<OrtValue> fetches;
+  RunTypedCase<BFloat16>(g, Options{}, in, 3e-2f, 3e-2f, false, &fetches);
+  ASSERT_EQ(fetches.size(), 3u);
+  const double expected = 0x1p66 / std::sqrt(static_cast<double>(g.dk));
+  EXPECT_NEAR(fetches[0].Get<Tensor>().Data<BFloat16>()[g.dv].ToFloat() / expected, 1.0, 0.01);
+}
+
+// A large state with no decay on token 0 and a strong decay afterwards: scaling the state by the first-token decay
+// alone leaves it at 1e37, so the later rows' undecayed products overflow unless the BF16 copy is range-normalized.
+TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16VaryingDecayLargeState) {
+  if (NeedSkipGatedDeltaNetSplitTest()) return;
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+
+  Geometry g{64, 1, 1, 1, kDim, kDim};
+  Inputs in;
+  in.q.assign(static_cast<size_t>(g.total_tokens) * g.hq * g.dk, 1.0f);
+  std::fill(in.q.begin(), in.q.begin() + g.dk, 0.0f);
+  in.k.assign(static_cast<size_t>(g.total_tokens) * g.hq * g.dk, 0.0f);
+  in.v.assign(static_cast<size_t>(g.total_tokens) * g.hv * g.dv, 0.0f);
+  in.decay.assign(static_cast<size_t>(g.total_tokens) * g.hv, -10.0f);
+  in.decay[0] = 0.0f;
+  in.beta.assign(static_cast<size_t>(g.total_tokens) * g.hv, 0.0f);
+  in.state0.assign(static_cast<size_t>(g.batch) * g.hv * g.dv * g.dk, 1e37f);
+
+  std::vector<OrtValue> fetches;
+  RunTypedCase<BFloat16>(g, Options{}, in, 3e-2f, 3e-2f, false, &fetches);
+  ASSERT_EQ(fetches.size(), 3u);
+  const BFloat16* out = fetches[0].Get<Tensor>().Data<BFloat16>();
+  const double scale = 1.0 / std::sqrt(static_cast<double>(g.dk));
+  for (int t = 1; t < g.total_tokens; ++t) {
+    const double expected = scale * g.dk * 1e37 * std::exp(-10.0 * t);
+    for (int c = 0; c < g.dv; ++c) {
+      const float actual = out[static_cast<size_t>(t) * g.dv + c].ToFloat();
+      ASSERT_TRUE(std::isfinite(actual)) << "token " << t << " column " << c;
+      ASSERT_NEAR(actual, expected, 3e-2 * expected + 1e-4) << "token " << t << " column " << c;
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -3861,6 +4226,27 @@ TEST(GatedDeltaNetPlanTest, SplitEngineIsTwoCtasPerSmAndBoundedWorkspace) {
   EXPECT_EQ(sm121_auto.engine, gdn::Engine::kChunked);
   EXPECT_EQ(sm121_auto.chunk_size, 32);
   EXPECT_EQ(sm121_auto.v_block, 64);
+
+  // Ada (SM 8.9, the same 99 KB opt-in limit) auto-selects the split engine from 1024 tokens per row; shorter rows
+  // and Ampere (SM 8.6) stay on the fused SMEM kChunked engine.
+  d_auto.sm_major = 8;
+  d_auto.sm_minor = 9;
+  const gdn::Plan sm89_auto = gdn::SelectPlan(d_auto, 101376);
+  EXPECT_EQ(sm89_auto.engine, gdn::Engine::kChunkedSplit);
+  EXPECT_EQ(sm89_auto.chunk_size, 32);
+  EXPECT_EQ(sm89_auto.v_block, 32);
+  EXPECT_LE(sm89_auto.smem_bytes, 101376u);
+  EXPECT_LE(sm89_auto.smem_bytes_prepare, 101376u);
+  d_auto.total_tokens = 1023;
+  const gdn::Plan sm89_short = gdn::SelectPlan(d_auto, 101376);
+  EXPECT_EQ(sm89_short.engine, gdn::Engine::kChunked);
+  EXPECT_EQ(sm89_short.chunk_size, 32);
+  d_auto.total_tokens = 1024;
+  d_auto.sm_minor = 6;
+  const gdn::Plan sm86_auto = gdn::SelectPlan(d_auto, 101376);
+  EXPECT_EQ(sm86_auto.engine, gdn::Engine::kChunked);
+  EXPECT_EQ(sm86_auto.chunk_size, 32);
+  EXPECT_EQ(sm86_auto.v_block, 64);
 
   // Where neither split chunk fits, the request degrades rather than failing.
   const gdn::Plan tiny = gdn::SelectPlan(d, 48 * 1024);

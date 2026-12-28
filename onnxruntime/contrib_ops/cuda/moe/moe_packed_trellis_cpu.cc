@@ -206,7 +206,7 @@ const PosTable& Positions(int bits) {
   return tables[bits];
 }
 
-void Fwht128(float* v) {
+[[maybe_unused]] void Fwht128(float* v) {
   for (int h = 1; h < 128; h <<= 1) {
     for (int i = 0; i < 128; i += 2 * h) {
       for (int j = i; j < i + h; ++j) {
@@ -298,7 +298,14 @@ void RotateRows(const float* const* x, int rows, const uint8_t* slab, int type, 
     }
     return;
   }
+#elif defined(_M_ARM64) || defined(__aarch64__)
+  for (int r = 0; r < rows; ++r) {
+    for (int b = 0; b < k; b += 128) {
+      RotateBlock128Neon(x[r] + b, suh + 2 * b, kInvSqrt128, out + static_cast<size_t>(r) * k + b);
+    }
+  }
 #endif
+#if !(defined(_M_ARM64) || defined(__aarch64__))
   float s[128];
   for (int b = 0; b < k; b += 128) {
     for (int i = 0; i < 128; ++i) s[i] = HalfBitsToFloat(gguf_quant::ReadU16Le(suh + 2 * (b + i)));
@@ -309,13 +316,14 @@ void RotateRows(const float* const* x, int rows, const uint8_t* slab, int type, 
       for (int i = 0; i < 128; ++i) o[i] *= kInvSqrt128;
     }
   }
+#endif
 }
 
 namespace {
 
 // Portable form of QuantizeBlock128Avx2 with the same codes: nearbyint rounds to nearest even, as cvtps does under the
 // default MXCSR.
-float QuantizeBlock128Scalar(const float* x, int8_t* q, int* isum) {
+[[maybe_unused]] float QuantizeBlock128Scalar(const float* x, int8_t* q, int* isum) {
   float amax = 0.0f;
   bool nonfinite = false;
   for (int i = 0; i < 128; ++i) {
@@ -383,6 +391,8 @@ void QuantizeRows(const float* x, int rows, int k, int8_t* q, float* scale, int3
       int s = 0;
 #if ORT_MOE_PACKED_EXL3_CPU_X86_64
       const float amax = use_avx2 ? QuantizeBlock128Avx2(xb, qb, &s) : QuantizeBlock128Scalar(xb, qb, &s);
+#elif defined(_M_ARM64) || defined(__aarch64__)
+      const float amax = QuantizeBlock128Neon(xb, qb, &s);
 #else
       const float amax = QuantizeBlock128Scalar(xb, qb, &s);
 #endif
@@ -479,6 +489,29 @@ void MatBlock(const uint8_t* slab, int type, int k, int n, int ob, const float* 
       done = true;
     }
   }
+#elif defined(_M_ARM64) || defined(__aarch64__)
+  if (is_cptc && rows <= 16) {
+    static const std::string isa_override = []() {
+#if defined(_MSC_VER)
+      char* raw = nullptr;
+      size_t len = 0;
+      std::string out;
+      if (_dupenv_s(&raw, &len, "ORT_MOE_PACKED_CPTC_CPU_ISA") == 0 && raw != nullptr) {
+        out.assign(raw);
+        std::free(raw);
+      }
+      return out;
+#else
+      const char* v = std::getenv("ORT_MOE_PACKED_CPTC_CPU_ISA");
+      return v != nullptr ? std::string(v) : std::string{};
+#endif
+    }();
+    static const bool use_neon_sdot = CpuHasNeonDotProd();
+    if (use_neon_sdot && isa_override != "scalar") {
+      CptcBlockNeonDotProd(codes, pt.simd, k, n_tiles, ob, xq->q, xq->scale, rows, y);
+      done = true;
+    }
+  }
 #endif
   if (!done) {
     ScalarBlock(codes, pt, is_cptc ? CptcLut() : MulLut(), k, n_tiles, ob, xr, use_int8 ? xq : nullptr, rows, y);
@@ -489,12 +522,16 @@ void MatBlock(const uint8_t* slab, int type, int k, int n, int ob, const float* 
     for (int r = 0; r < rows; ++r) FinishBlock128Avx2(y + static_cast<size_t>(r) * 128, svh, kInvSqrt128);
     return;
   }
+#elif defined(_M_ARM64) || defined(__aarch64__)
+  for (int r = 0; r < rows; ++r) FinishBlock128Neon(y + static_cast<size_t>(r) * 128, svh, kInvSqrt128);
 #endif
+#if !(defined(_M_ARM64) || defined(__aarch64__))
   for (int r = 0; r < rows; ++r) {
     float* v = y + static_cast<size_t>(r) * 128;
     Fwht128(v);
     for (int o = 0; o < 128; ++o) v[o] *= kInvSqrt128 * HalfBitsToFloat(gguf_quant::ReadU16Le(svh + 2 * o));
   }
+#endif
 }
 
 }  // namespace moe_packed_trellis_cpu

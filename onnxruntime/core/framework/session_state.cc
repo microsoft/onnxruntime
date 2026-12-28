@@ -110,8 +110,7 @@ SessionState::SessionState(Graph& graph,
                            profiling::Profiler& profiler,
                            const SessionOptions& sess_options,
                            PrepackedWeightsContainer* prepacked_weights_container,
-                           AllocatorMap* parent_allocators,
-                           AllocatorMap* parent_initializer_allocators)
+                           const SessionState* parent_session_state)
     : graph_(graph),
       execution_providers_(execution_providers),
       logger_(logger),
@@ -129,9 +128,12 @@ SessionState::SessionState(Graph& graph,
 {
   enable_mem_pattern_ = sess_options_.enable_mem_pattern &&
                         sess_options_.execution_mode == ExecutionMode::ORT_SEQUENTIAL;
-  if (parent_allocators) {
-    allocators_ = parent_allocators;
-    initializer_allocators_ = parent_initializer_allocators;
+  if (parent_session_state) {
+    allocators_ = parent_session_state->allocators_;
+    initializer_allocators_ = parent_session_state->initializer_allocators_;
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+    allocator_owners_ = parent_session_state->allocator_owners_;
+#endif
   } else {
     allocators_unique_ptr_ = std::make_unique<AllocatorMap>();
     allocators_ = allocators_unique_ptr_.get();
@@ -149,7 +151,13 @@ SessionState::SessionState(Graph& graph,
         if (alloc->Info().alloc_type == OrtReadOnlyAllocator) {
           initializer_allocators_->insert({alloc->Info().device, alloc});  // DON'T overwrite existing key
         } else {
-          allocators_->insert({alloc->Info().device, alloc});  // DON'T overwrite existing key
+          const auto& device = alloc->Info().device;
+          [[maybe_unused]] const bool inserted = allocators_->try_emplace(device, alloc).second;
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+          if (inserted) {
+            allocator_owners_->try_emplace(device, ep.get());
+          }
+#endif
         }
       }
     }
@@ -169,6 +177,13 @@ AllocatorPtr SessionState::GetAllocator(const OrtDevice& device) const noexcept 
   return nullptr;
 }
 
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+const IExecutionProvider* SessionState::GetAllocatorOwner(const OrtDevice& device) const {
+  const auto it = allocator_owners_->find(device);
+  return it == allocator_owners_->end() ? nullptr : it->second;
+}
+#endif
+
 AllocatorPtr SessionState::GetInitializerAllocator(const OrtDevice& device) const noexcept {
   auto it = initializer_allocators_->find(device);
   if (it != initializer_allocators_->end()) {
@@ -184,6 +199,9 @@ void SessionState::UpdateAllocatorsWithEnvAllocators(const std::vector<Allocator
       (*initializer_allocators_)[env_alloc->Info().device] = env_alloc;
     } else {
       (*allocators_)[env_alloc->Info().device] = env_alloc;
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+      allocator_owners_->erase(env_alloc->Info().device);
+#endif
     }
   }
 }
@@ -522,10 +540,12 @@ Status SessionState::PrepackConstantInitializedTensors(
     auto kernel = GetMutableKernel(node.Index());
     if (kernel != nullptr) {
       kernel->SetOuterPrePackParallelism(outer_prepack_parallelism_enabled);
+      kernel->SetPrePackThreadPool(outer_prepack_parallelism_enabled ? nullptr : GetThreadPool());
     }
     auto reset_outer_prepack_parallelism = gsl::finally([kernel]() {
       if (kernel != nullptr) {
         kernel->SetOuterPrePackParallelism(false);
+        kernel->SetPrePackThreadPool(nullptr);
       }
     });
     int input_idx = 0;
@@ -1464,7 +1484,7 @@ Status SessionState::CreateSubgraphSessionState() {
           std::make_unique<SessionState>(*subgraph, execution_providers_,
                                          thread_pool_, inter_op_thread_pool_, data_transfer_mgr_,
                                          external_data_loader_mgr_, logger_, profiler_, sess_options_,
-                                         prepacked_weights_container_, allocators_, initializer_allocators_);
+                                         prepacked_weights_container_, this);
 
       // Pass fused function manager to subgraph
       subgraph_session_state->fused_funcs_mgr_.SetFusedFuncs(fused_funcs_mgr_);
@@ -1817,8 +1837,43 @@ bool ValidateNodeForMoeOffload(const Node& node,
     }
     if (gw_tp->data_type() != ONNX_NAMESPACE::TensorProto_DataType_UINT8 ||
         (uw_tp && uw_tp->data_type() != ONNX_NAMESPACE::TensorProto_DataType_UINT8) ||
-        dw_tp->data_type() != ONNX_NAMESPACE::TensorProto_DataType_UINT8 ||
-        gw_tp->dims_size() != 3 || (uw_tp && uw_tp->dims_size() != 3) || dw_tp->dims_size() != 3) {
+        dw_tp->data_type() != ONNX_NAMESPACE::TensorProto_DataType_UINT8) {
+      out_reason = "MoEPacked expert weight inputs must be UINT8 tensors";
+      return false;
+    }
+    const int64_t gate_type = get_int_attr("gate_type", -1);
+    const int64_t up_type = get_int_attr("up_type", gate_type);
+    const int64_t down_type = get_int_attr("down_type", -1);
+    constexpr int64_t kPackedTypeCptcInt8Var = 141;
+    const bool is_var_cptc =
+        (gate_type == kPackedTypeCptcInt8Var || up_type == kPackedTypeCptcInt8Var || down_type == kPackedTypeCptcInt8Var);
+    if (is_var_cptc) {
+      if (gate_type != kPackedTypeCptcInt8Var || up_type != kPackedTypeCptcInt8Var ||
+          down_type != kPackedTypeCptcInt8Var || !has_separate_up) {
+        out_reason = "MoEPacked CPTC_INT8_VAR offload requires gate_type=up_type=down_type=141 and separate up weights";
+        return false;
+      }
+      if (gw_tp->dims_size() != 1 || uw_tp->dims_size() != 1 || dw_tp->dims_size() != 1 ||
+          gw_tp->dims(0) < 64 || uw_tp->dims(0) < 64 || dw_tp->dims(0) < 64) {
+        out_reason = "MoEPacked CPTC_INT8_VAR expert weight inputs must be 1D UINT8 container tensors";
+        return false;
+      }
+      for (size_t s_slot : {size_t{6}, size_t{7}}) {
+        if (mp_input_exists(s_slot)) {
+          const auto* stp = get_constant_initializer(input_defs[s_slot]->Name());
+          if (!stp || stp->data_type() != ONNX_NAMESPACE::TensorProto_DataType_FLOAT || stp->dims_size() != 1) {
+            out_reason = "MoEPacked scale input " + std::to_string(s_slot) + " must be a constant 1D FLOAT initializer";
+            return false;
+          }
+          if (graph_output_names.find(input_defs[s_slot]->Name()) != graph_output_names.end()) {
+            out_reason = "MoEPacked scale initializer '" + input_defs[s_slot]->Name() + "' is also a graph output";
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+    if (gw_tp->dims_size() != 3 || (uw_tp && uw_tp->dims_size() != 3) || dw_tp->dims_size() != 3) {
       out_reason = "MoEPacked expert weight inputs must be 3D UINT8 tensors";
       return false;
     }

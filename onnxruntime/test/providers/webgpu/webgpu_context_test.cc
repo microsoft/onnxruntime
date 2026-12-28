@@ -581,14 +581,14 @@ TEST(WebGpuContextTest, ReplayProfilesEncodingSeparatelyFromSubmission) {
     }
     context.CaptureEnd(recording);
     profiling::Events captured;
-    context.CollectProfilingData(captured);
+    ASSERT_STATUS_OK(context.CollectProfilingData(captured));
     ASSERT_EQ(commands.size(), command_count);
     for (bool profile : {true, false}) {
       if (profile) context.StartProfiling();
-      context.Replay(commands, manager, recording);
+      ASSERT_STATUS_OK(context.Replay(commands, manager, recording));
       ASSERT_STATUS_OK(context.FlushAndWaitChecked(manager, recording));
       profiling::Events events;
-      context.CollectProfilingData(events);
+      ASSERT_STATUS_OK(context.CollectProfilingData(events));
       if (!profile) {
         EXPECT_TRUE(events.empty());
         continue;
@@ -650,7 +650,7 @@ TEST(WebGpuContextTest, HostProcsFirstPreventBundledCalibrationInLaterDefaultCon
     recording.deferred_dispatches.push_back(MakeProfilingDispatch(context));
     ASSERT_STATUS_OK(context.FlushAndWaitChecked(context.BufferManager(), recording));
     profiling::Events events;
-    context.CollectProfilingData(events);
+    ASSERT_STATUS_OK(context.CollectProfilingData(events));
     ExpectSubmissionLinks(events, {1});
     size_t dispatches = 0;
     for (const auto& event : events) {
@@ -744,7 +744,7 @@ TEST(WebGpuContextTest, NativeProfilingUsesCpuOriginAcrossRunsAndSubmissions) {
       ASSERT_STATUS_OK(context.FlushAndWaitChecked(webgpu_ep.BufferManager(), recording));
     }
     profiling::Events events;
-    context.CollectProfilingData(events);
+    ASSERT_STATUS_OK(context.CollectProfilingData(events));
     ExpectSubmissionLinks(events, {1, 1}, &previous_submission_ids);
     const auto latest = TimeDiffMicroSeconds(origin);
     profiling::Events gpu_events;
@@ -779,7 +779,7 @@ TEST(WebGpuContextTest, NativeProfilingUsesCpuOriginAcrossRunsAndSubmissions) {
   webgpu_ep.Recording().deferred_dispatches.push_back(std::move(unprofiled_dispatch));
   ASSERT_STATUS_OK(context.FlushAndWaitChecked(webgpu_ep.BufferManager(), webgpu_ep.Recording()));
   profiling::Events unprofiled_events;
-  context.CollectProfilingData(unprofiled_events);
+  ASSERT_STATUS_OK(context.CollectProfilingData(unprofiled_events));
   EXPECT_TRUE(unprofiled_events.empty());
 #else
   GTEST_SKIP() << "Native D3D12 clock calibration requires bundled Dawn on Windows.";
@@ -1513,6 +1513,78 @@ TEST(WebGpuContextTest, DownloadReturnsStatusOnWaitFailure) {
 #endif
 }
 
+TEST(WebGpuContextTest, CollectProfilingDataReturnsStatusOnFailure) {
+#if defined(__wasm__) || defined(USE_EXTERNAL_DAWN)
+  GTEST_SKIP() << "Dawn native device creation is unavailable.";
+#else
+  const std::array features{wgpu::FeatureName::TimestampQuery};
+  for (bool lose_device : {true, false}) {
+    SCOPED_TRACE(testing::Message() << "lose_device=" << lose_device);
+    // Without a lost device, the wait for the timestamps fails because the instance doesn't support timed waits.
+    RunWithExternalCompletionContext([lose_device](auto& context, auto& ep, const auto& lost, auto&) {
+      if (!context.DeviceHasFeature(wgpu::FeatureName::TimestampQuery)) {
+        GTEST_SKIP() << "Timestamp queries are unavailable.";
+      }
+      auto& recording = ep.Recording();
+      context.SetProfilingStartTime(std::chrono::high_resolution_clock::now());
+      context.StartProfiling();
+      recording.deferred_dispatches.push_back(MakeProfilingDispatch(context));
+      ASSERT_STATUS_OK(context.Flush(ep.BufferManager(), recording));
+      if (lose_device) {
+        context.Device().ForceLoss(wgpu::DeviceLostReason::Unknown, "profiling-device-loss");
+        ASSERT_EQ(context.Instance().WaitAny(context.Device().GetLostFuture(), 0), wgpu::WaitStatus::Success);
+        EXPECT_TRUE(*lost);
+      }
+      profiling::Events events;
+      ASSERT_STATUS_NOT_OK_AND_HAS_SUBSTR(
+          context.CollectProfilingData(events),
+          lose_device ? "Failed to download data from buffer" : "Failed to wait for the operation");
+
+      // The next profiling window starts without the queries of the failed one.
+      context.StartProfiling();
+      ASSERT_STATUS_OK(context.CollectProfilingData(events));
+      EXPECT_TRUE(std::none_of(events.begin(), events.end(), [](const auto& event) {
+        return event.args.contains("clock_alignment");
+      }));
+      EXPECT_NO_THROW(context.EndProfiling(TimePoint{}, events));
+    },
+                                     lose_device, features);
+  }
+#endif
+}
+
+// A run whose last flush fails must still end the profiling window and pop the error scope that it pushed.
+TEST(WebGpuContextTest, FailedRunEndCleansUp) {
+  ConfigOptions options;
+  ASSERT_STATUS_OK(options.AddConfigEntry(webgpu::options::kEnableGraphCapture,
+                                          webgpu::options::kEnableGraphCapture_ON));
+  auto ep = WebGpuProviderFactoryCreator::Create(options)->CreateProvider();
+  auto& webgpu_ep = static_cast<WebGpuExecutionProvider&>(*ep);
+  auto& context = webgpu::WebGpuContextFactory::GetContext(0);
+  auto& recording = webgpu_ep.Recording();
+  auto add_invalid_dispatch = [&recording]() {
+    webgpu::DispatchCommandInfo invalid_dispatch;
+    invalid_dispatch.program_key = "run-end-missing-pipeline";
+    recording.deferred_dispatches.push_back(std::move(invalid_dispatch));
+    recording.has_unsubmitted_work.store(true, std::memory_order_relaxed);
+  };
+
+  context.SetProfilingStartTime(std::chrono::high_resolution_clock::now());
+  RunOptions run_options;
+  run_options.enable_profiling = true;
+  ASSERT_STATUS_OK(webgpu_ep.OnRunStart(run_options));
+  add_invalid_dispatch();
+  ASSERT_STATUS_NOT_OK_AND_HAS_SUBSTR(webgpu_ep.OnRunEnd(false, run_options), "No cached or pending pipeline");
+  profiling::Events events;
+  EXPECT_NO_THROW(context.EndProfiling(TimePoint{}, events));
+
+  // A failed replay returns its error and leaves the replaying state.
+  add_invalid_dispatch();
+  ASSERT_STATUS_NOT_OK_AND_HAS_SUBSTR(context.Replay({}, webgpu_ep.BufferManager(), recording),
+                                      "No cached or pending pipeline");
+  EXPECT_EQ(recording.graph_capture_state, webgpu::GraphCaptureState::Default);
+}
+
 TEST(WebGpuContextTest, DownloadReturnsStatusOnDeferredDispatchFailure) {
   ConfigOptions options;
   auto ep = WebGpuProviderFactoryCreator::Create(options)->CreateProvider();
@@ -1761,6 +1833,70 @@ TEST(WebGpuContextTest, InitializerFlushRetiresSharedUniformBuffers) {
   });
 }
 
+#if !defined(__wasm__) && !defined(USE_EXTERNAL_DAWN)
+uint64_t BuffersUsage(const webgpu::WebGpuContext& context) {
+  return dawn::native::ComputeEstimatedMemoryUsageInfo(context.Device().Get()).buffersUsage;
+}
+
+// https://github.com/microsoft/onnxruntime/issues/34237
+TEST(WebGpuContextTest, ReleasedProviderFreesInitializersWhileContextIsShared) {
+  RunWithFreshDefaultContext([]() {
+    // Another live session keeps the shared context alive.
+    auto resident = WebGpuProviderFactoryCreator::Create(ConfigOptions{})->CreateProvider();
+    ASSERT_NE(resident, nullptr);
+    auto& context = webgpu::WebGpuContextFactory::GetContext(0);
+    constexpr size_t kInitializerBytes = size_t{4} << 20;
+    const auto baseline = BuffersUsage(context);
+    for (int cycle = 0; cycle < 2; ++cycle) {
+      SCOPED_TRACE(cycle);
+      auto provider = WebGpuProviderFactoryCreator::Create(ConfigOptions{})->CreateProvider();
+      ASSERT_NE(provider, nullptr);
+      {
+        auto allocators = provider->CreatePreferredAllocators();
+        ASSERT_FALSE(allocators.empty());
+        auto& allocator = allocators.front();
+        ASSERT_EQ(allocator->Info().alloc_type, OrtReadOnlyAllocator);
+        auto* initializer = static_cast<WGPUBuffer>(allocator->Alloc(kInitializerBytes));
+        ASSERT_NE(initializer, nullptr);
+        EXPECT_GE(BuffersUsage(context), baseline + kInitializerBytes);
+        // UMA devices map initializers at creation; uploading them unmaps them.
+        if (wgpuBufferGetMapState(initializer) == WGPUBufferMapState_Mapped) {
+          wgpuBufferUnmap(initializer);
+        }
+        // A session frees its initializers before its providers are destroyed. With no unsubmitted
+        // work, the buffer is released right away.
+        allocator->Free(initializer);
+        EXPECT_LT(BuffersUsage(context), baseline + kInitializerBytes);
+      }
+      provider.reset();
+      EXPECT_LT(BuffersUsage(context), baseline + kInitializerBytes);
+    }
+  });
+}
+
+TEST(WebGpuContextTest, InitializerReleaseWaitsForUnsubmittedWork) {
+  RunWithFreshDefaultContext([]() {
+    auto ep = WebGpuProviderFactoryCreator::Create(ConfigOptions{})->CreateProvider();
+    ASSERT_NE(ep, nullptr);
+    auto& context = webgpu::WebGpuContextFactory::GetContext(0);
+    auto& manager = context.InitializerBufferManager();
+    constexpr size_t kBytes = size_t{4} << 20;
+    const auto baseline = BuffersUsage(context);
+    webgpu::CommandRecordingState recording;
+    auto buffer = manager.Create(recording, kBytes, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst);
+    ASSERT_NE(buffer, nullptr);
+    // Unsubmitted work may still use the buffer, so its release waits for the submission.
+    recording.has_unsubmitted_work.store(true, std::memory_order_relaxed);
+    manager.Release(buffer, &recording);
+    EXPECT_GE(BuffersUsage(context), baseline + kBytes);
+    // Any flush of the recording retires it, not only a flush through the initializer manager.
+    ASSERT_STATUS_OK(context.Flush(context.BufferManager(), recording));
+    EXPECT_FALSE(recording.has_unsubmitted_work.load());
+    EXPECT_LT(BuffersUsage(context), baseline + kBytes);
+  });
+}
+#endif
+
 TEST(WebGpuContextTest, FailedFlushDiscardsPendingBuffersFromBothManagers) {
   RunWithFreshDefaultContext([]() {
     ConfigOptions options;
@@ -1890,7 +2026,7 @@ TEST(WebGpuContextTest, ReplaysCopyOnlyGraphAndRetainsBuffersUntilRelease) {
   intermediate = nullptr;
   values = {4, 5, 6};
   manager.Upload(recording, values.data(), source.Get(), sizeof(values));
-  context.Replay(commands, manager, recording);
+  ASSERT_STATUS_OK(context.Replay(commands, manager, recording));
   EXPECT_EQ(ReadBufferWithExternalCommandEncoder<3>(context, destination.Get()), values);
   EXPECT_EQ(recording.num_pending_dispatches, 0u);
   context.ReleaseGraphResources(commands);
@@ -1926,7 +2062,7 @@ TEST(WebGpuContextTest, ReplaysPartialClearBetweenCopies) {
   for (uint32_t run = 1; run <= 3; ++run) {
     values.fill(run);
     manager.Upload(recording, values.data(), source.Get(), sizeof(values));
-    context.Replay(commands, manager, recording);
+    ASSERT_STATUS_OK(context.Replay(commands, manager, recording));
     EXPECT_EQ(ReadBufferWithExternalCommandEncoder<3>(context, destination.Get()),
               (std::array<uint32_t, 3>{0, 0, values[2]}));
     EXPECT_EQ(recording.num_pending_dispatches, 0u);
@@ -3428,6 +3564,39 @@ TEST(WebGpuContextTest, ExternalDeviceValueWarnsAndIsIgnored) {
   });
 #endif
 }
+
+#if defined(_WIN32) && GTEST_HAS_DEATH_TEST && !defined(USE_EXTERNAL_DAWN)
+TEST(WebGpuContextTest, DefaultTestProviderReusesOnlyHealthyTestDevices) {
+  RunWithFreshDefaultContext([]() {
+    using webgpu::WebGpuContextFactory;
+    auto run_default = []() {
+      auto ep = DefaultWebGpuExecutionProvider();
+      return WebGpuContextFactory::GetContext(0).Device();
+    };
+    const auto original = run_default();
+    ASSERT_NE(original.Get(), nullptr);
+    ASSERT_EQ(run_default().Get(), original.Get());
+    original.Destroy();
+
+    const auto fresh = run_default();
+    ASSERT_NE(fresh.Get(), nullptr);
+    ASSERT_NE(fresh.Get(), original.Get());
+    EXPECT_EQ(WebGpuContextFactory::GetContext(0).Instance().WaitAny(fresh.GetLostFuture(), 0),
+              wgpu::WaitStatus::TimedOut);
+
+    // Provider options cannot opt into the default test device, even with the same flag name.
+    ConfigOptions options;
+    ASSERT_STATUS_OK(options.AddConfigEntry(kPreserveDevice, kPreserveDevice_ON));
+    ASSERT_STATUS_OK(options.AddConfigEntry("ep.webgpuexecutionprovider.testOnlyDefaultDevice", "1"));
+    ASSERT_STATUS_OK(options.AddConfigEntry(kMaxStorageBuffersPerShaderStage, "8"));
+    auto custom = WebGpuExecutionProviderWithOptions(options);
+    ASSERT_NE(custom, nullptr);
+    const auto& custom_context = WebGpuContextFactory::GetContext(0);
+    EXPECT_NE(custom_context.Device().Get(), fresh.Get());
+    EXPECT_EQ(custom_context.DeviceLimits().maxStorageBuffersPerShaderStage, 8u);
+  });
+}
+#endif
 
 #if !defined(__wasm__)
 TEST(WebGpuContextTest, CanMapDeviceLocalMemory) {

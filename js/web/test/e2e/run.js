@@ -169,11 +169,23 @@ function prepareWasmPathOverrideFiles() {
   fs.copyFileSync(`${sourceFile}.wasm`, path.join(folder, 'ort-wasm-simd-threaded.wasm'));
   fs.copyFileSync(`${sourceFile}.mjs`, path.join(folder, 'renamed.mjs'));
   fs.copyFileSync(`${sourceFile}.wasm`, path.join(folder, 'renamed.wasm'));
-  // TODO: add .asyncify/.jspi
+  // TODO: add .asyncify/.jspi path override filename tests
+  fs.copyFileSync(`${sourceFile}.asyncify.mjs`, path.join(folder, 'ort-wasm-simd-threaded.asyncify.mjs'));
+  fs.copyFileSync(`${sourceFile}.asyncify.wasm`, path.join(folder, 'ort-wasm-simd-threaded.asyncify.wasm'));
+  fs.copyFileSync(`${sourceFile}.asyncify.wasm`, path.join(folder, 'ort-wasm-simd-threaded.asyncify-Ab12Cd34.wasm'));
+  fs.copyFileSync(`${sourceFile}.asyncify.wasm`, path.join(folder, 'custom-renamed.wasm'));
+  fs.copyFileSync(`${sourceFile}.jspi.mjs`, path.join(folder, 'ort-wasm-simd-threaded.jspi.mjs'));
+  fs.copyFileSync(`${sourceFile}.jspi.wasm`, path.join(folder, 'ort-wasm-simd-threaded.jspi.wasm'));
   fs.copyFileSync(`${sourceFile}.jsep.mjs`, path.join(folder, 'ort-wasm-simd-threaded.jsep.mjs'));
   fs.copyFileSync(`${sourceFile}.jsep.wasm`, path.join(folder, 'ort-wasm-simd-threaded.jsep.wasm'));
   fs.copyFileSync(`${sourceFile}.jsep.mjs`, path.join(folder, 'jsep-renamed.mjs'));
   fs.copyFileSync(`${sourceFile}.jsep.wasm`, path.join(folder, 'jsep-renamed.wasm'));
+
+  // Asyncify-only folder (no .jspi.* files) for testing string-prefix wasmPaths fallback on 404.
+  const asyncifyOnlyFolder = path.join(TEST_E2E_RUN_FOLDER, 'test-wasm-path-override-asyncify-only');
+  fs.emptyDirSync(asyncifyOnlyFolder);
+  fs.copyFileSync(`${sourceFile}.asyncify.mjs`, path.join(asyncifyOnlyFolder, 'ort-wasm-simd-threaded.asyncify.mjs'));
+  fs.copyFileSync(`${sourceFile}.asyncify.wasm`, path.join(asyncifyOnlyFolder, 'ort-wasm-simd-threaded.asyncify.wasm'));
 }
 
 async function testAllNodejsCases() {
@@ -183,13 +195,24 @@ async function testAllNodejsCases() {
 }
 
 async function testAllBrowserCases({ hostInKarma }) {
-  for (const [testForSameOrigin, testForCrossOrigin, main, ortMain, args] of BROWSER_TEST_CASES) {
+  for (const [
+    testForSameOrigin,
+    testForCrossOrigin,
+    main,
+    ortMain,
+    args,
+    requireSharedArrayBuffer = false,
+  ] of BROWSER_TEST_CASES) {
     if (hostInKarma && testForSameOrigin) {
-      await runKarma({ hostInKarma, main, ortMain, args });
+      if (!requireSharedArrayBuffer) {
+        await runKarma({ hostInKarma, main, ortMain, args });
+      }
       await runKarma({ hostInKarma, main, ortMain, args, enableSharedArrayBuffer: true });
     }
     if (!hostInKarma && testForCrossOrigin) {
-      await runKarma({ hostInKarma, main, ortMain, args });
+      if (!requireSharedArrayBuffer) {
+        await runKarma({ hostInKarma, main, ortMain, args });
+      }
       await runKarma({ hostInKarma, main, ortMain, args, enableSharedArrayBuffer: true });
     }
   }

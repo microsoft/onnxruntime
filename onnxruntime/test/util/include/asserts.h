@@ -3,16 +3,37 @@
 
 #pragma once
 
+#include <string_view>
+
 #include "core/common/status.h"
 #include "gtest/gtest.h"
 #include "gmock/gmock.h"
+#include "test/util/include/webgpu_fp16_skip_listener.h"
+
+namespace onnxruntime::test {
+
+// Must stay in sync with the ShaderF16 error emitted by
+// onnxruntime/core/providers/webgpu/shader_helper.cc.
+inline constexpr std::string_view kWebGpuUnsupportedFp16ErrorSubstr =
+    "requires f16 but the device does not support it.";
+
+inline bool IsUnsupportedWebGpuFp16Status(const Status& status) {
+  return !status.IsOK() &&
+         std::string_view{status.ErrorMessage()}.find(kWebGpuUnsupportedFp16ErrorSubstr) !=
+             std::string_view::npos;
+}
+
+}  // namespace onnxruntime::test
 
 // helpers to run a function and check the status, outputting any error if it fails.
 // note: wrapped in do{} while(false) so the _tmp_status variable has limited scope
-#define ASSERT_STATUS_OK(function)                  \
-  do {                                              \
-    Status _tmp_status = (function);                \
-    ASSERT_TRUE(_tmp_status.IsOK()) << _tmp_status; \
+#define ASSERT_STATUS_OK(function)                                                                \
+  do {                                                                                            \
+    Status _tmp_status = (function);                                                              \
+    if (onnxruntime::test::IsUnsupportedWebGpuFp16Status(_tmp_status)) {                          \
+      GTEST_SKIP() << onnxruntime::test::kWebGpuUnsupportedFp16SkipPrefix << ": " << _tmp_status; \
+    }                                                                                             \
+    ASSERT_TRUE(_tmp_status.IsOK()) << _tmp_status;                                               \
   } while (false)
 
 #define EXPECT_STATUS_OK(function)                  \

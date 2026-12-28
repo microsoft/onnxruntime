@@ -877,6 +877,7 @@ struct MoeBackendCapabilities {
   bool supports_gpu_streaming_prefill{false};
   bool supports_file_backed_bounded_host_cache{false};
   bool supports_cuda_graph_capture{false};
+  bool supports_peer_residency{true};
   bool decode_kernel_skips_negative_slots{true};
 
   size_t source_bytes_per_expert{0};

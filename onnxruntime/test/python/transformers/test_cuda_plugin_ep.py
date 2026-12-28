@@ -864,6 +864,25 @@ class TestCudaPluginEP(unittest.TestCase):
         result = run_provider_options_test({"device_id": "0", "use_tf32": "0"}, expect_plugin_provider=True)
         self.assertTrue(result, "Provider options with valid device_id/use_tf32 failed")
 
+    def test_conv_plan_cache_size_option(self):
+        device = get_cuda_plugin_device()
+        with tempfile.TemporaryDirectory() as tmp:
+            model_path = os.path.join(tmp, "add.onnx")
+            create_add_model(model_path)
+            for use_session_config in (False, True):
+                for value in ("0", "-1", "many", "2147483648"):
+                    with self.subTest(use_session_config=use_session_config, value=value):
+                        options = _create_session_options()
+                        provider_options = {}
+                        if use_session_config:
+                            options.add_session_config_entry("ep.cuda.conv_plan_cache_size", value)
+                        else:
+                            provider_options["conv_plan_cache_size"] = value
+                        options.add_provider_for_devices([device], _plugin_provider_options(provider_options))
+                        with self.assertRaisesRegex(Exception, "conv_plan_cache_size"):
+                            onnxrt.InferenceSession(model_path, sess_options=options)
+            self.assertTrue(run_provider_options_test({"conv_plan_cache_size": "64"}))
+
     @requires_cudnn
     def test_auto_registered_provider_options_valid(self):
         result = run_auto_registered_provider_options_test(

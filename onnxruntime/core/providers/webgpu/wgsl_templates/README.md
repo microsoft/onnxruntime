@@ -74,6 +74,62 @@ This section describes how to use the template system during development.
 
 ## Python tool reference
 
+### Storage buffer access
+
+All operator storage-buffer accesses **must** use `ShaderVariableHelper`, including
+reads from writable outputs. The helpers select the backing storage, add a
+buffer view's offset, and route scalar/vector accesses across storage segments.
+Direct indexing or taking the address of a storage buffer in operator code is
+not allowed. This rule applies to both C++ shader generators and WGSL templates.
+Indexing local variables, workgroup arrays, and uniforms is allowed.
+
+`AddInput` and `AddOutput` register logical names. Physical storage bindings use
+internal `storage_<logical_name>` names, so raw expressions such as `input[i]`,
+`output[i] = value`, or `&input` fail WGSL compilation when the shader is built.
+Internal binding names are implementation details; operator code must not
+construct or refer to them. Extend the shared helpers when a new storage
+operation is needed. Only the shared shader infrastructure may emit physical
+storage accesses.
+
+The WGSL template test suite also checks that operator sources do not spell
+internal binding names or declare storage bindings themselves. Buffer-access
+runtime tests verify that raw reads, writes, and pointers fail shader compilation
+while helpers and local/workgroup indexing continue to work.
+
+```wgsl
+#use .getByOffset .setByOffset
+
+let value = input.getByOffset(index);
+output.setByOffset(index, value);
+```
+
+Pass `true` as the final argument when the operation must preserve the packed
+storage representation, such as both words of an int64 value. Otherwise the
+helpers perform their normal logical-value conversion.
+
+For pointer-based operations, use `.atomicPointer`, `.subgroupMatrixLoad`, and
+`.subgroupMatrixStore`. Atomic offsets count 32-bit words; subgroup matrix
+offsets count storage elements (f16/f32 scalars or packed u32 words for int8
+matrices). These helpers apply backing-buffer offsets and reject segmented
+storage or misaligned views that those operations do not yet support. Matrix
+layout, stride, and tile bounds remain the caller's responsibility.
+
+```wgsl
+#use .atomicPointer .subgroupMatrixLoad .subgroupMatrixStore
+
+atomicAdd(counts.atomicPointer(index), 1u);
+let tile = input.subgroupMatrixLoad(subgroup_matrix_left, f16, 16, 8, row_major, base, stride);
+let alias_tile = input.subgroupMatrixLoad(SgMatLeft, row_major, base, stride);
+output.subgroupMatrixStore(row_major, base, tile, stride);
+```
+
+Retain the helpers returned by `AddInput` and `AddOutput` and pass them to the
+template explicitly. Use `WGSL_TEMPLATE_VARIABLE` for required bindings and
+`WGSL_TEMPLATE_OPTIONAL_VARIABLE` for nullable pointers to conditional bindings.
+A corresponding template condition must guard every use of an optional variable.
+
+### Generator CLI
+
 The build invokes [`tools/python/wgsl_gen.py`](../../../../../tools/python/wgsl_gen.py)
 directly from CMake; you should not normally need to run it by hand. The CLI
 surface is:
@@ -202,6 +258,7 @@ python tools/python/wgsl_template/test/run_tests.py
 ```
 
 Tests cover the loader, parser, generator, build orchestrator, and a smoke test
-against the in-tree templates (Pad, Transpose, im2col-matmul). The fixtures live
-under
+that validates all in-tree templates under `core/providers/webgpu` and
+`contrib_ops/webgpu` (completeness, idempotency, backend equivalence, and C++
+syntax check). Self-contained golden fixtures live under
 [`tools/python/wgsl_template/test/testcases/`](../../../../../tools/python/wgsl_template/test/testcases).

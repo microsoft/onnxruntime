@@ -12,8 +12,10 @@
 // and passes a tolerance-based comparison on some shapes.
 #if !defined(ORT_MINIMAL_BUILD) && defined(USE_CUDA)
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <random>
 #include <string>
 #include <string_view>
@@ -200,6 +202,75 @@ std::string BuildInt8MatMulNBitsModel(int64_t n, int64_t k, const std::vector<ui
 #endif  // USE_FPA_INTB_GEMM
 
 }  // namespace
+
+#if USE_FPA_INTB_GEMM
+TEST(MatMulNBitsFpAIntBLayout, W8A8PreservesNonFiniteProjection) {
+  if (GetCudaArchitecture() != 1200 && GetCudaArchitecture() != 890) {
+    GTEST_SKIP() << "W8A8 prefill requires SM 12.0 or SM 8.9";
+  }
+  auto ep = DefaultCudaExecutionProvider();
+  if (!ep) GTEST_SKIP() << "CUDA EP is unavailable";
+
+  constexpr int64_t kRows = 512;
+  constexpr int64_t kBlockSize = 32;
+  constexpr int64_t kGroups = kK / kBlockSize;
+  const MLFloat16 zero(0.0f);
+  const MLFloat16 nan(std::numeric_limits<float>::quiet_NaN());
+  const MLFloat16 inf(std::numeric_limits<float>::infinity());
+  std::vector<MLFloat16> a(kRows * kK, zero);
+  std::fill_n(a.begin(), kK, nan);
+  a[kK] = nan;
+  // The large activation has zero weight in ordinary columns; the unit activations are rounded away by W8A8.
+  std::fill_n(a.begin() + 2 * kK, kBlockSize, MLFloat16(1.0f));
+  a[2 * kK] = MLFloat16(1024.0f);
+  a[3 * kK] = a[3 * kK + 1] = inf;
+  a[4 * kK + 1] = inf;
+  std::vector<uint8_t> b(kN * kK, 136);
+  for (int64_t i = 0; i < kN; ++i) {
+    b[i * kK] = 128;
+  }
+  // Column 1 gives the two infinite activations opposite signs; columns 4 and 5 have infinite weights.
+  b[kK] = b[4 * kK] = b[5 * kK] = 136;
+  b[kK + 1] = 120;
+  std::vector<MLFloat16> scales(kN * kGroups, MLFloat16(1.0f));
+  std::fill_n(scales.begin() + 2 * kGroups, kGroups, nan);
+  scales[3 * kGroups + 2] = nan;
+  scales[4 * kGroups] = inf;
+  scales[5 * kGroups] = MLFloat16(16384.0f);
+  std::vector<MLFloat16> expected(kRows * kN, zero);
+  std::fill_n(expected.begin(), 2 * kN, nan);
+  for (int64_t row = 2; row < kRows; ++row) {
+    std::fill_n(expected.begin() + row * kN + 2, 4, nan);
+  }
+  expected[2 * kN + 1] = MLFloat16(8192.0f);
+  expected[2 * kN + 4] = expected[2 * kN + 5] = inf;
+  std::fill_n(expected.begin() + 3 * kN, kN, nan);
+  std::fill_n(expected.begin() + 4 * kN, kN, inf);
+  expected[4 * kN + 1] = MLFloat16(-std::numeric_limits<float>::infinity());
+  std::fill_n(expected.begin() + 4 * kN + 2, 4, nan);
+
+  OpTester test("MatMulNBits", 1, kMSDomain);
+  test.AddAttribute<int64_t>("K", kK);
+  test.AddAttribute<int64_t>("N", kN);
+  test.AddAttribute<int64_t>("block_size", kBlockSize);
+  test.AddAttribute<int64_t>("bits", 8);
+  test.AddInput<MLFloat16>("A", {kRows, kK}, a);
+  test.AddInput<uint8_t>("B", {kN, kK / kBlockSize, kBlockSize}, b, true);
+  test.AddInput<MLFloat16>("scales", {kN, kK / kBlockSize}, scales, true);
+  test.AddOutput<MLFloat16>("Y", {kRows, kN}, expected);
+
+  SessionOptions options;
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBGemm, "1"));
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsCudaMatMulNBitsW8A8Prefill, "1"));
+  ScopedEnvironmentVariables env{EnvVarMap{{"ORT_FPA_INTB_W8A8_MIN_M", "512"}}};
+  std::vector<std::unique_ptr<IExecutionProvider>> eps;
+  eps.emplace_back(std::move(ep));
+  test.Config(options);
+  test.ConfigEps(std::move(eps));
+  test.RunWithConfig();
+}
+#endif
 
 TEST(MatMulNBitsFpAIntBLayout, TensorCoreSessionOptions) {
   if (!HasCudaEnvironment(900)) GTEST_SKIP() << "Tensor-core INT8 GEMV requires SM90";

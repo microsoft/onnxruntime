@@ -3605,6 +3605,20 @@ struct OrtApi {
    *
    * For example, key="trt_max_workspace_size" and value="2147483648"
    *
+   * \note When `trt_timing_cache_enable` is enabled, sessions or processes sharing a timing cache directory
+   * (`trt_timing_cache_path`, or `trt_engine_cache_path` if unset) may share a cache file.
+   * If both paths are unset, the filename is relative to the process working directory.
+   * In one process, a process-wide mutex serializes static engine builds, including cache reads and writes.
+   * Dynamic rebuilds perform cache I/O outside that mutex, and separate processes do not share it.
+   * Concurrent access can cause incomplete reads or lost updates, and a failed cache load can fail the build.
+   * Use separate cache directories or externally serialize builds and rebuilds that share a directory.
+   * `trt_force_timing_cache` does not synchronize access. Separate directories avoid file contention but do
+   * not remove build serialization within a process.
+   *
+   * \warning The timing cache directory must be trusted and writable only by the application's user:
+   * ORT does not authenticate cache contents before passing them to TensorRT and creates or overwrites
+   * cache files in that directory.
+   *
    * \param[in] tensorrt_options
    * \param[in] provider_options_keys Array of UTF-8 null-terminated string for provider options keys
    * \param[in] provider_options_values Array of UTF-8 null-terminated string for provider options values
@@ -9090,8 +9104,10 @@ struct OrtModelPackageApi {
    * is recorded. Built-in selection policies include the built-in CPU EP as the last candidate unless CPU EP fallback
    * is disabled.
    * For explicitly added EPs, their provider factories are kept for session creation.
-   * ORT also stores pointers to the selected OrtEpDevice instances for plugin EPs added with
-   * OrtApi::SessionOptionsAppendExecutionProvider_V2 and for EPs selected by a policy.
+   * ORT also stores pointers to the selected OrtEpDevice instances for EPs added with
+   * OrtApi::SessionOptionsAppendExecutionProvider_V2 or selected by a policy.
+   * ORT captures no OrtEpDevice pointers for EPs added with OrtApi::SessionOptionsAppendExecutionProvider
+   * or a provider-specific append function.
    * The options and the component contexts created from them keep pointers to OrtEpDevice and OrtEpFactory instances.
    * When a selection policy is used, the options and component contexts keep pointers to every OrtEpDevice instance
    * available in the environment.
@@ -9356,8 +9372,12 @@ struct OrtModelPackageApi {
    * session options until all sessions using the saved factories have been created.
    * Custom operator domain registrations from the original session options are not copied on the default path.
    * To use TensorRT plugin domains, for example, pass session options containing those domains.
-   * On the default path, non-empty package provider options cause an error if no OrtEpDevice instances were captured for
-   * the selected EP. Devices are captured for the built-in CPU EP only when it is selected by a policy.
+   * When session_options is NULL and the variant specifies at least one provider option,
+   * CreateSession requires a captured OrtEpDevice for the selected EP. The device must match
+   * the variant's device type if the variant specifies one. If no such device is available,
+   * CreateSession returns ORT_NOT_IMPLEMENTED.
+   * The built-in CPU EP has a captured OrtEpDevice only when added with
+   * OrtApi::SessionOptionsAppendExecutionProvider_V2 or selected by a policy.
    *
    * If the caller supplies EP factories, ORT registers the EPs they create in factory order. Factories that return no EP
    * are skipped.

@@ -31,14 +31,6 @@ struct PluginExecutionProviderFactory : public IExecutionProviderFactory {
  public:
   PluginExecutionProviderFactory(OrtEpFactory& ep_factory, gsl::span<const OrtEpDevice* const> ep_devices);
 
-  // Constructor that accepts hw devices and ep metadata that have already been extracted from the given OrtEpDevice
-  // instances. It is an error to call this constructor with hw devices or ep metadata that do not correspond to the
-  // correct EP devices (e.g., hw_devices[i] and ep_metadata[i] should be extracted from ep_devices[i]).
-  PluginExecutionProviderFactory(OrtEpFactory& ep_factory,
-                                 gsl::span<const OrtEpDevice* const> ep_devices,
-                                 gsl::span<const OrtHardwareDevice* const> hw_devices,
-                                 gsl::span<const OrtKeyValuePairs* const> ep_metadata);
-
   std::unique_ptr<IExecutionProvider> CreateProvider(const OrtSessionOptions& session_options,
                                                      const OrtLogger& session_logger) override;
 

@@ -633,5 +633,21 @@ TEST(MatMul_Large, DISABLED_BatchedB_BroadcastEqualProduct) {
   RunBothTypes({1, 4, 64, 128}, {4, 1, 128, 96});
 }
 
+// Intel Xe3-LPG shared-memory staged path (tiling with tile_k > 0, N % 4 == 0). With at least
+// 256 tiles of 64x128 the wide tiling (tile_k 32, 2x2 subgroup matrices per subgroup) is
+// selected, otherwise the 64x64 one (tile_k 64); the other tests in this file only reach the
+// 64x64 tiling. K = 80 is a multiple of 16 but not of either tile_k, so the last K slice is
+// zero filled.
+TEST(MatMul_Large, DISABLED_SubgroupMatrixStaged) {
+  // 64x64 tiling (8 x 8 = 64 wide tiles); the second 64 deep K slice holds only 16 valid rows.
+  RunBothTypes({512, 80}, {80, 1024});
+  // Wide tiling: 16 x 16 = 256 wide tiles, the smallest grid that selects it.
+  RunBothTypes({1024, 80}, {80, 2048});
+  // Wide tiling with partial tiles: the last of the 17 column tiles holds only 4 columns.
+  RunBothTypes({1000, 80}, {80, 2052});
+  // Batched B: the batch counts toward the tile total (3 x 16 x 9 wide tiles).
+  RunBothTypes({3, 1000, 80}, {3, 80, 1028});
+}
+
 }  // namespace test
 }  // namespace onnxruntime
