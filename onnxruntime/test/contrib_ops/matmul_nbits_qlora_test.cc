@@ -8,6 +8,8 @@
 #include <type_traits>
 #include <utility>
 
+#include <gsl/util>
+
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/util/include/default_providers.h"
@@ -987,10 +989,16 @@ void RunAdrenoQLoRAWithDispatchCheck(OpTester& test, std::unique_ptr<IExecutionP
   ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
   std::vector<std::unique_ptr<IExecutionProvider>> eps;
   eps.push_back(std::move(ep));
-  testing::internal::CaptureStderr();
-  test.Run(session_options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
-  const auto logs = testing::internal::GetCapturedStderr();
-  EXPECT_NE(logs.find(MakeString("Starting program \"", program)), std::string::npos) << logs;
+  std::string logs;
+  {
+    testing::internal::CaptureStderr();
+    // The shared FP16 skip listener can unwind through test.Run().
+    const auto stop_capture = gsl::finally([&logs] { logs = testing::internal::GetCapturedStderr(); });
+    test.Run(session_options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+  }
+  if (!testing::Test::IsSkipped()) {
+    EXPECT_NE(logs.find(MakeString("Starting program \"", program)), std::string::npos) << logs;
+  }
 }
 #endif
 
@@ -1006,11 +1014,6 @@ void RunAdrenoTiledPrefillUpProjection() {
   ASSERT_NE(ep, nullptr);
   if (!HasAdrenoWave128DP4A(ep->GetDeviceId())) {
     GTEST_SKIP() << "Requires the Qualcomm wave128 DP4A prefill path.";
-  }
-  if constexpr (std::is_same_v<T, MLFloat16>) {
-    if (!webgpu::WebGpuContextFactory::GetContext(ep->GetDeviceId()).DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
-      GTEST_SKIP() << "Requires ShaderF16.";
-    }
   }
 
   // The 16-row, 32-column output tile has a tail in both dimensions.
@@ -1098,9 +1101,6 @@ TEST(MatMulNBitsQLoRA, AdrenoNarrowPrefillFp16UpCancellation) {
   ASSERT_NE(ep, nullptr);
   if (!HasAdrenoWave128DP4A(ep->GetDeviceId())) {
     GTEST_SKIP() << "Requires the Qualcomm wave128 DP4A prefill path.";
-  }
-  if (!webgpu::WebGpuContextFactory::GetContext(ep->GetDeviceId()).DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
-    GTEST_SKIP() << "Requires ShaderF16.";
   }
 
   constexpr int64_t m = 128, n = 16, k = 2048, rank = 32;
