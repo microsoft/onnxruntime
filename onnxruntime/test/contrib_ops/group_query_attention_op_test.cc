@@ -1730,6 +1730,10 @@ TEST(GroupQueryAttentionTest, BatchedSubsequentPromptRestrictions_WebGPU) {
   enum class Case { NonFlash,
                     ExplicitRotary,
                     MissingRotaryCaches,
+                    InvalidRotaryRank,
+                    EmptyRotaryCaches,
+                    InvalidPositionRank,
+                    MixedCacheType,
                     SharedWindow,
                     SharedOutputs,
                     SharedReadOnly };
@@ -1755,21 +1759,38 @@ TEST(GroupQueryAttentionTest, BatchedSubsequentPromptRestrictions_WebGPU) {
     const std::vector<float> kv(2 * kv_length * 16);
     test.AddInput<float>("key", {2, kv_length, 16}, kv);
     test.AddInput<float>("value", {2, kv_length, 16}, kv);
-    std::vector<float> past(2 * past_length * 16);
-    test.AddInput<float>("past_key", {2, 1, past_length, 16}, past);
-    for (int row = 0; row < 2 * past_length; ++row) {
-      std::fill_n(past.begin() + row * 16, 16, static_cast<float>(row % past_length + 1));
+    if (config == Case::MixedCacheType) {
+      const std::vector<MLFloat16> cache(2 * past_length * 16, MLFloat16(0.0f));
+      test.AddInput<MLFloat16>("past_key", {2, 1, past_length, 16}, cache);
+      test.AddInput<MLFloat16>("past_value", {2, 1, past_length, 16}, cache);
+    } else {
+      std::vector<float> past(2 * past_length * 16);
+      test.AddInput<float>("past_key", {2, 1, past_length, 16}, past);
+      for (int row = 0; row < 2 * past_length; ++row) {
+        std::fill_n(past.begin() + row * 16, 16, static_cast<float>(row % past_length + 1));
+      }
+      test.AddInput<float>("past_value", {2, 1, past_length, 16}, past);
     }
-    test.AddInput<float>("past_value", {2, 1, past_length, 16}, past);
     test.AddInput<int32_t>("seqlens_k", {2}, {4, 2});
     test.AddInput<int32_t>("total_sequence_length", {1}, {5});
-    if (config == Case::ExplicitRotary || config == Case::MissingRotaryCaches) {
+    if (config == Case::ExplicitRotary || config == Case::MissingRotaryCaches ||
+        config == Case::InvalidRotaryRank || config == Case::EmptyRotaryCaches) {
       test.AddAttribute<int64_t>("do_rotary", 1);
     }
     if (config == Case::ExplicitRotary) {
       test.AddInput<float>("cos_cache", {5, 8}, std::vector<float>(40, 1.0f));
       test.AddInput<float>("sin_cache", {5, 8}, std::vector<float>(40));
       test.AddInput<int64_t>("position_ids", {2, 2}, {0, 1, 0, 1});
+    } else if (config == Case::InvalidRotaryRank) {
+      test.AddInput<float>("cos_cache", {5, 8, 1}, std::vector<float>(40, 1.0f));
+      test.AddInput<float>("sin_cache", {5, 8, 1}, std::vector<float>(40));
+    } else if (config == Case::EmptyRotaryCaches) {
+      test.AddInput<float>("cos_cache", {5, 0}, {});
+      test.AddInput<float>("sin_cache", {5, 0}, {});
+    } else if (config == Case::InvalidPositionRank) {
+      test.AddOptionalInputEdge<float>();
+      test.AddOptionalInputEdge<float>();
+      test.AddInput<int64_t>("position_ids", {2}, {0, 1});
     }
 
     // Zero queries give the causal mean of the cached values for each read-only shared KV row.
@@ -1791,6 +1812,10 @@ TEST(GroupQueryAttentionTest, BatchedSubsequentPromptRestrictions_WebGPU) {
   run(Case::NonFlash, "non-flash attention requires both present_key and present_value");
   run(Case::ExplicitRotary, "explicit position_ids with do_rotary=1");
   run(Case::MissingRotaryCaches, "require cos_cache and sin_cache with do_rotary=1");
+  run(Case::InvalidRotaryRank, "2D rotary caches with nonzero width");
+  run(Case::EmptyRotaryCaches, "2D rotary caches with nonzero width");
+  run(Case::InvalidPositionRank, "2D position_ids");
+  run(Case::MixedCacheType, "past KV and query to have the same type");
   run(Case::SharedWindow, "shared KV with a local window");
   run(Case::SharedOutputs, "shared KV requires present outputs to alias the past buffers");
   run(Case::SharedReadOnly, "");

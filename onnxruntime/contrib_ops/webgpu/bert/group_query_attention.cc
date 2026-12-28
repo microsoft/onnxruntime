@@ -289,6 +289,16 @@ Status GroupQueryAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext&
     }
   }
 
+  // The shared checks index both dimensions and require matching cosine and sine shapes.
+  if (cos_cache && (cos_cache->Shape().NumDimensions() != 2 || cos_cache->Shape()[1] == 0)) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                           "WebGPU GroupQueryAttention requires 2D rotary caches with nonzero width.");
+  }
+  if (position_ids && position_ids->Shape().NumDimensions() != 2) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                           "WebGPU GroupQueryAttention requires 2D position_ids.");
+  }
+
   // Validate the newly enabled combinations below, once the attention path and KV aliases are known.
   ORT_RETURN_IF_ERROR(group_query_attention_helper::CheckInputs(
       query,
@@ -421,6 +431,12 @@ Status GroupQueryAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext&
   }
 
   if (parameters.batch_size_ > 1 && parameters.is_subsequent_prompt_) {
+    // WebGPU's cache copy and rotary shaders use the query element type for both cache tensors.
+    if ((past_key && past_key->DataType() != query->DataType()) ||
+        (past_value && past_value->DataType() != query->DataType())) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "WebGPU batched subsequent prompts require past KV and query to have the same type.");
+    }
     if (!will_use_flash_attention && (!present_key || !present_value)) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                              "WebGPU batched subsequent prompts: "
