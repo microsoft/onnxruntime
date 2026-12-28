@@ -54,6 +54,20 @@ std::vector<MatMulTestData<T>> GenerateSimpleTestCases() {
        {1, 3, 5}});
 
   test_cases.push_back(
+      {"test right 1D with multiple rows",
+       {3, 2},
+       {2},
+       {3},
+       {1, 3, 5}});
+
+  test_cases.push_back(
+      {"test right 1D with multiple rows per batch",
+       {2, 2, 3},
+       {3},
+       {2, 2},
+       {5, 14, 23, 32}});
+
+  test_cases.push_back(
       {"test scalar output",
        {3},
        {3},
@@ -373,9 +387,7 @@ TEST(FusedMatMulOpTest, BFloat16_NoTranspose) {
   for (auto t : GenerateSimpleTestCases<float>()) {
 #if defined(USE_DNNL)
     // disable scalar or 1D tensor input for oneDNN EP.
-    if (t.name == "test left 1D" ||
-        t.name == "test right 1D" ||
-        t.name == "test scalar output" ||
+    if (t.input0_dims.size() < 2 || t.input1_dims.size() < 2 ||
         t.name == "test 2D with empty input") {
       continue;
     }

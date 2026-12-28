@@ -50,6 +50,28 @@ void CheckBatchTransposeOffsets(int64_t batch, int64_t m, int64_t k, int64_t n) 
   }
 }
 
+TEST(MatMulComputeHelperTest, TransposedMatrixVectorOffsets) {
+  for (int64_t k : {0, 2}) {
+    for (bool fill_offsets : {false, true}) {
+      SCOPED_TRACE(MakeString("K=", k, ", fill_offsets=", fill_offsets));
+      MatMulComputeHelper helper;
+      ASSERT_STATUS_OK(helper.Compute(TensorShape({2, k, 3}), TensorShape({k}),
+                                      true, false, false, false, fill_offsets));
+      EXPECT_EQ(helper.OutputShape(), TensorShape({2, 3}));
+      EXPECT_EQ(helper.M(), 3);
+      EXPECT_EQ(helper.N(), 1);
+      EXPECT_EQ(helper.K(), k);
+      EXPECT_EQ(helper.Lda(true), 3);
+      if (!fill_offsets) {
+        helper.FillOffsets();
+      }
+      EXPECT_EQ(helper.LeftOffsets(), std::vector<size_t>({0, static_cast<size_t>(3 * k)}));
+      EXPECT_EQ(helper.RightOffsets(), std::vector<size_t>({0, 0}));
+      EXPECT_EQ(helper.OutputOffsets(), std::vector<size_t>({0, 3}));
+    }
+  }
+}
+
 TEST(MatMulComputeHelperTest, BatchTransposeEmptyReduction) {
   CheckBatchTransposeOffsets(3, 2, 0, 4);
 }

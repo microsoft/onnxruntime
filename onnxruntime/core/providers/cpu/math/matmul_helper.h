@@ -96,6 +96,15 @@ class MatMulComputeHelper {
       }
     }
 
+    // The usual vector path treats each row of A as a separate batch. For A^T
+    // those rows are strided, so keep M intact and multiply by a K x 1 column.
+    const bool transposed_matvec = transa && left_num_dims >= 2 && right_num_dims == 1;
+    if (transposed_matvec) {
+      dims_right.push_back(1);
+      right_num_dims = dims_right.size();
+      transb = false;
+    }
+
     TensorShape left_shape(dims_left);
     TensorShape right_shape(dims_right);
 
@@ -187,6 +196,10 @@ class MatMulComputeHelper {
           // left(...K), right (K), output (...), already assigned
         }
       }
+    }
+
+    if (transposed_matvec) {
+      output_dims.pop_back();
     }
 
     // assign shape
