@@ -156,7 +156,7 @@ class TestResumeStateValidation(unittest.TestCase):
                         self.assertIsNone(test_resume.load_resume_state(state_file, expected_job_key="webgpu_test"))
 
 
-@mock.patch.dict(os.environ, {"ORT_DISABLE_TEST_RESUME": ""})
+@mock.patch.dict(os.environ, {"ORT_DISABLE_TEST_RESUME": "", "GITHUB_STEP_SUMMARY": ""})
 class TestStepAndShardResume(unittest.TestCase):
     def test_step_skip_mark_and_disable_override(self):
         with tempfile.TemporaryDirectory() as td:
