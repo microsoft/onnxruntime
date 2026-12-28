@@ -23,6 +23,12 @@ Abstract:
 #include "core/mlas/lib/qnbitgemm.h"
 #include "mlas_qnbit.h"
 
+#if defined(MLAS_TARGET_RISCV64)
+#include <array>
+#include <cfenv>
+#include "core/mlas/lib/sqnbitgemm_q8_block.h"
+#endif
+
 class MlasSQ8BitPrepackTest : public MlasTestBase {
  private:
   unsigned int seed_;
@@ -708,7 +714,85 @@ class MlasSQ8BitQuantAKernelTest : public MlasTestBase {
     TestQuantA<16, 159, 256>();
 
     TestQuantA<1, 3072, 16>();
+#if defined(MLAS_TARGET_RISCV64)
+    TestQuantARoundingModes();
+#endif
   }
+
+#if defined(MLAS_TARGET_RISCV64)
+ private:
+  void TestQuantARoundingModes() {
+    const auto* dispatch = GetMlasPlatform().QNBitGemmDispatch;
+    if (dispatch == nullptr ||
+        (dispatch->QuantizeARow_CompInt8 == nullptr &&
+         dispatch->QuantizeARowComputeBlkSum_CompInt8 == nullptr)) {
+      return;
+    }
+
+    constexpr size_t BlkLen = 32;
+    constexpr size_t CountK = 48;  // 1 full block + 1 partial tail block
+    constexpr size_t BlkCount = (CountK + BlkLen - 1) / BlkLen;
+
+    // Both blocks have amax = 127.0f (scale = 1.0f, inv_scale = 1.0f) and include
+    // positive/negative half-integer ties plus non-tie fractions to expose any
+    // dependence on the caller's dynamic floating-point rounding mode (frm).
+    const std::array<float, CountK> inputA = {
+        127.0f,  0.6f,  -0.6f,  1.4f,  -1.4f,  2.7f,  -2.7f,  0.5f,
+        -0.5f,   1.5f,  -1.5f,  2.5f,  -2.5f,  3.5f,  -3.5f,  4.2f,
+        -4.2f,   5.8f,  -5.8f,  6.1f,  -6.1f,  7.9f,  -7.9f,  0.25f,
+        -0.25f,  10.5f, -10.5f, 11.5f, -11.5f, 12.3f, -12.3f, -127.0f,
+        // partial tail block (16 elements, amax = 127.0f)
+        127.0f,  0.5f,  -0.5f,  1.5f,  -1.5f,  2.5f,  -2.5f,  0.6f,
+        -0.6f,   1.4f,  -1.4f,  2.7f,  -2.7f,  3.3f,  -3.3f,  -0.9f,
+    };
+
+    struct RoundingModeGuard {
+      int saved_mode;
+      RoundingModeGuard() : saved_mode(std::fegetround()) {}
+      ~RoundingModeGuard() { std::fesetround(saved_mode); }
+    } rounding_guard;
+
+    ASSERT_EQ(0, std::fesetround(FE_TONEAREST));
+    std::vector<uint8_t> refQuantA(BlkCount * BlkLen, 0);
+    std::vector<float> refScale(BlkCount, 0.0f);
+    std::vector<float> refBlkSum(BlkCount, 0.0f);
+    QuantA<1, CountK, BlkLen>(inputA.data(), refQuantA.data(), refScale.data(), refBlkSum.data(), false);
+
+    const std::array<int, 4> modes = {FE_TONEAREST, FE_TOWARDZERO, FE_DOWNWARD, FE_UPWARD};
+    for (int mode : modes) {
+      ASSERT_EQ(0, std::fesetround(mode)) << "mode=" << mode;
+
+      if (dispatch->QuantizeARow_CompInt8 != nullptr) {
+        std::vector<std::byte> quantARow(BlkCount * Q8BlkSize(BlkLen), std::byte{0x5A});
+        dispatch->QuantizeARow_CompInt8(BlkLen, inputA.data(), CountK, quantARow.data());
+        ASSERT_EQ(mode, std::fegetround()) << "QuantizeARow_CompInt8 modified frm";
+
+        for (size_t b = 0; b < BlkCount; ++b) {
+          const std::byte* blk = quantARow.data() + b * Q8BlkSize(BlkLen);
+          ASSERT_EQ(Q8BlkScale(blk), refScale[b]) << "mode=" << mode << " blk=" << b;
+          const int8_t* qd = Q8BlkData(blk);
+          for (size_t i = 0; i < BlkLen; ++i) {
+            ASSERT_EQ(qd[i], reinterpret_cast<const int8_t*>(refQuantA.data())[b * BlkLen + i])
+                << "mode=" << mode << " blk=" << b << " i=" << i;
+          }
+        }
+      }
+
+      if (dispatch->QuantizeARowComputeBlkSum_CompInt8 != nullptr) {
+        std::vector<std::byte> quantABlkSum(BlkCount * BlkLen, std::byte{0x5A});
+        std::vector<float> scaleA(BlkCount, 0.0f);
+        std::vector<float> blkSumA(BlkCount, 0.0f);
+        dispatch->QuantizeARowComputeBlkSum_CompInt8(
+            BlkLen, inputA.data(), CountK, quantABlkSum.data(), scaleA.data(), blkSumA.data());
+        ASSERT_EQ(mode, std::fegetround()) << "QuantizeARowComputeBlkSum_CompInt8 modified frm";
+
+        CheckQuantA<1, CountK, BlkLen>(reinterpret_cast<const uint8_t*>(quantABlkSum.data()), refQuantA.data());
+        CheckScale<1, CountK, BlkLen>(scaleA.data(), refScale.data());
+        CheckScale<1, CountK, BlkLen>(blkSumA.data(), refBlkSum.data());
+      }
+    }
+  }
+#endif
 };
 
 class MlasSQ8BitGemmKernelTest : public MlasTestBase {
