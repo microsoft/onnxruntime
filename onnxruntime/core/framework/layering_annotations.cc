@@ -444,6 +444,38 @@ Status LayeringIndex::Create(const Graph& graph,
   LayeringIndex index(std::move(rules), std::move(ep_map), std::move(rule_map),
                       std::move(substring_matcher));
   index.ProcessGraph(graph, std::nullopt);
+
+  if (is_name_based && logger.OutputIsEnabled(logging::Severity::kWARNING, logging::DataType::SYSTEM)) {
+    // Count initial rule selections across the main graph and subgraphs. These are not final EP assignments:
+    // a matching pattern can lose to a higher-priority rule, and an EP may subsequently decline a node.
+    InlinedVector<size_t> selected_node_counts(index.rules_.rules.size(), 0);
+    for (const auto& [graph_ptr, graph_index] : index.graph_index_) {
+      for (const auto& [rule_idx, node_ids] : graph_index.layer_to_node_ids_) {
+        selected_node_counts[rule_idx] += node_ids.size();
+      }
+    }
+
+    for (size_t rule_idx = 0; rule_idx < selected_node_counts.size(); ++rule_idx) {
+      if (!index.layering_index_to_ep_name_.count(rule_idx)) {
+        // Unavailable EPs have already been reported above.
+        continue;
+      }
+
+      const auto& rule = index.rules_.rules[rule_idx];
+      const size_t count = selected_node_counts[rule_idx];
+      if (count == 0) {
+        LOGS(logger, WARNING) << "Name-based layering rule " << rule_idx << " (device='" << rule.device
+                              << "', pattern='" << rule.annotation
+                              << "') selected 0 nodes during initial graph indexing. "
+                              << "Check node names and overlapping patterns.";
+      } else {
+        LOGS(logger, INFO) << "Name-based layering rule " << rule_idx << " (device='" << rule.device
+                           << "', pattern='" << rule.annotation << "') selected " << count
+                           << " nodes during initial graph indexing.";
+      }
+    }
+  }
+
   layering_index = std::move(index);
   return Status::OK();
 }

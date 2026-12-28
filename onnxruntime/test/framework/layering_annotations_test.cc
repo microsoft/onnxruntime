@@ -15,6 +15,7 @@
 #include "gmock/gmock.h"
 
 #include "test/util/include/asserts.h"
+#include "test/util/include/capturing_sink.h"
 #include "test/util/include/test_environment.h"
 
 namespace onnxruntime {
@@ -1946,6 +1947,132 @@ TEST(LayeringIndexTest, NameBasedMatchingIntegration) {
   // Node with "embed_tokens" — no matching rule → unassigned
   auto assign2 = index.GetNodeAssignment(graph, node2.Index());
   EXPECT_FALSE(assign2.has_value());
+}
+
+TEST(LayeringIndexTest, NameBasedAssignmentReportsRuleCoverage) {
+  std::unordered_map<std::string, int> domain_to_version;
+  domain_to_version[kOnnxDomain] = 12;
+  Model model("test_model", false, ModelMetaData(), PathString(), IOnnxRuntimeOpSchemaRegistryList(),
+              domain_to_version, std::vector<ONNX_NAMESPACE::FunctionProto>(),
+              DefaultLoggingManager().DefaultLogger());
+  Graph& graph = model.MainGraph();
+
+  ONNX_NAMESPACE::TypeProto type_proto;
+  type_proto.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+  NodeArg* input = &graph.GetOrCreateNodeArg("input", &type_proto);
+  NodeArg* mid1 = &graph.GetOrCreateNodeArg("mid1", &type_proto);
+  NodeArg* mid2 = &graph.GetOrCreateNodeArg("mid2", &type_proto);
+  NodeArg* output = &graph.GetOrCreateNodeArg("output", &type_proto);
+  Node& node0 = graph.AddNode("/model/layers.1/first", "Abs", "", {input}, {mid1});
+  Node& node1 = graph.AddNode("/model/layers.1/second", "Abs", "", {mid1}, {mid2});
+  Node& node2 = graph.AddNode("/model/output", "Abs", "", {mid2}, {output});
+  ASSERT_STATUS_OK(graph.Resolve());
+
+  ExecutionProviders providers;
+  auto cpu_ep = std::make_shared<MockExecutionProvider>(
+      kCpuExecutionProvider, OrtDevice(OrtDevice::CPU, OrtDevice::MemType::DEFAULT, 0, 0));
+  ASSERT_STATUS_OK(providers.Add(kCpuExecutionProvider, cpu_ep));
+
+  auto capturing_sink = std::make_unique<CapturingSink>();
+  const auto* sink = capturing_sink.get();
+  logging::LoggingManager logging_manager(std::move(capturing_sink), logging::Severity::kINFO, false,
+                                          logging::LoggingManager::InstanceType::Temporal);
+  auto logger = logging_manager.CreateLogger("NameBasedAssignmentCoverage");
+
+  std::optional<LayeringIndex> index;
+  ASSERT_STATUS_OK(LayeringIndex::Create(graph, "", "cpu(layers.1/, layers.5/, layers.); gpu(missing_gpu/)",
+                                         {}, providers, *logger, index));
+  ASSERT_TRUE(index.has_value());
+  EXPECT_EQ(index->GetNodeAssignment(graph, node0.Index()), std::optional<size_t>{0});
+  EXPECT_EQ(index->GetNodeAssignment(graph, node1.Index()), std::optional<size_t>{0});
+  EXPECT_FALSE(index->GetNodeAssignment(graph, node2.Index()).has_value());
+
+  const auto& messages = sink->Messages();
+  using testing::AllOf;
+  using testing::Contains;
+  using testing::HasSubstr;
+  using testing::Not;
+  EXPECT_THAT(messages, Contains(AllOf(HasSubstr("[I:"), HasSubstr("pattern='layers.1/'"),
+                                       HasSubstr("selected 2 nodes"))));
+  EXPECT_THAT(messages, Contains(AllOf(HasSubstr("[W:"), HasSubstr("pattern='layers.5/'"),
+                                       HasSubstr("selected 0 nodes"))));
+  // The shorter pattern matches both names, but loses to the more specific rule.
+  EXPECT_THAT(messages, Contains(AllOf(HasSubstr("[W:"), HasSubstr("pattern='layers.'"),
+                                       HasSubstr("selected 0 nodes"))));
+  // An unavailable EP has its own existing error, not a misleading coverage warning.
+  EXPECT_THAT(messages, Contains(AllOf(HasSubstr("[E:"), HasSubstr("missing_gpu/"),
+                                       HasSubstr("could not be mapped"))));
+  EXPECT_THAT(messages, Not(Contains(AllOf(HasSubstr("[W:"), HasSubstr("missing_gpu/")))));
+
+  // Even when the entire graph has no selections, report the unmatched rule.
+  ASSERT_STATUS_OK(LayeringIndex::Create(graph, "", "cpu(never_matches/)", {}, providers, *logger, index));
+  ASSERT_TRUE(index.has_value());
+  EXPECT_FALSE(index->GetNodeAssignment(graph, node0.Index()).has_value());
+  EXPECT_THAT(messages, Contains(AllOf(HasSubstr("[W:"), HasSubstr("pattern='never_matches/'"),
+                                       HasSubstr("selected 0 nodes"))));
+
+  // Annotation-based assignment is unchanged.
+  ASSERT_STATUS_OK(LayeringIndex::Create(graph, "cpu(unused_annotation)", "", {}, providers, *logger, index));
+  EXPECT_THAT(messages, Not(Contains(AllOf(HasSubstr("unused_annotation"), HasSubstr("selected 0 nodes")))));
+}
+
+TEST(LayeringIndexTest, NameBasedAssignmentCountsSubgraphNodes) {
+  std::unordered_map<std::string, int> domain_to_version;
+  domain_to_version[kOnnxDomain] = 12;
+  Model model("test_model", false, ModelMetaData(), PathString(), IOnnxRuntimeOpSchemaRegistryList(),
+              domain_to_version, std::vector<ONNX_NAMESPACE::FunctionProto>(),
+              DefaultLoggingManager().DefaultLogger());
+  Graph& graph = model.MainGraph();
+
+  ONNX_NAMESPACE::TypeProto type_proto;
+  type_proto.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_BOOL);
+  NodeArg* cond = &graph.GetOrCreateNodeArg("cond", &type_proto);
+  NodeArg* output = &graph.GetOrCreateNodeArg("output", &type_proto);
+  Node& if_node = graph.AddNode("if_node", "If", "", {cond}, {output});
+
+  auto make_branch = [](const std::string& branch_name) {
+    ONNX_NAMESPACE::GraphProto branch;
+    branch.set_name(branch_name);
+    auto* node = branch.add_node();
+    node->set_name("inside/" + branch_name);
+    node->set_op_type("Identity");
+    node->add_input("cond");
+    node->add_output("branch_output");
+    auto* output = branch.add_output();
+    output->set_name("branch_output");
+    output->mutable_type()->mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_BOOL);
+    return branch;
+  };
+  if_node.AddAttribute("then_branch", make_branch("then_graph"));
+  if_node.AddAttribute("else_branch", make_branch("else_graph"));
+  ASSERT_STATUS_OK(graph.Resolve());
+
+  ExecutionProviders providers;
+  auto cpu_ep = std::make_shared<MockExecutionProvider>(
+      kCpuExecutionProvider, OrtDevice(OrtDevice::CPU, OrtDevice::MemType::DEFAULT, 0, 0));
+  ASSERT_STATUS_OK(providers.Add(kCpuExecutionProvider, cpu_ep));
+
+  auto capturing_sink = std::make_unique<CapturingSink>();
+  const auto* sink = capturing_sink.get();
+  logging::LoggingManager logging_manager(std::move(capturing_sink), logging::Severity::kINFO, false,
+                                          logging::LoggingManager::InstanceType::Temporal);
+  auto logger = logging_manager.CreateLogger("NameBasedAssignmentSubgraphCoverage");
+
+  std::optional<LayeringIndex> index;
+  ASSERT_STATUS_OK(LayeringIndex::Create(graph, "", "cpu(inside/)", {}, providers, *logger, index));
+  ASSERT_TRUE(index.has_value());
+  EXPECT_FALSE(index->GetNodeAssignment(graph, if_node.Index()).has_value());
+
+  for (const auto& [attr_name, subgraph] : if_node.GetAttributeNameToSubgraphMap()) {
+    ASSERT_EQ(subgraph->NumberOfNodes(), 1);
+    for (const auto& node : subgraph->Nodes()) {
+      EXPECT_EQ(index->GetNodeAssignment(*subgraph, node.Index()), std::optional<size_t>{0});
+    }
+  }
+
+  EXPECT_THAT(sink->Messages(), testing::Contains(testing::AllOf(
+                                    testing::HasSubstr("pattern='inside/'"), testing::HasSubstr("selected 2 nodes"))));
+  EXPECT_THAT(sink->Messages(), testing::Not(testing::Contains(testing::HasSubstr("selected 0 nodes"))));
 }
 
 TEST(LayeringIndexTest, MutualExclusivityRejectsBothConfigs) {
