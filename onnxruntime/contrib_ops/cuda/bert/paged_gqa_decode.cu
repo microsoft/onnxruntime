@@ -27,6 +27,7 @@ constexpr int kWarpKeys = 32;        // keys of one warp tile
 constexpr int kVStride = kHead + 8;  // FP16 elements per shared V row (16-byte rows stay ldmatrix conflict free)
 constexpr int kMaxSplits = 64;
 constexpr float kLog2E = 1.4426950408889634f;
+constexpr int kCodeSumBits = 14;  // |sum of a key's codes| <= 2^14: kHead dimensions of at most 2^7
 
 // Four INT8 values -> two FP16 pairs, exact: the biased byte b + 128 becomes the half 1024 + (b + 128), from which
 // 1152 is subtracted.
@@ -70,6 +71,34 @@ __device__ __forceinline__ uint32_t SubBf16x2(uint32_t a, uint32_t b) {
   const __nv_bfloat162 r =
       __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&a), *reinterpret_cast<const __nv_bfloat162*>(&b));
   return *reinterpret_cast<const uint32_t*>(&r);
+}
+
+__device__ __forceinline__ uint32_t MulBf16x2(uint32_t a, uint32_t b) {
+  const __nv_bfloat162 r =
+      __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&a), *reinterpret_cast<const __nv_bfloat162*>(&b));
+  return *reinterpret_cast<const uint32_t*>(&r);
+}
+
+// The MMAs sum Q times the raw K codes in FP32, and only then does the scalar scale apply. A small scale can make a
+// finite score of a sum beyond FP32's range: Q = 2^126 times code 8 at a K scale of 2^-125 is 16. So the part of the
+// scale that is a power of two (at most one) multiplies Q first, leaving kCodeSumBits of it to the sum: no partial sum
+// can then overflow unless the scaled one would. Powers of two keep every bit, except of Q values so small that they
+// change a score by less than 2^-90.
+struct ScoreScale {
+  uint32_t query;  // a BF16 pair
+  float sum;
+};
+
+__device__ __forceinline__ ScoreScale SplitScoreScale(float scale, float mult) {
+  int scale_exp = 0;
+  int mult_exp = 0;
+  const float mantissa = frexpf(scale, &scale_exp) * frexpf(mult, &mult_exp) * kLog2E;
+  const int exponent = scale_exp + mult_exp;
+  const int query_exp = max(min(exponent - kCodeSumBits, 0), -126);
+  ScoreScale r;
+  r.query = static_cast<uint32_t>(query_exp + 127) * 0x00800080u;
+  r.sum = ldexpf(mantissa, exponent - query_exp);
+  return r;
 }
 
 // Four INT8 values -> two BF16 pairs, exact. With the byte b in the low half of 0x43xx, whose BF16 value is
@@ -335,13 +364,13 @@ __global__ void __launch_bounds__(kThreads, 2) PagedGqaDecodeKernel(const PagedG
   if (tile_begin >= tile_end && p.num_splits > 1) {
     return;  // the combine kernel skips empty splits
   }
-  const float qk_scale = p.scale * (p.qk_scale_mult != nullptr ? *p.qk_scale_mult : 1.0f) * kLog2E;
+  const ScoreScale score_scale = SplitScoreScale(p.scale, p.qk_scale_mult != nullptr ? *p.qk_scale_mult : 1.0f);
 
   // Q in the permuted dimension order: lane (g, t) owns head dimensions [32 t, 32 t + 32) of rows g and g + 8, and
   // k-step kt maps the MMA k indices {2t, 2t+1, 2t+8, 2t+9} to dimensions 32 t + 4 kt + {0, 1, 2, 3}. K uses the same
   // order, so each lane reads its 32 key dimensions with two 16-byte loads (one for INT4). The scores multiply BF16 by
-  // BF16: Q keeps its bits over BF16's whole range (FP16 would flush or overflow part of it, which a large K scale
-  // makes visible), and every INT8 / INT4 code is exact in BF16 too.
+  // BF16: Q keeps its bits over BF16's whole range, apart from the exponent that SplitScoreScale moves (FP16 would flush
+  // or overflow part of it, which a large K scale makes visible), and every INT8 / INT4 code is exact in BF16 too.
   uint32_t qf[8][4];
   {
     const int64_t row_base = static_cast<int64_t>(range.token) * p.num_heads + static_cast<int64_t>(hk) * group;
@@ -355,14 +384,14 @@ __global__ void __launch_bounds__(kThreads, 2) PagedGqaDecodeKernel(const PagedG
       // PdlWait(), and ptxas may hoist read-only loads above it.
       const uint4 a = valid0 ? q0[c] : make_uint4(0u, 0u, 0u, 0u);
       const uint4 bb = valid1 ? q1[c] : make_uint4(0u, 0u, 0u, 0u);
-      qf[2 * c][0] = a.x;
-      qf[2 * c][2] = a.y;
-      qf[2 * c + 1][0] = a.z;
-      qf[2 * c + 1][2] = a.w;
-      qf[2 * c][1] = bb.x;
-      qf[2 * c][3] = bb.y;
-      qf[2 * c + 1][1] = bb.z;
-      qf[2 * c + 1][3] = bb.w;
+      qf[2 * c][0] = MulBf16x2(a.x, score_scale.query);
+      qf[2 * c][2] = MulBf16x2(a.y, score_scale.query);
+      qf[2 * c + 1][0] = MulBf16x2(a.z, score_scale.query);
+      qf[2 * c + 1][2] = MulBf16x2(a.w, score_scale.query);
+      qf[2 * c][1] = MulBf16x2(bb.x, score_scale.query);
+      qf[2 * c][3] = MulBf16x2(bb.y, score_scale.query);
+      qf[2 * c + 1][1] = MulBf16x2(bb.z, score_scale.query);
+      qf[2 * c + 1][3] = MulBf16x2(bb.w, score_scale.query);
     }
   }
 
@@ -464,8 +493,8 @@ __global__ void __launch_bounds__(kThreads, 2) PagedGqaDecodeKernel(const PagedG
         const int rel = pos - range.step_begin;  // < 32 for every key of the step (hi <= past + 32)
         const bool ok = page_ok && pos >= range.lo && pos < range.hi &&
                         (rel < 0 || ((range.step_mask >> rel) & 1u) != 0);
-        s[nt][c] = ok ? s[nt][c] * qk_scale : -INFINITY;
-        s[nt][2 + c] = ok ? s[nt][2 + c] * qk_scale : -INFINITY;
+        s[nt][c] = ok ? s[nt][c] * score_scale.sum : -INFINITY;
+        s[nt][2 + c] = ok ? s[nt][2 + c] * score_scale.sum : -INFINITY;
         tile_max0 = fmaxf(tile_max0, s[nt][c]);
         tile_max1 = fmaxf(tile_max1, s[nt][2 + c]);
       }

@@ -992,12 +992,14 @@ when reusing a directory configured with the feature disabled. INT8 kernels are 
 >   group-8 verification). Grid (splits, KV heads, query tokens): each 4-warp CTA scores keys with
 >   BF16 `mma.sync` (Q and K dimensions permuted so K fragments load straight from global memory) and
 >   sums values with FP16 `mma.sync` (converted into shared memory, read with `ldmatrix.trans`). Both
->   formats hold every INT8 / INT4 code exactly, and Q is used as it is, so no query value is flushed
->   or saturated, whatever the K scale. The split count depends only on static shapes, so CUDA graphs
->   replay it while the context grows, and a combine kernel applies the V scale and the output gate with
->   the rounding of `PagedVScaleOutputGateKernel`. `ORT_PAGED_GQA_DECODE=0` keeps XQA. On H200 (Muse
->   Glimmer 1.5, INT8 cache, 52 layers) single-stream decode goes from 150.5 to 160.8 tok/s against
->   XQA, and from 137.7 to 149.7 tok/s after a 32K-token prompt.
+>   formats hold every INT8 / INT4 code exactly, and Q is only multiplied by a power of two, so no
+>   query value is flushed or saturated, whatever the K scale: that factor takes the exponent of a
+>   scalar scale below one from the FP32 sums of Q times the codes, which would otherwise overflow
+>   for large Q although the scaled scores are finite. The split count depends only on static shapes,
+>   so CUDA graphs replay it while the context grows, and a combine kernel applies the V scale and the
+>   output gate with the rounding of `PagedVScaleOutputGateKernel`. `ORT_PAGED_GQA_DECODE=0` keeps
+>   XQA. On H200 (Muse Glimmer 1.5, INT8 cache, 52 layers) single-stream decode goes from 150.5 to
+>   160.8 tok/s against XQA, and from 137.7 to 149.7 tok/s after a 32K-token prompt.
 > - **Buffer alignment:** the GQA kernel and XQA access Q and the quantized cache 16 bytes at a time.
 >   With an I/O-bound cache that does not start at a multiple of 16 bytes, or such a `query` that no
 >   earlier stage copies (separate Q/K/V, no QK-norm or rotary, `PER_TENSOR` K scale), the step takes

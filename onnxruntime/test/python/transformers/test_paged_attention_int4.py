@@ -1176,6 +1176,48 @@ class TestPagedAttentionInt4(unittest.TestCase):
                 self.check_gqa_matches_portable(model, feeds)
 
     @unittest.skipUnless(has_sm80_cuda(), "The GQA decode kernel requires an SM80 or newer GPU")
+    def test_bf16_gqa_tc_decode_finite_score_of_overflowing_codes(self):
+        # Q = -2^126 times the K code -8 overflows FP32, but with a K scale of 2^-125 the logit is 16. One cached key of
+        # each sequence has that code, every other logit is 0, so attention returns that key's value.
+        target = 77
+        for cache_dtype, k_quant_type in (
+            (np.uint8, "PER_CHANNEL"),
+            (np.int8, "PER_CHANNEL"),
+            (np.int8, "PER_TENSOR"),
+        ):
+            for lengths in ((1, 1), (9, 2)):
+                with self.subTest(cache_dtype=cache_dtype, k_quant_type=k_quant_type, lengths=lengths):
+                    model, feeds, _ = make_case(
+                        width=128,
+                        heads=32,
+                        kv_heads=2,
+                        lengths=lengths,
+                        past=(513, 138),
+                        block_size=128,
+                        activation_dtype=ml_dtypes.bfloat16,
+                        cache_dtype=cache_dtype,
+                        k_quant_type=k_quant_type,
+                    )
+                    set_attribute(model, "scale", 1.0)
+                    query = np.zeros((sum(lengths), 32, 128), dtype=np.float32)
+                    query[..., 5] = -(2.0**126)
+                    feeds["query"] = query.astype(ml_dtypes.bfloat16).reshape(feeds["query"].shape)
+                    feeds["key"][:] = 0
+                    feeds["k_scale"][:] = 2.0**-125
+                    codes = np.zeros((*feeds["key_cache"].shape[:3], 128), dtype=np.float32)
+                    pages = feeds["block_table"][:, target // 128]
+                    codes[pages, target % 128, :, 5] = -8
+                    feeds["key_cache"] = quantize(codes, np.float32(1), cache_dtype)
+                    self.check_gqa_matches_portable(model, feeds)
+
+                    v_scale = feeds["v_scale"].reshape(2, 128)
+                    values = unpack(feeds["value_cache"], v_scale)[pages, target % 128]
+                    expected = np.repeat(np.repeat(values, 16, axis=1), lengths, axis=0).reshape(feeds["query"].shape)
+                    with patch.dict(os.environ, {"ORT_ENABLE_XQA": "1"}):
+                        actual = run_with_kernel(model, feeds, "GQA_TC_DECODE")[0]["output"].astype(np.float32)
+                    np.testing.assert_allclose(actual, expected, atol=6e-3, rtol=5e-3)
+
+    @unittest.skipUnless(has_sm80_cuda(), "The GQA decode kernel requires an SM80 or newer GPU")
     @unittest.skipIf(os.getenv("ORT_PAGED_ATTENTION_TEST_RUNNER"), "Requires Python offset IO bindings")
     def test_bf16_quantized_decode_unaligned_buffers(self):
         # The GQA and XQA kernels read the cache, and a Q that no earlier stage copied, with 16-byte accesses. Tensors
