@@ -66,14 +66,15 @@ float GetWeightOnlyGemmSelectionTime(int m, size_t weight_bytes, size_t l2_cache
 
 // Computes the single temporary CUDA allocation used while profiling tactics.
 // `packed_n` is the number of 16-bit elements that hold one packed weight row.
+// The last buffer receives the activated rows of a staged SwiGLU and is empty without `swiglu`.
 // Shared with partition-time memory estimation so the allocation formulas cannot drift.
-std::optional<std::array<size_t, 7>> ComputeWeightOnlyGemmProfilerBufferSizes(
+std::optional<std::array<size_t, 8>> ComputeWeightOnlyGemmProfilerBufferSizes(
     size_t max_m, size_t packed_n, size_t k, int quant_bits,
-    size_t group_size, size_t runner_workspace_bytes, size_t streaming_l2_bytes = 0);
+    size_t group_size, size_t runner_workspace_bytes, size_t streaming_l2_bytes = 0, bool swiglu = false);
 
 std::optional<size_t> ComputeWeightOnlyGemmProfilerScratchSize(
     size_t max_m, size_t packed_n, size_t k, int quant_bits,
-    size_t group_size, size_t runner_workspace_bytes, size_t streaming_l2_bytes = 0);
+    size_t group_size, size_t runner_workspace_bytes, size_t streaming_l2_bytes = 0, bool swiglu = false);
 
 class WeightOnlyGroupwiseQuantGemmPluginProfiler
     : public GemmPluginProfiler<onnxruntime::llm::cutlass_extensions::CutlassGemmConfig, WeightOnlyGemmRunnerPtr,
@@ -155,11 +156,17 @@ class WeightOnlyGroupwiseQuantGemmPluginProfiler
 
   void setTensorCoreGemv(bool enabled) { mTensorCoreGemv = enabled; }
 
+  // MatMulNBits activation="swiglu". Tactics are timed as they run then: the GEMV with its fused epilogue, a CUTLASS
+  // kernel followed by the staged activation. The paired-K GEMV has no such epilogue, so no paired-K mode applies.
+  void setSwiGlu(bool enabled) { mSwiGlu = enabled; }
+
   void setWaveAwareGemv(bool enabled) {
     mWaveAwareGemv = enabled;
   }
 
  protected:
+  int pairedGemvMode() const { return mSwiGlu ? 0 : mPairedGemvMode; }
+
   bool canProfileInt4Decode(int m) const {
     return m == 1 && mDecodeInterleave == 4 && mQuantBits == INT4_BITS && mGroupSize == 32 &&
            !mHasBiases && !mHasZeros &&
@@ -226,6 +233,7 @@ class WeightOnlyGroupwiseQuantGemmPluginProfiler
   std::shared_ptr<onnxruntime::llm::gemm_cache::MatMulNBitsTacticCache> mTuningResultsCache;
   bool mWaveAwareGemv = false;
   bool mTensorCoreGemv = true;
+  bool mSwiGlu = false;
   std::vector<int> mProfileMOverride;
 };
 

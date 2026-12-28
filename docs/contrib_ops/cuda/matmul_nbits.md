@@ -1140,13 +1140,17 @@ the logical rows or the prepacked chunks.
   tile) with lane `g + 4` (`__shfl_xor` 16). Both round the projections to the
   activation type first, so the result is bit-identical to the unfused graph. The
   paired-K and INT8 tensor-core GEMVs and the SM 12.x short GEMMs have no fused
-  epilogue and are skipped.
+  epilogue and are skipped: `ep.cuda.fpa_intb_gemv_paired_k` has no effect on these
+  nodes, also when it is `"force"`.
 - **Other routes.** A CUTLASS tactic writes the `[rows, N]` product of each launch
   into a staging buffer, and the dequantize + cuBLAS route (§6.6) one column slice
   (a multiple of 64 columns) of at most the rows per launch at a time; a vectorized
   `LaunchSwiGLUBlock4` kernel then writes the activated half-width columns into `Y`.
   The staging buffer is declared as a second workspace slot and counted in the
   Level-1 estimate.
+- **Tactics.** The profiler (§6.3) times each candidate as the node runs it, the GEMV
+  with its fused epilogue and a CUTLASS kernel together with the staged activation, and
+  keeps the choice under its own cache key.
 - **Scope.** INT4 weights on the fpA_intB path in the SM80 layout (`weight_prepacked`
   0 or 1; the SM90 layout's GEMV tiles cover fewer than 8 columns), `N % 8 == 0`, no
   bias. The WebGPU, DML, QNN, WebNN, OpenVINO and MIGraphX execution providers do not

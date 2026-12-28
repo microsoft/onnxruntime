@@ -499,7 +499,8 @@ static const char* const kOrtSessionOptionsCudaFpAIntBLargeMReuseMinM = "ep.cuda
 /// 4-bit block_size-32 weights without zero points or bias, SM80-interleaved layout) for M = 5..8. The
 /// profiler keeps it only for shapes where it is faster than the default GEMV and the CUTLASS kernels.
 /// "0", "off", or unset (default) disables it; "force" offers only that tactic for M = 5..8 (for testing and
-/// benchmarking); any other value enables it as an extra candidate.
+/// benchmarking); any other value enables it as an extra candidate. Every value, "force" included, has no effect on
+/// nodes that the kernel does not support, among them those with a fused activation (activation = "swiglu").
 /// Overrides the process-wide ORT_FPA_INTB_GEMV_PAIRED_K environment variable. Requires the fpA_intB path.
 /// Experimental: separate FP16 partial sums can overflow before cancellation, producing non-finite
 /// results even when the default GEMV stays finite. Tactic profiling checks speed, not numerical safety.

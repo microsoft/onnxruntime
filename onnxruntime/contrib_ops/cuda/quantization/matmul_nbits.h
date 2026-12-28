@@ -369,6 +369,9 @@ class MatMulNBits final : public CudaKernel {
     has_g_idx_ = InputExists(info, kInputIndexGroupIndex);
     has_bias_ = InputExists(info, kInputIndexBias);
     is_zero_points_scale_same_type_ = has_zero_points_ && GetInputElementType(info, kInputIndexZeroPoints) == GetInputElementType(info, kInputIndexScale);
+    const std::string activation = info.GetAttrOrDefault<std::string>("activation", "");
+    ORT_ENFORCE(activation.empty() || activation == "swiglu", "MatMulNBits: unsupported activation '", activation, "'");
+    swiglu_ = activation == "swiglu";
 
     const Tensor* group_index_initializer = nullptr;
     group_index_is_initializer_ = has_g_idx_ &&
@@ -480,13 +483,15 @@ class MatMulNBits final : public CudaKernel {
         InitGemmProfiler(FpAIntBPackingSmForKernel());
 
         // Opt-in: let the tactic profiler also try the paired-K fp16 int4 GEMV for M = 5..8 ("1"), or use
-        // only it ("force", for testing). Only the SM80-interleaved layout has this kernel.
+        // only it ("force", for testing). Nodes that the kernel cannot run ignore both: it reads only the
+        // SM80-interleaved layout and has no fused SwiGLU epilogue.
         if constexpr (std::is_same<T, MLFloat16>::value) {
           const int packing_sm = FpAIntBPackingSmForKernel();
           const std::string paired_option = ResolveFpAIntBConfigOrEnv(
               info, kOrtSessionOptionsCudaFpAIntBGemvPairedK, kFpAIntBGemvPairedKOption);
           const bool paired_eligible = has_fpA_intB_gemv_ && nbits_ == 4 && block_size_ == 32 &&
-                                       !has_zero_points_ && !has_bias_ && !(packing_sm >= 90 && packing_sm < 100);
+                                       !has_zero_points_ && !has_bias_ && !swiglu_ &&
+                                       !(packing_sm >= 90 && packing_sm < 100);
           if (paired_eligible && ParseFpAIntBEnabled(paired_option)) {
             paired_gemv_mode_ =
                 onnxruntime::utils::GetLowercaseString(onnxruntime::utils::TrimString(paired_option)) == "force" ? 2 : 1;
@@ -575,9 +580,6 @@ class MatMulNBits final : public CudaKernel {
     ORT_ENFORCE(weight_prepacked == 0,
                 "weight_prepacked requires an ONNX Runtime build with onnxruntime_USE_FPA_INTB_GEMM=ON");
 #endif
-    const std::string activation = info.GetAttrOrDefault<std::string>("activation", "");
-    ORT_ENFORCE(activation.empty() || activation == "swiglu", "MatMulNBits: unsupported activation '", activation, "'");
-    swiglu_ = activation == "swiglu";
 #if USE_FPA_INTB_GEMM
     // The fused epilogue needs every GEMV tile to cover whole blocks of 4 gate + 4 up columns. The SM80 layout
     // (interleave 4 for INT4) guarantees that for every tile; the SM90 layout (weight_prepacked=2, interleave 1) does not.

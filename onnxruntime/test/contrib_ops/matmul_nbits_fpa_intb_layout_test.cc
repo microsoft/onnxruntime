@@ -659,25 +659,26 @@ TEST(MatMulNBitsFpAIntBLayoutTest, Bf16Int8ShortGemmParityAndFallbacks) {
 }
 
 #if USE_FPA_INTB_GEMM
+namespace {
+
 // MatMulNBits activation="swiglu": the N weight rows alternate blocks of 4 gate and 4 up rows, and Y = SiLU(gate) * up
-// has N / 2 columns. Every route must equal the default SwiGLU of the unfused projection's BF16 output: the fused
+// has N / 2 columns. Every route must equal the default SwiGLU of the unfused projection's output: the fused
 // epilogues of the scalar (M = 1) and tensor-core (M = 2..16) INT4 GEMVs, and the staging buffer of the CUTLASS GEMM
 // (M = 17, 64) and of the dequantize + cuBLAS route (M = 600). The staged SwiGLU kernel takes a row of 528 blocks in two
-// thread blocks, the second one partly filled.
-TEST(MatMulNBitsFpAIntBLayoutTest, Bf16Int4SwiGluActivationMatchesUnfusedProjection) {
-  if (!HasCudaEnvironment(800)) {
-    GTEST_SKIP() << "BF16 MatMulNBits requires CUDA SM80+.";
-  }
+// thread blocks, the second one partly filled. `paired_k` is ep.cuda.fpa_intb_gemv_paired_k of the SwiGLU node, which
+// must never select the paired-K GEMV.
+template <typename T>
+void ExpectInt4SwiGluMatchesUnfusedProjection(const char* paired_k, std::initializer_list<int64_t> row_counts) {
   constexpr int64_t kSwiGluN = 4224, kSwiGluK = 1024, kBlock = 32, kBlocks = kSwiGluK / kBlock;
   std::mt19937 rng(20261219u);
   std::vector<uint8_t> b(static_cast<size_t>(kSwiGluN * kBlocks * kBlock / 2));
   for (auto& byte : b) byte = static_cast<uint8_t>(rng() & 0xFFu);
-  std::vector<BFloat16> scales(static_cast<size_t>(kSwiGluN * kBlocks));
+  std::vector<T> scales(static_cast<size_t>(kSwiGluN * kBlocks));
   for (auto& sc : scales) {
-    sc = BFloat16(((rng() & 1u) ? 1.0f : -1.0f) * (0.002f + 0.001f * static_cast<float>(rng() % 15)));
+    sc = T(((rng() & 1u) ? 1.0f : -1.0f) * (0.002f + 0.001f * static_cast<float>(rng() % 15)));
   }
 
-  const auto run = [&](int64_t m, const std::vector<BFloat16>& a, bool swiglu, std::vector<BFloat16>& y) {
+  const auto run = [&](int64_t m, const std::vector<T>& a, bool swiglu, std::vector<T>& y) {
     const int64_t n_out = swiglu ? kSwiGluN / 2 : kSwiGluN;
     OpTester tester("MatMulNBits", 1, kMSDomain);
     tester.AddAttribute<int64_t>("K", kSwiGluK);
@@ -687,14 +688,14 @@ TEST(MatMulNBitsFpAIntBLayoutTest, Bf16Int4SwiGluActivationMatchesUnfusedProject
     if (swiglu) {
       tester.AddAttribute<std::string>("activation", "swiglu");
     }
-    tester.AddInput<BFloat16>("A", {m, kSwiGluK}, a);
+    tester.AddInput<T>("A", {m, kSwiGluK}, a);
     tester.AddInput<uint8_t>("B", {kSwiGluN, kBlocks, kBlock / 2}, b, /*is_initializer=*/true);
-    tester.AddInput<BFloat16>("scales", {kSwiGluN, kBlocks}, scales, /*is_initializer=*/true);
-    tester.AddOutput<BFloat16>("Y", {m, n_out}, std::vector<BFloat16>(static_cast<size_t>(m * n_out)));
+    tester.AddInput<T>("scales", {kSwiGluN, kBlocks}, scales, /*is_initializer=*/true);
+    tester.AddOutput<T>("Y", {m, n_out}, std::vector<T>(static_cast<size_t>(m * n_out)));
     tester.SetCustomOutputVerifier([&](const std::vector<OrtValue>& fetches, const std::string&) {
       const auto& out = fetches[0].Get<Tensor>();
       ASSERT_EQ(out.Shape(), TensorShape({m, n_out}));
-      y.assign(out.Data<BFloat16>(), out.Data<BFloat16>() + m * n_out);
+      y.assign(out.Data<T>(), out.Data<T>() + m * n_out);
     });
     std::vector<std::unique_ptr<IExecutionProvider>> eps;
     eps.push_back(DefaultCudaExecutionProvider());
@@ -702,14 +703,20 @@ TEST(MatMulNBitsFpAIntBLayoutTest, Bf16Int4SwiGluActivationMatchesUnfusedProject
     ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
     ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBGemm, "1"));
     ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBDequantGemmMinM, "512"));
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBGemvPairedK,
+                                                      swiglu ? paired_k : "0"));
+    ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{{"ORT_FPA_INTB_DEBUG", "1"}}};
+    testing::internal::CaptureStdout();
     tester.Run(so, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+    const std::string debug_output = testing::internal::GetCapturedStdout();
+    EXPECT_EQ(debug_output.find("cuda kernel variant: 1\n"), std::string::npos) << debug_output;
   };
 
-  for (int64_t m : {1, 2, 8, 16, 17, 64, 600}) {
+  for (int64_t m : row_counts) {
     SCOPED_TRACE(MakeString("M=", m));
-    std::vector<BFloat16> a(static_cast<size_t>(m * kSwiGluK));
-    for (auto& v : a) v = BFloat16(static_cast<float>(static_cast<int>(rng() % 33) - 16) * 0.125f);
-    std::vector<BFloat16> projected, fused;
+    std::vector<T> a(static_cast<size_t>(m * kSwiGluK));
+    for (auto& v : a) v = T(static_cast<float>(static_cast<int>(rng() % 33) - 16) * 0.125f);
+    std::vector<T> projected, fused;
     run(m, a, /*swiglu=*/false, projected);
     run(m, a, /*swiglu=*/true, fused);
     ASSERT_EQ(projected.size(), static_cast<size_t>(m * kSwiGluN));
@@ -719,7 +726,7 @@ TEST(MatMulNBitsFpAIntBLayoutTest, Bf16Int4SwiGluActivationMatchesUnfusedProject
         for (int64_t i = 0; i < 4; ++i) {
           const float gate = projected[static_cast<size_t>(row * kSwiGluN + 8 * j + i)].ToFloat();
           const float up = projected[static_cast<size_t>(row * kSwiGluN + 8 * j + 4 + i)].ToFloat();
-          const float expected = BFloat16(gate / (1.0f + std::exp(-gate)) * up).ToFloat();
+          const float expected = T(gate / (1.0f + std::exp(-gate)) * up).ToFloat();
           const float actual = fused[static_cast<size_t>(row * kSwiGluN / 2 + 4 * j + i)].ToFloat();
           // The kernels evaluate the same expression; allow one BF16 rounding step for host / device expf.
           ASSERT_NEAR(actual, expected, 1e-6f + 8e-3f * std::abs(expected))
@@ -728,6 +735,23 @@ TEST(MatMulNBitsFpAIntBLayoutTest, Bf16Int4SwiGluActivationMatchesUnfusedProject
       }
     }
   }
+}
+
+}  // namespace
+
+TEST(MatMulNBitsFpAIntBLayoutTest, Bf16Int4SwiGluActivationMatchesUnfusedProjection) {
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "BF16 MatMulNBits requires CUDA SM80+.";
+  }
+  ExpectInt4SwiGluMatchesUnfusedProjection<BFloat16>("0", {1, 2, 8, 16, 17, 64, 600});
+}
+
+// Forcing the paired-K GEMV for M = 5..8 has no effect on a node with an activation, which that kernel cannot compute.
+TEST(MatMulNBitsFpAIntBLayoutTest, Fp16Int4SwiGluActivationIgnoresForcedPairedK) {
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "MatMulNBits activation requires CUDA SM80+.";
+  }
+  ExpectInt4SwiGluMatchesUnfusedProjection<MLFloat16>("force", {5, 8, 64});
 }
 
 namespace {

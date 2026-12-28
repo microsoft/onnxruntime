@@ -729,7 +729,8 @@ static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
           profile_bucket_m == 1 && nbits == 4 && block_size == 32 && !has_bias && !has_zero_points &&
                   weight_prepacked != kMatMulNBitsWeightPrepackedSm90
               ? static_cast<size_t>(device_prop.l2CacheSize)
-              : 0);
+              : 0,
+          swiglu);
     };
 
     const auto constructor_profile_scratch = [&]() -> std::optional<size_t> {
@@ -1146,6 +1147,7 @@ void MatMulNBits<T>::InitGemmProfiler(int sm) {
   gemmProfiler_->setCudaKernelType(cuda_kernel_type, sm);
   gemmProfiler_->setWaveAwareGemv(wave_aware_gemv_);
   gemmProfiler_->setTensorCoreGemv(tensor_core_gemv_);
+  gemmProfiler_->setSwiGlu(swiglu_);
   gemmProfiler_->setL2CacheBytes(static_cast<size_t>(this->GetDeviceProp().l2CacheSize));
   gemmProfiler_->setDeviceInfo(device_prop.major * 10 + device_prop.minor, device_prop.multiProcessorCount);
   gemmProfiler_->setQuant(static_cast<int>(nbits_), has_bias_, has_zero_points_);
@@ -1189,6 +1191,7 @@ void MatMulNBits<T>::RunGemmProfile(bool hasWeightOnlyCudaKernel, int min_m, int
 
   GemmDims dims = {min_m, max_m, n_16b, K_};
   gemmId_.tensor_core = tensor_core_gemv_;
+  gemmId_.swiglu = swiglu_;
   gemmProfiler_->profileTactics(weightOnlyGemmRunner_, gemmId_.dtype, dims, gemmId_, hasWeightOnlyCudaKernel);
 }
 

@@ -307,6 +307,9 @@ TEST(GemmTacticCacheTest, TensorCoreSettingsHaveSeparateProfiles) {
   auto tc = scalar;
   tc.tensor_core = true;
   EXPECT_FALSE(scalar == tc);
+  auto swiglu = tc;
+  swiglu.swiglu = true;
+  EXPECT_FALSE(tc == swiglu);
 
   const std::string file = UniqueTempPrefix("tensor_core") + ".matmulnbits_fpa_intb.tsv";
   auto scalar_key = MakeKey();
@@ -594,6 +597,8 @@ TEST(GemmTacticCacheTest, GemvOptionsArePartOfPersistentKey) {
   forced.paired_gemv_mode = 2;
   auto wave_aware = base;
   wave_aware.wave_aware_gemv = true;
+  auto swiglu = base;
+  swiglu.swiglu = true;
   CutlassGemmConfig paired_config;
   paired_config.enableCudaKernel = true;
   paired_config.cudaKernelVariant = 1;
@@ -603,16 +608,18 @@ TEST(GemmTacticCacheTest, GemvOptionsArePartOfPersistentKey) {
     cache.Put(paired, 8, paired_config);
     cache.Put(forced, 8, paired_config);
     cache.Put(wave_aware, 8, MakeSm90Config());
+    EXPECT_FALSE(cache.Get(swiglu, 8).has_value());
+    cache.Put(swiglu, 8, MakeSm90Config());
     ASSERT_TRUE(cache.Flush().IsOK());
   }
   gc::MatMulNBitsTacticCache reloaded(file, sig);
   ASSERT_TRUE(reloaded.Load().IsOK());
-  for (const auto& key : {base, paired, forced, wave_aware}) {
+  for (const auto& key : {base, paired, forced, wave_aware, swiglu}) {
     auto config = reloaded.Get(key, 8);
     ASSERT_TRUE(config.has_value() && config->has_value());
-    ExpectConfigEqual(key.paired_gemv_mode != 0 ? paired_config
-                      : key.wave_aware_gemv     ? MakeSm90Config()
-                                                : MakeSm80Config(),
+    ExpectConfigEqual(key.paired_gemv_mode != 0           ? paired_config
+                      : key.wave_aware_gemv || key.swiglu ? MakeSm90Config()
+                                                          : MakeSm80Config(),
                       **config);
   }
   CleanUp(file);
@@ -639,6 +646,15 @@ TEST(GemmTacticCacheTest, CachedGemvRespectsPairedMode) {
     EXPECT_TRUE(profiler.checkTactic(4, 16, 128, sequential));
     EXPECT_FALSE(profiler.checkTactic(16, 16, 128, paired));
     EXPECT_FALSE(profiler.checkTactic(16, 16, 128, sequential));
+  }
+
+  // The paired-K kernel has no SwiGLU epilogue: such nodes keep the other tactics in every mode.
+  profiler.setSwiGlu(true);
+  for (int mode : {0, 1, 2}) {
+    profiler.setPairedGemvMode(mode);
+    EXPECT_FALSE(profiler.checkTactic(8, 16, 128, paired));
+    EXPECT_TRUE(profiler.checkTactic(8, 16, 128, sequential));
+    EXPECT_TRUE(profiler.checkTactic(8, 16, 128, MakeSm80Config()));
   }
 }
 
