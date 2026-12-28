@@ -1506,6 +1506,8 @@ for idx, case in enumerate(json.loads(sys.argv[2])):
                         pattern = "MoeGemvTcNvfp4PersistentKernel" + fused_swiglu
                         self.assertTrue(any(re.search(pattern, name) for name in kernels), kernels)
                 self.assertEqual(output, other_output)
+        if not cupti_available:
+            self.skipTest("CUPTI is unavailable, so the test cannot verify that the persistent kernel ran")
 
     @parameterized.expand([(TensorProto.FLOAT16,), (TensorProto.BFLOAT16,)])
     def test_nvfp4_offline_row_major_decode_gemv_fc1_pdl(self, onnx_dtype):
