@@ -1673,14 +1673,87 @@ TEST(GroupQueryAttentionTest, BatchedSubsequentPrompt_WebGPU) {
     GqaQuerySeqlensCase chunk;
     chunk.batch_size = 2;
     chunk.sequence_length = seq;
-    chunk.past_buffer_length = 3;
-    chunk.total_sequence_length = seq + 3;
+    if (seq == 2) {
+      // Only the second row needs a second 64-token reduction tile.
+      chunk.past_buffer_length = 63;
+      chunk.total_sequence_length = 65;
+      chunk.seqlens_k = {62, 64};
+    } else {
+      chunk.past_buffer_length = 3;
+      chunk.total_sequence_length = seq + 3;
+      chunk.seqlens_k = {seq + 2, seq};
+    }
     chunk.cache_capacity = chunk.total_sequence_length;
-    chunk.seqlens_k = {seq + 2, seq};  // Three cached tokens in the first row, one in the second.
     chunk.omit_query_seqlens = true;
     RunGQAQuerySeqlensTest<float>(GqaTargetEp::kWebGpu, chunk);
     RunGQAQuerySeqlensTest<MLFloat16>(GqaTargetEp::kWebGpu, chunk);
   }
+}
+
+TEST(GroupQueryAttentionTest, BatchedSubsequentPromptRestrictions_WebGPU) {
+  enum class Case { NonFlash,
+                    ExplicitRotary,
+                    SharedWindow,
+                    SharedOutputs,
+                    SharedReadOnly };
+  const auto run = [](Case config, const std::string& error) {
+    SCOPED_TRACE(error);
+    auto ep = DefaultWebGpuExecutionProvider();
+    if (!ep) {
+      GTEST_SKIP() << "WebGPU EP not available";
+    }
+    const bool shared = config == Case::SharedWindow || config == Case::SharedOutputs || config == Case::SharedReadOnly;
+    const int kv_length = shared ? 0 : 2;
+    const int past_length = shared ? 5 : 3;
+    OpTester test("GroupQueryAttention", 1, kMSDomain);
+    test.AddAttribute<int64_t>("num_heads", 1);
+    test.AddAttribute<int64_t>("kv_num_heads", 1);
+    if (config == Case::NonFlash) {
+      test.AddAttribute<int64_t>("smooth_softmax", 1);
+    }
+    if (config == Case::SharedWindow) {
+      test.AddAttribute<int64_t>("local_window_size", 1);
+    }
+    test.AddInput<float>("query", {2, 2, 16}, std::vector<float>(64));
+    const std::vector<float> kv(2 * kv_length * 16);
+    test.AddInput<float>("key", {2, kv_length, 16}, kv);
+    test.AddInput<float>("value", {2, kv_length, 16}, kv);
+    std::vector<float> past(2 * past_length * 16);
+    test.AddInput<float>("past_key", {2, 1, past_length, 16}, past);
+    for (int row = 0; row < 2 * past_length; ++row) {
+      std::fill_n(past.begin() + row * 16, 16, static_cast<float>(row % past_length + 1));
+    }
+    test.AddInput<float>("past_value", {2, 1, past_length, 16}, past);
+    test.AddInput<int32_t>("seqlens_k", {2}, {4, 2});
+    test.AddInput<int32_t>("total_sequence_length", {1}, {5});
+    if (config == Case::ExplicitRotary) {
+      test.AddAttribute<int64_t>("do_rotary", 1);
+      test.AddInput<float>("cos_cache", {5, 8}, std::vector<float>(40, 1.0f));
+      test.AddInput<float>("sin_cache", {5, 8}, std::vector<float>(40));
+      test.AddInput<int64_t>("position_ids", {2, 2}, {0, 1, 0, 1});
+    }
+
+    // Zero queries give the causal mean of the cached values for each read-only shared KV row.
+    std::vector<float> expected;
+    for (float mean : {2.5f, 3.0f, 1.5f, 2.0f}) {
+      expected.insert(expected.end(), 16, mean);
+    }
+    test.AddOutput<float>("output", {2, 2, 16}, expected);
+    if (config == Case::SharedOutputs || config == Case::ExplicitRotary) {
+      test.AddOutput<float>("present_key", {2, 1, 5, 16}, std::vector<float>(160));
+      test.AddOutput<float>("present_value", {2, 1, 5, 16}, std::vector<float>(160));
+    }
+    std::vector<std::unique_ptr<IExecutionProvider>> providers;
+    providers.push_back(std::move(ep));
+    test.Run(error.empty() ? OpTester::ExpectResult::kExpectSuccess : OpTester::ExpectResult::kExpectFailure,
+             error, {}, nullptr, &providers);
+  };
+
+  run(Case::NonFlash, "non-flash attention requires both present_key and present_value");
+  run(Case::ExplicitRotary, "explicit position_ids with do_rotary=1");
+  run(Case::SharedWindow, "shared KV with a local window");
+  run(Case::SharedOutputs, "shared KV requires present outputs to alias the past buffers");
+  run(Case::SharedReadOnly, "");
 }
 
 TEST(GroupQueryAttentionTest, LocalWindowMultiToken_WebGPU) {

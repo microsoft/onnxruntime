@@ -289,8 +289,7 @@ Status GroupQueryAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext&
     }
   }
 
-  // WebGPU's batched GQA shaders index seqlens_k per batch, while batch_size == 1-only fast paths
-  // (DenseDecodeMatrix, PrefillSubgroupMatrix) gate explicitly on batch_size_ == 1.
+  // Validate the newly enabled combinations below, once the attention path and KV aliases are known.
   ORT_RETURN_IF_ERROR(group_query_attention_helper::CheckInputs(
       query,
       key,
@@ -419,6 +418,29 @@ Status GroupQueryAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext&
     WebgpuAttentionParameters temp_params = parameters;
     temp_params.is_packed_qkv_ = false;
     will_use_flash_attention = CanApplyFlashAttention(temp_params, context);
+  }
+
+  if (parameters.batch_size_ > 1 && parameters.is_subsequent_prompt_) {
+    if (!will_use_flash_attention && (!present_key || !present_value)) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "WebGPU batched subsequent prompts: "
+                             "non-flash attention requires both present_key and present_value.");
+    }
+    if (do_rotary_ && position_ids != nullptr) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "WebGPU batched subsequent prompts do not support "
+                             "explicit position_ids with do_rotary=1.");
+    }
+    if (kv_empty && local_window_size_ > 0) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "WebGPU batched subsequent prompts do not support shared KV with a local window.");
+    }
+    // Shared KV skips CopyKVCache, so separate present buffers would remain unwritten.
+    if (kv_empty && (present_key || present_value) && !parameters.past_present_share_buffer_) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "WebGPU batched subsequent prompts: "
+                             "shared KV requires present outputs to alias the past buffers.");
+    }
   }
 
   if (kv_empty) {

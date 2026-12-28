@@ -292,8 +292,8 @@ Status CheckQuerySeqlens(const T* query_seqlens,
   return Status::OK();
 }
 
-// `allow_batched_subsequent_prompt` may be set only by execution providers whose shaders/kernels index
-// `seqlens_k` per batch and explicitly gate any `batch_size == 1`-only fast paths.
+// Providers opting into batched subsequent prompts must handle per-row lengths and reject
+// unsupported execution paths before dispatch.
 template <typename T = Tensor>
 Status CheckInputs(const T* query,
                    const T* key,
