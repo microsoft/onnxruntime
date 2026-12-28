@@ -2190,17 +2190,19 @@ Status ApplyFlashAttention(const Tensor* Q, const Tensor* K, const Tensor* V, co
     present_key = const_cast<Tensor*>(K);
     present_value = const_cast<Tensor*>(V);
   }
-  if (!kv_empty && present_key == nullptr) {
-    TensorShapeVector present_kv_shape({parameters.batch_size_, present_kv_heads,
-                                        parameters.total_sequence_length_, present_last_dim});
-    internal_present_key = context.CreateGPUTensor(Q->DataType(), TensorShape(present_kv_shape));
-    present_key = &internal_present_key;
-  }
-  if (!kv_empty && present_value == nullptr) {
-    TensorShapeVector present_kv_shape({parameters.batch_size_, present_kv_heads,
-                                        parameters.total_sequence_length_, present_last_dim});
-    internal_present_value = context.CreateGPUTensor(Q->DataType(), TensorShape(present_kv_shape));
-    present_value = &internal_present_value;
+  if (!kv_empty && (!present_key || !present_value)) {
+    // CopyKVCache uses the same stride for K and V. A requested output may have spare capacity.
+    const Tensor* sibling = present_key ? present_key : present_value;
+    const auto capacity = sibling ? sibling->Shape()[2] : parameters.total_sequence_length_;
+    const TensorShape shape{parameters.batch_size_, present_kv_heads, capacity, present_last_dim};
+    if (!present_key) {
+      internal_present_key = context.CreateGPUTensor(Q->DataType(), shape);
+      present_key = &internal_present_key;
+    }
+    if (!present_value) {
+      internal_present_value = context.CreateGPUTensor(Q->DataType(), shape);
+      present_value = &internal_present_value;
+    }
   }
 
   // Read seqlens_k per batch_idx in the shader whenever seqlens_k is supplied.
