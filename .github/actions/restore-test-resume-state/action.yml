@@ -78,8 +78,9 @@ runs:
         STATE_FILE: ${{ steps.prev.outputs.state_file }}
         STAGING_DIR: ${{ steps.prev.outputs.staging_dir }}
         DOWNLOAD_OUTCOME: ${{ steps.download.outcome }}
+        ACTION_PATH: ${{ github.action_path }}
       run: |
-        import json
+        import importlib.util
         import os
         import shutil
         from pathlib import Path
@@ -90,33 +91,24 @@ runs:
         run_attempt = int(attempt_raw) if attempt_raw.isdigit() else 1
         download_outcome = os.environ.get("DOWNLOAD_OUTCOME", "").strip()
 
-        def is_valid_previous_attempt_state(path: Path) -> bool:
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                return False
-            if not isinstance(data, dict):
-                return False
-            version = data.get("version")
-            stored_attempt = data.get("attempt")
-            passed = data.get("passed")
-            return (
-                type(version) is int
-                and version == 1
-                and data.get("job_key") == os.environ["JOB_KEY"]
-                and isinstance(passed, list)
-                and all(isinstance(x, str) and x for x in passed)
-                and type(stored_attempt) is int
-                and stored_attempt == run_attempt - 1
-            )
-
         restored = "false"
         if download_outcome == "success" and staging_dir.is_dir() and run_attempt > 1:
             candidate = staging_dir / state_file.name
-            if candidate.is_file() and is_valid_previous_attempt_state(candidate):
-                shutil.copy2(candidate, state_file)
-                restored = "true"
-                print(f"Restored test resume state from attempt {run_attempt - 1}: {state_file}")
+            if candidate.is_file():
+                helper_path = Path(os.environ["ACTION_PATH"].replace("\\", "/")).resolve().parents[2] / "tools" / "ci_build" / "test_resume.py"
+                spec = importlib.util.spec_from_file_location("ort_test_resume", helper_path)
+                if spec is not None and spec.loader is not None:
+                    test_resume = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(test_resume)
+                    os.environ["GITHUB_RUN_ATTEMPT"] = str(run_attempt)
+                    loaded = test_resume.load_resume_state(
+                        candidate,
+                        expected_job_key=os.environ["JOB_KEY"],
+                    )
+                    if loaded is not None and loaded.get("attempt") == run_attempt - 1:
+                        shutil.copy2(candidate, state_file)
+                        restored = "true"
+                        print(f"Restored test resume state from attempt {run_attempt - 1}: {state_file}")
 
         shutil.rmtree(staging_dir, ignore_errors=True)
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:

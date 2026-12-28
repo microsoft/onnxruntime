@@ -83,7 +83,7 @@ def load_resume_state(
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(data, dict):
         return None
@@ -281,7 +281,8 @@ def run_ctest_sharded(
 ) -> int:
     """Run CTest with independent resume units: non-sharded targets plus fixed GoogleTest shards.
 
-    Unit 1 (`<prefix>-other`): all CTest targets except `sharded_target` (`ctest -E ^<sharded_target>$`).
+    Unit 1 (`<prefix>-other`): all CTest targets except `sharded_target`
+    (`ctest -E ^<sharded_target>$ --no-tests=error`).
     Units 2..N+1 (`<prefix>-<sharded_target>-shard-0..K-1`): `sharded_target` run via CTest
     (`ctest -R ^<sharded_target>$ --no-tests=error`) with `GTEST_TOTAL_SHARDS=K` and `GTEST_SHARD_INDEX=i`.
     Each shard also guards against empty GoogleTest selections (`0 tests from 0 test suites`).
@@ -309,6 +310,7 @@ def run_ctest_sharded(
         "--parallel",
         str(parallel_jobs),
         "--output-on-failure",
+        "--no-tests=error",
     ]
     exact_pattern = f"^{re.escape(sharded_target)}$"
 
@@ -334,7 +336,7 @@ def run_ctest_sharded(
         rc = run_resumable_step(
             step_id=f"{unit_prefix}-{sharded_target}-shard-{shard_idx}",
             state_file=state_file,
-            command=[*base_cmd, "-R", exact_pattern, "--no-tests=error"],
+            command=[*base_cmd, "-R", exact_pattern],
             job_key=job_key,
             cwd=cwd,
             extra_env={

@@ -113,6 +113,13 @@ class TestResumeStateValidation(unittest.TestCase):
                 state_file.write_bytes(b"\xff\xfe\xfd")
                 self.assertIsNone(test_resume.load_resume_state(state_file, expected_job_key="webgpu_test"))
 
+                # Large integer string triggers ValueError (int_max_str_digits) and deep nesting triggers RecursionError
+                state_file.write_text('{"version": ' + ("9" * 5000) + "}", encoding="utf-8")
+                self.assertIsNone(test_resume.load_resume_state(state_file, expected_job_key="webgpu_test"))
+
+                state_file.write_text(("[" * 5000) + ("]" * 5000), encoding="utf-8")
+                self.assertIsNone(test_resume.load_resume_state(state_file, expected_job_key="webgpu_test"))
+
                 for bad_version in (True, 1.0, "1", 999):
                     with self.subTest(bad_version=bad_version):
                         state_file.write_text(
@@ -490,6 +497,32 @@ class TestStepAndShardResume(unittest.TestCase):
                 )
             self.assertNotEqual(rc_missing, 0)
 
+            # CTest fixture containing ONLY the sharded target must fail `ctest-other` (--no-tests=error)
+            # instead of marking `ctest-other` as passed with 0 tests.
+            only_provider_dir = d / "only_provider"
+            only_provider_dir.mkdir()
+            (only_provider_dir / "CTestTestfile.cmake").write_text(
+                f'add_test(onnxruntime_provider_test "{py}" "{fb}" "onnxruntime_provider_test")\n',
+                encoding="utf-8",
+            )
+            only_provider_state = only_provider_dir / "state.json"
+            with mock.patch.dict(
+                os.environ,
+                {"GITHUB_RUN_ID": "91", "GITHUB_SHA": "sha91", "GITHUB_RUN_ATTEMPT": "1"},
+                clear=False,
+            ):
+                rc_only_provider = test_resume.run_ctest_sharded(
+                    state_file=only_provider_state,
+                    job_key="win_webgpu_plugin",
+                    ctest_path=CTEST,
+                    config="Release",
+                    cwd=str(only_provider_dir),
+                    shard_count=2,
+                )
+            self.assertNotEqual(rc_only_provider, 0)
+            only_saved = json.loads(only_provider_state.read_text(encoding="utf-8"))
+            self.assertNotIn("ctest-other", only_saved["passed"])
+
 
 class TestWorkflowAndActionWiring(unittest.TestCase):
     def test_workflows_and_actions_parse_as_valid_yaml(self):
@@ -592,15 +625,26 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
             staging = Path(out1["staging_dir"])
             state_path = Path(out1["state_file"])
 
-            def _run_check(*, run_attempt: str, download_outcome: str, out_name: str) -> dict[str, str]:
+            def _run_check(
+                *,
+                run_attempt: str,
+                download_outcome: str,
+                out_name: str,
+                run_id: str = "5555",
+                sha: str = "abc5555",
+            ) -> dict[str, str]:
                 gh_out = root / out_name
                 env = {
                     **os.environ,
                     "JOB_KEY": job_key,
                     "RUN_ATTEMPT": run_attempt,
+                    "GITHUB_RUN_ID": run_id,
+                    "GITHUB_SHA": sha,
+                    "ORT_DISABLE_TEST_RESUME": "",
                     "STATE_FILE": out1["state_file"],
                     "STAGING_DIR": out1["staging_dir"],
                     "DOWNLOAD_OUTCOME": download_outcome,
+                    "ACTION_PATH": (ROOT / ".github/actions/restore-test-resume-state").as_posix(),
                     "GITHUB_OUTPUT": gh_out.as_posix(),
                 }
                 res = subprocess.run(
@@ -611,8 +655,17 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
                     line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines() if "=" in line
                 )
 
-            # Valid previous-attempt artifact with DOWNLOAD_OUTCOME=success restores cleanly
-            valid_payload = json.dumps({"version": 1, "job_key": job_key, "attempt": 2, "passed": ["ctest-other"]})
+            # Valid previous-attempt artifact with matching run_id/sha and DOWNLOAD_OUTCOME=success restores cleanly
+            valid_payload = json.dumps(
+                {
+                    "version": 1,
+                    "run_id": "5555",
+                    "sha": "abc5555",
+                    "job_key": job_key,
+                    "attempt": 2,
+                    "passed": ["ctest-other"],
+                }
+            )
             staging.mkdir(parents=True, exist_ok=True)
             (staging / state_path.name).write_text(valid_payload, encoding="utf-8")
             out_ok = _run_check(run_attempt="3", download_outcome="success", out_name="out_ok.txt")
@@ -629,39 +682,33 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
             self.assertFalse(state_path.exists())
             self.assertFalse(staging.exists())
 
-            # Invalid UTF-8, boolean/float version, and wrong/older attempt all fail closed without crashing
+            # Invalid UTF-8, huge int / deep nesting, missing/mismatched run_id/sha, boolean/float version & attempt,
+            # and wrong/older attempt all fail closed without crashing.
+            base_valid = {
+                "version": 1,
+                "run_id": "5555",
+                "sha": "abc5555",
+                "job_key": job_key,
+                "attempt": 2,
+                "passed": ["s1"],
+            }
             bad_cases: list[tuple[str, str, bytes]] = [
                 ("invalid_utf8", "3", b"\xff\xfe\xfd"),
+                ("huge_int", "3", ('{"version": ' + ("9" * 5000) + "}").encode("utf-8")),
+                ("deep_nesting", "3", (("[" * 5000) + ("]" * 5000)).encode("utf-8")),
                 (
-                    "bool_version",
+                    "missing_run_id_and_sha",
                     "3",
-                    json.dumps({"version": True, "job_key": job_key, "attempt": 2, "passed": ["s1"]}).encode("utf-8"),
+                    json.dumps({k: v for k, v in base_valid.items() if k not in {"run_id", "sha"}}).encode("utf-8"),
                 ),
-                (
-                    "float_version",
-                    "3",
-                    json.dumps({"version": 1.0, "job_key": job_key, "attempt": 2, "passed": ["s1"]}).encode("utf-8"),
-                ),
-                (
-                    "stale_older_attempt",
-                    "3",
-                    json.dumps({"version": 1, "job_key": job_key, "attempt": 1, "passed": ["s1"]}).encode("utf-8"),
-                ),
-                (
-                    "same_attempt",
-                    "3",
-                    json.dumps({"version": 1, "job_key": job_key, "attempt": 3, "passed": ["s1"]}).encode("utf-8"),
-                ),
-                (
-                    "bool_attempt",
-                    "2",
-                    json.dumps({"version": 1, "job_key": job_key, "attempt": True, "passed": ["s1"]}).encode("utf-8"),
-                ),
-                (
-                    "float_attempt",
-                    "3",
-                    json.dumps({"version": 1, "job_key": job_key, "attempt": 2.0, "passed": ["s1"]}).encode("utf-8"),
-                ),
+                ("mismatched_run_id", "3", json.dumps({**base_valid, "run_id": "9999"}).encode("utf-8")),
+                ("mismatched_sha", "3", json.dumps({**base_valid, "sha": "deadbeef"}).encode("utf-8")),
+                ("bool_version", "3", json.dumps({**base_valid, "version": True}).encode("utf-8")),
+                ("float_version", "3", json.dumps({**base_valid, "version": 1.0}).encode("utf-8")),
+                ("stale_older_attempt", "3", json.dumps({**base_valid, "attempt": 1}).encode("utf-8")),
+                ("same_attempt", "3", json.dumps({**base_valid, "attempt": 3}).encode("utf-8")),
+                ("bool_attempt", "2", json.dumps({**base_valid, "attempt": True}).encode("utf-8")),
+                ("float_attempt", "3", json.dumps({**base_valid, "attempt": 2.0}).encode("utf-8")),
             ]
             for label, attempt_str, raw_bytes in bad_cases:
                 with self.subTest(case=label):
