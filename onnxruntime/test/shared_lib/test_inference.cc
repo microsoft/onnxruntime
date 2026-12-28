@@ -610,6 +610,11 @@ TEST(CApiTest, TestInputPassThroughToOutput) {
   ASSERT_EQ(1U, inputs_epdevices.size());
   auto outputs_meminfos = session.GetMemoryInfoForOutputs();
   ASSERT_EQ(7U, outputs_meminfos.size());
+  // The output that is a graph input is not produced by any node, so it has no OrtEpDevice.
+  auto outputs_epdevices = session.GetEpDeviceForOutputs();
+  ASSERT_EQ(7U, outputs_epdevices.size());
+  ASSERT_TRUE(std::any_of(outputs_epdevices.begin(), outputs_epdevices.end(),
+                          [](const auto& device) { return device == nullptr; }));
 }
 
 TEST(CApiTest, TestDanglingInput) {

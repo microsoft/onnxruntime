@@ -3,6 +3,7 @@
 
 #include "core/session/utils.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <limits>
 #include <memory>
@@ -31,6 +32,7 @@
 
 #if !defined(ORT_MINIMAL_BUILD)
 #include "core/graph/model_editor_api_types.h"
+#include "core/session/abi_devices.h"
 #include "core/session/plugin_ep/ep_factory_internal.h"
 #include "core/session/plugin_ep/ep_plugin_provider_interfaces.h"
 #include "core/session/plugin_ep/ep_library_plugin.h"
@@ -899,6 +901,56 @@ Status GetVariantSelectionEpInfo(gsl::span<const std::unique_ptr<IExecutionProvi
   }
 
   return Status::OK();
+}
+
+namespace {
+// Returns true if `memory_info` is memory on `device`. The memory type is ignored, so a device's host-accessible
+// memory is on the device.
+bool IsMemoryOnDevice(const OrtMemoryInfo* memory_info, const OrtDevice& device) {
+  return memory_info != nullptr && memory_info->device.Type() == device.Type() &&
+         memory_info->device.Vendor() == device.Vendor() && memory_info->device.Id() == device.Id();
+}
+}  // namespace
+
+const OrtEpDevice* GetEpDeviceForSessionValue(const IExecutionProvider* ep, std::string_view ep_type,
+                                              gsl::span<const OrtEpDevice* const> environment_ep_devices,
+                                              const OrtDevice& value_location) {
+  // An EP created without selected OrtEpDevice instances (registered with a legacy API, or added as the CPU
+  // fallback) uses the environment's OrtEpDevice instances for the EP.
+  const bool use_selected_devices = ep != nullptr && !ep->GetEpDevices().empty();
+  const gsl::span<const OrtEpDevice* const> ep_devices =
+      use_selected_devices ? gsl::span<const OrtEpDevice* const>(ep->GetEpDevices()) : environment_ep_devices;
+  const auto is_candidate = [&](const OrtEpDevice* ep_device) {
+    return ep_device != nullptr && (use_selected_devices || ep_device->ep_name == ep_type);
+  };
+
+  // Accelerators commonly keep inputs and outputs in plain host memory, and it is also the default device of an EP
+  // that does not report one, so plain CPU memory does not tell which OrtEpDevice is used. CPU memory tagged with a
+  // vendor, such as an accelerator's shared memory, can.
+  const auto find_ep_device_on = [&](const OrtDevice& device) -> const OrtEpDevice* {
+    if (device.Type() == OrtDevice::CPU && device.Vendor() == OrtDevice::VendorIds::NONE) {
+      return nullptr;
+    }
+
+    const auto it = std::find_if(ep_devices.begin(), ep_devices.end(), [&](const OrtEpDevice* ep_device) {
+      return is_candidate(ep_device) && (IsMemoryOnDevice(ep_device->device_memory_info, device) ||
+                                         IsMemoryOnDevice(ep_device->host_accessible_memory_info, device));
+    });
+    return it != ep_devices.end() ? *it : nullptr;
+  };
+
+  if (const OrtEpDevice* ep_device = find_ep_device_on(value_location); ep_device != nullptr) {
+    return ep_device;
+  }
+
+  if (ep != nullptr) {
+    if (const OrtEpDevice* ep_device = find_ep_device_on(ep->GetDevice()); ep_device != nullptr) {
+      return ep_device;
+    }
+  }
+
+  const auto it = std::find_if(ep_devices.begin(), ep_devices.end(), is_candidate);
+  return it != ep_devices.end() ? *it : nullptr;
 }
 
 // Create session for model package workflow.

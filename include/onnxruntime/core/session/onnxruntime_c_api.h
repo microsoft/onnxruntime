@@ -6904,6 +6904,14 @@ struct OrtApi {
    * SessionOptionsSetEpSelectionPolicy or SessionOptionsSetEpSelectionPolicyDelegate,
    * or if the OrtEpDevice was manually added to the session using SessionOptionsAppendExecutionProvider_V2.
    *
+   * If the execution provider that consumes the input was created from OrtEpDevice instances, the returned
+   * OrtEpDevice is one of them. If there are several, it is the one with memory on the device that holds the input
+   * (see SessionGetMemoryInfoForInputs), otherwise the one with memory on the execution provider's default memory
+   * device, otherwise the first one. Plain CPU memory does not identify a device. If the execution provider was not
+   * created from OrtEpDevice instances (e.g. it was added with SessionOptionsAppendExecutionProvider_CUDA, or it is
+   * the CPU execution provider added as a fallback), the OrtEpDevice is chosen in the same way from the OrtEpDevice
+   * instances in the environment for that execution provider.
+   *
    * If an OrtEpDevice is not available for the input a nullptr is returned.
    *
    * The returned OrtEpDevice can be used to create an OrtSyncStream via CreateSyncStreamForEpDevice to asynchronously
@@ -7148,7 +7156,16 @@ struct OrtApi {
    * This allows validation that outputs are placed on the expected device for external resource sharing.
    *
    * The EP device for each output is determined by which execution provider will produce that output
-   * during inferencing. This information is useful for:
+   * during inferencing. If that execution provider was created from OrtEpDevice instances using
+   * SessionOptionsAppendExecutionProvider_V2 or automatic EP selection, the returned OrtEpDevice is one of them. If
+   * there are several, it is the one with memory on the device that holds the output (see
+   * SessionGetMemoryInfoForOutputs), otherwise the one with memory on the execution provider's default memory device,
+   * otherwise the first one. Plain CPU memory does not identify a device. Other execution providers use the
+   * OrtEpDevice instances in the environment for that execution provider in the same way. If an OrtEpDevice is not
+   * available for the output, including an output that is not produced by a node (e.g. a graph input that is also a
+   * graph output), nullptr is returned.
+   *
+   * This information is useful for:
    * - Validating that outputs will be placed on the expected device for external resource sharing
    * - Deciding whether to use external memory handles for outputs
    *
