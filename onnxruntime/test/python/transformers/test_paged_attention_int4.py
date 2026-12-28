@@ -1,3 +1,4 @@
+import functools
 import os
 import pathlib
 import re
@@ -376,7 +377,8 @@ def run_case(model, feeds, steps=1, updates=None, cuda_graph=False, config_entri
     return results
 
 
-def run_with_kernel(model, feeds, expected_kernel, **kwargs):
+def observe_kernels(model, feeds, **kwargs):
+    """Returns the results of run_case, the SDPA kernel of each dispatch, and the debug output that names them."""
     sys.stdout.flush()
     saved_fd = os.dup(1)
     try:
@@ -398,10 +400,51 @@ def run_with_kernel(model, feeds, expected_kernel, **kwargs):
         line for line in debug_output.splitlines() if "Operator=PagedAttention" in line and "SdpaKernel=" in line
     ]
     assert dispatches, f"Missing PagedAttention dispatch telemetry: {debug_output}"
-    kernels = [re.search(r"\bSdpaKernel=([A-Z0-9_]+)", line) for line in dispatches]
+    matches = [re.search(r"\bSdpaKernel=([A-Z0-9_]+)", line) for line in dispatches]
+    return results, [match and match.group(1) for match in matches], debug_output
+
+
+def run_with_kernel(model, feeds, expected_kernel, **kwargs):
+    results, kernels, debug_output = observe_kernels(model, feeds, **kwargs)
     expected_kernels = (expected_kernel,) if isinstance(expected_kernel, str) else expected_kernel
-    assert all(kernel is not None and kernel.group(1) in expected_kernels for kernel in kernels), debug_output
+    assert all(kernel in expected_kernels for kernel in kernels), debug_output
     return results
+
+
+@functools.cache
+def cudnn_prefill_supported(heads, kv_heads):
+    """Whether the shortest eligible prefill of a sequence over an INT8 cache runs on cuDNN SDPA.
+
+    Observing the dispatch keeps the kernel's device, cuDNN version and graph planning rules out of Python. A routing
+    regression would look like missing support, so ORT_TEST_REQUIRE_CUDNN_SDPA=1 demands cuDNN on SM 9.x, the only GPUs
+    with this route, instead of probing.
+    """
+    is_sm9 = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9
+    if is_sm9 and os.getenv("ORT_TEST_REQUIRE_CUDNN_SDPA") == "1":
+        return True
+    model, feeds, _ = make_case(
+        width=128,
+        heads=heads,
+        kv_heads=kv_heads,
+        lengths=(1024,),
+        past=(0,),
+        block_size=256,
+        activation_dtype=ml_dtypes.bfloat16,
+        cache_dtype=np.int8,
+    )
+    with patch.dict(os.environ, {"ORT_PAGED_CUDNN_PREFILL": "1"}):
+        kernels = observe_kernels(model, feeds)[1]
+    return all(kernel == "CUDNN_FLASH_ATTENTION" for kernel in kernels)
+
+
+def flash_prefill_kernel(window):
+    return "FLASH_ATTENTION_PAGED_INT8" if window > 0 else "FLASH_ATTENTION"
+
+
+def prefill_kernel(window, mode, heads, kv_heads):
+    """The kernel for ORT_PAGED_CUDNN_PREFILL=mode: FlashAttention when that is "0" or without cuDNN support."""
+    use_cudnn = mode != "0" and cudnn_prefill_supported(heads, kv_heads)
+    return "CUDNN_FLASH_ATTENTION" if use_cudnn else flash_prefill_kernel(window)
 
 
 class TestPagedAttentionInt4Helpers(unittest.TestCase):
@@ -1328,17 +1371,14 @@ class TestPagedAttentionInt4(unittest.TestCase):
                             outputs[1][name].view(np.uint8), reference.view(np.uint8), err_msg=name
                         )
 
-    @unittest.skipUnless(
-        torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9,
-        "The cuDNN prefill runs on SM 9.x",
-    )
+    @unittest.skipUnless(has_sm80_cuda(), "Requires SM80+ CUDA")
     def test_bf16_cudnn_prefill(self):
         # One sequence's causal prefill of at least 1024 tokens over an INT8 cache runs on cuDNN SDPA over the
         # dequantized staging buffers, bottom-right aligned to the cached context, with or without a sliding window, and
         # with key counts that are not multiples of its 128-row key tiles. Full attention reads its lengths back to drop
-        # the padding mask, which ORT_PAGED_CUDNN_PREFILL=2 keeps; ORT_PAGED_CUDNN_PREFILL=0 keeps FlashAttention. All
-        # match the FP32 reference. The bounds in attention_metadata must not move the mask, even when they agree.
-        flash = ("FLASH_ATTENTION", "FLASH_ATTENTION_PAGED_INT8")
+        # the padding mask, which ORT_PAGED_CUDNN_PREFILL=2 keeps; ORT_PAGED_CUDNN_PREFILL=0 keeps FlashAttention, and so
+        # does a GPU or cuDNN without support. All match the FP32 reference. The bounds in attention_metadata must not
+        # move the mask, even when they agree.
         for window, modes in ((-1, ("1", "2", "0")), (2048, ("1", "0"))):
             for lengths, past in (((2100,), (300,)), ((1024,), (0,)), ((1200,), (130,))):
                 model, feeds, expected = make_case(
@@ -1358,7 +1398,7 @@ class TestPagedAttentionInt4(unittest.TestCase):
                         with self.subTest(window=window, lengths=lengths, past=past, mode=mode, kv_bounds=kv_bounds):
                             feeds["attention_metadata"][1:] = kv_bounds
                             with patch.dict(os.environ, {"ORT_PAGED_CUDNN_PREFILL": mode}):
-                                kernel = flash if mode == "0" else "CUDNN_FLASH_ATTENTION"
+                                kernel = prefill_kernel(window, mode, heads=32, kv_heads=2)
                                 actual = run_with_kernel(model, feeds, kernel)[0]
                             np.testing.assert_allclose(
                                 actual["output"].astype(np.float32),
@@ -1367,13 +1407,31 @@ class TestPagedAttentionInt4(unittest.TestCase):
                                 rtol=5e-3,
                             )
 
-    @unittest.skipUnless(
-        torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9,
-        "The cuDNN prefill runs on SM 9.x",
-    )
+    @unittest.skipUnless(has_sm80_cuda(), "Requires SM80+ CUDA")
+    def test_bf16_prefill_without_cudnn(self):
+        # With cuDNN SDPA disabled, the prefills that would run on it take FlashAttention, as they do where cuDNN cannot
+        # run them.
+        environment = {"ORT_ENABLE_CUDNN_FLASH_ATTENTION": "0", "ORT_PAGED_CUDNN_PREFILL": "1"}
+        for window in (-1, 512):
+            with self.subTest(window=window), patch.dict(os.environ, environment):
+                self.check_case(
+                    expected_kernel=flash_prefill_kernel(window),
+                    width=128,
+                    heads=8,
+                    kv_heads=2,
+                    lengths=(1024,),
+                    past=(130,),
+                    block_size=256,
+                    window=window,
+                    activation_dtype=ml_dtypes.bfloat16,
+                    cache_dtype=np.int8,
+                )
+
+    @unittest.skipUnless(has_sm80_cuda(), "Requires SM80+ CUDA")
     @unittest.skipIf(os.getenv("ORT_PAGED_ATTENTION_TEST_RUNNER"), "Requires Python offset IO bindings")
-    def test_bf16_cudnn_prefill_unaligned_output(self):
-        # 1024 tokens fill the query capacity, so that cuDNN could write to the output of the op directly.
+    def test_bf16_cudnn_prefill_unaligned_buffers(self):
+        # 1024 tokens fill the query capacity, so that cuDNN could write to the output of the op directly. FlashAttention
+        # accesses both Q and the output in place.
         model, feeds, expected = make_case(
             width=128,
             heads=8,
@@ -1384,20 +1442,20 @@ class TestPagedAttentionInt4(unittest.TestCase):
             activation_dtype=ml_dtypes.bfloat16,
             cache_dtype=np.int8,
         )
-        for offset in (0, 2, 8):
-            with self.subTest(offset=offset):
-                offsets = {"output": offset}
-                actual = run_with_kernel(model, feeds, "CUDNN_FLASH_ATTENTION", input_byte_offsets=offsets)[0]
-                np.testing.assert_allclose(
-                    actual["output"].astype(np.float32), expected["output"].astype(np.float32), atol=6e-3, rtol=5e-3
-                )
+        for mode in ("1", "0"):
+            kernel = prefill_kernel(-1, mode, heads=8, kv_heads=2)
+            for offsets in ({}, {"output": 2}, {"output": 8}, {"query": 2}, {"query": 8, "output": 2}):
+                with (
+                    self.subTest(mode=mode, offsets=offsets),
+                    patch.dict(os.environ, {"ORT_PAGED_CUDNN_PREFILL": mode}),
+                ):
+                    actual = run_with_kernel(model, feeds, kernel, input_byte_offsets=offsets)[0]
+                    np.testing.assert_allclose(
+                        actual["output"].astype(np.float32), expected["output"].astype(np.float32), atol=6e-3, rtol=5e-3
+                    )
 
-    @unittest.skipUnless(
-        torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9,
-        "The cuDNN prefill runs on SM 9.x",
-    )
+    @unittest.skipUnless(has_sm80_cuda(), "Requires SM80+ CUDA")
     def test_bf16_cudnn_prefill_unmapped_pages(self):
-        flash = ("FLASH_ATTENTION", "FLASH_ATTENTION_PAGED_INT8")
         for window, modes in ((-1, ("1", "2", "0")), (2048, ("1", "0"))):
             length, past, block_size = 1200, 4000, 256
             model, feeds, expected = make_case(
@@ -1414,7 +1472,7 @@ class TestPagedAttentionInt4(unittest.TestCase):
             mapped = feeds["block_table"].copy()
             first_visible = max(0, past - window + 1) // block_size if window > 0 else 0
             for mode in modes:
-                kernel = flash if mode == "0" else "CUDNN_FLASH_ATTENTION"
+                kernel = prefill_kernel(window, mode, heads=8, kv_heads=2)
                 with patch.dict(os.environ, {"ORT_PAGED_CUDNN_PREFILL": mode}):
                     # A runtime may unmap the pages that no query token's window reaches.
                     with self.subTest(window=window, mode=mode, page="below the window"):

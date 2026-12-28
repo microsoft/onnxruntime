@@ -1353,7 +1353,8 @@ round up to a power of two, or to a multiple of 8192 past that.
 The capacities set a memory contract. The prologue writes Q straight into a
 `[q_capacity, num_heads, head_size]` buffer. Attention goes to the op's output when the step fills
 the capacity and the output is 16-byte aligned (cuDNN returns wrong values otherwise), else to a
-padded output buffer that is copied back. The staging rows from `s_kv` up
+padded output buffer that is copied back. FlashAttention would fault on a Q or an output that is not
+16-byte aligned, so the op stages those for it, too. The staging rows from `s_kv` up
 to the next multiple of 256 are zeroed: cuDNN reads whole 128-row key tiles, and a NaN in a masked
 row would still reach the output through a zero probability. The window-aware gather starts at a
 multiple of 256 keys for the same reason.
@@ -1368,7 +1369,11 @@ over the same staging buffers behaves identically, so choosing cuDNN does not ch
 backends with the FP32 reference for full and windowed attention, both ways to pass the lengths, a
 first chunk without cached context, key counts that are not multiples of the key tile, and
 `attention_metadata` bounds that agree with each other but exceed the actual length.
-`test_bf16_cudnn_prefill_unmapped_pages` unmaps every page below the window, and one inside it.
+`test_bf16_cudnn_prefill_unmapped_pages` unmaps every page below the window, and one inside it, and
+`test_bf16_cudnn_prefill_unaligned_buffers` binds Q and the output at unaligned addresses. These
+tests first observe whether the GPU, the cuDNN version and its graph planning support this route, and
+expect FlashAttention if not; `ORT_TEST_REQUIRE_CUDNN_SDPA=1` makes that a failure on SM 9.x.
+`test_bf16_prefill_without_cudnn` checks the fallback on every GPU.
 
 ## 9. Feature: Sliding Window Attention
 

@@ -1276,8 +1276,8 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
     const auto aligned16 = [](const Tensor* tensor) {
       return tensor == nullptr || reinterpret_cast<uintptr_t>(tensor->DataRaw()) % 16 == 0;
     };
-    const bool q_staged =
-        needs_qk_prologue || parameters.is_packed_qkv || k_quant_type_ == KVQuantizationType::PER_CHANNEL;
+    const bool q_densified = needs_qk_prologue || parameters.is_packed_qkv;
+    const bool q_staged = q_densified || k_quant_type_ == KVQuantizationType::PER_CHANNEL;
     const bool xqa_inputs_aligned =
         (q_staged || aligned16(query)) && aligned16(key_cache) && aligned16(value_cache);
     // A PER_CHANNEL K scale reaches XQA by being folded into the fp16/bf16 query, which only the
@@ -2079,6 +2079,21 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
       data.cudnn_prefill_kv_capacity = cudnn_prefill_params.kv_capacity;
       data.cudnn_prefill_staging_rows = (total_kv_tokens + 255) / 256 * 256;
     }
+    // FlashAttention also accesses Q and its output 16 bytes at a time, in place unless Q was densified.
+    IAllocatorUniquePtr<void> flash_query_buffer;
+    IAllocatorUniquePtr<void> flash_output_buffer;
+    if (use_flash_attention && !use_cudnn_prefill) {
+      if (!q_densified && !aligned16(query)) {
+        flash_query_buffer = GetScratchBuffer<void>(query->SizeInBytes(), GetComputeStream(context));
+        CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(flash_query_buffer.get(), query->DataRaw(), query->SizeInBytes(),
+                                             cudaMemcpyDeviceToDevice, cuda_stream));
+        data.query = reinterpret_cast<const CudaT*>(flash_query_buffer.get());
+      }
+      if (!aligned16(output)) {
+        flash_output_buffer = GetScratchBuffer<void>(output->SizeInBytes(), GetComputeStream(context));
+        data.output = reinterpret_cast<CudaT*>(flash_output_buffer.get());
+      }
+    }
     if (use_cudnn_paged || use_cudnn_prefill) {
       data.cudnn_allocator = Info().GetAllocator(OrtMemType::OrtMemTypeDefault);
       if (!data.cudnn_allocator) {
@@ -2116,6 +2131,10 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
       ORT_RETURN_IF_ERROR(LaunchSigmoidOutputGate<CudaT>(
           data.output, data.output_gate, output->Shape().Size(), parameters.v_hidden_size,
           data.output_gate_stride > 0 ? data.output_gate_stride : parameters.v_hidden_size, cuda_stream));
+    }
+    if (flash_output_buffer != nullptr) {
+      CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(output->MutableDataRaw(), flash_output_buffer.get(), output->SizeInBytes(),
+                                           cudaMemcpyDeviceToDevice, cuda_stream));
     }
     return Status::OK();
   }  // end if constexpr (std::is_same_v<TK, TV>)
