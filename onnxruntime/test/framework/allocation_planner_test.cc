@@ -1225,6 +1225,69 @@ TEST_F(PlannerTest, ReuseIndexAvoidsQuadraticShapeQueries) {
 }
 #endif
 
+// Verify that a large dead buffer (>= 64 KiB) stays reusable across short bottleneck blocks
+// when cumulative intervening kAllocate bytes remain below its own size (e.g. ResNet Bottleneck).
+TEST_F(PlannerTest, PreserveFreelistBufferWhenInterveningBelowSize) {
+  std::string X0("X0"), A("A"), B1("B1"), B2("B2"), B3("B3"), C("C"), Y("Y");
+
+  AddNormalNode(X0, A);   // step 0
+  AddNormalNode(A, B1);   // step 1: A (1 MiB) dies here
+  AddNormalNode(B1, B2);  // step 2: fresh kAllocate (512 KiB < 1 MiB); B1 dies
+  AddNormalNode(B2, B3);  // step 3: reuses B1 (0 new kAllocate bytes)
+  AddNormalNode(B3, C);   // step 4: reuses A (only 512 KiB intervening < 1 MiB)
+  AddNormalNode(C, Y);    // step 5
+
+  Shape shape_big{256, 1024};   // 1 MiB (fp32)
+  Shape shape_mid1{128, 1024};  // 512 KiB (fp32)
+  Shape shape_mid2{256, 512};   // 512 KiB (fp32), distinct shape -> fresh kAllocate
+  SetShape({{X0, &shape_big.value},
+            {A, &shape_big.value},
+            {B1, &shape_mid1.value},
+            {B2, &shape_mid2.value},
+            {B3, &shape_mid1.value},
+            {C, &shape_big.value},
+            {Y, &shape_big.value}});
+
+  CreatePlan();
+  CheckAllocKind(A, AllocKind::kAllocate);
+  CheckAllocKind(C, AllocKind::kReuse);
+}
+
+// Verify that a large dead buffer (>= 64 KiB) is evicted from freelist once cumulative
+// intervening kAllocate bytes on the same device reach its own size (e.g. U-Net encoder -> decoder),
+// so it is freed immediately after its last use instead of being pinned across the bottleneck.
+TEST_F(PlannerTest, EvictStaleFreelistBufferWhenInterveningReachesSize) {
+  std::string X0("X0"), A("A"), B1("B1"), B2("B2"), B3("B3"), C("C"), Y("Y");
+
+  // X0 -> A (1 MiB) -> B1 (512 KiB) -> B2 (512 KiB) -> B3 (512 KiB) -> C (1 MiB) -> Y
+  // A dies at step 1. B2 (512 KiB, distinct shape) + B3 (512 KiB, distinct shape) = 1 MiB >= 1 MiB
+  // -> A is evicted and freed at step 1 instead of pinned across steps 2..4!
+  AddNormalNode(X0, A);   // step 0
+  AddNormalNode(A, B1);   // step 1: A dies here
+  AddNormalNode(B1, B2);  // step 2: fresh kAllocate (512 KiB)
+  AddNormalNode(B2, B3);  // step 3: fresh kAllocate (512 KiB) -> total 1 MiB >= 1 MiB -> evicts A
+  AddNormalNode(B3, C);   // step 4: A was evicted -> fresh kAllocate
+  AddNormalNode(C, Y);    // step 5
+
+  Shape shape_big{256, 1024};  // 1 MiB (fp32)
+  Shape shape_m1{128, 1024};   // 512 KiB (fp32)
+  Shape shape_m2{256, 512};    // 512 KiB (fp32)
+  Shape shape_m3{512, 256};    // 512 KiB (fp32)
+  SetShape({{X0, &shape_big.value},
+            {A, &shape_big.value},
+            {B1, &shape_m1.value},
+            {B2, &shape_m2.value},
+            {B3, &shape_m3.value},
+            {C, &shape_big.value},
+            {Y, &shape_big.value}});
+
+  CreatePlan();
+
+  CheckAllocKind(A, AllocKind::kAllocate);
+  CheckAllocKind(C, AllocKind::kAllocate);
+  CheckFreed(1, {A});
+}
+
 // Test operator<< to output details of an allocation & execution plan.
 TEST_F(PlannerTest, PlanOutputTest) {
   // tensor variables:
