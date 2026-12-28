@@ -175,10 +175,11 @@ __global__ void __launch_bounds__(128, 2) PagedGqaVerifySm90Kernel(const PagedGq
     if (lane == 0) token_ranges[warp] = r;
   }
   if (p.metadata_ready) onnxruntime::cuda::PdlWait();
-  const float qk_scale = p.scale * (p.qk_scale_mult != nullptr ? *p.qk_scale_mult : 1.0f) * kLog2E;
+  const ScoreScale score_scale = SplitScoreScale(p.scale, p.qk_scale_mult != nullptr ? *p.qk_scale_mult : 1.0f);
 
-  // Q: warp w copies its token's rows, in BF16, to rows 16 w + r. Eight consecutive lanes cover one 128-byte row of a
-  // panel. Not __ldg: Q's producer may still be running before PdlWait(), and ptxas hoisted read-only loads above it.
+  // Q: warp w copies its token's rows, in BF16 and with their part of the scale, to rows 16 w + r. Eight consecutive
+  // lanes cover one 128-byte row of a panel. Not __ldg: Q's producer may still be running before PdlWait(), and ptxas
+  // hoisted read-only loads above it.
   {
     const __nv_bfloat16* rows =
         p.query + (static_cast<int64_t>(q) * p.num_heads + static_cast<int64_t>(hk) * group) * kHead;
@@ -186,9 +187,11 @@ __global__ void __launch_bounds__(128, 2) PagedGqaVerifySm90Kernel(const PagedGq
     for (int i = 0; i < 8; ++i) {
       const int c = lane + 32 * i;
       const int r = c >> 4;
+      const uint4 v = q < p.tokens && r < group ? *reinterpret_cast<const uint4*>(rows + r * kHead + (c & 15) * 8)
+                                                : make_uint4(0u, 0u, 0u, 0u);
       *reinterpret_cast<uint4*>(TileChunk(q_tile, kQueryRows, kRows * warp + r, c & 15)) =
-          q < p.tokens && r < group ? *reinterpret_cast<const uint4*>(rows + r * kHead + (c & 15) * 8)
-                                    : make_uint4(0u, 0u, 0u, 0u);
+          make_uint4(MulBf16x2(v.x, score_scale.query), MulBf16x2(v.y, score_scale.query),
+                     MulBf16x2(v.z, score_scale.query), MulBf16x2(v.w, score_scale.query));
     }
   }
   __syncthreads();
@@ -283,7 +286,7 @@ __global__ void __launch_bounds__(128, 2) PagedGqaVerifySm90Kernel(const PagedGq
 
         // Scaled before the masking: the scale may be negative, which would turn a masked -inf into +inf.
 #pragma unroll
-        for (int i = 0; i < 64; ++i) s[i] *= qk_scale;
+        for (int i = 0; i < 64; ++i) s[i] *= score_scale.sum;
         const int key0 = tile * kKeys;
         const bool all_visible = mine && key0 >= me.lo && key0 + kKeys <= me.step_begin;
         if (!all_visible) {
