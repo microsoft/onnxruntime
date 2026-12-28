@@ -75,6 +75,10 @@ struct OrtValue {
     return type_;
   }
 
+  bool operator==(const OrtValue& other) const {
+    return (data_ == other.data_) && (type_ == other.type_);
+  }
+
  private:
   std::shared_ptr<void> data_;
   onnxruntime::MLDataType type_{nullptr};
