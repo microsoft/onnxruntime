@@ -439,9 +439,13 @@ static Status FinalizeSessionOptions(const SessionOptions& user_provided_session
       return status;
     }
 
-    // File-source capabilities are independent of model-supplied configuration.
+    // File-source capabilities and caller-supplied external initializer overrides are independent of model metadata.
     constructed_session_options.external_initializer_file_sources =
         user_provided_session_options.external_initializer_file_sources;
+    if (user_provided_session_options.external_initializer_file_sources) {
+      constructed_session_options.external_initializers =
+          user_provided_session_options.external_initializers;
+    }
 
     // use the constructed session options
     finalized_session_options = constructed_session_options;
@@ -1242,6 +1246,28 @@ common::Status InferenceSession::LoadWithLoader(std::function<common::Status(std
   return status;
 }
 
+#if !defined(ORT_MINIMAL_BUILD)
+static ModelOptions MakeSessionModelOptions(
+    const SessionOptions& session_options,
+    bool allow_released_opsets_only,
+    bool strict_shape_type_inference,
+    CheckLoadCancellationFn check_load_cancellation_fn) {
+  ModelOptions opts{allow_released_opsets_only, strict_shape_type_inference,
+                    std::move(check_load_cancellation_fn),
+                    session_options.external_initializer_file_sources};
+#if !defined(DISABLE_EXTERNAL_INITIALIZERS)
+  if (session_options.external_initializer_file_sources &&
+      !session_options.external_initializers.empty()) {
+    opts.external_initializers = &session_options.external_initializers;
+    opts.use_external_initializer_buffers_directly =
+        session_options.config_options.GetConfigOrDefault(
+            kOrtSessionOptionsConfigUseExternalInitializerFileBuffersDirectly, "0") == "1";
+  }
+#endif
+  return opts;
+}
+#endif
+
 common::Status InferenceSession::LoadOnnxModel(const PathString& model_uri) {
   model_location_ = model_uri;
   auto loader = [this, model_uri](std::shared_ptr<onnxruntime::Model>& model) {
@@ -1257,8 +1283,8 @@ common::Status InferenceSession::LoadOnnxModel(const PathString& model_uri) {
                                                  kOrtSessionOptionsConfigStrictShapeTypeInference, "0") == "1";
     const bool allow_released_opsets_only = session_options_.config_options.GetConfigOrDefault(
                                                 kOrtSessionOptionsConfigStrictAllowReleasedOpsetsOnly, "1") == "1";
-    ModelOptions model_opts{allow_released_opsets_only, strict_shape_type_inference, check_load_cancellation_fn_,
-                            session_options_.external_initializer_file_sources};
+    ModelOptions model_opts = MakeSessionModelOptions(
+        session_options_, allow_released_opsets_only, strict_shape_type_inference, check_load_cancellation_fn_);
 
     // When set, the external initializers folder overrides the model's own directory as the
     // base for resolving external data. The model bytes are still read from model_uri.
@@ -1364,8 +1390,8 @@ common::Status InferenceSession::Load(const void* model_data, int model_data_len
 
     return onnxruntime::Model::Load(std::move(model_proto), model_location_, model,
                                     HasLocalSchema() ? &custom_schema_registries_ : nullptr, *session_logger_,
-                                    ModelOptions{allow_released_opsets_only, strict_shape_type_inference,
-                                                 check_load_cancellation_fn_, session_options_.external_initializer_file_sources});
+                                    MakeSessionModelOptions(session_options_, allow_released_opsets_only,
+                                                            strict_shape_type_inference, check_load_cancellation_fn_));
   };
 
   return LoadWithLoader(loader, "model_loading_array");
@@ -1432,8 +1458,8 @@ common::Status InferenceSession::LoadOnnxModel(ModelProto model_proto) {
     // This call will move model_proto to the constructed model instance
     return onnxruntime::Model::Load(std::move(model_proto), model_location_, model,
                                     HasLocalSchema() ? &custom_schema_registries_ : nullptr, *session_logger_,
-                                    ModelOptions{allow_released_opsets_only, strict_shape_type_inference,
-                                                 check_load_cancellation_fn_, session_options_.external_initializer_file_sources});
+                                    MakeSessionModelOptions(session_options_, allow_released_opsets_only,
+                                                            strict_shape_type_inference, check_load_cancellation_fn_));
   };
 
   return LoadWithLoader(loader, "model_loading_proto");
@@ -1465,8 +1491,8 @@ common::Status InferenceSession::Load(std::istream& model_istream, bool allow_re
 #endif
     const bool strict_shape_type_inference = session_options_.config_options.GetConfigOrDefault(
                                                  kOrtSessionOptionsConfigStrictShapeTypeInference, "0") == "1";
-    ModelOptions model_opts{allow_released_opsets_only, strict_shape_type_inference, check_load_cancellation_fn_,
-                            session_options_.external_initializer_file_sources};
+    ModelOptions model_opts = MakeSessionModelOptions(
+        session_options_, allow_released_opsets_only, strict_shape_type_inference, check_load_cancellation_fn_);
 
     PathString external_data_model_path = GetExternalInitializersFolderModelPath(session_options_.config_options);
     if (!external_data_model_path.empty()) {
@@ -1509,8 +1535,8 @@ common::Status InferenceSession::Load() {
     // Pass on ownership of the parsed ModelProto to the Model instance (its job here is done by this stage)
     return Model::Load(std::move(this->model_proto_), model_location_, model,
                        HasLocalSchema() ? &custom_schema_registries_ : nullptr, *session_logger_,
-                       ModelOptions{allow_released_opsets_only, strict_shape_type_inference, check_load_cancellation_fn_,
-                                    session_options_.external_initializer_file_sources});
+                       MakeSessionModelOptions(session_options_, allow_released_opsets_only,
+                                               strict_shape_type_inference, check_load_cancellation_fn_));
   };
 
   return LoadWithLoader(loader, "model_loading_from_saved_proto");
@@ -1540,10 +1566,10 @@ common::Status InferenceSession::Load(const OrtModel& model_editor_api_model) {
   std::unique_ptr<Model> tmp_model;
   ORT_RETURN_IF_ERROR(Model::LoadFromModelEditorApiModel(model_editor_api_model,
                                                          HasLocalSchema() ? &custom_schema_registries_ : nullptr,
-                                                         ModelOptions{allow_released_opsets_only,
-                                                                      strict_shape_type_inference,
-                                                                      check_load_cancellation_fn_,
-                                                                      session_options_.external_initializer_file_sources},
+                                                         MakeSessionModelOptions(session_options_,
+                                                                                 allow_released_opsets_only,
+                                                                                 strict_shape_type_inference,
+                                                                                 check_load_cancellation_fn_),
                                                          *session_logger_, tmp_model));
 
   model_ = std::move(tmp_model);
@@ -2998,23 +3024,37 @@ common::Status InferenceSession::Initialize() {
                                           kOrtSessionOptionsConfigUseExternalInitializerFileBuffersDirectly, "0") ==
                                       "1";
     if (!session_options_.external_initializers.empty()) {
-      for (auto& [name, value] : session_options_.external_initializers) {
-        const auto& tensor = value.Get<Tensor>();
-        if (tensor.Location().device.Type() != OrtDevice::CPU) {
-#ifdef ENABLE_STRIDED_TENSORS
-          ORT_RETURN_IF_NOT(tensor.IsContiguous(), "External initializer ", name, " must be contiguous.");
-#endif
-          ORT_RETURN_IF_NOT(!tensor.IsDataTypeString(),
-                            "External initializer ", name, " cannot be a device string tensor.");
-          // Graph optimizers and shape inference require host-readable initializer data.
-          Tensor cpu_tensor(tensor.DataType(), tensor.Shape(), CPUAllocator::DefaultInstance());
-          ORT_RETURN_IF_ERROR_SESSIONID_(data_transfer_mgr_.CopyTensor(tensor, cpu_tensor));
-          Tensor::InitOrtValue(std::move(cpu_tensor), value);
+      if (session_options_.external_initializer_file_sources) {
+        // CPU external initializer overrides were already applied during Model construction
+        // before file-source lookup and initial Graph::Resolve. Retain only device overrides here.
+        for (auto it = session_options_.external_initializers.begin();
+             it != session_options_.external_initializers.end();) {
+          if (it->second.Get<Tensor>().Location().device.Type() == OrtDevice::CPU) {
+            it = session_options_.external_initializers.erase(it);
+          } else {
+            ++it;
+          }
         }
       }
-      ORT_RETURN_IF_ERROR_SESSIONID_(
-          graph.InjectExternalInitializedTensors(session_options_.external_initializers, use_buffers_directly));
-      InlinedHashMap<std::string, OrtValue>{}.swap(session_options_.external_initializers);
+      if (!session_options_.external_initializers.empty()) {
+        for (auto& [name, value] : session_options_.external_initializers) {
+          const auto& tensor = value.Get<Tensor>();
+          if (tensor.Location().device.Type() != OrtDevice::CPU) {
+#ifdef ENABLE_STRIDED_TENSORS
+            ORT_RETURN_IF_NOT(tensor.IsContiguous(), "External initializer ", name, " must be contiguous.");
+#endif
+            ORT_RETURN_IF_NOT(!tensor.IsDataTypeString(),
+                              "External initializer ", name, " cannot be a device string tensor.");
+            // Graph optimizers and shape inference require host-readable initializer data.
+            Tensor cpu_tensor(tensor.DataType(), tensor.Shape(), CPUAllocator::DefaultInstance());
+            ORT_RETURN_IF_ERROR_SESSIONID_(data_transfer_mgr_.CopyTensor(tensor, cpu_tensor));
+            Tensor::InitOrtValue(std::move(cpu_tensor), value);
+          }
+        }
+        ORT_RETURN_IF_ERROR_SESSIONID_(
+            graph.InjectExternalInitializedTensors(session_options_.external_initializers, use_buffers_directly));
+        InlinedHashMap<std::string, OrtValue>{}.swap(session_options_.external_initializers);
+      }
     }
 
     if (!session_options_.external_initializer_files_mmap.empty()) {

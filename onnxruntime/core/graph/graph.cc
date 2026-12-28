@@ -3603,51 +3603,97 @@ common::Status Graph::TypeCheckInputsAndInitializers() {
 }
 
 void Graph::NodeToProtoForFileSourceChecker(const Node& node, NodeProto& node_proto) {
-  node.ToProto(node_proto);
+  node_proto.Clear();
+  node_proto.set_name(node.Name());
+  node_proto.set_op_type(node.OpType());
+  if (!node.Domain().empty()) {
+    node_proto.set_domain(node.Domain());
+  }
+  if (!node.Overload().empty()) {
+    node_proto.set_overload(node.Overload());
+  }
+  if (!node.Description().empty()) {
+    node_proto.set_doc_string(node.Description());
+  }
   const auto subgraphs = node.GetAttributeNameToSubgraphMap();
-  for (auto& attribute : *node_proto.mutable_attribute()) {
-    const auto subgraph = subgraphs.find(attribute.name());
+  for (const auto& [attr_name, attribute] : node.GetAttributes()) {
+    auto* out_attr = node_proto.add_attribute();
+    const auto subgraph = subgraphs.find(attr_name);
     if (subgraph != subgraphs.end()) {
-      subgraph->second->ToGraphProtoForFileSourceChecker(*attribute.mutable_g());
+      out_attr->set_name(attribute.name());
+      out_attr->set_type(attribute.type());
+      if (attribute.has_doc_string()) {
+        out_attr->set_doc_string(attribute.doc_string());
+      }
+      if (attribute.has_ref_attr_name()) {
+        out_attr->set_ref_attr_name(attribute.ref_attr_name());
+      }
+      subgraph->second->ToGraphProtoForFileSourceChecker(*out_attr->mutable_g());
+    } else {
+      *out_attr = attribute;
     }
+  }
+  for (const auto* input_def : node.InputDefs()) {
+    node_proto.add_input(input_def->Name());
+  }
+  for (const auto* output_def : node.OutputDefs()) {
+    node_proto.add_output(output_def->Name());
   }
 }
 
 void Graph::ToGraphProtoForFileSourceChecker(GraphProto& graph_proto) const {
-  graph_proto = *graph_proto_;
-  graph_proto.clear_node();
-  GraphViewer viewer{*this};
-  for (const auto index : viewer.GetNodesInTopologicalOrder()) {
-    NodeToProtoForFileSourceChecker(*GetNode(index), *graph_proto.add_node());
+  graph_proto.Clear();
+  if (graph_proto_->has_name()) {
+    graph_proto.set_name(graph_proto_->name());
   }
+  if (graph_proto_->has_doc_string()) {
+    graph_proto.set_doc_string(graph_proto_->doc_string());
+  }
+  *graph_proto.mutable_input() = graph_proto_->input();
+  *graph_proto.mutable_output() = graph_proto_->output();
+  *graph_proto.mutable_value_info() = graph_proto_->value_info();
+  *graph_proto.mutable_quantization_annotation() = graph_proto_->quantization_annotation();
+#if !defined(DISABLE_SPARSE_TENSORS)
+  *graph_proto.mutable_sparse_initializer() = graph_proto_->sparse_initializer();
+#endif
+
+  CheckerContext tensor_ctx;
+  tensor_ctx.set_ir_version(gsl::narrow_cast<int>(IrVersion()));
+  tensor_ctx.set_opset_imports(DomainToVersionMap());
+  tensor_ctx.set_schema_registry(schema_registry_.get());
+  tensor_ctx.set_model_dir(ToUTF8String(ModelPath().parent_path().native()));
 
   InlinedHashSet<std::string> inputs;
   for (const auto& input : graph_proto.input()) {
     inputs.insert(input.name());
   }
-  auto& initializers = *graph_proto.mutable_initializer();
-  initializers.erase(
-      std::remove_if(initializers.begin(), initializers.end(),
-                     [&](const TensorProto& tensor) {
-                       ORT_ENFORCE(!utils::HasExternalDataInFile(tensor),
-                                   "File-source initializer was not injected: ", tensor.name());
-                       if (!utils::HasExternalDataInMemory(tensor)) {
-                         return false;
-                       }
-                       ORT_ENFORCE(!tensor.name().empty(), "Tensor initializers must have a non-empty name");
-                       const bool new_input = inputs.insert(tensor.name()).second;
-                       ORT_ENFORCE(IrVersion() > 3 || !new_input,
-                                   tensor.name(), " in initializer but not in graph input");
-                       // Injection already checked these tensors' type, shape and file ranges.
-                       // Rebind their names in the checker view without copying mapped data.
-                       if (new_input) {
-                         auto* input = graph_proto.add_input();
-                         input->set_name(tensor.name());
-                         *input->mutable_type() = utils::TypeProtoFromTensorProto(tensor);
-                       }
-                       return true;
-                     }),
-      initializers.end());
+  for (const auto& tensor : graph_proto_->initializer()) {
+    ORT_ENFORCE(!utils::HasExternalDataInFile(tensor),
+                "File-source initializer was not injected: ", tensor.name());
+    if (!utils::HasExternalDataInMemory(tensor)) {
+      checker::check_tensor(tensor, tensor_ctx);
+      if (IrVersion() <= 3 && inputs.find(tensor.name()) == inputs.end()) {
+        *graph_proto.add_initializer() = tensor;
+        continue;
+      }
+    }
+    ORT_ENFORCE(!tensor.name().empty(), "Tensor initializers must have a non-empty name");
+    const bool new_input = inputs.insert(tensor.name()).second;
+    ORT_ENFORCE(IrVersion() > 3 || !new_input,
+                tensor.name(), " in initializer but not in graph input");
+    // Validate embedded initializers in place and rebind both embedded and mapped initializers
+    // as typed graph inputs in the checker view so large tensor payloads are never copied.
+    if (new_input) {
+      auto* input = graph_proto.add_input();
+      input->set_name(tensor.name());
+      *input->mutable_type() = utils::TypeProtoFromTensorProto(tensor);
+    }
+  }
+
+  GraphViewer viewer{*this};
+  for (const auto index : viewer.GetNodesInTopologicalOrder()) {
+    NodeToProtoForFileSourceChecker(*GetNode(index), *graph_proto.add_node());
+  }
 }
 
 Status Graph::VerifyNodeAndOpMatch(const ResolveOptions& options) {
@@ -4524,11 +4570,13 @@ Status Graph::InjectExternalInitializersFromFileSources(
   if constexpr (endian::native != endian::little) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "File-source initializer loading requires a little-endian host.");
   }
-  std::vector<Graph*> subgraphs;
-  FindAllSubgraphs(subgraphs);
-  auto inject = [&](Graph& graph) -> Status {
-    graph.file_source_initializers_injected_ = true;
+  auto inject_recursive = [&](auto& self, Graph& graph, bool& subtree_injected) -> Status {
+    bool local_injected = false;
     for (auto& proto : *graph.graph_proto_->mutable_initializer()) {
+      if (graph.owning_model_.IsLoadCanceled()) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, MODEL_LOAD_CANCELED,
+                               "Graph loading canceled due to user request.");
+      }
       if (!utils::HasExternalDataInFile(proto)) {
         continue;
       }
@@ -4568,22 +4616,28 @@ Status Graph::InjectExternalInitializersFromFileSources(
       ORT_RETURN_IF(info->GetOffset() < 0 ||
                         (info->GetLength() != 0 && info->GetLength() != bytes),
                     "Invalid registered external initializer range: ", name);
-      if (bytes == 0) {
-        uint64_t file_length = 0;
-        ORT_RETURN_IF_ERROR(source->second->GetLength(file_length));
-        ORT_RETURN_IF(static_cast<uint64_t>(info->GetOffset()) > file_length,
-                      "Invalid registered external initializer range: ", name);
-      }
+      uint64_t file_length = 0;
+      ORT_RETURN_IF_ERROR(source->second->GetLength(file_length));
+      ORT_RETURN_IF(SafeInt<uint64_t>(info->GetOffset()) + bytes > file_length,
+                    "Invalid registered external initializer range: ", name);
+
       auto mapping = std::make_shared<RandomAccessFile::MappedMemoryPtr>();
-      ORT_RETURN_IF_ERROR(source->second->Map(info->GetOffset(), bytes, *mapping));
+      const Status map_status = source->second->Map(info->GetOffset(), bytes, *mapping);
       const auto* type = DataTypeImpl::TensorTypeFromONNXEnum(proto.data_type())->GetElementType();
       const auto shape = utils::GetTensorShapeFromTensorProto(proto);
       std::unique_ptr<Tensor> tensor;
-      if (proto.data_type() == TensorProto_DataType_BOOL ||
+      if (!map_status.IsOK() ||
+          proto.data_type() == TensorProto_DataType_BOOL ||
           reinterpret_cast<uintptr_t>(mapping->get()) % std::max<size_t>(type->Size(), 1) != 0) {
         tensor = std::make_unique<Tensor>(type, shape, CPUAllocator::DefaultInstance());
         if (bytes != 0) {
-          std::memcpy(tensor->MutableDataRaw(), mapping->get(), bytes);
+          if (map_status.IsOK()) {
+            std::memcpy(tensor->MutableDataRaw(), mapping->get(), bytes);
+          } else {
+            ORT_RETURN_IF_ERROR(source->second->Read(
+                info->GetOffset(),
+                gsl::make_span(static_cast<char*>(tensor->MutableDataRaw()), bytes)));
+          }
         }
         mapping.reset();
         utils::NormalizeBoolTensorIfNeeded(*tensor);
@@ -4607,16 +4661,30 @@ Status Graph::InjectExternalInitializersFromFileSources(
       ORT_RETURN_IF_ERROR(graph.ReplaceInitializedTensorImpl(
           std::move(replacement), std::move(value), /*must_replace_external=*/false, &proto));
       graph.injected_external_initializer_names_.insert(name);
+      local_injected = true;
     }
     for (auto& node : graph.Nodes()) {
-      if (node.ContainsSubgraph()) {
-        // Check the updated subgraphs with in-memory data inlined, not the original external paths.
+      if (!node.ContainsSubgraph()) {
+        continue;
+      }
+      bool node_subgraph_injected = false;
+      for (auto& subgraph : node.MutableSubgraphs()) {
+        bool child_injected = false;
+        ORT_RETURN_IF_ERROR(self(self, *subgraph, child_injected));
+        node_subgraph_injected = node_subgraph_injected || child_injected;
+      }
+      if (node_subgraph_injected) {
+        // Check the updated subgraphs with in-memory data rebound, not the original external paths.
         node.SetOriginalNodeProto(nullptr);
+        local_injected = true;
       }
     }
+    graph.file_source_initializers_injected_ = local_injected;
+    subtree_injected = local_injected;
     return Status::OK();
   };
-  return ForThisAndAllSubgraphs(subgraphs, inject);
+  bool root_injected = false;
+  return inject_recursive(inject_recursive, *this, root_injected);
 }
 
 Status Graph::InjectExternalInitializersFromFilesInMemory(

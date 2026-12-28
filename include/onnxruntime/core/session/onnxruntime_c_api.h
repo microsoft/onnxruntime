@@ -7798,8 +7798,9 @@ struct OrtApi {
 
   /** \brief Register pre-opened external initializer files for sessions created with these options.
    *
-   * Supported on Windows, Linux, Android, macOS, and iOS in full builds with external initializers enabled;
-   * unsupported platforms, minimal builds, and builds with external initializers disabled return `ORT_NOT_IMPLEMENTED`.
+   * Supported on little-endian Windows, Linux, Android, macOS, and iOS hosts in full builds with external initializers
+   * enabled; big-endian hosts, unsupported platforms, minimal builds, and builds with external initializers disabled
+   * return `ORT_NOT_IMPLEMENTED`.
    *
    * **Matching model locations to handles:**
    * Each entry `names[i]` is paired with `handles[i]` (`0 <= i < count`). Both `names[i]` and each ONNX tensor's
@@ -7813,7 +7814,8 @@ struct OrtApi {
    *
    * **Handle requirements and lifetime:**
    * - Every handle must refer to a regular file with read access: a Win32 `HANDLE` on Windows (duplicated with
-   *   read-only access), or a read-only (`O_RDONLY`, non-`O_PATH`) file descriptor on supported non-Windows platforms.
+   *   read-only access), or a read-only (`O_RDONLY`, without `O_PATH` or `O_DIRECT`) file descriptor on supported
+   *   non-Windows platforms.
    * - On success, ORT duplicates all handles and the caller retains ownership of its originals (and may close them
    *   immediately). On failure, any provisional duplicates are closed and `options` is left unchanged.
    * - Each call atomically replaces any previously registered file-handle set on `options`. Passing `count == 0`

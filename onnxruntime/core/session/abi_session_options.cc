@@ -10,6 +10,7 @@
 #include <sstream>
 #include <string_view>
 
+#include "core/common/endian.h"
 #include "core/common/inlined_containers.h"
 #include "core/common/path_string.h"
 #include "core/framework/error_code_helper.h"
@@ -650,6 +651,14 @@ ORT_API_STATUS_IMPL(OrtApis::SessionOptionsSetExternalInitializerFileHandles, _I
 #if (defined(_WIN32) || defined(__linux__) || defined(__ANDROID__) || defined(__APPLE__)) && \
     !defined(ORT_MINIMAL_BUILD) && !defined(DISABLE_EXTERNAL_INITIALIZERS)
   API_IMPL_BEGIN
+  if constexpr (onnxruntime::endian::native != onnxruntime::endian::little) {
+    ORT_UNUSED_PARAMETER(options);
+    ORT_UNUSED_PARAMETER(names);
+    ORT_UNUSED_PARAMETER(handles);
+    ORT_UNUSED_PARAMETER(count);
+    return OrtApis::CreateStatus(ORT_NOT_IMPLEMENTED,
+                                 "External initializer file handles require a little-endian host");
+  }
   ORT_API_RETURN_IF(options == nullptr || (count != 0 && (names == nullptr || handles == nullptr)),
                     ORT_INVALID_ARGUMENT, "Invalid external initializer file-source arguments");
   ORT_API_RETURN_IF(!options->value.external_initializer_files_mmap.empty(),

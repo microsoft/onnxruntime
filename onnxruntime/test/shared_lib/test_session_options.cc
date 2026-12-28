@@ -1028,6 +1028,46 @@ TEST_F(FileSourcesSessionOptionsTest, FileSourcesInferSubgraphsWithoutWeightPath
       }
     }
   }
+
+  // Mixed If subgraphs (file-source then_branch + embedded raw_data else_branch) must execute
+  // both branches and still reject malformed embedded subgraph initializers.
+  {
+    auto mixed_model = MakeNestedFileSourceModel(64, 1, missing_path);
+    auto* if_node = mixed_model.mutable_graph()->mutable_node(0);
+    auto* else_graph = if_node->mutable_attribute(1)->mutable_g();
+    else_graph->clear_initializer();
+    auto* embedded = else_graph->add_initializer();
+    embedded->set_name("X");
+    embedded->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+    embedded->add_dims(64);
+    const std::vector<float> embedded_expected(64, 7.5f);
+    embedded->set_raw_data(embedded_expected.data(), embedded_expected.size() * sizeof(float));
+
+    auto file = OpenReadOnlyInitializer(path);
+    const auto handle = NativeFileHandle(file.get());
+    Ort::SessionOptions options;
+    options.SetGraphOptimizationLevel(ORT_DISABLE_ALL);
+    Ort::ThrowOnError(api_->SessionOptionsSetExternalInitializerFileHandles(options, &name, &handle, 1));
+    file.reset();
+
+    const auto mixed_bytes = mixed_model.SerializeAsString();
+    Ort::Session session{env, mixed_bytes.data(), mixed_bytes.size(), options};
+    for (bool cond_val : {true, false}) {
+      auto input = Ort::Value::CreateTensor<bool>(memory, &cond_val, 1, nullptr, 0);
+      auto actual = session.Run(Ort::RunOptions{}, inputs, &input, 1, outputs, 1);
+      ASSERT_EQ(actual.size(), 1u);
+      const float expected_scalar = cond_val ? 3.25f : 7.5f;
+      for (size_t i = 0; i < 64; ++i) {
+        EXPECT_FLOAT_EQ(actual[0].GetTensorData<float>()[i], expected_scalar);
+      }
+    }
+
+    embedded->set_raw_data("bad");
+    const auto invalid_mixed_bytes = mixed_model.SerializeAsString();
+    EXPECT_FALSE(TryCreateSessionFromArray(
+                     api_, env, invalid_mixed_bytes.data(), invalid_mixed_bytes.size(), options)
+                     .IsOK());
+  }
 }
 
 TEST_F(FileSourcesSessionOptionsTest, FileSourcesCheckLoopAndNestedGraphStructure) {
@@ -1562,6 +1602,67 @@ TEST_F(FileSourcesSessionOptionsTest, FileSourcesSupportAddExternalInitializersO
     const auto* actual_data = actual[0].GetTensorData<bool>();
     for (int64_t i = 0; i < kBoolLength; ++i) {
       EXPECT_EQ(actual_data[i], (i % 2 == 0));
+    }
+  }
+
+  // Overriding external initializers (including a Reshape shape tensor) must succeed before
+  // file-source lookup and initial Graph::Resolve even when their backing files are unregistered.
+  {
+    Ort::SessionOptions options;
+    Ort::ThrowOnError(api_->SessionOptionsSetExternalInitializerFileHandles(options, nullptr, nullptr, 0));
+
+    std::array<float, 6> overridden_data{1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+    const int64_t data_shape[]{6};
+    std::array<int64_t, 2> overridden_target_shape{2, 3};
+    const int64_t target_shape_dims[]{2};
+    std::vector<std::string> names{"X", "target_shape"};
+    std::vector<Ort::Value> tensors;
+    tensors.push_back(Ort::Value::CreateTensor<float>(
+        memory, overridden_data.data(), overridden_data.size(), data_shape, 1));
+    tensors.push_back(Ort::Value::CreateTensor<int64_t>(
+        memory, overridden_target_shape.data(), overridden_target_shape.size(), target_shape_dims, 1));
+    options.AddExternalInitializers(names, tensors);
+
+    ONNX_NAMESPACE::ModelProto reshape_model;
+    reshape_model.set_ir_version(8);
+    reshape_model.add_opset_import()->set_version(14);
+    auto* graph = reshape_model.mutable_graph();
+    graph->set_name("override-shape-before-resolve");
+
+    auto* x_init = graph->add_initializer();
+    x_init->set_name("X");
+    x_init->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+    x_init->add_dims(6);
+    SetExternalFile(*x_init, "unregistered_weights.bin");
+
+    auto* shape_init = graph->add_initializer();
+    shape_init->set_name("target_shape");
+    shape_init->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+    shape_init->add_dims(2);
+    SetExternalFile(*shape_init, "unregistered_shape.bin");
+
+    auto* y_out = graph->add_output();
+    y_out->set_name("Y");
+    auto* y_type = y_out->mutable_type()->mutable_tensor_type();
+    y_type->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+    y_type->mutable_shape()->add_dim()->set_dim_value(2);
+    y_type->mutable_shape()->add_dim()->set_dim_value(3);
+
+    auto* node = graph->add_node();
+    node->set_op_type("Reshape");
+    node->add_input("X");
+    node->add_input("target_shape");
+    node->add_output("Y");
+
+    const auto reshape_bytes = reshape_model.SerializeAsString();
+    Ort::Session session{env, reshape_bytes.data(), reshape_bytes.size(), options};
+    const char* outputs[]{"Y"};
+    auto actual = session.Run(Ort::RunOptions{}, nullptr, nullptr, 0, outputs, 1);
+    ASSERT_EQ(actual.size(), 1u);
+    const std::vector<int64_t> expected_shape{2, 3};
+    EXPECT_EQ(actual[0].GetTensorTypeAndShapeInfo().GetShape(), expected_shape);
+    for (size_t i = 0; i < overridden_data.size(); ++i) {
+      EXPECT_FLOAT_EQ(actual[0].GetTensorData<float>()[i], overridden_data[i]);
     }
   }
 }

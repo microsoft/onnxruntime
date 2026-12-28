@@ -13,6 +13,8 @@
 #include "core/common/logging/logging.h"
 #include "core/flatbuffers/schema/ort.fbs.h"
 #include "core/flatbuffers/flatbuffers_utils.h"
+#include "core/framework/ort_value.h"
+#include "core/framework/tensor.h"
 #include "core/framework/tensorprotoutils.h"
 #include "core/graph/model.h"
 #include "core/graph/model_editor_api_types.h"
@@ -138,6 +140,25 @@ static Status ValidateFileSourceModel(const ModelProto& model) {
   }
   return Status::OK();
 }
+
+#if !defined(DISABLE_EXTERNAL_INITIALIZERS)
+static Status InjectFileSourcesAndCpuOverrides(Graph& graph, const ModelOptions& options) {
+  if (options.external_initializers != nullptr && !options.external_initializers->empty()) {
+    InlinedHashMap<std::string, OrtValue> cpu_overrides;
+    cpu_overrides.reserve(options.external_initializers->size());
+    for (const auto& [name, value] : *options.external_initializers) {
+      if (value.Get<Tensor>().Location().device.Type() == OrtDevice::CPU) {
+        cpu_overrides.emplace(name, value);
+      }
+    }
+    if (!cpu_overrides.empty()) {
+      ORT_RETURN_IF_ERROR(graph.InjectExternalInitializedTensors(
+          cpu_overrides, options.use_external_initializer_buffers_directly));
+    }
+  }
+  return graph.InjectExternalInitializersFromFileSources(*options.external_initializer_file_sources);
+}
+#endif
 
 void Model::RemoveLocalFunctionsProtos(const InlinedHashSet<std::string>& retained) {
   auto* local_functions = model_proto_.mutable_functions();
@@ -319,8 +340,7 @@ Model::Model(const std::string& graph_name,
                          logger, options.strict_shape_type_inference));
 #if !defined(DISABLE_EXTERNAL_INITIALIZERS)
   if (options.external_initializer_file_sources) {
-    ORT_THROW_IF_ERROR(graph_->InjectExternalInitializersFromFileSources(
-        *options.external_initializer_file_sources));
+    ORT_THROW_IF_ERROR(InjectFileSourcesAndCpuOverrides(*graph_, options));
   }
 #endif
 }
@@ -465,8 +485,7 @@ Model::Model(ModelProto&& model_proto, const PathString& model_path,
                          logger, options.strict_shape_type_inference));
 #if !defined(DISABLE_EXTERNAL_INITIALIZERS)
   if (options.external_initializer_file_sources) {
-    ORT_THROW_IF_ERROR(graph_->InjectExternalInitializersFromFileSources(
-        *options.external_initializer_file_sources));
+    ORT_THROW_IF_ERROR(InjectFileSourcesAndCpuOverrides(*graph_, options));
   }
 #endif
 }
