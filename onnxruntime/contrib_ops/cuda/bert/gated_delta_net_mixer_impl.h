@@ -41,11 +41,14 @@ struct Params {
   const T* norm_weight = nullptr;          // [Dv]
   const int32_t* capture_count = nullptr;  // [B] or null
   // Deferred state updates (all three null or all three set): the first pending_count[b] captured rows of the previous
-  // call are applied to the past states before the tokens run. They, the past states and capture_count come from
-  // outside the graph run, so the kernel reads them while the preceding kernel is still running.
+  // call are applied to the past states before the tokens run.
   const T* pending_conv = nullptr;         // [B, capacity, conv_channels]
   const float* pending_state = nullptr;    // the layout of state_update
   const int32_t* pending_count = nullptr;  // [B]; negative: nothing pending and no deferral
+  bool defers = false;                     // a request keeps its past states if conv_update and state_update cover its tokens
+  // The kernel may read the states, the pending updates, capture_count and the convolution weights while the preceding
+  // kernel is still running.
+  bool early_loads = false;
   // Device scalar with the number of leading rows a batch-1 verify window computes (see GatedDeltaNet); null otherwise.
   const int64_t* active_rows = nullptr;
   T* output = nullptr;  // [B, S, Hv * Dv]

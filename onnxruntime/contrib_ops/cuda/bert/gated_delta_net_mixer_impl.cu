@@ -29,6 +29,8 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include <algorithm>
+
 #include "contrib_ops/cuda/bert/gated_delta_net_impl.h"
 #include "contrib_ops/cuda/bert/gated_delta_net_mma.cuh"
 #include "core/providers/cuda/cu_inc/cuda_type_helper.cuh"
@@ -325,18 +327,17 @@ __global__ void __launch_bounds__(Layout<kGroups>::kThreads) __cluster_dims__(kG
     writes_state[slot] = ch[slot] >= 0 && (u >= 2 * kHeadSize || (rank == 0 && first_of_key_head));
   }
 
-  // Without deferred updates the recurrent state and the convolution history and weights may be written by the kernel
-  // this one depends on, like the projections, so every global load comes after the wait.
-  const bool early_state = p.pending_count != nullptr;
+  // Without early loads, the recurrent state and the convolution history and weights may be written by the kernel this one
+  // depends on, like the projections, so every global load comes after the wait.
   // The output projection is launched with programmatic dependent launch: it loads its constant weights before it waits
   // for this kernel, so it may start before this kernel has waited for its own producers.
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-  if (!early_state) asm volatile("griddepcontrol.wait;" ::: "memory");
+  if (!p.early_loads) asm volatile("griddepcontrol.wait;" ::: "memory");
   const bool captures = p.state_update != nullptr && p.capture_count != nullptr && p.capacity > 0;
   const int requested_captures = captures ? p.capture_count[b] : 0;
-  const int requested_pending = early_state ? p.pending_count[b] : -1;
+  const int requested_pending = p.pending_count != nullptr ? p.pending_count[b] : -1;
   const int pending = max(0, min(requested_pending, p.capacity));
-  const int covered = captures && requested_pending >= 0 ? min(requested_captures, p.capacity) : 0;
+  const int covered = p.defers && requested_pending >= 0 ? min(requested_captures, p.capacity) : 0;
 
   // Load the first pending transitions with the state so that all of these independent loads are in flight together.
   const int column0 = rank * kGroupCols + local_col;
@@ -398,7 +399,7 @@ __global__ void __launch_bounds__(Layout<kGroups>::kThreads) __cluster_dims__(kG
     }
   }
   // Writes come after the wait: a kernel that still runs may read the memory that was reused for an output of this one.
-  if (early_state) asm volatile("griddepcontrol.wait;" ::: "memory");
+  if (p.early_loads) asm volatile("griddepcontrol.wait;" ::: "memory");
 
   // Issue every load of the producers' outputs before any of them is used. The convolution outputs and compact
   // conv_update cover the whole window, while present_conv and the recurrence advance only by run_len.
@@ -703,7 +704,11 @@ bool FusedKernelAvailable(int sm_major) {
 
 template <typename T>
 Status LaunchGatedDeltaNetMixer(const Params<T>& p, cudaStream_t stream) {
-  const bool two_groups = 2 * p.num_heads_v <= DeviceSmCount();
+  // An SM runs one block at a time. A head takes one block or a cluster of two, which needs about 5/8 of the time.
+  const int64_t blocks = static_cast<int64_t>(p.num_heads_v) * p.batch;
+  const int64_t sms = std::max(DeviceSmCount(), 1);
+  const auto waves = [sms](int64_t count) { return (count + sms - 1) / sms; };
+  const bool two_groups = 5 * waves(2 * blocks) < 8 * waves(blocks);
   const cudaError_t err =
       p.silu_gate ? (two_groups ? LaunchFused<T, true, 2>(p, stream) : LaunchFused<T, true, 1>(p, stream))
                   : (two_groups ? LaunchFused<T, false, 2>(p, stream) : LaunchFused<T, false, 1>(p, stream));

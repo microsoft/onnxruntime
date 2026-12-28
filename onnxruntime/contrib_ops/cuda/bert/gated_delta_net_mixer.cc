@@ -113,6 +113,9 @@ GatedDeltaNetMixer<T>::GatedDeltaNetMixer(const OpKernelInfo& info) : CudaKernel
   }
   fp16_state_guard_ =
       ReadCudaSessionSwitch(info, kOrtSessionOptionsCudaGatedDeltaNetFp16StateGuard, "ORT_GDN_FP16_STATE_GUARD", true);
+  const Tensor* constant_input = nullptr;
+  conv_weight_is_constant_ = info.TryGetConstantInput(4, &constant_input);
+  conv_bias_is_constant_ = info.TryGetConstantInput(5, &constant_input);
 }
 
 template <typename T>
@@ -313,6 +316,9 @@ Status GatedDeltaNetMixer<T>::ComputeInternal(OpKernelContext* context) const {
       p.pending_conv = reinterpret_cast<const CudaT*>(pending_conv->Data<T>());
       p.pending_state = pending_state->Data<float>();
       p.pending_count = pending_count->Data<int32_t>();
+      p.defers = conv_update != nullptr && capsule != nullptr;
+      // The schema rules out that a node of this run writes the states and the pending updates.
+      p.early_loads = conv_weight_is_constant_ && (conv_bias == nullptr || conv_bias_is_constant_);
     }
     p.a_log = a_log->Data<float>();
     p.dt_bias = dt_bias->Data<float>();
@@ -343,10 +349,9 @@ template <typename T>
 Status GatedDeltaNetMixer<T>::CheckPendingUpdates(const Tensor* pending_conv, const Tensor* pending_state,
                                                   const Tensor* conv_update, const Tensor* state_update) const {
   if (pending_state == nullptr) return Status::OK();
-  ORT_RETURN_IF(conv_update == nullptr || state_update == nullptr,
-                "the pending state updates require the conv_state_update and recurrent_state_update outputs");
   // The kernels write captured rows while others still read pending ones.
-  ORT_RETURN_IF(Overlaps(*pending_conv, *conv_update) || Overlaps(*pending_state, *state_update),
+  ORT_RETURN_IF((conv_update != nullptr && Overlaps(*pending_conv, *conv_update)) ||
+                    (state_update != nullptr && Overlaps(*pending_state, *state_update)),
                 "the pending state updates must not share memory with the state update outputs");
   return Status::OK();
 }
@@ -418,7 +423,9 @@ Status GatedDeltaNetMixer<T>::ComputeUnfused(OpKernelContext* context, const Lay
       conv_update != nullptr ? reinterpret_cast<CudaT*>(conv_update->MutableData<T>()) : nullptr,
       state_update_capacity_, layout.active_rows));
 
-  if (pending_count != nullptr) {
+  // Without both state updates the caller could not commit the tokens later, so the states advance as usual.
+  const bool defers = pending_count != nullptr && conv_update != nullptr && capsule != nullptr;
+  if (defers) {
     ORT_RETURN_IF_ERROR(mixer::LaunchKeepDeferredConvHistory<CudaT>(
         conv_history, pending_count->Data<int32_t>(), capture_count->Data<int32_t>(), layout.active_rows,
         reinterpret_cast<CudaT*>(present_conv->MutableData<T>()), batch, seq_len, static_cast<int>(conv_channels),
@@ -568,7 +575,7 @@ Status GatedDeltaNetMixer<T>::ComputeUnfused(OpKernelContext* context, const Lay
     pack.pending_state_update = pending_state->Data<float>();
     pack.pending_count = pending_count->Data<int32_t>();
     pack.mixer_deferral = true;
-    pack.defer_state_update = true;
+    pack.defer_state_update = defers;
   }
   if (plan.workspace_bytes > 0) pack.workspace = workspace.get() + unpacked_bytes;
   const float scale = scale_ != 0.0f ? scale_ : 1.0f / std::sqrt(static_cast<float>(head_size_qk));

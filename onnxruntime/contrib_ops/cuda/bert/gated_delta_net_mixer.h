@@ -61,6 +61,8 @@ class GatedDeltaNetMixer final : public onnxruntime::cuda::CudaKernel {
   float epsilon_;
   bool silu_gate_;
   bool transpose_value_heads_;
+  bool conv_weight_is_constant_;
+  bool conv_bias_is_constant_;
   // GatedDeltaNet settings that also apply to the unfused path.
   gated_delta_net::Engine forced_engine_;
   gated_delta_net::Bf16Precision bf16_precision_;
