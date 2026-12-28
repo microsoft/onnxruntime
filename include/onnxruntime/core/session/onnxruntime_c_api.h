@@ -7817,7 +7817,10 @@ struct OrtApi {
    *   read-only access), or a read-only (`O_RDONLY`, without `O_PATH` or `O_DIRECT`) file descriptor on supported
    *   non-Windows platforms.
    * - On success, ORT duplicates all handles and the caller retains ownership of its originals (and may close them
-   *   immediately). On failure, any provisional duplicates are closed and `options` is left unchanged.
+   *   immediately). On failure, any provisional duplicates are closed and `options` is left unchanged. On POSIX
+   *   platforms, duplicated descriptors share open-file status flags with the caller's descriptors (which must remain
+   *   unchanged while in use), and closing any duplicated descriptor when options/sessions are destroyed or replaced
+   *   releases process-associated `fcntl` record locks on that file (use open-file-description locks where needed).
    * - Each call atomically replaces any previously registered file-handle set on `options`. Passing `count == 0`
    *   installs an empty set. Cloned options and created sessions retain the registered files independently, and the
    *   registered set is preserved when session options are loaded from model metadata.

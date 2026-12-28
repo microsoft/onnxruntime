@@ -173,17 +173,23 @@ static Status ValidateFileSourceModel(const ModelProto& model) {
                     "File-source loading does not support external sparse tensors.");
     }
     if (attribute->has_g() || attribute->type() == AttributeProto_AttributeType_GRAPH) {
-      ORT_RETURN_IF(!attribute->has_g() ||
-                        (attribute->type() != AttributeProto_AttributeType_GRAPH &&
-                         attribute->type() != AttributeProto_AttributeType_UNDEFINED) ||
-                        attribute->has_f() || attribute->has_i() || attribute->has_s() ||
-                        attribute->has_t() || attribute->has_tp() || attribute->has_sparse_tensor() ||
-                        attribute->floats_size() > 0 || attribute->ints_size() > 0 ||
-                        attribute->strings_size() > 0 || attribute->tensors_size() > 0 ||
-                        attribute->graphs_size() > 0 || attribute->type_protos_size() > 0 ||
-                        attribute->sparse_tensors_size() > 0,
-                    "Graph attribute has conflicting or missing fields: ", attribute->name());
-      graphs.push_back(GraphVisit{&attribute->g(), in_function, in_graph_list});
+      const bool has_non_graph_value =
+          attribute->has_f() || attribute->has_i() || attribute->has_s() ||
+          attribute->has_t() || attribute->has_tp() || attribute->has_sparse_tensor() ||
+          attribute->floats_size() > 0 || attribute->ints_size() > 0 ||
+          attribute->strings_size() > 0 || attribute->tensors_size() > 0 ||
+          attribute->graphs_size() > 0 || attribute->type_protos_size() > 0 ||
+          attribute->sparse_tensors_size() > 0;
+      if (in_function && !attribute->ref_attr_name().empty() && !attribute->has_g()) {
+        ORT_RETURN_IF(attribute->type() != AttributeProto_AttributeType_GRAPH || has_non_graph_value,
+                      "Referenced graph attribute has conflicting fields: ", attribute->name());
+      } else {
+        ORT_RETURN_IF(!attribute->has_g() ||
+                          attribute->type() != AttributeProto_AttributeType_GRAPH ||
+                          !attribute->ref_attr_name().empty() || has_non_graph_value,
+                      "Graph attribute has conflicting or missing fields: ", attribute->name());
+        graphs.push_back(GraphVisit{&attribute->g(), in_function, in_graph_list});
+      }
     }
     for (const auto& graph : attribute->graphs()) {
       graphs.push_back(GraphVisit{&graph, in_function, true});

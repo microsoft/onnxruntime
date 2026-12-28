@@ -1160,6 +1160,15 @@ TEST_F(FileSourcesSessionOptionsTest, FileSourcesInferSubgraphsWithoutWeightPath
     EXPECT_FALSE(TryCreateSessionFromArray(
                      api_, env, dup_attr_bytes.data(), dup_attr_bytes.size(), options)
                      .IsOK());
+
+    // Untyped (IR-v1 style) inline graph attributes must also be rejected so checker never probes host paths.
+    auto untyped_graph_attr_model = MakeNestedFileSourceModel(64, 1, "testdata/Pads.bin");
+    untyped_graph_attr_model.set_ir_version(1);
+    untyped_graph_attr_model.mutable_graph()->mutable_node(0)->mutable_attribute(0)->clear_type();
+    const auto untyped_graph_bytes = untyped_graph_attr_model.SerializeAsString();
+    EXPECT_FALSE(TryCreateSessionFromArray(
+                     api_, env, untyped_graph_bytes.data(), untyped_graph_bytes.size(), options)
+                     .IsOK());
   }
 }
 
