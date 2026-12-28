@@ -32,7 +32,10 @@ on:
 
 jobs:
   build-and-test:
-    name: ${{ inputs.use_webgpu && 'build' || 'build-and-test' }}
+    # Explicit names must include the matrix suffix used by branch protection.
+    name: >-
+      ${{ inputs.use_webgpu && 'build' || 'build-and-test' }}
+      (${{ matrix.machine }}, ${{ matrix.target }}, ${{ matrix.build_config }}${{ matrix.xcode_version && format(', {0}', matrix.xcode_version) || '' }})
     outputs:
       Debug: ${{ matrix.build_config == 'Debug' && steps.upload.outputs.artifact-id || '' }}
       Release: ${{ matrix.build_config == 'Release' && steps.upload.outputs.artifact-id || '' }}
@@ -222,7 +225,9 @@ jobs:
 
   webgpu-test:
     # Preserve the required check on every matrix leg, including the cross-compile.
-    name: build-and-test
+    name: >-
+      build-and-test
+      (${{ matrix.machine }}, ${{ matrix.target }}, ${{ matrix.build_config }}${{ matrix.xcode_version && format(', {0}', matrix.xcode_version) || '' }})
     if: ${{ !cancelled() && inputs.use_webgpu }}
     needs: build-and-test
     strategy: *build_matrix

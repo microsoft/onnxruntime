@@ -525,6 +525,13 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
         build, test = jobs["build-and-test"], jobs["webgpu-test"]
         self._check_node_inputs(build, test)
         self.assertEqual(build["strategy"], test["strategy"])
+        # A dynamic job name can suppress the automatic matrix suffix on required checks.
+        suffix = (
+            " (${{ matrix.machine }}, ${{ matrix.target }}, ${{ matrix.build_config }}"
+            "${{ matrix.xcode_version && format(', {0}', matrix.xcode_version) || '' }})"
+        )
+        self.assertEqual(build["name"], "${{ inputs.use_webgpu && 'build' || 'build-and-test' }}" + suffix)
+        self.assertEqual(test["name"], "build-and-test" + suffix)
         self.assertIn("inputs.use_webgpu", test["if"])
         self.assertIn("!inputs.use_webgpu", build["steps"][-1]["if"])
         self.assertIn(
