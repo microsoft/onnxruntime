@@ -31,7 +31,7 @@ struct TreeNodeElementId {
   struct hash_fn {
     std::size_t operator()(const TreeNodeElementId& key) const {
       // MSVC's unordered_map picks the bucket from the low bits of the hash, which hold only tree_id here.
-      // std::hash mixes node_id into them.
+      // Its std::hash mixes node_id into them.
       return std::hash<uint64_t>{}(static_cast<uint64_t>(key.tree_id) | static_cast<uint64_t>(key.node_id) << 32);
     }
   };
