@@ -857,9 +857,9 @@ class Graph {  // NOLINT(clang-analyzer-optin.performance.Padding): preserve exi
 
   /// <summary>
   /// Provenance for an initializer backed by a registered external file source.
-  /// `file` is always non-null in stored entries; initializers whose bytes were copied into a
-  /// CPU buffer (for example boolean or unaligned tensors) are not recorded here because direct
-  /// file loading is unavailable for them.
+  /// `file` is always non-null in stored entries; initializers whose bytes were normalized or
+  /// inlined into the TensorProto (for example boolean or small embedded tensors) are not recorded
+  /// here because direct raw-byte file loading does not apply to them.
   /// </summary>
   struct ExternalInitializerFileSource {
     PathString location;

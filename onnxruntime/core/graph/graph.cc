@@ -4648,7 +4648,8 @@ Status Graph::InjectExternalInitializersFromFileSources(
       }
       auto replacement = utils::TensorToTensorProto(*tensor, name, true);
       const bool can_load_from_file_source =
-          (mapping != nullptr) && utils::HasExternalDataInMemory(replacement);
+          (proto.data_type() != TensorProto_DataType_BOOL) &&
+          utils::HasExternalDataInMemory(replacement);
       OrtValue value;
       if (utils::HasExternalDataInMemory(replacement)) {
         if (mapping) {

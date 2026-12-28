@@ -691,8 +691,12 @@ TEST(ExternalDataLoaderManagerTest, FileSourceInitializersTrackEligibleRangesUnt
   EXPECT_EQ(source.offset, 256);
   EXPECT_EQ(source.length, 128u);
 
+  ASSERT_TRUE(graph.HasExternalInitializerFileSource("unaligned_float"));
+  ASSERT_TRUE(graph.GetExternalInitializerFileSource("unaligned_float", source));
+  EXPECT_EQ(source.offset, 1);
+  EXPECT_EQ(source.length, 256u);
+
   EXPECT_FALSE(graph.HasExternalInitializerFileSource("small_embedded"));
-  EXPECT_FALSE(graph.HasExternalInitializerFileSource("unaligned_float"));
   EXPECT_FALSE(graph.HasExternalInitializerFileSource("bool_tensor"));
 
   graph.RemoveInitializedTensor("second_aligned");

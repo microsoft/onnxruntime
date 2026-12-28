@@ -133,10 +133,10 @@ common::Status OpenSourceFileHandle(
     constexpr DWORD kDesiredAccess =
         FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     for (DWORD share_mode :
-         {static_cast<DWORD>(FILE_SHARE_READ | FILE_SHARE_WRITE |
-                             FILE_SHARE_DELETE),
+         {static_cast<DWORD>(FILE_SHARE_READ),
           static_cast<DWORD>(FILE_SHARE_READ | FILE_SHARE_DELETE),
-          static_cast<DWORD>(FILE_SHARE_READ)}) {
+          static_cast<DWORD>(FILE_SHARE_READ | FILE_SHARE_WRITE |
+                             FILE_SHARE_DELETE)}) {
       out_handle.reset(ReOpenFile(
           source_handle, kDesiredAccess, share_mode, flags));
       if (out_handle) {
