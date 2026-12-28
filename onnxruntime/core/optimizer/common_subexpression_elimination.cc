@@ -391,7 +391,8 @@ Status CommonSubexpressionElimination::ApplyImpl(Graph& graph, bool& modified, i
   GraphViewer graph_viewer(graph);
   const auto& node_topology_list = graph_viewer.GetNodesInTopologicalOrder();
 
-  // Pool of equivalence classes; deque guarantees stable element addresses without per-node heap allocations.
+  // Pool of equivalence classes; deque keeps element addresses stable on append and avoids
+  // inserting into the pool on a lookup hit.
   std::deque<EquivalenceClass> unique_equivalence_classes;
 
   // Maps an equivalence class of values to a representative NodeArg that belongs to this class.

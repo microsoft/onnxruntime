@@ -397,12 +397,30 @@ static int64_t GetConstantFoldingMaxOutputSize(const ConfigOptions& config_optio
 }
 
 Status ConstantFolding::ApplyImpl(Graph& graph, bool& modified, int graph_level, const logging::Logger& logger) const {
+  InlinedHashSet<std::string_view> empty_dirty_outer_args;
+  return ApplyImplInternal(graph, modified, graph_level, logger, empty_dirty_outer_args);
+}
+
+Status ConstantFolding::ApplyImplInternal(Graph& graph,
+                                          bool& modified,
+                                          int graph_level,
+                                          const logging::Logger& logger,
+                                          const InlinedHashSet<std::string_view>& dirty_outer_arg_names) const {
   // Track which NodeArgs have been newly folded to constants or had their shapes updated by
   // downstream re-inference, so we only re-run UpdateShapeInference on nodes within the dirty
   // cone instead of every remaining node in the graph. If an `If` node is inlined, fall back to
   // full re-inference because inlining introduces new nodes/edges outside the original topo order.
   bool force_update_all_shapes = false;
   InlinedHashSet<const NodeArg*> updated_node_args;
+  // Seed the dirty cone with any outer-scope values that were folded or re-inferred in an
+  // enclosing graph before descending into this subgraph, so branch nodes consuming those
+  // captured values still run UpdateShapeInference in the same pass.
+  for (std::string_view outer_name : dirty_outer_arg_names) {
+    if (const NodeArg* local_arg = graph.GetNodeArg(std::string(outer_name));
+        local_arg != nullptr && local_arg->Exists()) {
+      updated_node_args.insert(local_arg);
+    }
+  }
   GraphViewer graph_viewer(graph);
   auto& order = graph_viewer.GetNodesInTopologicalOrder();
 
@@ -421,7 +439,25 @@ Status ConstantFolding::ApplyImpl(Graph& graph, bool& modified, int graph_level,
     }
 
     bool subgraph_modified = false;
-    ORT_RETURN_IF_ERROR(Recurse(*node, subgraph_modified, graph_level, logger));
+    bool has_dirty_implicit_input = false;
+    if (node->ContainsSubgraph()) {
+      InlinedHashSet<std::string_view> child_dirty_outer_args;
+      for (const NodeArg* implicit_input_def : node->ImplicitInputDefs()) {
+        if (implicit_input_def == nullptr || !implicit_input_def->Exists()) {
+          continue;
+        }
+        if (force_update_all_shapes || updated_node_args.count(implicit_input_def) != 0 ||
+            dirty_outer_arg_names.count(implicit_input_def->Name()) != 0) {
+          has_dirty_implicit_input = true;
+          child_dirty_outer_args.insert(implicit_input_def->Name());
+        }
+      }
+      const int subgraph_level = graph_level + 1;
+      for (auto& entry : node->GetAttributeNameToMutableSubgraphMap()) {
+        ORT_RETURN_IF_ERROR(
+            ApplyImplInternal(*entry.second, subgraph_modified, subgraph_level, logger, child_dirty_outer_args));
+      }
+    }
     if (subgraph_modified) {
       modified = true;
     }
@@ -433,21 +469,12 @@ Status ConstantFolding::ApplyImpl(Graph& graph, bool& modified, int graph_level,
     // their inputs/implicit inputs are dirty so downstream nodes do not miss shape re-inference.
     if (node->ContainsSubgraph()) {
       if (!force_update_all_shapes) {
-        bool subgraph_node_dirty = subgraph_modified;
+        bool subgraph_node_dirty = subgraph_modified || has_dirty_implicit_input;
         if (!subgraph_node_dirty && !updated_node_args.empty()) {
           for (const NodeArg* input_def : node->InputDefs()) {
             if (input_def != nullptr && input_def->Exists() && updated_node_args.count(input_def) != 0) {
               subgraph_node_dirty = true;
               break;
-            }
-          }
-          if (!subgraph_node_dirty) {
-            for (const NodeArg* implicit_input_def : node->ImplicitInputDefs()) {
-              if (implicit_input_def != nullptr && implicit_input_def->Exists() &&
-                  updated_node_args.count(implicit_input_def) != 0) {
-                subgraph_node_dirty = true;
-                break;
-              }
             }
           }
         }
@@ -506,7 +533,7 @@ Status ConstantFolding::ApplyImpl(Graph& graph, bool& modified, int graph_level,
                optimizer_utils::IsOperationDeterministic(n.Domain(), n.OpType()) &&
                // constant folding does not support executing a node that includes subgraphs (control flow operators,
                // such as If/Loop/Scan, fall into this category). individual nodes in the subgraph will be processed
-               // by the Recurse call above
+               // by the subgraph recursion above
                !n.ContainsSubgraph() &&
                (skip_inputs_constant_check ||
                 graph_utils::AllNodeInputsAreConstant(graph, n, constant_inputs, excluded_initializers_));
