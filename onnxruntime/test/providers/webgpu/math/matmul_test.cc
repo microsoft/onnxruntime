@@ -449,6 +449,7 @@ class WebGpuMatMulGemvTest : public ::testing::Test {
     }
     ASSERT_GT(dispatches.total, 0u);
     EXPECT_EQ(dispatches.gemv, expect_gemv ? dispatches.total : 0u);
+    EXPECT_EQ(dispatches.small_kn, 0u);
   }
 
   struct DispatchCounts {
@@ -638,6 +639,11 @@ TEST_F(WebGpuMatMulGemvTest, SmallKNAutomaticallySelectsPointwiseConv) {
   if (!testing::Test::IsSkipped()) {
     EXPECT_GT(dispatches.small_kn, 0u);
   }
+}
+
+TEST_F(WebGpuMatMulGemvTest, SmallKNGuardFallbacks) {
+  Run({64, 17}, 17, 20, false);
+  Run({2, 64, 16}, 16, 20, false, /*force_gemv=*/false, /*batched_weights=*/true);
 }
 
 TEST_F(WebGpuMatMulGemvTest, SmallKNAcceptsMatMulWithFoldedRows) {
