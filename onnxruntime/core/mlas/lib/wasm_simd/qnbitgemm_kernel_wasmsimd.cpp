@@ -152,12 +152,13 @@ QuantizeBlock(
     std::byte* QuantA
 )
 {
-    v128_t Max = wasm_f32x4_const_splat(0.0f);
+    // Floats without a sign compare like integers, and the integer maximum is much faster on x64.
+    v128_t Max = wasm_i32x4_const_splat(0);
     for (size_t k = 0; k < BlkLen; k += 4) {
-        Max = wasm_f32x4_max(Max, wasm_f32x4_abs(wasm_v128_load(A + k)));
+        Max = wasm_i32x4_max(Max, wasm_f32x4_abs(wasm_v128_load(A + k)));
     }
-    Max = wasm_f32x4_max(Max, wasm_i32x4_shuffle(Max, Max, 2, 3, 0, 1));
-    Max = wasm_f32x4_max(Max, wasm_i32x4_shuffle(Max, Max, 1, 0, 3, 2));
+    Max = wasm_i32x4_max(Max, wasm_i32x4_shuffle(Max, Max, 2, 3, 0, 1));
+    Max = wasm_i32x4_max(Max, wasm_i32x4_shuffle(Max, Max, 1, 0, 3, 2));
 
     const float Scale = wasm_f32x4_extract_lane(Max, 0) / 127.0f;
     const v128_t InverseScale = wasm_f32x4_splat(Scale != 0.0f ? 1.0f / Scale : 0.0f);
@@ -196,9 +197,11 @@ QuantizeARow_CompInt8(
         constexpr size_t MaxBlkLen = 256;
         assert(BlkLen <= MaxBlkLen);
 
-        float PaddedA[MaxBlkLen]{};
-        std::copy_n(A, CountK, PaddedA);
-        QuantizeBlock(BlkLen, PaddedA, QuantA);
+        // The kernel doesn't read the rest of the block.
+        const size_t PaddedCountK = MlasDivRoundup(CountK, SubBlkLen) * SubBlkLen;
+        float PaddedA[MaxBlkLen];
+        std::fill_n(std::copy_n(A, CountK, PaddedA), PaddedCountK - CountK, 0.0f);
+        QuantizeBlock(PaddedCountK, PaddedA, QuantA);
     }
 }
 
@@ -219,6 +222,7 @@ void
 UnpackQuantA(
     size_t BlkLen,
     const std::byte* QuantA,
+    size_t CountK,
     size_t BlockCountK,
     std::byte* UnpackedA
 )
@@ -229,13 +233,14 @@ UnpackQuantA(
         float* Scale = reinterpret_cast<float*>(UnpackedA);
         int32_t* Sum = reinterpret_cast<int32_t*>(Scale + CountM);
         int16_t* Data = reinterpret_cast<int16_t*>(Sum + CountM);
+        const size_t BlkCountK = std::min(BlkLen, CountK - k_blk * BlkLen);
 
         for (size_t m = 0; m < CountM; ++m) {
             const std::byte* QuantABlk = QuantA + m * StrideQuantA;
             const int8_t* QuantAData = Q8BlkData(QuantABlk);
 
             v128_t BlkSum = wasm_i32x4_const_splat(0);
-            for (size_t k = 0; k < BlkLen; k += SubBlkLen) {
+            for (size_t k = 0; k < BlkCountK; k += SubBlkLen) {
                 const v128_t V0 = wasm_i16x8_load8x8(QuantAData + k);
                 const v128_t V1 = wasm_i16x8_load8x8(QuantAData + k + 8);
                 int16_t* Dst = Data + k * CountM + m * SubBlkLen;
@@ -285,6 +290,7 @@ ComputeColumns(
     const std::byte* QuantBZeroPoint,
     float* C,
     size_t CountN,
+    size_t CountK,
     size_t BlockCountK,
     size_t ldc,
     const float* Bias
@@ -316,7 +322,8 @@ ComputeColumns(
             }
         }
 
-        for (size_t k = 0; k < BlkLen; k += SubBlkLen) {
+        const size_t BlkCountK = std::min(BlkLen, CountK - k_blk * BlkLen);
+        for (size_t k = 0; k < BlkCountK; k += SubBlkLen) {
             v128_t SubBlkSum[CountM][2];
             for (size_t m = 0; m < CountM; ++m) {
                 SubBlkSum[m][0] = wasm_i16x8_const_splat(0);
@@ -398,6 +405,7 @@ ComputeRows(
     const std::byte* QuantBZeroPoint,
     float* C,
     size_t CountN,
+    size_t CountK,
     size_t BlockCountK,
     size_t ldc,
     const float* Bias
@@ -405,7 +413,7 @@ ComputeRows(
 {
     MlasThreadedBufAlloc(BlockCountK * UnpackedABlkSize<CountM>(BlkLen));
     std::byte* UnpackedA = reinterpret_cast<std::byte*>(ThreadedBufHolder.get());
-    UnpackQuantA<CountM>(BlkLen, QuantA, BlockCountK, UnpackedA);
+    UnpackQuantA<CountM>(BlkLen, QuantA, CountK, BlockCountK, UnpackedA);
 
     const size_t StrideQuantBData = BlockCountK * MlasQNBitBlkDataSizeInBytes(BlkBitWidth, BlkLen);
     const size_t StrideQuantBZeroPoint = MlasQNBitZeroPointsForBlksSizeInBytes<BlkBitWidth>(BlockCountK);
@@ -416,7 +424,7 @@ ComputeRows(
             PackedQuantBData + n * StrideQuantBData,
             QuantBScale + n * BlockCountK,
             QuantBZeroPoint == nullptr ? nullptr : QuantBZeroPoint + n * StrideQuantBZeroPoint,
-            C + n, std::min(CountN - n, PackedCountN), BlockCountK, ldc,
+            C + n, std::min(CountN - n, PackedCountN), CountK, BlockCountK, ldc,
             Bias == nullptr ? nullptr : Bias + n
         );
     }
@@ -432,7 +440,7 @@ SQ4BitGemmKernel_CompInt8(
     float* C,
     size_t CountM,
     size_t CountN,
-    size_t /*CountK*/,
+    size_t CountK,
     size_t BlockCountK,
     size_t ldc,
     const float* Bias
@@ -440,7 +448,7 @@ SQ4BitGemmKernel_CompInt8(
 {
     const size_t RowsHandled = CountM >= 4 ? 4 : 1;
     const auto ComputeRowsFn = RowsHandled == 4 ? ComputeRows<4> : ComputeRows<1>;
-    ComputeRowsFn(BlkLen, QuantA, QuantBData, QuantBScale, QuantBZeroPoint, C, CountN, BlockCountK, ldc, Bias);
+    ComputeRowsFn(BlkLen, QuantA, QuantBData, QuantBScale, QuantBZeroPoint, C, CountN, CountK, BlockCountK, ldc, Bias);
     return RowsHandled;
 }
 

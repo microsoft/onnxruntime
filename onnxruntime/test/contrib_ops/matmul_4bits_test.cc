@@ -31,6 +31,7 @@
 #include "core/session/onnxruntime_cxx_api.h"
 #include "core/session/ort_env.h"
 #include "core/util/qmath.h"
+#include "core/util/thread_utils.h"
 #include "core/providers/webgpu/webgpu_provider_options.h"
 #include "core/framework/prepacked_weights_container.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
@@ -683,6 +684,53 @@ TEST(MatMulNBits, WasmSimd_4b_Accuracy0_HugeK) {
   EXPECT_EQ(packed_size(size_t{1} << 20), size_t{1} << 23);
   EXPECT_EQ(packed_size(size_t{1} << 25), size_t{0});
 }
+
+#if defined(__EMSCRIPTEN_PTHREADS__)
+// One group of columns is split by rows, and the rows of several batches are split too. The results must not change.
+TEST(MatMulNBits, WasmSimd_4b_NarrowLayer) {
+  // In groups of 4 rows the last row would be alone, and the float kernel for a single row rounds differently.
+  constexpr size_t M = 13, K = 2048, BlkLen = 32;
+  OrtThreadPoolParams params;
+  params.thread_pool_size = 4;
+  const auto pool = concurrency::CreateThreadPool(&Env::Default(), params, concurrency::ThreadPoolType::INTRA_OP);
+
+  for (const auto type : {SQNBIT_CompInt8, SQNBIT_CompFp32}) {
+    for (const auto [BatchN, N] : {std::pair<size_t, size_t>{1, 8}, {3, 32}}) {
+      SCOPED_TRACE(MakeString("type:", static_cast<int>(type), ", batches:", BatchN));
+      RandomValueGenerator random{1234};
+      const auto a = random.Uniform<float>(AsSpan<int64_t>({BatchN, M, K}), -1.0f, 1.0f);
+      const auto scales = random.Uniform<float>(AsSpan<int64_t>({N, K / BlkLen}), 0.01f, 0.02f);
+      const auto b = random.Uniform<uint8_t>(AsSpan<int64_t>({N, K / 2}), 0, 255);
+      std::vector<std::byte> packed(MlasQNBitGemmPackQuantBDataSize(N, K, QBits, BlkLen, false, type, nullptr));
+      MlasQNBitGemmPackQuantBData(N, K, QBits, BlkLen, type, b.data(), packed.data(), scales.data(), false, nullptr,
+                                  nullptr, nullptr);
+
+      const auto run = [&, N = N](size_t first, size_t count, MLAS_THREADPOOL* thread_pool) {
+        std::vector<std::byte> workspace(
+            MlasQNBitGemmBatchWorkspaceSize(M, N, K, count, QBits, BlkLen, false, type, nullptr));
+        std::vector<float> c(count * M * N);
+        std::vector<MLAS_QNBIT_GEMM_DATA_PARAMS<float>> data(count);
+        for (size_t i = 0; i < count; ++i) {
+          data[i].A = a.data() + (first + i) * M * K;
+          data[i].lda = K;
+          data[i].QuantBDataWorkspace = data[i].PackedQuantBData = packed.data();
+          data[i].QuantBScale = scales.data();
+          data[i].C = c.data() + i * M * N;
+          data[i].ldc = N;
+        }
+        MlasQNBitGemmBatch(M, N, K, count, QBits, BlkLen, type, data.data(), workspace.data(), thread_pool, nullptr);
+        return c;
+      };
+      std::vector<float> expected;
+      for (size_t i = 0; i < BatchN; ++i) {
+        const auto one_batch = run(i, 1, nullptr);
+        expected.insert(expected.end(), one_batch.begin(), one_batch.end());
+      }
+      EXPECT_EQ(run(0, BatchN, pool.get()), expected);
+    }
+  }
+}
+#endif
 
 #ifndef ORT_NO_EXCEPTIONS
 // size_t has 32 bits. The sizes of the quantized copy of A and of the packed B must not wrap around.
