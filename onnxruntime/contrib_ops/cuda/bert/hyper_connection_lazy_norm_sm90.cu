@@ -81,8 +81,13 @@ __device__ __forceinline__ uint32_t SmemAddr(const void* p) {
   return static_cast<uint32_t>(__cvta_generic_to_shared(p));
 }
 
+// The fence makes the initialized barrier visible to the bulk copies (async proxy) that complete on it; the callers'
+// __syncthreads() alone does not (CUTLASS's fence_barrier_init).
 __device__ __forceinline__ void MbarInit(uint64_t* bar, uint32_t count) {
-  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(SmemAddr(bar)), "r"(count) : "memory");
+  asm volatile(
+      "mbarrier.init.shared::cta.b64 [%0], %1;\n\t"
+      "fence.mbarrier_init.release.cluster;" ::"r"(SmemAddr(bar)),
+      "r"(count) : "memory");
 }
 
 __device__ __forceinline__ void MbarArrive(uint64_t* bar) {
