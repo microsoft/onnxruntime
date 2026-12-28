@@ -1522,6 +1522,119 @@ TEST_F(GraphTransformationTests, ConstantFoldingExternalDataFloatValueReadingCon
     ASSERT_EQ(y_arg->Shape()->dim_size(), 1);
     EXPECT_EQ(y_arg->Shape()->dim(0).dim_value(), 4);
   }
+
+  // Case 5: Unaligned (odd byte offset = 1) external INT32 scalar initializer consumed by
+  // Gather(Shape(X, start=1), indices) -> Unsqueeze -> Reshape. Verifies that custom data
+  // propagation copies from DataRaw() into aligned INT32 storage before widening without UB.
+  {
+    const PathString data_filepath = (dir_path / ORT_TSTR("gather_unaligned_int32_index.bin")).native();
+    const PathString model_filepath = (dir_path / ORT_TSTR("gather_unaligned_int32_model.onnx")).native();
+    // External data on disk is little-endian per ONNX spec: 1 leading pad byte + INT32(1) at offset 1
+    // (selects dim 1 of Shape(X, start=1) -> value 6).
+    const std::array<uint8_t, 5> ext_bytes = {0xAA, 0x01, 0x00, 0x00, 0x00};
+    {
+      std::ofstream ofs(data_filepath, std::ios::binary);
+      ASSERT_TRUE(ofs.good());
+      ofs.write(reinterpret_cast<const char*>(ext_bytes.data()), static_cast<std::streamsize>(ext_bytes.size()));
+      ASSERT_TRUE(ofs.good());
+    }
+
+    ONNX_NAMESPACE::ModelProto model_proto;
+    model_proto.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
+    auto* opset = model_proto.add_opset_import();
+    opset->set_domain("");
+    opset->set_version(15);
+
+    auto* graph_proto = model_proto.mutable_graph();
+    graph_proto->set_name("ext_int32_unaligned_gather_prop_graph");
+
+    auto* x_vi = graph_proto->add_input();
+    x_vi->set_name("X");
+    auto* x_tt = x_vi->mutable_type()->mutable_tensor_type();
+    x_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+    x_tt->mutable_shape()->add_dim()->set_dim_param("batch");
+    x_tt->mutable_shape()->add_dim()->set_dim_value(4);
+    x_tt->mutable_shape()->add_dim()->set_dim_value(6);
+
+    auto* z_vi = graph_proto->add_input();
+    z_vi->set_name("Z");
+    auto* z_tt = z_vi->mutable_type()->mutable_tensor_type();
+    z_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+    z_tt->mutable_shape()->add_dim()->set_dim_value(2);
+    z_tt->mutable_shape()->add_dim()->set_dim_value(3);
+
+    auto* ext_index = graph_proto->add_initializer();
+    ext_index->set_name("ext_unaligned_int32_index");
+    ext_index->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT32);
+    ext_index->set_data_location(ONNX_NAMESPACE::TensorProto_DataLocation_EXTERNAL);
+    auto* kv_loc = ext_index->add_external_data();
+    kv_loc->set_key("location");
+    kv_loc->set_value("gather_unaligned_int32_index.bin");
+    auto* kv_off = ext_index->add_external_data();
+    kv_off->set_key("offset");
+    kv_off->set_value("1");
+    auto* kv_len = ext_index->add_external_data();
+    kv_len->set_key("length");
+    kv_len->set_value("4");
+
+    auto* unsq_axes = graph_proto->add_initializer();
+    unsq_axes->set_name("unsq_axes");
+    unsq_axes->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+    unsq_axes->add_dims(1);
+    unsq_axes->add_int64_data(0);
+
+    auto* shape_node = graph_proto->add_node();
+    shape_node->set_op_type("Shape");
+    shape_node->set_name("shape_x");
+    shape_node->add_input("X");
+    shape_node->add_output("x_shape");
+    auto* start_attr = shape_node->add_attribute();
+    start_attr->set_name("start");
+    start_attr->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_INT);
+    start_attr->set_i(1);
+
+    auto* gather = graph_proto->add_node();
+    gather->set_op_type("Gather");
+    gather->set_name("gather_unaligned_int32");
+    gather->add_input("x_shape");
+    gather->add_input("ext_unaligned_int32_index");
+    gather->add_output("gathered_dim");
+
+    auto* unsqueeze = graph_proto->add_node();
+    unsqueeze->set_op_type("Unsqueeze");
+    unsqueeze->set_name("unsq_dim");
+    unsqueeze->add_input("gathered_dim");
+    unsqueeze->add_input("unsq_axes");
+    unsqueeze->add_output("target_1d");
+
+    auto* reshape_z = graph_proto->add_node();
+    reshape_z->set_op_type("Reshape");
+    reshape_z->set_name("reshape_z");
+    reshape_z->add_input("Z");
+    reshape_z->add_input("target_1d");
+    reshape_z->add_output("Y");
+
+    auto* y_vi = graph_proto->add_output();
+    y_vi->set_name("Y");
+    auto* y_tt = y_vi->mutable_type()->mutable_tensor_type();
+    y_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+
+    {
+      std::ofstream ofs(model_filepath, std::ios::binary);
+      ASSERT_TRUE(ofs.good());
+      ASSERT_TRUE(model_proto.SerializeToOstream(&ofs));
+    }
+
+    std::shared_ptr<Model> model;
+    ASSERT_STATUS_OK(Model::Load(model_filepath, model, nullptr, *logger_));
+    Graph& graph = model->MainGraph();
+
+    const NodeArg* y_arg = graph.GetNodeArg("Y");
+    ASSERT_NE(y_arg, nullptr);
+    ASSERT_NE(y_arg->Shape(), nullptr);
+    ASSERT_EQ(y_arg->Shape()->dim_size(), 1);
+    EXPECT_EQ(y_arg->Shape()->dim(0).dim_value(), 6);
+  }
 }
 #else
 // Regression test on WASM: reshaping a >127-byte Module.MountedFiles external FLOAT tensor into

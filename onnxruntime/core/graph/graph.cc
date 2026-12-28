@@ -3155,17 +3155,23 @@ Status Graph::SaveShapeValuesFromDataPropagation(const Node& node,
           if (TryLoadBoundedExternalDataForShapeInference(*initializer, this->ModelPath(), ext_ort_value)) {
             num_dims = static_cast<int>(tensor_shape.NumDimensions());
             const Tensor& tensor = ext_ort_value.Get<Tensor>();
+            const size_t num_elems = narrow<size_t>(tensor.Shape().Size());
+            // Native GetExtDataFromTensorProto() may memory-map at an unaligned byte offset, so
+            // read through DataRaw() with memcpy into aligned storage instead of forming a typed
+            // int32_t*/int64_t* span (avoids unaligned-load UB).
             if (initializer->data_type() == TensorProto_DataType_INT32) {
-              auto data_span = tensor.DataAsSpan<int32_t>();
-              input_values.resize(data_span.size());
-              for (size_t i = 0; i < data_span.size(); ++i) {
-                input_values[i] = static_cast<int64_t>(data_span[i]);
+              InlinedVector<int32_t> tmp_values(num_elems);
+              if (num_elems > 0) {
+                memcpy(tmp_values.data(), tensor.DataRaw(), num_elems * sizeof(int32_t));
+              }
+              input_values.resize(num_elems);
+              for (size_t i = 0; i < num_elems; ++i) {
+                input_values[i] = static_cast<int64_t>(tmp_values[i]);
               }
             } else {
-              auto data_span = tensor.DataAsSpan<int64_t>();
-              input_values.resize(data_span.size());
-              if (!data_span.empty()) {
-                memcpy(input_values.data(), data_span.data(), data_span.size() * sizeof(int64_t));
+              input_values.resize(num_elems);
+              if (num_elems > 0) {
+                memcpy(input_values.data(), tensor.DataRaw(), num_elems * sizeof(int64_t));
               }
             }
           }
@@ -3196,22 +3202,23 @@ Status Graph::SaveShapeValuesFromDataPropagation(const Node& node,
           };
 
           if (initializer->data_type() == TensorProto_DataType_INT32) {
-            auto data_span = tensor.DataAsSpan<int32_t>();
-            enforce_tensor_element_count_matches(data_span.size());
+            enforce_tensor_element_count_matches(narrow<size_t>(tensor.Shape().Size()));
 
-            size_t index = 0;
+            InlinedVector<int32_t> tmp_values(element_cnt);
+            if (element_cnt > 0) {
+              memcpy(tmp_values.data(), tensor.DataRaw(), element_cnt * sizeof(int32_t));
+            }
             input_values.resize(element_cnt);
-            for (const auto& v : data_span) {
-              input_values[index] = static_cast<int64_t>(v);
-              ++index;
+            for (size_t i = 0; i < element_cnt; ++i) {
+              input_values[i] = static_cast<int64_t>(tmp_values[i]);
             }
           } else if (initializer->data_type() == TensorProto_DataType_INT64) {
-            auto data_span = tensor.DataAsSpan<int64_t>();
-            enforce_tensor_element_count_matches(data_span.size());
+            enforce_tensor_element_count_matches(narrow<size_t>(tensor.Shape().Size()));
 
-            const int64_t* src = data_span.data();
             input_values.resize(element_cnt);
-            memcpy(input_values.data(), src, element_cnt * sizeof(int64_t));
+            if (element_cnt > 0) {
+              memcpy(input_values.data(), tensor.DataRaw(), element_cnt * sizeof(int64_t));
+            }
           }
         } else {
           // If we can't get the OrtValue, it is a bug
