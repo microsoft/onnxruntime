@@ -499,6 +499,7 @@ TEST(MatMulExecutionPlannerTest, GemvAutomaticSelectionIsIndependentOfEpilogue) 
 TEST(MatMulExecutionPlannerTest, IntelSmallKNSelectionUsesMeasuredShapeRanges) {
   intel::IntelMatMulExecutionPlanner planner;
   MatMulAlgorithmSelectionParams params{};
+  params.a_data_type = ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
   params.can_run_small_kn = true;
   params.packed_m = params.m = 144;
   params.k = 32;
@@ -518,6 +519,9 @@ TEST(MatMulExecutionPlannerTest, IntelSmallKNSelectionUsesMeasuredShapeRanges) {
   EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
   params.k = params.n = 16;
   EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::SmallKN);
+  params.a_data_type = ONNX_NAMESPACE::TensorProto_DataType_FLOAT;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.a_data_type = ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
   params.adapter_architecture = "gen-12lp";
   EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
   params.adapter_architecture = "xe-3lpg";
@@ -527,11 +531,17 @@ TEST(MatMulExecutionPlannerTest, IntelSmallKNSelectionUsesMeasuredShapeRanges) {
 TEST(MatMulExecutionPlannerTest, CommonSmallKNSelectionUsesMeasuredShapeRanges) {
   MatMulExecutionPlanner planner;
   MatMulAlgorithmSelectionParams params{};
+  params.a_data_type = ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
   params.can_run_small_kn = true;
   params.packed_m = params.m = 576;
   params.k = params.n = 24;
 
   EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::SmallKN);
+  params.a_data_type = ONNX_NAMESPACE::TensorProto_DataType_FLOAT;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  const auto forced_plan = CreatePlan(planner, params, MatMulAlgorithm::SmallKN);
+  EXPECT_EQ(forced_plan.algorithm, MatMulAlgorithm::SmallKN);
+  params.a_data_type = ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
   params.can_use_subgroup_matrix = true;
   EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::SubgroupMatrix);
   params.can_use_subgroup_matrix = false;

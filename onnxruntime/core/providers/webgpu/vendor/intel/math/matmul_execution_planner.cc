@@ -5,6 +5,7 @@
 
 #include <utility>
 
+#include "core/graph/onnx_protobuf.h"
 #include "core/providers/webgpu/vendor/intel/math/gemm_subgroup_utils.h"
 
 namespace onnxruntime {
@@ -19,7 +20,8 @@ std::optional<MatMulAlgorithm> IntelMatMulExecutionPlanner::SelectVendorAlgorith
   if (params.can_use_subgroup_matrix) {
     return MatMulAlgorithm::SubgroupMatrix;
   }
-  if (params.can_run_small_kn && params.adapter_architecture == "xe-2lpg" &&
+  if (params.can_run_small_kn && params.a_data_type == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16 &&
+      params.adapter_architecture == "xe-2lpg" &&
       params.packed_m >= 64 && params.packed_m <= 9216 &&
       params.n >= 16 && params.k >= 8) {
     const bool small_grid = params.packed_m <= 576;

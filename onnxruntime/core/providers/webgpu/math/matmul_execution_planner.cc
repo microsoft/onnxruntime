@@ -174,8 +174,9 @@ MatMulAlgorithm MatMulExecutionPlanner::SelectCommonAlgorithm(
   if (params.can_use_subgroup_matrix) {
     return MatMulAlgorithm::SubgroupMatrix;
   }
-  // This range for direct weight loads was measured on Intel, NVIDIA, Adreno, and Apple GPUs.
-  if (params.can_run_small_kn && params.packed_m >= 64 && params.packed_m <= 576 &&
+  // This range for FP16 direct weight loads was measured on Intel, NVIDIA, Adreno, and Apple GPUs.
+  if (params.can_run_small_kn && params.a_data_type == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16 &&
+      params.packed_m >= 64 && params.packed_m <= 576 &&
       params.k >= 16 && params.k <= 24 && params.n >= 20 && params.n <= 24) {
     return MatMulAlgorithm::SmallKN;
   }

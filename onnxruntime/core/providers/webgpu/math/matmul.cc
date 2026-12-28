@@ -653,7 +653,7 @@ Status MatMulComputeDispatcher::Compute(ComputeContext& context,
                                : helper.M();
   const uint64_t packed_batch_size = folds_batch_into_m ? 1 : batch_size;
   const bool supports_channel_bias =
-      !has_bias || (is_channels_last && inputs[2] != nullptr && inputs[2]->IsDataType<MLFloat16>() &&
+      !has_bias || (is_channels_last && inputs[2] != nullptr && inputs[2]->DataType() == output_tensor->DataType() &&
                     inputs[2]->Shape().Size() == helper.N());
   const bool can_run_gemv =
       packed_batch_size == 1 && packed_m >= 1 && packed_m <= 8 &&
@@ -685,7 +685,8 @@ Status MatMulComputeDispatcher::Compute(ComputeContext& context,
       packed_m <= max_index && helper.K() <= max_index && helper.N() <= max_index &&
       a->Shape().Size() / 4 <= max_index && b->Shape().Size() / 4 <= max_index &&
       output_tensor->Shape().Size() / 4 <= max_index &&
-      a->IsDataType<MLFloat16>() && b->IsDataType<MLFloat16>() && output_tensor->IsDataType<MLFloat16>();
+      (a->IsDataType<MLFloat16>() || a->IsDataType<float>()) &&
+      a->DataType() == b->DataType() && a->DataType() == output_tensor->DataType();
   selection_params.deterministic_compute = context.KernelContext().GetUseDeterministicCompute();
   selection_params.has_fused_activation = activation.activation_kind_ != ActivationKind::None;
   selection_params.has_bias = has_bias;

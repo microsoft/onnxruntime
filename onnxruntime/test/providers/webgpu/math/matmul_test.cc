@@ -570,19 +570,22 @@ TEST_F(WebGpuMatMulGemvTest, PointwiseConvWithNchwBiasFallsBack) {
   }
 }
 
-TEST_F(WebGpuMatMulGemvTest, SmallKNTilingHandlesPartialRowsAndColumns) {
+template <typename T>
+void RunSmallKNTilingHandlesPartialRowsAndColumns() {
   constexpr int64_t M = 145;
   constexpr int64_t K = 24;
   constexpr int64_t N = 36;
-  std::vector<MLFloat16> x(M * K), w(N * K), bias(N), expected(M * N);
+  std::vector<T> x(M * K), w(N * K), bias(N), expected(M * N);
   for (int64_t m = 0; m < M; ++m) {
-    x[m * K] = MLFloat16{static_cast<float>(m % 17 - 8) * 0.125f};
+    x[m * K] = T{static_cast<float>(m % 17 - 8) * 0.125f};
   }
   for (int64_t n = 0; n < N; ++n) {
-    w[n * K] = MLFloat16{static_cast<float>(n % 5 - 2) * 0.25f};
-    bias[n] = MLFloat16{static_cast<float>(n % 7 - 3) * 0.125f};
+    const float weight = static_cast<float>(n % 5 - 2) * 0.25f;
+    const float channel_bias = static_cast<float>(n % 7 - 3) * 0.125f;
+    w[n * K] = T{weight};
+    bias[n] = T{channel_bias};
     for (int64_t m = 0; m < M; ++m) {
-      expected[m * N + n] = MLFloat16{std::max(0.0f, x[m * K].ToFloat() * w[n * K].ToFloat() + bias[n].ToFloat())};
+      expected[m * N + n] = T{std::max(0.0f, static_cast<float>(m % 17 - 8) * 0.125f * weight + channel_bias)};
     }
   }
   WebGpuExecutionProviderTestOptions options{};
@@ -593,11 +596,19 @@ TEST_F(WebGpuMatMulGemvTest, SmallKNTilingHandlesPartialRowsAndColumns) {
   ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
   OpTester test("Conv", 11, kMSInternalNHWCDomain);
   test.AddAttribute("activation", std::string{"Relu"});
-  test.AddInput<MLFloat16>("X", {1, M, 1, K}, x);
-  test.AddInput<MLFloat16>("W", {N, K, 1, 1}, w, true);
-  test.AddInput<MLFloat16>("B", {N}, bias, true);
-  test.AddOutput<MLFloat16>("Y", {1, M, 1, N}, expected);
+  test.AddInput<T>("X", {1, M, 1, K}, x);
+  test.AddInput<T>("W", {N, K, 1, 1}, w, true);
+  test.AddInput<T>("B", {N}, bias, true);
+  test.AddOutput<T>("Y", {1, M, 1, N}, expected);
   test.Config(session_options).ConfigEp(std::move(ep)).RunWithConfig();
+}
+
+TEST_F(WebGpuMatMulGemvTest, SmallKNTilingHandlesPartialRowsAndColumns) {
+  RunSmallKNTilingHandlesPartialRowsAndColumns<MLFloat16>();
+}
+
+TEST_F(WebGpuMatMulGemvTest, SmallKNSupportsFloatBiasAndActivation) {
+  RunSmallKNTilingHandlesPartialRowsAndColumns<float>();
 }
 
 TEST_F(WebGpuMatMulGemvTest, SmallKNAcceptsMatMulWithFoldedRows) {
