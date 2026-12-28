@@ -464,6 +464,11 @@ bool LaunchTcGemvSplit(const Params& p, cudaStream_t stream) {
 // columns, which matters most at 16 rows, where a step reads as many activation as weight bytes.
 template <typename T, int RowTiles>
 bool LaunchTcGemvRows(const Params& p, cudaStream_t stream) {
+  // RTX 4090, 8 rows, cold weights: eight K-split warps with one step in flight are the fastest or within 1% of it for
+  // every N from 512 to 248320 and reach 0.8 to 0.96 TB/s (N = 12288: 14.8 us, against 20.0 us of the scalar kernel).
+  if constexpr (RowTiles == 1) {
+    if (p.device_sm == 89) return LaunchTcGemv<T, 8, 1, 1, 1, 2>(p, stream);
+  }
   const bool wide_tiles = (p.n % 64) == 0;
   // Two-way split-K over clusters of two blocks (SM90). A deep K (down, K = 19968) fills one block slot per SM better in
   // halves (23.6 / 28.5 us, against 24.4 / 30.4 us unsplit); q/k/v/gate (N = 8704) would leave four of 136 blocks to a
