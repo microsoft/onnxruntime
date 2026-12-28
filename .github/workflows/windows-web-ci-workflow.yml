@@ -132,7 +132,7 @@ jobs:
         run: |
           mkdir ${{ runner.temp }}\web\test\all-backends
           dir ${{ runner.temp }}\web\test\all-backends
-          python "${{ github.workspace }}\tools\ci_build\test_resume.py" run-step --step-id all-backends --mode web --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" --job-key "${{ inputs.job_name }}_build_onnxruntime_web" --shell-cmd "npm test -- -e=chrome -b=webgl,wasm,webgpu ${{ env.webgpu_commandline_extra_flags }} --user-data-dir=${{ runner.temp }}\web\test\all-backends --chromium-flags=--enable-logging --chromium-flags=--v=1"
+          python "${{ github.workspace }}\tools\ci_build\test_resume.py" run-step --step-id all-backends --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" --job-key "${{ inputs.job_name }}_build_onnxruntime_web" --shell-cmd "npm test -- -e=chrome -b=webgl,wasm,webgpu ${{ env.webgpu_commandline_extra_flags }} --user-data-dir=${{ runner.temp }}\web\test\all-backends --chromium-flags=--enable-logging --chromium-flags=--v=1"
         working-directory: ${{ github.workspace }}\js\web
 
       - name: Run ort-web tests (Suite1, webgpu, IO-binding=gpu-tensor)
@@ -140,7 +140,7 @@ jobs:
         run: |
           mkdir ${{ runner.temp }}\web\test\jsep-gpu-tensor
           dir ${{ runner.temp }}\web\test\jsep-gpu-tensor
-          python "${{ github.workspace }}\tools\ci_build\test_resume.py" run-step --step-id jsep-gpu-tensor --mode web --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" --job-key "${{ inputs.job_name }}_build_onnxruntime_web" --shell-cmd "npm test -- suite1 -e=chrome -b=webgpu --io-binding=gpu-tensor ${{ env.webgpu_commandline_extra_flags }} --user-data-dir=${{ runner.temp }}\web\test\jsep-gpu-tensor --chromium-flags=--enable-logging --chromium-flags=--v=1"
+          python "${{ github.workspace }}\tools\ci_build\test_resume.py" run-step --step-id jsep-gpu-tensor --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" --job-key "${{ inputs.job_name }}_build_onnxruntime_web" --shell-cmd "npm test -- suite1 -e=chrome -b=webgpu --io-binding=gpu-tensor ${{ env.webgpu_commandline_extra_flags }} --user-data-dir=${{ runner.temp }}\web\test\jsep-gpu-tensor --chromium-flags=--enable-logging --chromium-flags=--v=1"
         working-directory: ${{ github.workspace }}\js\web
 
       - name: Run ort-web tests (Suite1, webgpu, IO-binding=gpu-location)
@@ -148,7 +148,7 @@ jobs:
         run: |
           mkdir ${{ runner.temp }}\web\test\jsep-gpu-location
           dir ${{ runner.temp }}\web\test\jsep-gpu-location
-          python "${{ github.workspace }}\tools\ci_build\test_resume.py" run-step --step-id jsep-gpu-location --mode web --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" --job-key "${{ inputs.job_name }}_build_onnxruntime_web" --shell-cmd "npm test -- suite1 -e=chrome -b=webgpu --io-binding=gpu-location ${{ env.webgpu_commandline_extra_flags }} --user-data-dir=${{ runner.temp }}\web\test\jsep-gpu-location --chromium-flags=--enable-logging --chromium-flags=--v=1"
+          python "${{ github.workspace }}\tools\ci_build\test_resume.py" run-step --step-id jsep-gpu-location --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" --job-key "${{ inputs.job_name }}_build_onnxruntime_web" --shell-cmd "npm test -- suite1 -e=chrome -b=webgpu --io-binding=gpu-location ${{ env.webgpu_commandline_extra_flags }} --user-data-dir=${{ runner.temp }}\web\test\jsep-gpu-location --chromium-flags=--enable-logging --chromium-flags=--v=1"
         working-directory: ${{ github.workspace }}\js\web
 
       - name: Run ort-web tests - WebGL packed mode
@@ -156,7 +156,7 @@ jobs:
         run: |
           mkdir ${{ runner.temp }}\web\test\webgl-packed
           dir ${{ runner.temp }}\web\test\webgl-packed
-          python "${{ github.workspace }}\tools\ci_build\test_resume.py" run-step --step-id webgl-packed --mode web --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" --job-key "${{ inputs.job_name }}_build_onnxruntime_web" --shell-cmd "npm test -- --webgl.pack -b=webgl -e=chrome --user-data-dir=${{ runner.temp }}\web\test\webgl-packed --chromium-flags=--enable-logging --chromium-flags=--v=1"
+          python "${{ github.workspace }}\tools\ci_build\test_resume.py" run-step --step-id webgl-packed --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" --job-key "${{ inputs.job_name }}_build_onnxruntime_web" --shell-cmd "npm test -- --webgl.pack -b=webgl -e=chrome --user-data-dir=${{ runner.temp }}\web\test\webgl-packed --chromium-flags=--enable-logging --chromium-flags=--v=1"
         working-directory: ${{ github.workspace }}\js\web
 
       - name: Run ort-web tests - WebAssembly proxy
@@ -165,7 +165,7 @@ jobs:
         run: |
           mkdir ${{ runner.temp }}\web\test\wasm-proxy
           dir ${{ runner.temp }}\web\test\wasm-proxy
-          python "${{ github.workspace }}\tools\ci_build\test_resume.py" run-step --step-id wasm-proxy --mode web --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" --job-key "${{ inputs.job_name }}_build_onnxruntime_web" --shell-cmd "npm test -- --wasm.proxy -b=wasm -e=chrome --user-data-dir=${{ runner.temp }}\web\test\wasm-proxy --chromium-flags=--enable-logging --chromium-flags=--v=1"
+          python "${{ github.workspace }}\tools\ci_build\test_resume.py" run-step --step-id wasm-proxy --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" --job-key "${{ inputs.job_name }}_build_onnxruntime_web" --shell-cmd "npm test -- --wasm.proxy -b=wasm -e=chrome --user-data-dir=${{ runner.temp }}\web\test\wasm-proxy --chromium-flags=--enable-logging --chromium-flags=--v=1"
         working-directory: ${{ github.workspace }}\js\web
 
       # WebGPU EP tests. In Debug builds, shader key validation requires the full verbose log from
@@ -191,7 +191,7 @@ jobs:
         run: |
           mkdir ${{ runner.temp }}\web\test\webgpu-ep
           dir ${{ runner.temp }}\web\test\webgpu-ep
-          python "${{ github.workspace }}\tools\ci_build\test_resume.py" run-step --step-id webgpu-ep --mode ${{ inputs.build_config == 'Debug' && 'step' || 'web' }} --force-run-if-step-unpassed webgpu-ep-validated --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" --job-key "${{ inputs.job_name }}_build_onnxruntime_web" --shell-cmd "npm test --webgpu-ep -- suite1 ${{ inputs.build_config == 'Debug' && '--log-verbose' || '' }} -b=webgpu -e=chrome ${{ env.webgpu_commandline_extra_flags }} --user-data-dir=${{ runner.temp }}\web\test\webgpu-ep --chromium-flags=--enable-logging --chromium-flags=--v=1"
+          python "${{ github.workspace }}\tools\ci_build\test_resume.py" run-step --step-id webgpu-ep --force-run-if-step-unpassed webgpu-ep-validated --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" --job-key "${{ inputs.job_name }}_build_onnxruntime_web" --shell-cmd "npm test --webgpu-ep -- suite1 ${{ inputs.build_config == 'Debug' && '--log-verbose' || '' }} -b=webgpu -e=chrome ${{ env.webgpu_commandline_extra_flags }} --user-data-dir=${{ runner.temp }}\web\test\webgpu-ep --chromium-flags=--enable-logging --chromium-flags=--v=1"
         working-directory: ${{ github.workspace }}\js\web
 
       - name: Validate shader keys - WebGPU EP
@@ -229,7 +229,7 @@ jobs:
         run: |
           mkdir ${{ runner.temp }}\web\test\webgpu-ep-gpu-tensor
           dir ${{ runner.temp }}\web\test\webgpu-ep-gpu-tensor
-          python "${{ github.workspace }}\tools\ci_build\test_resume.py" run-step --step-id webgpu-ep-gpu-tensor --mode web --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" --job-key "${{ inputs.job_name }}_build_onnxruntime_web" --shell-cmd "npm test --webgpu-ep -- suite1 -b=webgpu --io-binding=gpu-tensor -e=chrome ${{ env.webgpu_commandline_extra_flags }} --user-data-dir=${{ runner.temp }}\web\test\webgpu-ep-gpu-tensor --chromium-flags=--enable-logging --chromium-flags=--v=1"
+          python "${{ github.workspace }}\tools\ci_build\test_resume.py" run-step --step-id webgpu-ep-gpu-tensor --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" --job-key "${{ inputs.job_name }}_build_onnxruntime_web" --shell-cmd "npm test --webgpu-ep -- suite1 -b=webgpu --io-binding=gpu-tensor -e=chrome ${{ env.webgpu_commandline_extra_flags }} --user-data-dir=${{ runner.temp }}\web\test\webgpu-ep-gpu-tensor --chromium-flags=--enable-logging --chromium-flags=--v=1"
         working-directory: ${{ github.workspace }}\js\web
 
       - name: Run ort-web tests - WebGPU EP IO-binding=gpu-location
@@ -237,7 +237,7 @@ jobs:
         run: |
           mkdir ${{ runner.temp }}\web\test\webgpu-ep-gpu-location
           dir ${{ runner.temp }}\web\test\webgpu-ep-gpu-location
-          python "${{ github.workspace }}\tools\ci_build\test_resume.py" run-step --step-id webgpu-ep-gpu-location --mode web --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" --job-key "${{ inputs.job_name }}_build_onnxruntime_web" --shell-cmd "npm test --webgpu-ep -- suite1 -b=webgpu --io-binding=gpu-location -e=chrome ${{ env.webgpu_commandline_extra_flags }} --user-data-dir=${{ runner.temp }}\web\test\webgpu-ep-gpu-location --chromium-flags=--enable-logging --chromium-flags=--v=1"
+          python "${{ github.workspace }}\tools\ci_build\test_resume.py" run-step --step-id webgpu-ep-gpu-location --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" --job-key "${{ inputs.job_name }}_build_onnxruntime_web" --shell-cmd "npm test --webgpu-ep -- suite1 -b=webgpu --io-binding=gpu-location -e=chrome ${{ env.webgpu_commandline_extra_flags }} --user-data-dir=${{ runner.temp }}\web\test\webgpu-ep-gpu-location --chromium-flags=--enable-logging --chromium-flags=--v=1"
         working-directory: ${{ github.workspace }}\js\web
 
       - name: Run ort-web tests - WebGPU EP proxy
@@ -246,7 +246,7 @@ jobs:
         run: |
           mkdir ${{ runner.temp }}\web\test\webgpu-ep-proxy
           dir ${{ runner.temp }}\web\test\webgpu-ep-proxy
-          python "${{ github.workspace }}\tools\ci_build\test_resume.py" run-step --step-id webgpu-ep-proxy --mode web --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" --job-key "${{ inputs.job_name }}_build_onnxruntime_web" --shell-cmd "npm test --webgpu-ep -- suite1 -b=webgpu --wasm.proxy -e=chrome ${{ env.webgpu_commandline_extra_flags }} --user-data-dir=${{ runner.temp }}\web\test\webgpu-ep-proxy --chromium-flags=--enable-logging --chromium-flags=--v=1"
+          python "${{ github.workspace }}\tools\ci_build\test_resume.py" run-step --step-id webgpu-ep-proxy --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" --job-key "${{ inputs.job_name }}_build_onnxruntime_web" --shell-cmd "npm test --webgpu-ep -- suite1 -b=webgpu --wasm.proxy -e=chrome ${{ env.webgpu_commandline_extra_flags }} --user-data-dir=${{ runner.temp }}\web\test\webgpu-ep-proxy --chromium-flags=--enable-logging --chromium-flags=--v=1"
         working-directory: ${{ github.workspace }}\js\web
 
       # Full (unreduced) native WebGPU Asyncify build (ort-wasm-simd-threaded-full.asyncify.*)
@@ -255,7 +255,7 @@ jobs:
         run: |
           mkdir ${{ runner.temp }}\web\test\webgpu-ep-full
           dir ${{ runner.temp }}\web\test\webgpu-ep-full
-          python "${{ github.workspace }}\tools\ci_build\test_resume.py" run-step --step-id webgpu-ep-full --mode web --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" --job-key "${{ inputs.job_name }}_build_onnxruntime_web" --shell-cmd "npm test --webgpu-ep --asyncify-full -- suite1 -b=webgpu -e=chrome ${{ env.webgpu_commandline_extra_flags }} --user-data-dir=${{ runner.temp }}\web\test\webgpu-ep-full --chromium-flags=--enable-logging --chromium-flags=--v=1"
+          python "${{ github.workspace }}\tools\ci_build\test_resume.py" run-step --step-id webgpu-ep-full --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" --job-key "${{ inputs.job_name }}_build_onnxruntime_web" --shell-cmd "npm test --webgpu-ep --asyncify-full -- suite1 -b=webgpu -e=chrome ${{ env.webgpu_commandline_extra_flags }} --user-data-dir=${{ runner.temp }}\web\test\webgpu-ep-full --chromium-flags=--enable-logging --chromium-flags=--v=1"
         working-directory: ${{ github.workspace }}\js\web
 
       - name: Run ort-web unit tests - WebGPU EP (full build)
@@ -263,14 +263,14 @@ jobs:
         run: |
           mkdir ${{ runner.temp }}\web\test\webgpu-ep-full-unittest
           dir ${{ runner.temp }}\web\test\webgpu-ep-full-unittest
-          python "${{ github.workspace }}\tools\ci_build\test_resume.py" run-step --step-id webgpu-ep-full-unittest --mode web --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" --job-key "${{ inputs.job_name }}_build_onnxruntime_web" --shell-cmd "npm test --webgpu-ep --asyncify-full -- unittest -e=chrome ${{ env.webgpu_commandline_extra_flags }} --user-data-dir=${{ runner.temp }}\web\test\webgpu-ep-full-unittest --chromium-flags=--enable-logging --chromium-flags=--v=1"
+          python "${{ github.workspace }}\tools\ci_build\test_resume.py" run-step --step-id webgpu-ep-full-unittest --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" --job-key "${{ inputs.job_name }}_build_onnxruntime_web" --shell-cmd "npm test --webgpu-ep --asyncify-full -- unittest -e=chrome ${{ env.webgpu_commandline_extra_flags }} --user-data-dir=${{ runner.temp }}\web\test\webgpu-ep-full-unittest --chromium-flags=--enable-logging --chromium-flags=--v=1"
         working-directory: ${{ github.workspace }}\js\web
 
       - name: E2E package consuming test
         if: ${{ inputs.build_config == 'Release' }}
         shell: cmd
         run: >-
-          python "${{ github.workspace }}\tools\ci_build\test_resume.py" run-step --step-id e2e --mode e2e --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" --job-key "${{ inputs.job_name }}_build_onnxruntime_web" --shell-cmd "npm run test:e2e -- --browser=Chrome_default"
+          python "${{ github.workspace }}\tools\ci_build\test_resume.py" run-step --step-id e2e --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" --job-key "${{ inputs.job_name }}_build_onnxruntime_web" --shell-cmd "npm run test:e2e -- --browser=Chrome_default"
         working-directory: ${{ github.workspace }}\js\web
 
       - name: Save test resume state on failure

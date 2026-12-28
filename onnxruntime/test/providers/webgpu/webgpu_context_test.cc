@@ -3598,48 +3598,6 @@ TEST(WebGpuContextTest, DefaultTestProviderReusesOnlyHealthyTestDevices) {
 }
 #endif
 
-#if !defined(__wasm__) && !defined(USE_EXTERNAL_DAWN) && GTEST_HAS_DEATH_TEST
-TEST(WebGpuContextTest, CheckAndResetUnhealthyContextsDetectsAndEvictsPoisonedIdleDevice) {
-  RunWithFreshDefaultContext([]() {
-    using webgpu::WebGpuContextFactory;
-    ConfigOptions preserve_options;
-    ASSERT_STATUS_OK(preserve_options.AddConfigEntry(kPreserveDevice, kPreserveDevice_ON));
-
-    // Hold a wgpu::Device handle across eviction so Dawn cannot reuse the freed address
-    // when creating the replacement device below.
-    wgpu::Device original_device;
-    {
-      auto ep = WebGpuExecutionProviderWithOptions(preserve_options);
-      ASSERT_NE(ep, nullptr);
-      const auto& ctx = WebGpuContextFactory::GetContext(0);
-      original_device = ctx.Device();
-      ASSERT_NE(original_device.Get(), nullptr);
-      EXPECT_STATUS_OK(WebGpuContextFactory::CheckAndResetUnhealthyContexts());
-
-      // Simulate an asynchronous device loss on the preserved context 0 device.
-      original_device.ForceLoss(wgpu::DeviceLostReason::Unknown, "simulated-cross-test-device-loss");
-    }
-
-    // At test end (ref_count == 0 on preserved context 0), the health check must detect
-    // the lost device and evict the poisoned idle context so subsequent tests get a clean device.
-    const Status health = WebGpuContextFactory::CheckAndResetUnhealthyContexts();
-    EXPECT_FALSE(health.IsOK());
-    EXPECT_THAT(health.ErrorMessage(), testing::HasSubstr("WebGPU device lost"));
-
-    // A second health check now sees no poisoned context.
-    EXPECT_STATUS_OK(WebGpuContextFactory::CheckAndResetUnhealthyContexts());
-
-    // The next test acquires a fresh healthy device instead of inheriting the lost one.
-    auto next_ep = WebGpuExecutionProviderWithOptions(preserve_options);
-    ASSERT_NE(next_ep, nullptr);
-    const auto& next_ctx = WebGpuContextFactory::GetContext(0);
-    EXPECT_NE(next_ctx.Device().Get(), nullptr);
-    EXPECT_NE(next_ctx.Device().Get(), original_device.Get());
-    EXPECT_STATUS_OK(WebGpuContextFactory::CheckAndResetUnhealthyContexts());
-  });
-}
-#endif
-
 #if !defined(__wasm__)
 TEST(WebGpuContextTest, CanMapDeviceLocalMemory) {
   using webgpu::detail::CanMapDeviceLocalMemory;

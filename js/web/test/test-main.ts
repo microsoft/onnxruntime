@@ -68,154 +68,6 @@ function shouldSkipTest(test: Test.ModelTest | Test.OperatorTest) {
   return !regex.test(platform.description);
 }
 
-const WEBGPU_HEALTH_CHECK_TIMEOUT_MS = 10000;
-
-interface TrackedDeviceLoss {
-  lost: boolean;
-  info?: GPUDeviceLostInfo;
-  listeners: Set<(info: GPUDeviceLostInfo) => void>;
-}
-
-// Attach at most one `.lost.then()` listener per GPUDevice instance and manage per-test
-// waiters via a removable Set so long Mocha runs keep O(1) memory on the shared device.
-const trackedWebGpuDevices = new WeakMap<GPUDevice, TrackedDeviceLoss>();
-
-function getTrackedDeviceLoss(device: GPUDevice): TrackedDeviceLoss {
-  let entry = trackedWebGpuDevices.get(device);
-  if (!entry) {
-    const tracker: TrackedDeviceLoss = {
-      lost: false,
-      listeners: new Set(),
-    };
-    void device.lost.then((info) => {
-      tracker.lost = true;
-      tracker.info = info;
-      for (const listener of tracker.listeners) {
-        listener(info);
-      }
-      tracker.listeners.clear();
-    });
-    trackedWebGpuDevices.set(device, tracker);
-    entry = tracker;
-  }
-  return entry;
-}
-
-/**
- * Verifies the WebGPU device is still healthy immediately after a WebGPU test case finishes
- * (Chromium WebGPU CTS / Dawn test-harness pattern). If the just-finished test triggered an
- * asynchronous device loss, fail that test itself rather than allowing it to pass and poison
- * the next unrelated test.
- *
- * Note: Under `env.wasm.proxy = true`, the GPUDevice lives inside the worker so
- * `ort.env.webgpu.device` is undefined on the main thread; cross-test poisoning in proxy
- * mode is handled by Layer 1 poison-aware CI resume.
- */
-async function assertWebGpuDeviceHealthy(backend: string | undefined): Promise<void> {
-  if (backend !== 'webgpu') {
-    return;
-  }
-  const rawDevice = ort.env.webgpu?.device;
-  if (!rawDevice) {
-    return;
-  }
-  let device: GPUDevice | undefined;
-  let resolveTimerId: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const resolved = await Promise.race([
-      Promise.resolve(rawDevice).then(
-        (value) => ({ state: 'ok' as const, value }),
-        (err: unknown) => ({ state: 'error' as const, err }),
-      ),
-      new Promise<{ state: 'timeout' }>((resolve) => {
-        resolveTimerId = setTimeout(() => resolve({ state: 'timeout' }), WEBGPU_HEALTH_CHECK_TIMEOUT_MS);
-      }),
-    ]);
-    if (resolved.state === 'timeout') {
-      throw new Error(
-        `WebGPU device lost or hung: awaiting env.webgpu.device timed out after ${WEBGPU_HEALTH_CHECK_TIMEOUT_MS}ms`,
-      );
-    }
-    if (resolved.state === 'error') {
-      throw new Error(`WebGPU device lost or unavailable during test: ${resolved.err}`);
-    }
-    device = resolved.value as GPUDevice | undefined;
-  } finally {
-    if (resolveTimerId !== undefined) {
-      clearTimeout(resolveTimerId);
-    }
-  }
-  if (!device || !device.lost || !device.queue) {
-    return;
-  }
-  const tracker = getTrackedDeviceLoss(device);
-  if (tracker.lost) {
-    throw new Error(
-      `WebGPU device lost during test (${tracker.info?.reason ?? 'unknown'}): ${tracker.info?.message ?? ''}`,
-    );
-  }
-
-  let workDonePromise: Promise<{ state: 'done' } | { state: 'error'; err: unknown }>;
-  try {
-    // Attach `.catch()` directly so a rejection after another branch wins `Promise.race`
-    // never triggers an unhandled promise rejection in Karma/Mocha.
-    workDonePromise = device.queue.onSubmittedWorkDone().then(
-      () => ({ state: 'done' as const }),
-      (err: unknown) => ({ state: 'error' as const, err }),
-    );
-  } catch (err) {
-    throw new Error(`WebGPU device lost or queue error during test: ${err}`);
-  }
-
-  let timerId: ReturnType<typeof setTimeout> | undefined;
-  let onLostListener: ((info: GPUDeviceLostInfo) => void) | undefined;
-  const lostPromise = new Promise<{ state: 'lost'; info: GPUDeviceLostInfo }>((resolve) => {
-    onLostListener = (info: GPUDeviceLostInfo) => resolve({ state: 'lost', info });
-    tracker.listeners.add(onLostListener);
-  });
-  try {
-    const outcome = await Promise.race([
-      lostPromise,
-      workDonePromise,
-      new Promise<{ state: 'timeout' }>((resolve) => {
-        timerId = setTimeout(() => resolve({ state: 'timeout' }), WEBGPU_HEALTH_CHECK_TIMEOUT_MS);
-      }),
-    ]);
-    if (outcome.state === 'lost') {
-      throw new Error(
-        `WebGPU device lost during test (${outcome.info?.reason ?? 'unknown'}): ${outcome.info?.message ?? ''}`,
-      );
-    }
-    if (outcome.state === 'error') {
-      if (tracker.lost) {
-        throw new Error(
-          `WebGPU device lost during test (${tracker.info?.reason ?? 'unknown'}): ${tracker.info?.message ?? ''}`,
-        );
-      }
-      throw new Error(`WebGPU device queue completion failed during test: ${outcome.err}`);
-    }
-    if (outcome.state === 'timeout') {
-      throw new Error(
-        `WebGPU device lost or hung: queue.onSubmittedWorkDone() timed out after ${WEBGPU_HEALTH_CHECK_TIMEOUT_MS}ms`,
-      );
-    }
-    // Queue completion can resolve even when device.lost has already settled; flush one microtask.
-    await Promise.resolve();
-    if (tracker.lost) {
-      throw new Error(
-        `WebGPU device lost during test (${tracker.info?.reason ?? 'unknown'}): ${tracker.info?.message ?? ''}`,
-      );
-    }
-  } finally {
-    if (onLostListener !== undefined) {
-      tracker.listeners.delete(onLostListener);
-    }
-    if (timerId !== undefined) {
-      clearTimeout(timerId);
-    }
-  }
-}
-
 // ModelTests
 for (const group of ORT_WEB_TEST_CONFIG.model) {
   describe(`#ModelTest# - ${group.name}`, () => {
@@ -237,7 +89,6 @@ for (const group of ORT_WEB_TEST_CONFIG.model) {
         for (const testCase of test.cases) {
           it(testCase.name, async () => {
             await runModelTestSet(context, testCase, test.name);
-            await assertWebGpuDeviceHealthy(test.backend);
           });
         }
       });
@@ -289,7 +140,6 @@ for (const group of ORT_WEB_TEST_CONFIG.op) {
         for (const testCase of test.cases) {
           it(testCase.name, async () => {
             await runOpTest(testCase, context);
-            await assertWebGpuDeviceHealthy(backend);
           });
         }
       });

@@ -254,14 +254,25 @@ jobs:
             exit $lastExitCode
           }
 
-          python.exe ${{ github.workspace }}\tools\ci_build\build.py `
+          python.exe "${{ github.workspace }}\tools\ci_build\test_resume.py" run-ctest-sharded `
+            --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" `
+            --job-key "webgpu_test_x64_RelWithDebInfo_${{ matrix.vcpkg_option }}" `
             --config RelWithDebInfo `
-            --build_dir ${{ github.workspace }} `
-            --test `
-            --enable_onnx_tests `
-            --build_nodejs `
-            --test_resume_state_file "${{ runner.temp }}\test-resume\test-resume-state.json" `
-            --test_resume_job_key "webgpu_test_x64_RelWithDebInfo_${{ matrix.vcpkg_option }}"
+            --cwd "${{ github.workspace }}\RelWithDebInfo" `
+            --parallel 1 `
+            --sharded-target onnxruntime_provider_test `
+            --shard-count 4 `
+            --setup-onnx-models
+          if ($lastExitCode -ne 0) {
+            exit $lastExitCode
+          }
+
+          python.exe "${{ github.workspace }}\tools\ci_build\test_resume.py" run-step `
+            --step-id nodejs `
+            --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" `
+            --job-key "webgpu_test_x64_RelWithDebInfo_${{ matrix.vcpkg_option }}" `
+            --cwd "${{ github.workspace }}\js\node" `
+            --shell-cmd "npm test -- --timeout=90000"
           if ($lastExitCode -ne 0) {
             exit $lastExitCode
           }
@@ -446,13 +457,15 @@ jobs:
             exit $lastExitCode
           }
 
-          python.exe ${{ github.workspace }}\tools\ci_build\build.py `
+          python.exe "${{ github.workspace }}\tools\ci_build\test_resume.py" run-ctest-sharded `
+            --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" `
+            --job-key "webgpu_plugin_test_x64_RelWithDebInfo" `
             --config RelWithDebInfo `
-            --build_dir ${{ github.workspace }} `
-            --test `
-            --enable_onnx_tests `
-            --test_resume_state_file "${{ runner.temp }}\test-resume\test-resume-state.json" `
-            --test_resume_job_key "webgpu_plugin_test_x64_RelWithDebInfo"
+            --cwd "${{ github.workspace }}\RelWithDebInfo" `
+            --parallel 1 `
+            --sharded-target onnxruntime_provider_test `
+            --shard-count 4 `
+            --setup-onnx-models
           if ($lastExitCode -ne 0) {
             exit $lastExitCode
           }
@@ -614,13 +627,15 @@ jobs:
             exit $lastExitCode
           }
 
-          python.exe ${{ github.workspace }}\tools\ci_build\build.py `
-            "@${{ github.workspace }}\RelWithDebInfo\static-plugin-options.txt" `
-            --build_dir ${{ github.workspace }} `
-            --test `
-            --test_parallel 1 `
-            --test_resume_state_file "${{ runner.temp }}\test-resume\test-resume-state.json" `
-            --test_resume_job_key "webgpu_static_plugin_test_x64_RelWithDebInfo"
+          python.exe "${{ github.workspace }}\tools\ci_build\test_resume.py" run-ctest-sharded `
+            --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" `
+            --job-key "webgpu_static_plugin_test_x64_RelWithDebInfo" `
+            --config RelWithDebInfo `
+            --cwd "${{ github.workspace }}\RelWithDebInfo" `
+            --parallel 1 `
+            --sharded-target onnxruntime_provider_test `
+            --shard-count 4 `
+            --setup-onnx-models
           if ($lastExitCode -ne 0) {
             exit $lastExitCode
           }

@@ -94,10 +94,15 @@ runs:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 return False
-            ctx = data.get("context") if isinstance(data, dict) else None
-            stored_attempt = ctx.get("attempt") if isinstance(ctx, dict) else None
+            if not isinstance(data, dict):
+                return False
+            stored_attempt = data.get("attempt")
+            passed = data.get("passed")
             return (
-                isinstance(stored_attempt, int)
+                data.get("version") == 1
+                and data.get("job_key") == os.environ["JOB_KEY"]
+                and isinstance(passed, list)
+                and isinstance(stored_attempt, int)
                 and not isinstance(stored_attempt, bool)
                 and 1 <= stored_attempt < run_attempt
             )

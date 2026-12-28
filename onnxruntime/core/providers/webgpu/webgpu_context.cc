@@ -41,7 +41,6 @@
 #endif
 
 #include "core/common/common.h"
-#include "core/common/inlined_containers.h"
 #include "core/common/path_string.h"
 #include "core/platform/env.h"
 
@@ -2042,67 +2041,6 @@ void WebGpuContextFactory::Cleanup() {
   }
 }
 
-Status WebGpuContextFactory::CheckAndResetUnhealthyContexts() {
-  // Test-only helper invoked from GTest OnTestEnd() (single-threaded, before Cleanup()).
-  // Snapshot unique wgpu::Instance handles under mutex_, then run ProcessEvents() outside
-  // the lock so any Dawn callback cannot re-enter WebGpuContextFactory and deadlock.
-  InlinedVector<wgpu::Instance> instances;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (contexts_ == nullptr || contexts_->empty()) {
-      return Status::OK();
-    }
-    instances.reserve(contexts_->size());
-    for (const auto& [context_id, info] : *contexts_) {
-      ORT_UNUSED_PARAMETER(context_id);
-      if (!info.context->HasDevice()) {
-        continue;
-      }
-      const wgpu::Instance& inst = info.context->Instance();
-      const bool seen = std::any_of(instances.begin(), instances.end(),
-                                    [&inst](const wgpu::Instance& existing) { return existing.Get() == inst.Get(); });
-      if (!seen) {
-        instances.push_back(inst);
-      }
-    }
-  }
-
-  for (const auto& inst : instances) {
-    inst.ProcessEvents();
-  }
-
-  // Check device health and extract unhealthy idle contexts under mutex_, then destroy
-  // evicted contexts after releasing mutex_ so ~WebGpuContext() cannot re-enter mutex_.
-  Status first_error = Status::OK();
-  InlinedVector<std::unique_ptr<WebGpuContext>> evicted;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (contexts_ == nullptr || contexts_->empty()) {
-      return Status::OK();
-    }
-    for (auto it = contexts_->begin(); it != contexts_->end();) {
-      const auto& ctx = *it->second.context;
-      if (!ctx.HasDevice()) {
-        ++it;
-        continue;
-      }
-      const Status status = ctx.CheckDeviceStatus();
-      if (!status.IsOK()) {
-        if (first_error.IsOK()) {
-          first_error = status;
-        }
-        if (it->second.ref_count == 0) {
-          evicted.push_back(std::move(it->second.context));
-          it = contexts_->erase(it);
-          continue;
-        }
-      }
-      ++it;
-    }
-  }
-  return first_error;
-}
-
 WebGpuContext& WebGpuContextFactory::DefaultContext() {
   WebGpuContextConfig config{};
   return CreateContextImpl(config, true);
@@ -2110,10 +2048,6 @@ WebGpuContext& WebGpuContextFactory::DefaultContext() {
 
 void CleanupWebGpuContexts() {
   WebGpuContextFactory::Cleanup();
-}
-
-Status CheckAndResetUnhealthyWebGpuContexts() {
-  return WebGpuContextFactory::CheckAndResetUnhealthyContexts();
 }
 
 WGPUDevice GetDevice(int context_id) {

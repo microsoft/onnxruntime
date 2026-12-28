@@ -201,11 +201,11 @@ jobs:
           ORT_REQUIRE_ENCRYPTED_EP_CONTEXT: '1'
         run: |
           if [ "${{ inputs.use_webgpu }}" = "true" ]; then
-            # Put resume flags BEFORE env.build_flags because `build_flags: >` ends with a trailing newline.
-            python ./tools/ci_build/build.py --test \
-              --test_resume_state_file "${{ runner.temp }}/test-resume/test-resume-state.json" \
-              --test_resume_job_key "macos_${{ matrix.machine }}_${{ matrix.target }}_${{ matrix.build_config }}_py_${{ inputs.python_version }}_xcode_${{ env.xcode_version }}_coreml_${{ inputs.use_coreml }}_xnnpack_${{ inputs.use_xnnpack }}_webgpu_${{ inputs.use_webgpu }}" \
-              ${{ env.build_flags }}
+            python "${{ github.workspace }}/tools/ci_build/test_resume.py" run-step \
+              --step-id build-py-tests \
+              --state-file "${{ runner.temp }}/test-resume/test-resume-state.json" \
+              --job-key "macos_${{ matrix.machine }}_${{ matrix.target }}_${{ matrix.build_config }}_py_${{ inputs.python_version }}_xcode_${{ env.xcode_version }}_coreml_${{ inputs.use_coreml }}_xnnpack_${{ inputs.use_xnnpack }}_webgpu_${{ inputs.use_webgpu }}" \
+              -- python ./tools/ci_build/build.py --test ${{ env.build_flags }}
           else
             python ./tools/ci_build/build.py --test ${{ env.build_flags }}
           fi
@@ -224,7 +224,6 @@ jobs:
           PY
           python "${{ github.workspace }}/tools/ci_build/test_resume.py" run-step \
             --step-id webgpu-gemv-metal \
-            --mode pytest \
             --state-file "${{ runner.temp }}/test-resume/test-resume-state.json" \
             --job-key "macos_${{ matrix.machine }}_${{ matrix.target }}_${{ matrix.build_config }}_py_${{ inputs.python_version }}_xcode_${{ env.xcode_version }}_coreml_${{ inputs.use_coreml }}_xnnpack_${{ inputs.use_xnnpack }}_webgpu_${{ inputs.use_webgpu }}" \
             -- python -m pytest -v transformers/test_webgpu_matmul.py

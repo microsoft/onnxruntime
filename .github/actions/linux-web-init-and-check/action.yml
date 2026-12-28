@@ -69,13 +69,3 @@ runs:
         node -e "a=require('child_process').execSync('git diff --name-only -- .').toString();if(a)throw new Error('Following documents are not up-to-date: (did you run \"npm run build:doc\"?)\n'+a)"
       shell: bash
       working-directory: ${{ github.workspace }}/js/web
-
-    - name: Test CI resume JS integration (Karma reporter & Mocha preload)
-      run: |
-        NODE_PATH="${{ github.workspace }}/js/web/node_modules:${{ github.workspace }}/js/node_modules" \
-        ORT_REQUIRE_JS_RESUME_TESTS=1 \
-        python3 -m unittest -v \
-          tools.ci_build.test_test_resume.TestNodeJsMochaResume.test_mocha_preload_handles_regex_and_shell_metacharacters \
-          tools.ci_build.test_test_resume.TestWorkflowAndActionWiring.test_karma_conf_reporter_and_filter_loading
-      shell: bash
-      working-directory: ${{ github.workspace }}

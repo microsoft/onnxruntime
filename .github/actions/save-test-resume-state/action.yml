@@ -1,7 +1,7 @@
 name: Save Test Resume State
 description: >-
   Upload test-resume-state.json for the current attempt so a subsequent "Re-run failed jobs" attempt
-  can skip passed tests and rerun only failed cases.
+  can skip already-passed test units and rerun remaining units in full.
 inputs:
   job_key:
     description: Stable identifier for the test job / matrix leg (must match restore-test-resume-state).

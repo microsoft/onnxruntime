@@ -34,11 +34,6 @@
 #include "test/util/include/telemetry_test_environment.h"
 #include "test/util/include/webgpu_fp16_skip_listener.h"
 
-#if defined(USE_WEBGPU) && !defined(USE_ONNXRUNTIME_DLL) && !defined(ORT_USE_EP_API_ADAPTERS) && !defined(__EMSCRIPTEN__)
-#include "test/util/include/webgpu_device_health_listener.h"
-#define TEST_MAIN_ENABLE_WEBGPU_DEVICE_HEALTH_LISTENER
-#endif
-
 #if !defined(ORT_MINIMAL_BUILD) && defined(ORT_UNIT_TEST_ENABLE_DYNAMIC_PLUGIN_EP_USAGE)
 #define TEST_MAIN_ENABLE_DYNAMIC_PLUGIN_EP_USAGE
 #endif  // !defined(ORT_MINIMAL_BUILD) && defined(ORT_UNIT_TEST_ENABLE_DYNAMIC_PLUGIN_EP_USAGE)
@@ -230,9 +225,6 @@ static std::vector<std::unique_ptr<::testing::TestEventListener>> MakeTestEventL
 #endif
 #if GTEST_HAS_EXCEPTIONS && !defined(ORT_NO_EXCEPTIONS)
   result.emplace_back(std::make_unique<onnxruntime::test::WebGpuFp16SkipUnwindListener>());
-#endif
-#if defined(TEST_MAIN_ENABLE_WEBGPU_DEVICE_HEALTH_LISTENER)
-  result.emplace_back(std::make_unique<onnxruntime::test::WebGpuDeviceHealthListener>());
 #endif
   return result;
 }
