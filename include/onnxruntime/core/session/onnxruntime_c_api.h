@@ -7798,9 +7798,9 @@ struct OrtApi {
 
   /** \brief Register pre-opened external initializer files for sessions created with these options.
    *
-   * Supported on little-endian Windows, Linux, Android, macOS, and iOS hosts in full builds with external initializers
-   * enabled; big-endian hosts, unsupported platforms, minimal builds, and builds with external initializers disabled
-   * return `ORT_NOT_IMPLEMENTED`.
+   * Supported on little-endian Windows, Linux, Android, macOS, and iOS hosts in full exception-enabled builds with
+   * external initializers enabled; big-endian hosts, exception-disabled builds, unsupported platforms, minimal builds,
+   * and builds with external initializers disabled return `ORT_NOT_IMPLEMENTED`.
    *
    * **Matching model locations to handles:**
    * Each entry `names[i]` is paired with `handles[i]` (`0 <= i < count`). Both `names[i]` and each ONNX tensor's
@@ -7827,8 +7827,8 @@ struct OrtApi {
    * - Once a file-handle set is registered (including an empty set), external initializers in the main graph and
    *   control-flow subgraphs are resolved exclusively from the registered handles without filesystem path fallback.
    * - Cannot be combined with `AddExternalInitializersFromFilesInMemory` on the same `OrtSessionOptions` (returns
-   *   `ORT_INVALID_ARGUMENT`), and cannot be used with model packages. Per-tensor CPU overrides via
-   *   `AddExternalInitializers` remain supported; non-CPU overrides return `ORT_INVALID_ARGUMENT`.
+   *   `ORT_INVALID_ARGUMENT`), and cannot be used with model packages or the Model Editor API. Per-tensor CPU overrides
+   *   via `AddExternalInitializers` remain supported; non-CPU overrides return `ORT_INVALID_ARGUMENT`.
    * - External sparse tensors, external tensor attributes, string external tensors, and external data in model-local
    *   functions or graph-list attributes are not supported. Duplicate initializer names within a graph (including
    *   `Constant` node outputs promoted to initializers) are rejected rather than tolerated with a warning.

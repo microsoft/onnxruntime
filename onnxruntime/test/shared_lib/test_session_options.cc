@@ -202,6 +202,7 @@ TEST(CApiTest, session_options_provider_interface_fail_qnn) {
 
 #if (defined(_WIN32) || defined(__linux__) || defined(__ANDROID__) || defined(__APPLE__)) && \
     !defined(ORT_MINIMAL_BUILD) && !defined(DISABLE_EXTERNAL_INITIALIZERS) &&                \
+    !defined(ORT_NO_EXCEPTIONS) &&                                                           \
     !(defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
 #define ORT_FILE_SOURCES_SUPPORTED 1
 #endif
@@ -1877,6 +1878,22 @@ TEST_F(FileSourcesSessionOptionsTest, FileSourcesRejectedInModelPackageOptionsAn
               std::string::npos)
         << session_status.GetErrorMessage();
     EXPECT_EQ(rejected_session, nullptr);
+
+    if (const OrtModelEditorApi* editor_api = api_->GetModelEditorApi()) {
+      const auto model_bytes = MakeFileSourceTestModel().SerializeAsString();
+      OrtSession* editor_session = nullptr;
+      Ort::Status editor_array_status{editor_api->CreateModelEditorSessionFromArray(
+          env, model_bytes.data(), model_bytes.size(), file_source_options, &editor_session)};
+      EXPECT_FALSE(editor_array_status.IsOK());
+      EXPECT_EQ(editor_array_status.GetErrorCode(), ORT_INVALID_ARGUMENT);
+      EXPECT_EQ(editor_session, nullptr);
+
+      Ort::Status editor_path_status{editor_api->CreateModelEditorSession(
+          env, (variant_dir / "model.onnx").c_str(), file_source_options, &editor_session)};
+      EXPECT_FALSE(editor_path_status.IsOK());
+      EXPECT_EQ(editor_path_status.GetErrorCode(), ORT_INVALID_ARGUMENT);
+      EXPECT_EQ(editor_session, nullptr);
+    }
   }
 }
 #else

@@ -9,6 +9,7 @@
 #include <codecvt>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <gsl/gsl>
 #include "core/common/inlined_containers.h"
 #include "core/framework/allocator.h"

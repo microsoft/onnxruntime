@@ -7,8 +7,10 @@
 #include <cstring>
 #include <algorithm>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <string_view>
+#include <utility>
 
 #include "core/common/endian.h"
 #include "core/common/inlined_containers.h"
@@ -651,7 +653,7 @@ ORT_API_STATUS_IMPL(OrtApis::SessionOptionsSetExternalInitializerFileHandles, _I
                     _In_reads_(count) const OrtFileHandle* handles,
                     size_t count) {
 #if (defined(_WIN32) || defined(__linux__) || defined(__ANDROID__) || defined(__APPLE__)) && \
-    !defined(ORT_MINIMAL_BUILD) && !defined(DISABLE_EXTERNAL_INITIALIZERS)
+    !defined(ORT_MINIMAL_BUILD) && !defined(DISABLE_EXTERNAL_INITIALIZERS) && !defined(ORT_NO_EXCEPTIONS)
   API_IMPL_BEGIN
   if constexpr (onnxruntime::endian::native != onnxruntime::endian::little) {
     ORT_UNUSED_PARAMETER(options);
