@@ -655,6 +655,19 @@ typedef enum OrtEpContextDataCallbackSupportFlags {
   OrtEpContextDataCallbackSupportFlags_WRITE = 1 << 1,
 } OrtEpContextDataCallbackSupportFlags;
 
+/** \brief A native Windows file HANDLE on Windows, or a file descriptor on supported non-Windows platforms.
+ *
+ * On Windows, this is a Win32 `HANDLE` (not a C runtime file descriptor). On supported non-Windows platforms
+ * (Linux, Android, macOS, and iOS), this is an `int` file descriptor.
+ *
+ * \since Version 1.33.
+ */
+#ifdef _WIN32
+typedef void* OrtFileHandle;
+#else
+typedef int OrtFileHandle;
+#endif
+
 /** \brief Function called by ORT to allow user to specify how an initializer should be saved, that is, either
  * written to an external file or stored within the model. ORT calls this function for every initializer when
  * generating a model.
