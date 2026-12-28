@@ -104,7 +104,7 @@ struct MaxpoolWithMask2DTask final {
         for (int64_t h = hstart; h < hend; ++h) {
           for (int64_t w = wstart; w < wend; ++w) {
             const int64_t input_index = h * width + w;
-            if (input_index > 0 && m_d[input_index] == 0)
+            if (input_index >= 0 && m_d[input_index] == 0)
               break;  // if mask == 0, break
             if (x_d[input_index] > Yh) {
               Yh = x_d[input_index];
@@ -169,7 +169,7 @@ struct MaxpoolWithMask3DTask final {
             for (int64_t w = wstart; w < wend; ++w) {
               for (int64_t d = dstart; d < dend; ++d) {
                 const int64_t input_index = h * width * depth + w * depth + d;
-                if (input_index > 0 && m_d[input_index] == 0)
+                if (input_index >= 0 && m_d[input_index] == 0)
                   break;  // if mask == 0, break
                 if (x_d[input_index] > Yh) {
                   Yh = x_d[input_index];
