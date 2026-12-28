@@ -2,11 +2,12 @@
 // Licensed under the MIT License.
 
 import * as React from 'react';
-import { Button, SafeAreaView, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Button, Platform, ScrollView, StyleSheet, Text, View } from 'react-native';
 import MNISTTest from './MNISTTest';
 import BasicTypesTest from './BasicTypesTest';
+import EPContextDataReadTest from './EPContextDataReadTest';
 
-type Page = 'home' | 'mnist' | 'basic-types';
+type Page = 'home' | 'mnist' | 'basic-types' | 'ep-context-data-read';
 
 interface State {
   currentPage: Page;
@@ -16,6 +17,9 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: '#f5f5f5',
+    // Use a fixed top inset on iOS instead of SafeAreaView so layout does not jump asynchronously
+    // after device.reloadReactNative() while Detox is sampling visibility for a tap.
+    paddingTop: Platform.OS === 'ios' ? 64 : 0,
   },
   scrollContent: {
     padding: 20,
@@ -78,7 +82,7 @@ export default class App extends React.PureComponent<{}, State> {
 
   renderHome(): React.JSX.Element {
     return (
-      <SafeAreaView style={styles.container}>
+      <View style={styles.container}>
         <ScrollView contentContainerStyle={styles.scrollContent}>
           <Text style={styles.title}>ONNX Runtime E2E Tests</Text>
           <Text style={styles.subtitle}>Select a test to run:</Text>
@@ -91,9 +95,7 @@ export default class App extends React.PureComponent<{}, State> {
                 accessibilityLabel="mnist-test-button"
               />
             </View>
-            <Text style={styles.description}>
-              Test MNIST model with image classification
-            </Text>
+            <Text style={styles.description}>Test MNIST model with image classification</Text>
           </View>
 
           <View style={styles.buttonContainer}>
@@ -104,12 +106,22 @@ export default class App extends React.PureComponent<{}, State> {
                 accessibilityLabel="basic-types-test-button"
               />
             </View>
-            <Text style={styles.description}>
-              Test various data types with basic models
-            </Text>
+            <Text style={styles.description}>Test various data types with basic models</Text>
+          </View>
+
+          <View style={styles.buttonContainer}>
+            <View style={styles.buttonWrapper}>
+              <Button
+                title="EPContext Data Read Test"
+                onPress={() => this.navigateTo('ep-context-data-read')}
+                accessibilityLabel="ep-context-data-read-test-button"
+                testID="ep-context-data-read-test-button"
+              />
+            </View>
+            <Text style={styles.description}>Test the epContextDataRead session option and its lifetime</Text>
           </View>
         </ScrollView>
-      </SafeAreaView>
+      </View>
     );
   }
 
@@ -124,23 +136,20 @@ export default class App extends React.PureComponent<{}, State> {
       case 'basic-types':
         testComponent = <BasicTypesTest />;
         break;
+      case 'ep-context-data-read':
+        testComponent = <EPContextDataReadTest />;
+        break;
       default:
         testComponent = <Text>Unknown test</Text>;
     }
 
     return (
-      <SafeAreaView style={styles.container}>
+      <View style={styles.container}>
         <View style={styles.header}>
-          <Button
-            title="← Back to Home"
-            onPress={() => this.navigateTo('home')}
-            accessibilityLabel="back-button"
-          />
+          <Button title="← Back to Home" onPress={() => this.navigateTo('home')} accessibilityLabel="back-button" />
         </View>
-        <ScrollView style={styles.testContent}>
-          {testComponent}
-        </ScrollView>
-      </SafeAreaView>
+        <ScrollView style={styles.testContent}>{testComponent}</ScrollView>
+      </View>
     );
   }
 

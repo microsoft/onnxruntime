@@ -94,14 +94,6 @@ std::unique_ptr<IExecutionProvider> DefaultTensorrtExecutionProvider() {
   return nullptr;
 }
 
-std::unique_ptr<IExecutionProvider> DefaultNvTensorRTRTXExecutionProvider() {
-#ifdef USE_NV
-  if (auto factory = NvProviderFactoryCreator::Create(0))
-    return factory->CreateProvider();
-#endif
-  return nullptr;
-}
-
 std::unique_ptr<IExecutionProvider> TensorrtExecutionProviderWithOptions(const OrtTensorRTProviderOptions* params) {
 #ifdef USE_TENSORRT
   if (auto factory = TensorrtProviderFactoryCreator::Create(params))
@@ -248,15 +240,6 @@ std::unique_ptr<IExecutionProvider> DefaultRknpuExecutionProvider() {
 #endif
 }
 
-std::unique_ptr<IExecutionProvider> DefaultAclExecutionProvider(bool enable_fast_math) {
-#ifdef USE_ACL
-  return ACLProviderFactoryCreator::Create(enable_fast_math)->CreateProvider();
-#else
-  ORT_UNUSED_PARAMETER(enable_fast_math);
-  return nullptr;
-#endif
-}
-
 std::unique_ptr<IExecutionProvider> DefaultCoreMLExecutionProvider(bool use_mlprogram) {
   // To manually test CoreML model generation on a non-macOS platform, comment out the `&& defined(__APPLE__)` below.
   // The test will create a model but execution of it will obviously fail.
@@ -356,7 +339,14 @@ std::unique_ptr<IExecutionProvider> DefaultWebGpuExecutionProvider(bool is_nhwc)
                                                      webgpu::options::kPreferredLayout_NCHW));
   }
 
+#if defined(_WIN32) && !defined(ORT_USE_EP_API_ADAPTERS)
+  // Reuse the D3D12 device and command queue only across tests using these defaults.
+  WebGpuExecutionProviderTestOptions test_options{};
+  test_options.reuse_default_device = true;
+  return WebGpuExecutionProviderWithTestOptions(config_options, test_options);
+#else
   return WebGpuExecutionProviderWithOptions(config_options);
+#endif
 #else
   ORT_UNUSED_PARAMETER(is_nhwc);
   return nullptr;
@@ -400,17 +390,18 @@ std::unique_ptr<IExecutionProvider> WebGpuExecutionProviderWithOptions(const Con
 #endif
 }
 
-std::unique_ptr<IExecutionProvider> WebGpuExecutionProviderWithTestStorageBufferBindingSize(uint64_t max_size) {
-  return WebGpuExecutionProviderWithTestStorageBufferBindingSize(ConfigOptions{}, max_size);
+std::unique_ptr<IExecutionProvider> WebGpuExecutionProviderWithTestOptions(
+    const WebGpuExecutionProviderTestOptions& test_options) {
+  return WebGpuExecutionProviderWithTestOptions(ConfigOptions{}, test_options);
 }
 
-std::unique_ptr<IExecutionProvider> WebGpuExecutionProviderWithTestStorageBufferBindingSize(
-    const ConfigOptions& config_options, uint64_t max_size) {
+std::unique_ptr<IExecutionProvider> WebGpuExecutionProviderWithTestOptions(
+    const ConfigOptions& config_options, const WebGpuExecutionProviderTestOptions& test_options) {
 #if defined(USE_WEBGPU) && !defined(ORT_USE_EP_API_ADAPTERS)
-  return WebGpuProviderFactoryCreator::CreateForTesting(config_options, max_size)->CreateProvider();
+  return WebGpuProviderFactoryCreator::CreateForTesting(config_options, test_options)->CreateProvider();
 #else
   ORT_UNUSED_PARAMETER(config_options);
-  ORT_UNUSED_PARAMETER(max_size);
+  ORT_UNUSED_PARAMETER(test_options);
   return nullptr;
 #endif
 }

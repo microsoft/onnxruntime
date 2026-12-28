@@ -12,9 +12,9 @@
 #include "kernel_def_builder.h"
 #include "op_kernel_info.h"
 #include "op_kernel.h"
+#include "status_conversion.h"
 
 #include "core/graph/basic_types.h"
-#include "core/framework/error_code_helper.h"
 
 namespace onnxruntime {
 namespace ep {
@@ -58,7 +58,7 @@ struct KernelRegistry {
       KernelCreatePtrFn create_func = reinterpret_cast<KernelCreatePtrFn>(kernel_create_func_state);
       Status status = create_func(func_mgr, OpKernelInfo(info), kernel);
       if (!status.IsOK()) {
-        return ToOrtStatus(status);
+        return InternalStatusToOrtStatus(status).release();
       }
       *out = nullptr;
 
@@ -69,11 +69,11 @@ struct KernelRegistry {
       // - `OrtEpApi::CreateLoopKernel`
       // - `OrtEpApi::CreateScanKernel`
       //
-      // If the kernel being created is one of the control flow kernels, `CreateControlFlowKernelImpl` should be overriden
+      // If the kernel being created is one of the control flow kernels, `CreateControlFlowKernelImpl` should be overridden
       // to write the value of `out` to the created `OrtKernelImpl`, and the returned status should be OK.
       status = kernel->CreateControlFlowKernelImpl(info, out);
       if (!status.IsOK()) {
-        return ToOrtStatus(status);
+        return InternalStatusToOrtStatus(status).release();
       }
       if (*out == nullptr) {
         // If the kernel is not a control flow kernel, create a regular kernel implementation.

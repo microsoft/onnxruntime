@@ -71,10 +71,14 @@ class CUDA_NHWC_OP_TYPED_CLASS_NAME(22, float, AveragePool);
 class CUDA_NHWC_OP_TYPED_CLASS_NAME(22, MLFloat16, AveragePool);
 class CUDA_NHWC_OP_VERSIONED_TYPED_CLASS_NAME(11, 11, float, MaxPool);
 class CUDA_NHWC_OP_VERSIONED_TYPED_CLASS_NAME(11, 11, MLFloat16, MaxPool);
-class CUDA_NHWC_OP_TYPED_CLASS_NAME(12, float, MaxPool);
-class CUDA_NHWC_OP_TYPED_CLASS_NAME(12, MLFloat16, MaxPool);
-class CUDA_NHWC_OP_TYPED_CLASS_NAME(12, int8_t, MaxPool);
-class CUDA_NHWC_OP_TYPED_CLASS_NAME(12, uint8_t, MaxPool);
+class CUDA_NHWC_OP_VERSIONED_TYPED_CLASS_NAME(12, 21, float, MaxPool);
+class CUDA_NHWC_OP_VERSIONED_TYPED_CLASS_NAME(12, 21, MLFloat16, MaxPool);
+class CUDA_NHWC_OP_VERSIONED_TYPED_CLASS_NAME(12, 21, int8_t, MaxPool);
+class CUDA_NHWC_OP_VERSIONED_TYPED_CLASS_NAME(12, 21, uint8_t, MaxPool);
+class CUDA_NHWC_OP_TYPED_CLASS_NAME(22, float, MaxPool);
+class CUDA_NHWC_OP_TYPED_CLASS_NAME(22, MLFloat16, MaxPool);
+class CUDA_NHWC_OP_TYPED_CLASS_NAME(22, int8_t, MaxPool);
+class CUDA_NHWC_OP_TYPED_CLASS_NAME(22, uint8_t, MaxPool);
 class CUDA_NHWC_OP_VERSIONED_TYPED_CLASS_NAME(14, 14, float, BatchNormalization);
 class CUDA_NHWC_OP_VERSIONED_TYPED_CLASS_NAME(14, 14, double, BatchNormalization);
 class CUDA_NHWC_OP_VERSIONED_TYPED_CLASS_NAME(14, 14, MLFloat16, BatchNormalization);
@@ -83,9 +87,11 @@ class CUDA_NHWC_OP_TYPED_CLASS_NAME(15, double, BatchNormalization);
 class CUDA_NHWC_OP_TYPED_CLASS_NAME(15, MLFloat16, BatchNormalization);
 class CUDA_NHWC_OP_VERSIONED_CLASS_NAME(1, 10, DepthToSpace);
 class CUDA_NHWC_OP_VERSIONED_CLASS_NAME(11, 12, DepthToSpace);
-class CUDA_NHWC_OP_CLASS_NAME(13, DepthToSpace);
+class CUDA_NHWC_OP_VERSIONED_CLASS_NAME(13, 27, DepthToSpace);
+class CUDA_NHWC_OP_CLASS_NAME(28, DepthToSpace);
 class CUDA_NHWC_OP_VERSIONED_CLASS_NAME(1, 12, SpaceToDepth);
-class CUDA_NHWC_OP_CLASS_NAME(13, SpaceToDepth);
+class CUDA_NHWC_OP_VERSIONED_CLASS_NAME(13, 27, SpaceToDepth);
+class CUDA_NHWC_OP_CLASS_NAME(28, SpaceToDepth);
 class CUDA_NHWC_OP_VERSIONED_TYPED_CLASS_NAME(1, 12, float, LRN);
 class CUDA_NHWC_OP_VERSIONED_TYPED_CLASS_NAME(1, 12, double, LRN);
 class CUDA_NHWC_OP_VERSIONED_TYPED_CLASS_NAME(1, 12, MLFloat16, LRN);
@@ -140,10 +146,14 @@ Status RegisterCudaNhwcKernels(KernelRegistry& kernel_registry) {
       BuildKernelCreateInfo<CUDA_NHWC_OP_VERSIONED_TYPED_CLASS_NAME(10, 10, MLFloat16, MaxPool)>,
       BuildKernelCreateInfo<CUDA_NHWC_OP_VERSIONED_TYPED_CLASS_NAME(11, 11, float, MaxPool)>,
       BuildKernelCreateInfo<CUDA_NHWC_OP_VERSIONED_TYPED_CLASS_NAME(11, 11, MLFloat16, MaxPool)>,
-      BuildKernelCreateInfo<CUDA_NHWC_OP_TYPED_CLASS_NAME(12, float, MaxPool)>,
-      BuildKernelCreateInfo<CUDA_NHWC_OP_TYPED_CLASS_NAME(12, MLFloat16, MaxPool)>,
-      BuildKernelCreateInfo<CUDA_NHWC_OP_TYPED_CLASS_NAME(12, int8_t, MaxPool)>,
-      BuildKernelCreateInfo<CUDA_NHWC_OP_TYPED_CLASS_NAME(12, uint8_t, MaxPool)>,
+      BuildKernelCreateInfo<CUDA_NHWC_OP_VERSIONED_TYPED_CLASS_NAME(12, 21, float, MaxPool)>,
+      BuildKernelCreateInfo<CUDA_NHWC_OP_VERSIONED_TYPED_CLASS_NAME(12, 21, MLFloat16, MaxPool)>,
+      BuildKernelCreateInfo<CUDA_NHWC_OP_VERSIONED_TYPED_CLASS_NAME(12, 21, int8_t, MaxPool)>,
+      BuildKernelCreateInfo<CUDA_NHWC_OP_VERSIONED_TYPED_CLASS_NAME(12, 21, uint8_t, MaxPool)>,
+      BuildKernelCreateInfo<CUDA_NHWC_OP_TYPED_CLASS_NAME(22, float, MaxPool)>,
+      BuildKernelCreateInfo<CUDA_NHWC_OP_TYPED_CLASS_NAME(22, MLFloat16, MaxPool)>,
+      BuildKernelCreateInfo<CUDA_NHWC_OP_TYPED_CLASS_NAME(22, int8_t, MaxPool)>,
+      BuildKernelCreateInfo<CUDA_NHWC_OP_TYPED_CLASS_NAME(22, uint8_t, MaxPool)>,
       BuildKernelCreateInfo<CUDA_NHWC_OP_VERSIONED_TYPED_CLASS_NAME(11, 21, float, ConvTranspose)>,
       BuildKernelCreateInfo<CUDA_NHWC_OP_VERSIONED_TYPED_CLASS_NAME(11, 21, MLFloat16, ConvTranspose)>,
       BuildKernelCreateInfo<CUDA_NHWC_OP_TYPED_CLASS_NAME(22, float, ConvTranspose)>,
@@ -152,9 +162,11 @@ Status RegisterCudaNhwcKernels(KernelRegistry& kernel_registry) {
       BuildKernelCreateInfo<CUDA_NHWC_OP_VERSIONED_TYPED_CLASS_NAME(1, 10, MLFloat16, ConvTranspose)>,
       BuildKernelCreateInfo<CUDA_NHWC_OP_VERSIONED_CLASS_NAME(1, 10, DepthToSpace)>,
       BuildKernelCreateInfo<CUDA_NHWC_OP_VERSIONED_CLASS_NAME(11, 12, DepthToSpace)>,
-      BuildKernelCreateInfo<CUDA_NHWC_OP_CLASS_NAME(13, DepthToSpace)>,
+      BuildKernelCreateInfo<CUDA_NHWC_OP_VERSIONED_CLASS_NAME(13, 27, DepthToSpace)>,
+      BuildKernelCreateInfo<CUDA_NHWC_OP_CLASS_NAME(28, DepthToSpace)>,
       BuildKernelCreateInfo<CUDA_NHWC_OP_VERSIONED_CLASS_NAME(1, 12, SpaceToDepth)>,
-      BuildKernelCreateInfo<CUDA_NHWC_OP_CLASS_NAME(13, SpaceToDepth)>,
+      BuildKernelCreateInfo<CUDA_NHWC_OP_VERSIONED_CLASS_NAME(13, 27, SpaceToDepth)>,
+      BuildKernelCreateInfo<CUDA_NHWC_OP_CLASS_NAME(28, SpaceToDepth)>,
       BuildKernelCreateInfo<CUDA_NHWC_OP_VERSIONED_TYPED_CLASS_NAME(1, 12, float, LRN)>,
       BuildKernelCreateInfo<CUDA_NHWC_OP_VERSIONED_TYPED_CLASS_NAME(1, 12, double, LRN)>,
       BuildKernelCreateInfo<CUDA_NHWC_OP_VERSIONED_TYPED_CLASS_NAME(1, 12, MLFloat16, LRN)>,

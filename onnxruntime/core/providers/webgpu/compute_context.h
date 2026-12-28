@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <utility>
 
@@ -64,6 +65,20 @@ class ComputeContextBase {
     return op_kernel_.Node().OpType();
   }
 
+  template <typename NodeT>
+  static bool NodeHasInput(const NodeT& node, size_t index) {
+    if constexpr (requires { node.InputExists(index); }) {
+      return node.InputExists(index);
+    } else {
+      const auto& input_defs = node.InputDefs();
+      return index < input_defs.size() && input_defs[index] != nullptr && input_defs[index]->Exists();
+    }
+  }
+
+  inline bool NodeInputExists(size_t index) const {
+    return NodeHasInput(op_kernel_.Node(), index);
+  }
+
   //
   // Get various information from the WebGPU context.
   //
@@ -75,7 +90,10 @@ class ComputeContextBase {
     return webgpu_context_.DeviceLimits();
   }
   inline bool HasFeature(wgpu::FeatureName feature) const {
-    return webgpu_context_.DeviceHasFeature(feature);
+    return ep_.DeviceHasFeature(feature);
+  }
+  inline bool HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName feature) const {
+    return webgpu_context_.Instance().HasWGSLLanguageFeature(feature);
   }
   inline const wgpu::AdapterPropertiesSubgroupMatrixConfigs& SubgroupMatrixConfigs() const {
     return webgpu_context_.SubgroupMatrixConfigs();
@@ -123,6 +141,10 @@ class ComputeContextBase {
     return ep_.EnableMatmulFp32Accumulation();
   }
 
+  inline std::optional<MatMulAlgorithm> ForcedMatMulAlgorithm() const {
+    return ep_.ForcedMatMulAlgorithm();
+  }
+
   //
   // Get the logger.
   //
@@ -139,6 +161,14 @@ class ComputeContextBase {
   //
   inline Status RunProgram(const ProgramBase& program) {
     return webgpu_context_.Run(*this, program);
+  }
+
+  inline Status FlushAndWaitChecked() {
+    return webgpu_context_.FlushAndWaitChecked(ep_.BufferManager(), ep_.Recording());
+  }
+
+  inline Status RunAndWaitChecked(const std::function<Status()>& enqueue) {
+    return webgpu_context_.RunAndWaitChecked(ep_.BufferManager(), ep_.Recording(), enqueue);
   }
 
  protected:
@@ -233,13 +263,8 @@ class ComputeContext final : public ComputeContextBase {
   // Fill a GPU tensor with zeros.
   //
   inline void FillZero(Tensor& dst) {
-    auto& recording = ep_.Recording();
-    std::lock_guard<std::recursive_mutex> lock{recording.mutex};
-    ORT_THROW_IF_ERROR(webgpu_context_.EncodeDeferredDispatches(recording));
-    webgpu_context_.EndComputePass(recording);
-    auto& command_encoder = webgpu_context_.GetCommandEncoder(recording);
     WGPUBuffer buffer = reinterpret_cast<WGPUBuffer>(dst.MutableDataRaw());
-    command_encoder.ClearBuffer(buffer, 0, dst.SizeInBytes());
+    webgpu_context_.ClearBuffer(buffer, dst.SizeInBytes(), ep_.Recording());
   }
 
  private:

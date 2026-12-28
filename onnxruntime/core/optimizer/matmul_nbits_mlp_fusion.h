@@ -30,11 +30,22 @@ namespace onnxruntime {
 class MatMulNBitsMlpFusion : public GraphTransformer {
  public:
   explicit MatMulNBitsMlpFusion(
-      const InlinedHashSet<std::string_view>& compatible_execution_providers = {}) noexcept
-      : GraphTransformer("MatMulNBitsMlpFusion", compatible_execution_providers) {}
+      const InlinedHashSet<std::string_view>& compatible_execution_providers = {},
+      bool enable_qlora_fusion = false) noexcept
+      : GraphTransformer("MatMulNBitsMlpFusion", compatible_execution_providers),
+        enable_qlora_fusion_(enable_qlora_fusion) {}
+
+  bool CanDeferGraphResolve() const override { return true; }
+
+  gsl::span<const std::string_view> GetRequiredOpTypes() const override {
+    static constexpr std::array<std::string_view, 2> kOps = {"MatMulNBits", "MatMulNBitsQLoRA"};
+    return kOps;
+  }
 
  private:
   Status ApplyImpl(Graph& graph, bool& modified, int graph_level, const logging::Logger& logger) const override;
+
+  const bool enable_qlora_fusion_;
 };
 
 }  // namespace onnxruntime

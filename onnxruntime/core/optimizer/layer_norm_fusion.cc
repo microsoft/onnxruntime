@@ -15,8 +15,6 @@ namespace onnxruntime {
 
 // LayerNorm supports limited data types.
 static constexpr std::array<std::string_view, 4> supported_data_types{"tensor(float16)", "tensor(float)", "tensor(double)", "tensor(bfloat16)"};
-// Default epsilon
-static constexpr float DEFAULT_LAYERNORM_EPSILON = 1e-5f;
 
 static bool IsSupportedDataType(const Node& node, int first_n_inputs = -1) {
   int input_index = 0;
@@ -58,7 +56,8 @@ static bool CheckAxesOnReduceMean(std::vector<int64_t>& axes_values, int64_t ran
     // axes_values should contain the last dim.
     return false;
   }
-  return true;
+  // ReduceMean before opset 11 accepts out-of-range axes, for example on a scalar.
+  return rank == -1 || axes_values.front() >= -rank;
 }
 
 static std::vector<int64_t> GetAxesFromReduceMeanNode(Node& reduce_mean_node, const Graph& graph) {
@@ -79,7 +78,8 @@ static std::vector<int64_t> GetAxesFromReduceMeanNode(Node& reduce_mean_node, co
   return axes_values;
 };
 
-static bool TryGetScalarInitializerAsDouble(const Graph& graph, const NodeArg& node_arg, double& value) {
+template <typename T>
+static bool TryGetScalarInitializer(const Graph& graph, const NodeArg& node_arg, T& value) {
   const auto* tensor_proto = graph_utils::GetConstantInitializer(graph, node_arg.Name());
   if (tensor_proto == nullptr) {
     return false;
@@ -92,44 +92,68 @@ static bool TryGetScalarInitializerAsDouble(const Graph& graph, const NodeArg& n
 
   switch (tensor_proto->data_type()) {
     case ONNX_NAMESPACE::TensorProto_DataType_FLOAT:
-      value = static_cast<double>(initializer.data<float>()[0]);
+      value = static_cast<T>(initializer.data<float>()[0]);
       return true;
     case ONNX_NAMESPACE::TensorProto_DataType_FLOAT16:
-      value = static_cast<double>(initializer.data<MLFloat16>()[0]);
+      value = static_cast<T>(initializer.data<MLFloat16>()[0]);
       return true;
     case ONNX_NAMESPACE::TensorProto_DataType_DOUBLE:
-      value = initializer.data<double>()[0];
+      value = static_cast<T>(initializer.data<double>()[0]);
       return true;
     case ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16:
-      value = static_cast<double>(initializer.data<BFloat16>()[0]);
+      value = static_cast<T>(initializer.data<BFloat16>()[0]);
       return true;
     case ONNX_NAMESPACE::TensorProto_DataType_INT8:
-      value = static_cast<double>(initializer.data<int8_t>()[0]);
+      value = static_cast<T>(initializer.data<int8_t>()[0]);
       return true;
     case ONNX_NAMESPACE::TensorProto_DataType_INT16:
-      value = static_cast<double>(initializer.data<int16_t>()[0]);
+      value = static_cast<T>(initializer.data<int16_t>()[0]);
       return true;
     case ONNX_NAMESPACE::TensorProto_DataType_INT32:
-      value = static_cast<double>(initializer.data<int32_t>()[0]);
+      value = static_cast<T>(initializer.data<int32_t>()[0]);
       return true;
     case ONNX_NAMESPACE::TensorProto_DataType_INT64:
-      value = static_cast<double>(initializer.data<int64_t>()[0]);
+      value = static_cast<T>(initializer.data<int64_t>()[0]);
       return true;
     case ONNX_NAMESPACE::TensorProto_DataType_UINT8:
-      value = static_cast<double>(initializer.data<uint8_t>()[0]);
+      value = static_cast<T>(initializer.data<uint8_t>()[0]);
       return true;
     case ONNX_NAMESPACE::TensorProto_DataType_UINT16:
-      value = static_cast<double>(initializer.data<uint16_t>()[0]);
+      value = static_cast<T>(initializer.data<uint16_t>()[0]);
       return true;
     case ONNX_NAMESPACE::TensorProto_DataType_UINT32:
-      value = static_cast<double>(initializer.data<uint32_t>()[0]);
+      value = static_cast<T>(initializer.data<uint32_t>()[0]);
       return true;
     case ONNX_NAMESPACE::TensorProto_DataType_UINT64:
-      value = static_cast<double>(initializer.data<uint64_t>()[0]);
+      value = static_cast<T>(initializer.data<uint64_t>()[0]);
       return true;
     default:
       return false;
   }
+}
+
+static bool TryGetScalarInitializerOrFloatCastAsDouble(const Graph& graph, const NodeArg& node_arg, double& value) {
+  if (TryGetScalarInitializer(graph, node_arg, value)) {
+    return true;
+  }
+
+  const Node* cast_node = graph.GetProducerNode(node_arg.Name());
+  if (cast_node == nullptr ||
+      !graph_utils::IsSupportedOptypeVersionAndDomain(*cast_node, "Cast", {9, 13, 19, 21, 23, 24, 25, 28}) ||
+      cast_node->InputDefs().empty() || cast_node->InputDefs()[0] == nullptr) {
+    return false;
+  }
+
+  const auto to_it = cast_node->GetAttributes().find("to");
+  float cast_value = 0.0f;
+  if (to_it == cast_node->GetAttributes().end() ||
+      to_it->second.i() != ONNX_NAMESPACE::TensorProto_DataType_FLOAT ||
+      !TryGetScalarInitializer(graph, *cast_node->InputDefs()[0], cast_value)) {
+    return false;
+  }
+
+  value = static_cast<double>(cast_value);
+  return true;
 }
 
 static bool IsPowExponentTwo(const Graph& graph, const Node& pow_node) {
@@ -139,7 +163,7 @@ static bool IsPowExponentTwo(const Graph& graph, const Node& pow_node) {
   }
 
   double exponent_value = 0.0;
-  if (TryGetScalarInitializerAsDouble(graph, *pow_inputs[1], exponent_value)) {
+  if (TryGetScalarInitializer(graph, *pow_inputs[1], exponent_value)) {
     return exponent_value == 2.0;
   }
 
@@ -150,7 +174,7 @@ static bool IsPowExponentTwo(const Graph& graph, const Node& pow_node) {
     return false;
   }
 
-  return TryGetScalarInitializerAsDouble(graph, *exponent_input_node->InputDefs()[0], exponent_value) &&
+  return TryGetScalarInitializer(graph, *exponent_input_node->InputDefs()[0], exponent_value) &&
          exponent_value == 2.0;
 }
 
@@ -169,6 +193,31 @@ static const NodeArg* GetOtherAddInput(const Node& add_node, const NodeArg& know
   }
 
   return nullptr;
+}
+
+static bool KeepsReducedDims(const Node& reduce_mean_node) {
+  const auto* keepdims = graph_utils::GetNodeAttribute(reduce_mean_node, "keepdims");
+  return keepdims == nullptr || keepdims->i() == 1;
+}
+
+// The output of a Cast may not have an inferred shape yet. It has the shape of the Cast input.
+static const ONNX_NAMESPACE::TensorShapeProto* GetShapeThroughCast(const Graph& graph, const NodeArg& arg) {
+  if (arg.Shape() != nullptr) {
+    return arg.Shape();
+  }
+  const Node* producer = graph.GetProducerNode(arg.Name());
+  const bool is_cast = producer != nullptr && graph_utils::IsSupportedOptypeVersionAndDomain(
+                                                  *producer, "Cast", {9, 13, 19, 21, 23, 24, 25, 28});
+  return is_cast ? producer->InputDefs()[0]->Shape() : nullptr;
+}
+
+// Broadcasting a single-element constant with more dimensions than X raises the output rank. The fused node keeps
+// the rank of X, which must not be a scalar.
+static bool PreservesRank(const Graph& graph, const NodeArg& constant, const NodeArg& x) {
+  const auto* constant_shape = GetShapeThroughCast(graph, constant);
+  const auto* x_shape = GetShapeThroughCast(graph, x);
+  const int x_rank = x_shape != nullptr ? x_shape->dim_size() : 1;
+  return constant_shape != nullptr && x_rank > 0 && constant_shape->dim_size() <= x_rank;
 }
 
 /**
@@ -500,11 +549,21 @@ Status LayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_level,
       continue;
     }
 
-    auto input_shape = reduce_mean_node.MutableInputDefs()[0]->Shape();
+    const auto* input_shape = GetShapeThroughCast(graph, *reduce_mean_node.InputDefs()[0]);
     auto rank = input_shape ? input_shape->dim().size() : -1;
     if (!CheckAxesOnReduceMean(axes_values, rank) ||
         !CheckAxesOnReduceMean(axes2_values, rank) ||
         axes_values != axes2_values) {
+      continue;
+    }
+
+    // The unfused graph can return an empty tensor, but LayerNormalization rejects
+    // a zero-sized normalized extent. Do not count symbolic dimensions as zero.
+    if (input_shape != nullptr &&
+        std::any_of(axes_values.begin(), axes_values.end(), [input_shape, rank](int64_t axis) {
+          const auto& dim = input_shape->dim(static_cast<int>(axis + rank));
+          return dim.has_dim_value() && dim.dim_value() == 0;
+        })) {
       continue;
     }
 
@@ -562,20 +621,21 @@ Status LayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_level,
       continue;
     }
 
+    const NodeArg* epsilon_input = GetOtherAddInput(add2_node, *reduce_mean2_node.MutableOutputDefs()[0]);
+    double epsilon = 0.0;
+    if (epsilon_input == nullptr ||
+        !TryGetScalarInitializerOrFloatCastAsDouble(graph, *epsilon_input, epsilon) ||
+        static_cast<double>(static_cast<float>(epsilon)) != epsilon) {
+      continue;
+    }
+
     InlinedVector<NodeArg*> layer_norm_input_defs{x_input, scale, bias};
     Node& layer_norm_node = graph.AddNode(graph.GenerateNodeName(mul_node.Name() + "/LayerNormFusion/"),
                                           "LayerNormalization",
                                           "fused LayerNorm subgraphs ",
                                           layer_norm_input_defs,
                                           {}, mul_node, nullptr, kOnnxDomain);
-
-    // Get constant "epsilon" from "Add2" node if available. Else, default value will be used.
-    double epsilon = 0.0;
-    if (TryGetScalarInitializerAsDouble(graph, *add2_node.MutableInputDefs()[1], epsilon)) {
-      layer_norm_node.AddAttribute("epsilon", static_cast<float>(epsilon));
-    } else {
-      layer_norm_node.AddAttribute("epsilon", DEFAULT_LAYERNORM_EPSILON);
-    }
+    layer_norm_node.AddAttribute("epsilon", static_cast<float>(epsilon));
 
     // The axis definition of layer_norm is ranging from axis to the last dim
     layer_norm_node.AddAttribute("axis", static_cast<int64_t>(axes_values[0]));
@@ -661,7 +721,7 @@ Status SimplifiedLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int gr
     if (!graph_utils::IsSupportedOptypeVersionAndDomain(reduce_mean_node, "ReduceMean", {1, 11, 13, 18}) ||
         reduce_mean_node.GetExecutionProviderType() != pow_node.GetExecutionProviderType() ||
         !optimizer_utils::CheckOutputEdges(graph, reduce_mean_node, 1) || !IsSupportedDataType(reduce_mean_node, 1) ||
-        reduce_mean_node.GetInputEdgesCount() == 0) {
+        !KeepsReducedDims(reduce_mean_node) || reduce_mean_node.GetInputEdgesCount() == 0) {
       continue;
     }
     nodes_to_remove.push_back(reduce_mean_node);
@@ -730,6 +790,7 @@ Status SimplifiedLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int gr
     // after Cast), so the condition for CPU EP to fuse or not is always setting has_leading_cast to false and checking
     // if there is a Cast between x and y. Having Cast between means cannot fuse.
     const Node* p_pow_input_node = graph_utils::GetInputNode(pow_node, 0);
+    // WebGPU follows the CPU rule: its fp16 kernel narrows inv_std_dev, so folding the Casts could overflow.
     bool has_leading_cast = false;
     bool is_gpu_ep = pow_node.GetExecutionProviderType() == kCudaExecutionProvider || skip_device_check_;
     if (is_gpu_ep && p_pow_input_node) {
@@ -744,11 +805,13 @@ Status SimplifiedLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int gr
     }
 
     // div --> mul or div --> cast --> mul
+    const NodeArg* normalized_output = div_node.OutputDefs()[0];
     Node* next_node = graph.GetNode(div_node.OutputNodesBegin()->Index());
     if (graph_utils::IsSupportedOptypeVersionAndDomain(*next_node, "Cast", {9, 13, 19, 21, 23, 24, 25, 28}) &&
         optimizer_utils::CheckOutputEdges(graph, *next_node, 1)) {
       if (!is_gpu_ep) continue;
       nodes_to_remove.push_back(*next_node);
+      normalized_output = next_node->OutputDefs()[0];
       next_node = graph.GetNode(next_node->OutputNodesBegin()->Index());
     }
 
@@ -772,6 +835,11 @@ Status SimplifiedLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int gr
       continue;
     }
 
+    const NodeArg& x_arg = *pow_node.InputDefs()[0];
+    if (!PreservesRank(graph, *pow_node.InputDefs()[1], x_arg) || !PreservesRank(graph, *epsilon_input, x_arg)) {
+      continue;
+    }
+
 #ifdef ENABLE_TRAINING_CORE
 #else
     // scale as 1D
@@ -780,11 +848,25 @@ Status SimplifiedLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int gr
     }
 #endif
 
+    // The unfused graph can return an empty tensor, but SimplifiedLayerNormalization rejects
+    // a zero-sized normalized extent. Do not count symbolic dimensions as zero.
+    if (rmean_input_shape != nullptr &&
+        std::any_of(axes_values.begin(), axes_values.end(), [rmean_input_shape, rank](int64_t axis) {
+          const auto& dim = rmean_input_shape->dim(static_cast<int>(axis + rank));
+          return dim.has_dim_value() && dim.dim_value() == 0;
+        })) {
+      continue;
+    }
+
     // Get the inputs for the new LayerNormalization node.
     // scale and bias could be multi-dims; we only support it for training at the moment
     // because SkipLayerNorm kernel, for example, has dependency on single dim size
     NodeArg* scale = nullptr;
     for (size_t i = 0; i < mul_node.MutableInputDefs().size(); i++) {
+      // For rank-one X, both Mul operands are 1D. Exclude the matched normalization output.
+      if (mul_node.MutableInputDefs()[i] == normalized_output) {
+        continue;
+      }
       if (mul_node.MutableInputDefs()[i]->Shape() == nullptr) {
         continue;
       }
@@ -808,9 +890,49 @@ Status SimplifiedLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int gr
     NodeArg* x_input = has_leading_cast ? graph.GetNode(p_pow_input_node->Index())->MutableInputDefs()[0]
                                         : pow_node.MutableInputDefs()[0];
 
+    if (pow_node.GetExecutionProviderType() == kWebGpuExecutionProvider) {
+#ifdef ENABLE_TRAINING_CORE
+      // Training builds also match multi-axis scales, which the checks below do not cover.
+      continue;
+#else
+      const auto* x_type = x_input->TypeAsProto();
+      const auto* scale_type = scale->TypeAsProto();
+      if (x_type == nullptr || scale_type == nullptr || !x_type->has_tensor_type() ||
+          !scale_type->has_tensor_type()) {
+        continue;
+      }
+      const auto element_type = x_type->tensor_type().elem_type();
+      // Downstream quantized fusions require X and scale to have the same type.
+      if ((element_type != ONNX_NAMESPACE::TensorProto_DataType_FLOAT &&
+           element_type != ONNX_NAMESPACE::TensorProto_DataType_FLOAT16) ||
+          element_type != scale_type->tensor_type().elem_type()) {
+        continue;
+      }
+      const auto* x_shape = GetShapeThroughCast(graph, *x_input);
+      const auto* scale_shape = scale->Shape();
+      if (x_shape == nullptr || x_shape->dim_size() == 0 || scale_shape == nullptr ||
+          scale_shape->dim_size() != 1) {
+        continue;
+      }
+      const auto& last_dim = x_shape->dim(x_shape->dim_size() - 1);
+      const auto& scale_dim = scale_shape->dim(0);
+      // The WebGPU kernel requires the full normalized suffix, not a broadcast scale.
+      if (!last_dim.has_dim_value() || !scale_dim.has_dim_value() ||
+          last_dim.dim_value() != scale_dim.dim_value()) {
+        continue;
+      }
+#endif
+    }
+
     // CPU doesn't support fp16
     if (reduce_mean_node.GetExecutionProviderType() == kCpuExecutionProvider &&
         x_input->TypeAsProto()->tensor_type().elem_type() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16) {
+      continue;
+    }
+
+    double epsilon = 0.0;
+    if (!TryGetScalarInitializerOrFloatCastAsDouble(graph, *epsilon_input, epsilon) ||
+        static_cast<double>(static_cast<float>(epsilon)) != epsilon) {
       continue;
     }
 
@@ -818,21 +940,7 @@ Status SimplifiedLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int gr
     Node& layer_norm_node =
         graph.AddNode(graph.GenerateNodeName(mul_node.Name() + "/SimplifiedLayerNormFusion/"), "SimplifiedLayerNormalization",
                       "fused LayerNorm subgraphs ", layer_norm_input_defs, {}, mul_node, nullptr, kOnnxDomain);
-
-    // Get constant "epsilon" from "Add" node if available. Else, default value will be used.
-    const ONNX_NAMESPACE::TensorProto* tensor_proto =
-        graph_utils::GetConstantInitializer(graph, epsilon_input->Name());
-    if (tensor_proto != nullptr && tensor_proto->data_type() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT) {
-      Initializer initializer{graph, *tensor_proto, graph.ModelPath()};
-      // epsilon must be a scalar/1-element tensor; fall back to default otherwise.
-      if (initializer.size() == 1) {
-        layer_norm_node.AddAttribute("epsilon", initializer.data<float>()[0]);
-      } else {
-        layer_norm_node.AddAttribute("epsilon", DEFAULT_LAYERNORM_EPSILON);
-      }
-    } else {
-      layer_norm_node.AddAttribute("epsilon", DEFAULT_LAYERNORM_EPSILON);
-    }
+    layer_norm_node.AddAttribute("epsilon", static_cast<float>(epsilon));
 
     // Set stash_type to double if any input is double, default value if float.
     if (x_input->TypeAsProto()->tensor_type().elem_type() == ONNX_NAMESPACE::TensorProto_DataType_DOUBLE ||

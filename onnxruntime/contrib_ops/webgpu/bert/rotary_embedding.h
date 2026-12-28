@@ -5,6 +5,7 @@
 
 #include "core/providers/webgpu/program.h"
 #include "core/providers/webgpu/webgpu_kernel.h"
+#include "core/providers/webgpu/llm/rotary_embedding.h"
 
 namespace onnxruntime {
 namespace contrib {
@@ -12,23 +13,7 @@ namespace webgpu {
 
 using namespace onnxruntime::webgpu;
 using onnxruntime::webgpu::ComputeContext;
-
-class RotaryEmbeddingProgram final : public Program<RotaryEmbeddingProgram> {
- public:
-  RotaryEmbeddingProgram(bool interleaved, bool use_seqlens_for_position = false)
-      : Program{"RotaryEmbedding"}, interleaved_{interleaved}, use_seqlens_for_position_{use_seqlens_for_position} {}
-
-  Status GenerateShaderCode(ShaderHelper& sh) const override;
-
-  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"scale", ProgramUniformVariableDataType::Float32},
-                                          {"global_shape", ProgramUniformVariableDataType::Uint32},
-                                          {"global_stride", ProgramUniformVariableDataType::Uint32},
-                                          {"input_output_stride", ProgramUniformVariableDataType::Uint32});
-
- private:
-  const bool interleaved_;
-  const bool use_seqlens_for_position_;
-};
+using onnxruntime::webgpu::RotaryEmbeddingProgram;
 
 class FusedQKRotaryEmbeddingProgram final : public Program<FusedQKRotaryEmbeddingProgram> {
  public:
@@ -42,9 +27,9 @@ class FusedQKRotaryEmbeddingProgram final : public Program<FusedQKRotaryEmbeddin
   // q_* describes query rotation domain (same definition as existing program)
   // k_* describes key rotation domain.
   // When has_qk_norm_ is true, the program also fuses a per-head RMS normalization
-  // (epsilon = qk_norm_epsilon, scale = q_norm_weight / k_norm_weight) over the
-  // head_size channels of Q and K before the rotary rotation. head_size and
-  // qk_norm_epsilon are required uniforms when has_qk_norm_ is true; they are
+  // with separate Q/K epsilons and weights over the head_size channels of Q and K
+  // before the rotary rotation. head_size, q_norm_epsilon and k_norm_epsilon
+  // are required uniforms when has_qk_norm_ is true; they are
   // ignored otherwise but must still be supplied (callers pass placeholder values).
   WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES(
       {"scale", ProgramUniformVariableDataType::Float32},
@@ -55,7 +40,8 @@ class FusedQKRotaryEmbeddingProgram final : public Program<FusedQKRotaryEmbeddin
       {"k_input_output_stride", ProgramUniformVariableDataType::Uint32},
       {"q_domain_size", ProgramUniformVariableDataType::Uint32},
       {"head_size", ProgramUniformVariableDataType::Uint32},
-      {"qk_norm_epsilon", ProgramUniformVariableDataType::Float32});
+      {"q_norm_epsilon", ProgramUniformVariableDataType::Float32},
+      {"k_norm_epsilon", ProgramUniformVariableDataType::Float32});
 
  private:
   const bool interleaved_;

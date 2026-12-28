@@ -10,14 +10,54 @@
 #include "core/session/lora_adapters.h"
 #include "lora/adapter_format_version.h"
 #include "lora/adapter_format_utils.h"
+#if defined(USE_WEBGPU) && !defined(ORT_MINIMAL_BUILD) && !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+#include "core/session/inference_session.h"
+#include "core/session/onnxruntime_cxx_api.h"
+#include "core/session/onnxruntime_run_options_config_keys.h"
+#include "core/session/onnxruntime_session_options_config_keys.h"
+#include "test/test_environment.h"
+#if !defined(ORT_USE_EP_API_ADAPTERS) && !defined(__wasm__)
+#include "core/common/logging/sinks/clog_sink.h"
+#include "core/framework/data_transfer.h"
+#include "core/providers/webgpu/webgpu_context.h"
+#include "core/providers/webgpu/webgpu_execution_provider.h"
+#include "core/session/allocator_adapters.h"
+#include "core/session/environment.h"
+#endif
+
+#include <future>
+#endif
+#if defined(ORT_UNIT_TEST_HAS_WEBGPU_PLUGIN_EP) && !defined(ORT_MINIMAL_BUILD) && !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+#include "core/session/onnxruntime_cxx_api.h"
+#include "core/session/onnxruntime_ep_device_ep_metadata_keys.h"
+#include "core/session/onnxruntime_session_options_config_keys.h"
+#include "test/providers/webgpu/plugin/webgpu_plugin_test_utils.h"
+#if !defined(USE_EXTERNAL_DAWN) && !defined(BUILD_DAWN_SHARED_LIBRARY)
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wstrict-aliasing"
+#endif
+#include "dawn/dawn_proc.h"
+#include "dawn/native/DawnNative.h"
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+#endif
+#endif
 #if !defined(ORT_MINIMAL_BUILD) && defined(USE_CUDA) && defined(ORT_UNIT_TEST_HAS_CUDA_PLUGIN_EP) && \
     defined(ORT_UNIT_TEST_ENABLE_DYNAMIC_PLUGIN_EP_USAGE)
 #include "test/unittest_util/test_dynamic_plugin_ep.h"
-
+#endif
+#if (defined(ORT_UNIT_TEST_HAS_WEBGPU_PLUGIN_EP) && !defined(ORT_MINIMAL_BUILD) && \
+     !defined(ORT_DISABLE_LORA_INPUT_CACHE)) ||                                    \
+    (!defined(ORT_MINIMAL_BUILD) && defined(USE_CUDA) &&                           \
+     defined(ORT_UNIT_TEST_HAS_CUDA_PLUGIN_EP) &&                                  \
+     defined(ORT_UNIT_TEST_ENABLE_DYNAMIC_PLUGIN_EP_USAGE))
 extern std::unique_ptr<Ort::Env> ort_env;
 #endif
 
 #include "gtest/gtest.h"
+#include <algorithm>
 #include <array>
 #include <cmath>
 
@@ -204,6 +244,631 @@ TEST(LoraAdapterTest, Load) {
     disp.Invoke<TestDataType>();
   }
 }
+
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+TEST(LoraAdapterTest, CacheTokenChangesOnReload) {
+  lora::LoraAdapter adapter;
+  const auto unloaded_token = adapter.CacheToken();
+  adapter.Load(GenerateTestParameters<float>()());
+  EXPECT_NE(unloaded_token, adapter.CacheToken());
+
+  std::weak_ptr<const int> previous_token = adapter.CacheToken();
+  adapter.Load(GenerateTestParameters<float>()());
+  EXPECT_TRUE(previous_token.expired());
+  EXPECT_NE(unloaded_token, adapter.CacheToken());
+}
+#endif  // !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+
+#if defined(USE_WEBGPU) && !defined(ORT_MINIMAL_BUILD) && !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+namespace {
+constexpr auto kWebGpuLoraModel = ORT_TSTR("testdata/lora/two_params_lora_model.onnx");
+
+std::vector<uint8_t> BuildWebGpuLoraTestAdapter(const std::array<float, 4>& a_values) {
+  constexpr std::array<int64_t, 2> a_shape{4, 1}, b_shape{1, 4};
+  constexpr std::array<float, 4> b_values{7, 8, 9, 10};
+  adapters::utils::AdapterFormatBuilder builder;
+  builder.AddParameter("lora_param_a", adapters::TensorDataType::FLOAT, a_shape,
+                       ReinterpretAsSpan<const uint8_t>(gsl::make_span(a_values)));
+  builder.AddParameter("lora_param_b", adapters::TensorDataType::FLOAT, b_shape,
+                       ReinterpretAsSpan<const uint8_t>(gsl::make_span(b_values)));
+  return builder.Finish(kAdapterVersion, kModelVersion);
+}
+}  // namespace
+
+TEST(LoraAdapterTest, WebGpuCachePreservesSelectedAdapterFeed) {
+  auto provider = DefaultWebGpuExecutionProvider();
+  if (!provider) {
+    GTEST_SKIP() << "WebGPU execution provider is unavailable";
+  }
+
+  SessionOptions session_options;
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  InferenceSession session(session_options, GetEnvironment());
+  ASSERT_STATUS_OK(session.RegisterExecutionProvider(std::move(provider)));
+  ASSERT_STATUS_OK(session.Load(kWebGpuLoraModel));
+  ASSERT_STATUS_OK(session.Initialize());
+
+  lora::LoraAdapter first;
+  lora::LoraAdapter second;
+  first.Load(BuildWebGpuLoraTestAdapter({3, 4, 5, 6}));
+  second.Load(BuildWebGpuLoraTestAdapter({6, 8, 10, 12}));
+
+  OrtValue input;
+  Tensor::InitOrtValue(DataTypeImpl::GetType<float>(), TensorShape{4, 4}, std::make_shared<CPUAllocator>(), input);
+  std::fill_n(input.GetMutable<Tensor>()->MutableData<float>(), 16, 1.0f);
+  const std::array<std::string, 1> output_names{"output"};
+  RunOptions run_options;
+  run_options.active_adapters = {&first, &second};
+  auto check_output = [&](float expected) {
+    NameMLValMap feeds{{"input_x", input}};
+    // Match Python's first-insertion-wins behavior for overlapping adapter names.
+    for (const auto* adapter : run_options.active_adapters) {
+      const auto [begin, end] = adapter->GetParamIterators();
+      for (auto it = begin; it != end; ++it) {
+        feeds.try_emplace(it->first, it->second.GetMapped());
+      }
+    }
+
+    std::vector<OrtValue> outputs;
+    ASSERT_STATUS_OK(session.Run(run_options, feeds, output_names, &outputs));
+    ASSERT_EQ(outputs.size(), 1u);
+    EXPECT_FLOAT_EQ(outputs.front().Get<Tensor>().Data<float>()[0], expected);
+  };
+
+  check_output(154.0f);
+  std::swap(run_options.active_adapters[0], run_options.active_adapters[1]);
+  check_output(280.0f);
+  std::swap(run_options.active_adapters[0], run_options.active_adapters[1]);
+  check_output(154.0f);
+
+  // Reload the same adapter in the same session after populating its device cache.
+  first.Load(BuildWebGpuLoraTestAdapter({9, 12, 15, 18}));
+  check_output(406.0f);
+  check_output(406.0f);
+}
+
+#if !defined(ORT_USE_EP_API_ADAPTERS) && !defined(__wasm__)
+namespace {
+struct LoraUploadCount {
+  const Tensor* source = nullptr;
+  size_t count = 0;
+};
+
+class CountingLoraDataTransfer : public IDataTransfer {
+ public:
+  CountingLoraDataTransfer(std::unique_ptr<IDataTransfer> transfer, LoraUploadCount& uploads)
+      : transfer_(std::move(transfer)), uploads_(uploads) {}
+
+  bool CanCopy(const OrtDevice& source, const OrtDevice& target) const override {
+    return transfer_->CanCopy(source, target);
+  }
+
+  Status CopyTensor(const Tensor& source, Tensor& target) const override {
+    uploads_.count += &source == uploads_.source && !target.Location().device.UsesCpuMemory();
+    return transfer_->CopyTensor(source, target);
+  }
+
+  Status CopyTensors(const std::vector<SrcDstPair>& copies) const override {
+    uploads_.count += std::count_if(copies.begin(), copies.end(), [this](const auto& pair) {
+      return &pair.src.get() == uploads_.source && !pair.dst.get().Location().device.UsesCpuMemory();
+    });
+    return transfer_->CopyTensors(copies);
+  }
+
+ private:
+  std::unique_ptr<IDataTransfer> transfer_;
+  LoraUploadCount& uploads_;
+};
+
+class BoundedLiveAllocAllocator : public IAllocator {
+ public:
+  explicit BoundedLiveAllocAllocator(AllocatorPtr inner, bool stream_aware = false)
+      : IAllocator(inner->Info()), inner_(std::move(inner)), stream_aware_(stream_aware) {}
+
+  void* Alloc(size_t size) override {
+    if (size > 0 && max_live_allocs_ > 0 && live_allocs_ >= max_live_allocs_) {
+      ORT_THROW("BoundedLiveAllocAllocator live allocation limit reached");
+    }
+    void* ptr = inner_->Alloc(size);
+    if (ptr != nullptr) {
+      ++live_allocs_;
+      peak_live_allocs_ = std::max(peak_live_allocs_, live_allocs_);
+    }
+    return ptr;
+  }
+
+  void Free(void* p) override {
+    if (p != nullptr) {
+      --live_allocs_;
+    }
+    inner_->Free(p);
+  }
+
+  void GetStats(AllocatorStats* stats) override {
+    inner_->GetStats(stats);
+  }
+
+  bool IsStreamAware() const override { return stream_aware_; }
+
+  void* AllocOnStream(size_t size, Stream* /*stream*/) override {
+    return Alloc(size);
+  }
+
+  void SetMaxLiveAllocs(size_t limit) { max_live_allocs_ = limit; }
+  size_t LiveAllocs() const { return live_allocs_; }
+  size_t PeakLiveAllocs() const { return peak_live_allocs_; }
+  void ResetPeakLiveAllocs() { peak_live_allocs_ = live_allocs_; }
+
+ private:
+  AllocatorPtr inner_;
+  bool stream_aware_ = false;
+  size_t max_live_allocs_ = 0;
+  size_t live_allocs_ = 0;
+  size_t peak_live_allocs_ = 0;
+};
+
+class CountingLoraWebGpuProvider : public WebGpuExecutionProvider {
+ public:
+  explicit CountingLoraWebGpuProvider(int device_id, bool wrap_bounded_allocator = false,
+                                      bool simulate_stream_aware_allocator = false)
+      : WebGpuExecutionProvider(device_id, webgpu::WebGpuContextFactory::GetContext(device_id), {}),
+        wrap_bounded_allocator_(wrap_bounded_allocator),
+        simulate_stream_aware_allocator_(simulate_stream_aware_allocator) {}
+
+  std::unique_ptr<IDataTransfer> GetDataTransfer() const override {
+    return std::make_unique<CountingLoraDataTransfer>(WebGpuExecutionProvider::GetDataTransfer(), uploads);
+  }
+
+  std::vector<AllocatorPtr> CreatePreferredAllocators() override {
+    auto allocators = WebGpuExecutionProvider::CreatePreferredAllocators();
+    if (wrap_bounded_allocator_) {
+      for (auto& alloc : allocators) {
+        if (alloc && !alloc->Info().device.UsesCpuMemory() &&
+            alloc->Info().alloc_type != OrtReadOnlyAllocator) {
+          bounded_allocator = std::make_shared<BoundedLiveAllocAllocator>(
+              std::move(alloc), simulate_stream_aware_allocator_);
+          alloc = bounded_allocator;
+          break;
+        }
+      }
+    }
+    return allocators;
+  }
+
+  mutable LoraUploadCount uploads;
+  std::shared_ptr<BoundedLiveAllocAllocator> bounded_allocator;
+
+ private:
+  bool wrap_bounded_allocator_ = false;
+  bool simulate_stream_aware_allocator_ = false;
+};
+
+class LoraTestAllocatorProvider : public IExecutionProvider {
+ public:
+  explicit LoraTestAllocatorProvider(AllocatorPtr allocator)
+      : IExecutionProvider("LoraTestAllocatorProvider", allocator->Info().device),
+        allocator_(std::move(allocator)) {}
+
+  std::vector<AllocatorPtr> CreatePreferredAllocators() override { return {allocator_}; }
+
+ private:
+  AllocatorPtr allocator_;
+};
+}  // namespace
+
+class WebGpuLoraCachePolicyTest : public testing::TestWithParam<bool> {};
+
+TEST_P(WebGpuLoraCachePolicyTest, UploadsAndReleasesDeviceInputs) {
+  const bool cache_enabled = GetParam();
+  auto default_provider = DefaultWebGpuExecutionProvider();
+  if (!default_provider) {
+    GTEST_SKIP() << "WebGPU execution provider is unavailable";
+  }
+  auto provider = std::make_shared<CountingLoraWebGpuProvider>(default_provider->GetDeviceId());
+  default_provider.reset();
+
+  SessionOptions session_options;
+  session_options.graph_optimization_level = TransformerLevel::Default;
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  // An empty value leaves the cache enabled. Only "1" opts out.
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsConfigDisableLoraInputCache,
+                                                                 cache_enabled ? "" : "1"));
+  InferenceSession session(session_options, GetEnvironment());
+  ASSERT_STATUS_OK(session.RegisterExecutionProvider(provider));
+  ASSERT_STATUS_OK(session.Load(kWebGpuLoraModel));
+  ASSERT_STATUS_OK(session.Initialize());
+  auto allocator = session.GetSessionState().GetAllocator(provider->GetDevice());
+  ASSERT_NE(allocator, nullptr);
+
+  OrtValue input;
+  Tensor::InitOrtValue(DataTypeImpl::GetType<float>(), TensorShape{4, 4}, std::make_shared<CPUAllocator>(), input);
+  std::fill_n(input.GetMutable<Tensor>()->MutableData<float>(), 16, 1.0f);
+  const std::array<std::string, 1> output_names{"output"};
+  auto run = [&](const RunOptions& options, const NameMLValMap& feeds, float expected) {
+    std::vector<OrtValue> outputs;
+    ASSERT_STATUS_OK(session.Run(options, feeds, output_names, &outputs));
+    ASSERT_EQ(outputs.size(), 1u);
+    EXPECT_FLOAT_EQ(outputs.front().Get<Tensor>().Data<float>()[0], expected);
+  };
+  auto allocation_count = [&] {
+    AllocatorStats stats{};
+    allocator->GetStats(&stats);
+    return stats.num_allocs;
+  };
+  const NameMLValMap base_feeds{{"input_x", input}};
+  run(RunOptions{}, base_feeds, 28.0f);
+  const auto baseline_allocations = allocation_count();
+  {
+    lora::LoraAdapter adapter;
+    adapter.Load(BuildWebGpuLoraTestAdapter({3, 4, 5, 6}));
+    RunOptions options;
+    options.active_adapters = {&adapter};
+    auto feeds = base_feeds;
+    const auto [begin, end] = adapter.GetParamIterators();
+    for (auto it = begin; it != end; ++it) {
+      feeds.emplace(it->first, it->second.GetMapped());
+    }
+    provider->uploads.source = &feeds.at("lora_param_a").Get<Tensor>();
+
+    RunOptions unsynchronized_options = options;
+    if (cache_enabled) {
+      ASSERT_STATUS_OK(unsynchronized_options.config_options.AddConfigEntry(
+          kOrtRunOptionsConfigDisableSynchronizeExecutionProviders, "1"));
+      run(unsynchronized_options, feeds, 154.0f);
+      EXPECT_EQ(provider->uploads.count, 1u);
+      EXPECT_EQ(allocation_count(), baseline_allocations);
+    }
+
+    const auto retained_allocations = baseline_allocations + (cache_enabled ? 2 : 0);
+    run(options, feeds, 154.0f);
+    EXPECT_EQ(provider->uploads.count, cache_enabled ? 2u : 1u);
+    EXPECT_EQ(allocation_count(), retained_allocations);
+
+    if (cache_enabled) {
+      run(unsynchronized_options, feeds, 154.0f);
+      EXPECT_EQ(provider->uploads.count, 3u);
+      EXPECT_EQ(allocation_count(), retained_allocations);
+    }
+
+    run(options, feeds, 154.0f);
+    EXPECT_EQ(provider->uploads.count, cache_enabled ? 3u : 2u);
+    EXPECT_EQ(allocation_count(), retained_allocations);
+    provider->uploads.source = nullptr;
+  }
+
+  run(RunOptions{}, base_feeds, 28.0f);
+  EXPECT_EQ(allocation_count(), baseline_allocations);
+}
+
+INSTANTIATE_TEST_SUITE_P(WebGpu, WebGpuLoraCachePolicyTest, testing::Bool());
+
+TEST(LoraAdapterTest, WebGpuCacheEvictsLeastRecentlyUsedAdapter) {
+  auto default_provider = DefaultWebGpuExecutionProvider();
+  if (!default_provider) {
+    GTEST_SKIP() << "WebGPU execution provider is unavailable";
+  }
+  auto provider = std::make_shared<CountingLoraWebGpuProvider>(default_provider->GetDeviceId(),
+                                                               /*wrap_bounded_allocator=*/true,
+                                                               /*simulate_stream_aware_allocator=*/true);
+  default_provider.reset();
+
+  OrtAllocatorImplWrappingIAllocator env_cpu_allocator(CPUAllocator::DefaultInstance());
+  auto logging_manager = std::make_unique<logging::LoggingManager>(
+      std::unique_ptr<logging::ISink>(new logging::CLogSink()), logging::Severity::kWARNING, false,
+      logging::LoggingManager::InstanceType::Temporal);
+  std::unique_ptr<Environment> env;
+  ASSERT_STATUS_OK(Environment::Create(std::move(logging_manager), env));
+  ASSERT_STATUS_OK(env->RegisterAllocator(&env_cpu_allocator));
+
+  SessionOptions session_options;
+  session_options.graph_optimization_level = TransformerLevel::Default;
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsConfigUseEnvAllocators, "1"));
+  InferenceSession session(session_options, *env);
+  ASSERT_STATUS_OK(session.RegisterExecutionProvider(provider));
+  ASSERT_STATUS_OK(session.Load(kWebGpuLoraModel));
+  ASSERT_STATUS_OK(session.Initialize());
+  const auto session_cpu_allocator = session.GetSessionState().GetAllocator(*env_cpu_allocator.Info());
+  ASSERT_NE(session_cpu_allocator, nullptr);
+  ASSERT_EQ(session_cpu_allocator->GetWrappedOrtAllocator(), &env_cpu_allocator);
+
+  auto allocator = session.GetSessionState().GetAllocator(provider->GetDevice());
+  ASSERT_NE(allocator, nullptr);
+  ASSERT_NE(provider->bounded_allocator, nullptr);
+  ASSERT_EQ(allocator, provider->bounded_allocator);
+  ASSERT_TRUE(allocator->IsStreamAware());
+
+  OrtValue input;
+  Tensor::InitOrtValue(DataTypeImpl::GetType<float>(), TensorShape{4, 4}, CPUAllocator::DefaultInstance(), input);
+  std::fill_n(input.GetMutable<Tensor>()->MutableData<float>(), 16, 1.0f);
+  const std::array<std::string, 1> output_names{"output"};
+  const NameMLValMap base_feeds{{"input_x", input}};
+
+  auto run = [&](const RunOptions& options, const NameMLValMap& feeds, float expected) {
+    std::vector<OrtValue> outputs;
+    ASSERT_STATUS_OK(session.Run(options, feeds, output_names, &outputs));
+    ASSERT_EQ(outputs.size(), 1u);
+    EXPECT_FLOAT_EQ(outputs.front().Get<Tensor>().Data<float>()[0], expected);
+  };
+  auto allocation_count = [&] {
+    AllocatorStats stats{};
+    allocator->GetStats(&stats);
+    return stats.num_allocs;
+  };
+
+  run(RunOptions{}, base_feeds, 28.0f);
+  const auto baseline_allocations = allocation_count();
+
+  constexpr size_t kCacheCapacity = 2;
+  constexpr size_t kNumAdapters = kCacheCapacity + 1;
+  constexpr size_t kAllocationsPerAdapter = 2;
+  const size_t full_cache_allocations = baseline_allocations + kCacheCapacity * kAllocationsPerAdapter;
+  std::array<lora::LoraAdapter, kNumAdapters> adapters;
+  std::array<NameMLValMap, kNumAdapters> adapter_feeds;
+  for (size_t i = 0; i < kNumAdapters; ++i) {
+    const float scale = static_cast<float>(i + 1);
+    adapters[i].Load(BuildWebGpuLoraTestAdapter({3 * scale, 4 * scale, 5 * scale, 6 * scale}));
+    adapter_feeds[i] = base_feeds;
+    const auto [begin, end] = adapters[i].GetParamIterators();
+    for (auto it = begin; it != end; ++it) {
+      adapter_feeds[i].emplace(it->first, it->second.GetMapped());
+    }
+  }
+
+  auto run_adapter = [&](size_t idx) {
+    RunOptions options;
+    options.active_adapters = {&adapters[idx]};
+    const float scale = static_cast<float>(idx + 1);
+    run(options, adapter_feeds[idx], 28.0f + 126.0f * scale);
+  };
+
+  provider->uploads.source = &adapter_feeds[0].at("lora_param_a").Get<Tensor>();
+  for (size_t i = 0; i < kCacheCapacity; ++i) {
+    provider->bounded_allocator->ResetPeakLiveAllocs();
+    run_adapter(i);
+  }
+  const size_t full_cache_peak = provider->bounded_allocator->PeakLiveAllocs();
+  EXPECT_EQ(provider->uploads.count, 1u);
+  EXPECT_EQ(allocation_count(), full_cache_allocations);
+
+  // Touch adapter 0 so adapter 1 becomes the least-recently-used entry.
+  run_adapter(0);
+  EXPECT_EQ(provider->uploads.count, 1u);
+
+  // The third adapter must evict adapter 1 before allocating within the full-cache budget.
+  provider->bounded_allocator->SetMaxLiveAllocs(full_cache_peak);
+  run_adapter(2);
+  EXPECT_EQ(allocation_count(), full_cache_allocations);
+
+  // Adapter 0 should still be cached (no re-upload).
+  run_adapter(0);
+  EXPECT_EQ(provider->uploads.count, 1u);
+
+  // Adapter 1 needs a re-upload. It supplies both feeds, so the two shadowed cached adapters
+  // can be evicted before allocation.
+  provider->uploads.source = &adapter_feeds[1].at("lora_param_a").Get<Tensor>();
+  provider->uploads.count = 0;
+  {
+    RunOptions overlap_options;
+    overlap_options.active_adapters = {&adapters[1], &adapters[0], &adapters[2]};
+    run(overlap_options, adapter_feeds[1], 28.0f + 126.0f * 2.0f);
+  }
+  EXPECT_EQ(provider->uploads.count, 1u);
+  EXPECT_EQ(allocation_count(), full_cache_allocations);
+  provider->uploads.source = nullptr;
+}
+
+static void TestWebGpuCacheSkipsForeignAllocator(bool use_env_allocators) {
+  auto default_provider = DefaultWebGpuExecutionProvider();
+  if (!default_provider) {
+    GTEST_SKIP() << "WebGPU execution provider is unavailable";
+  }
+  const int device_id = default_provider->GetDeviceId();
+  AllocatorPtr base_webgpu_allocator;
+  for (auto& alloc : default_provider->CreatePreferredAllocators()) {
+    if (alloc && !alloc->Info().device.UsesCpuMemory() &&
+        alloc->Info().alloc_type != OrtReadOnlyAllocator) {
+      base_webgpu_allocator = std::move(alloc);
+      break;
+    }
+  }
+  ASSERT_NE(base_webgpu_allocator, nullptr);
+  auto foreign_allocator = std::make_shared<BoundedLiveAllocAllocator>(std::move(base_webgpu_allocator));
+  OrtAllocatorImplWrappingIAllocator env_ort_allocator(foreign_allocator);
+
+  // Keep default_provider alive for the lifetime of foreign_allocator, whose
+  // GpuBufferAllocator getters borrow default_provider's BufferManager/Recording.
+  auto provider = std::make_shared<CountingLoraWebGpuProvider>(device_id, /*wrap_bounded_allocator=*/true);
+
+  auto logging_manager = std::make_unique<logging::LoggingManager>(
+      std::unique_ptr<logging::ISink>(new logging::CLogSink()), logging::Severity::kWARNING, false,
+      logging::LoggingManager::InstanceType::Temporal);
+  std::unique_ptr<Environment> env;
+  ASSERT_STATUS_OK(Environment::Create(std::move(logging_manager), env));
+  if (use_env_allocators) {
+    ASSERT_STATUS_OK(env->RegisterAllocator(&env_ort_allocator));
+  }
+  auto unregister_env_allocator = gsl::finally([&] {
+    if (use_env_allocators) {
+      EXPECT_STATUS_OK(env->UnregisterAllocator(foreign_allocator->Info()));
+    }
+  });
+
+  {
+    SessionOptions session_options;
+    session_options.graph_optimization_level = TransformerLevel::Default;
+    ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    if (use_env_allocators) {
+      ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsConfigUseEnvAllocators, "1"));
+    }
+    InferenceSession session(session_options, *env);
+    if (!use_env_allocators) {
+      ASSERT_STATUS_OK(session.RegisterExecutionProvider(std::make_shared<LoraTestAllocatorProvider>(foreign_allocator)));
+    }
+    ASSERT_STATUS_OK(session.RegisterExecutionProvider(provider));
+    ASSERT_STATUS_OK(session.Load(kWebGpuLoraModel));
+    ASSERT_STATUS_OK(session.Initialize());
+
+    // Both routes register the same WEBGPU_BUFFER memory info as the WebGPU EP.
+    auto allocator = session.GetSessionState().GetAllocator(provider->GetDevice());
+    ASSERT_NE(allocator, nullptr);
+    ASSERT_NE(allocator, provider->bounded_allocator);
+    ASSERT_EQ(allocator->Info().name, WEBGPU_BUFFER);
+    if (use_env_allocators) {
+      ASSERT_EQ(allocator->GetWrappedOrtAllocator(), &env_ort_allocator);
+    } else {
+      ASSERT_EQ(allocator, foreign_allocator);
+    }
+
+    OrtValue input;
+    Tensor::InitOrtValue(DataTypeImpl::GetType<float>(), TensorShape{4, 4}, std::make_shared<CPUAllocator>(), input);
+    std::fill_n(input.GetMutable<Tensor>()->MutableData<float>(), 16, 1.0f);
+    const std::array<std::string, 1> output_names{"output"};
+    const NameMLValMap base_feeds{{"input_x", input}};
+
+    auto run = [&](const RunOptions& options, const NameMLValMap& feeds, float expected) {
+      std::vector<OrtValue> outputs;
+      ASSERT_STATUS_OK(session.Run(options, feeds, output_names, &outputs));
+      ASSERT_EQ(outputs.size(), 1u);
+      EXPECT_FLOAT_EQ(outputs.front().Get<Tensor>().Data<float>()[0], expected);
+    };
+
+    run(RunOptions{}, base_feeds, 28.0f);
+    const size_t baseline_live = foreign_allocator->LiveAllocs();
+
+    lora::LoraAdapter adapter;
+    adapter.Load(BuildWebGpuLoraTestAdapter({3, 4, 5, 6}));
+    NameMLValMap feeds = base_feeds;
+    const auto [begin, end] = adapter.GetParamIterators();
+    for (auto it = begin; it != end; ++it) {
+      feeds.emplace(it->first, it->second.GetMapped());
+    }
+    RunOptions options;
+    options.active_adapters = {&adapter};
+    provider->uploads.source = &feeds.at("lora_param_a").Get<Tensor>();
+
+    run(options, feeds, 154.0f);
+    EXPECT_EQ(provider->uploads.count, 1u);
+    EXPECT_EQ(foreign_allocator->LiveAllocs(), baseline_live);
+
+    run(options, feeds, 154.0f);
+    EXPECT_EQ(provider->uploads.count, 2u);
+    EXPECT_EQ(foreign_allocator->LiveAllocs(), baseline_live);
+    provider->uploads.source = nullptr;
+  }
+}
+
+TEST(LoraAdapterTest, WebGpuCacheSkipsWhenUsingEnvAllocators) {
+  TestWebGpuCacheSkipsForeignAllocator(/*use_env_allocators=*/true);
+}
+
+TEST(LoraAdapterTest, WebGpuCacheSkipsWhenUsingAnotherProvidersAllocator) {
+  TestWebGpuCacheSkipsForeignAllocator(/*use_env_allocators=*/false);
+}
+
+class WebGpuLoraCacheApiTest : public testing::Test {
+ protected:
+  static constexpr std::array<int64_t, 2> kInputShape{4, 4};
+  static constexpr std::array<const char*, 3> kInputNames{"input_x", "lora_param_a", "lora_param_b"};
+  static constexpr std::array<const char*, 1> kOutputNames{"output"};
+
+  Ort::Env env_{ORT_LOGGING_LEVEL_WARNING, "WebGpuLoraCacheApiTest"};
+  Ort::AllocatorWithDefaultOptions cpu_allocator_;
+
+  Ort::Session CreateSession(bool capture = false) {
+    Ort::SessionOptions options;
+    options.SetIntraOpNumThreads(2);
+    options.SetGraphOptimizationLevel(ORT_DISABLE_ALL);
+    options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
+    options.AppendExecutionProvider("WebGPU", {{"enableGraphCapture", capture ? "1" : "0"}});
+    return Ort::Session{env_, kWebGpuLoraModel, options};
+  }
+
+  Ort::Value CreateInput(const std::array<int64_t, 2>& shape, float value) {
+    auto tensor = Ort::Value::CreateTensor<float>(cpu_allocator_, shape.data(), shape.size());
+    std::fill_n(tensor.GetTensorMutableData<float>(), shape[0] * shape[1], value);
+    return tensor;
+  }
+
+  static Ort::LoraAdapter CreateAdapter(const std::array<float, 4>& weights) {
+    auto buffer = BuildWebGpuLoraTestAdapter(weights);
+    return Ort::LoraAdapter::CreateLoraAdapterFromArray(buffer.data(), buffer.size(), nullptr);
+  }
+};
+
+TEST_F(WebGpuLoraCacheApiTest, ReplayPreservesAdapterWeightsAcrossLifetimes) {
+  auto session = CreateSession(/*capture=*/true);
+  auto input = CreateInput(kInputShape, 1.0f);
+  Ort::MemoryInfo gpu_memory("WebGPU_Buffer", OrtDeviceAllocator, 0, OrtMemTypeDefault);
+  Ort::Allocator gpu_allocator(session, gpu_memory);
+  auto first_output = Ort::Value::CreateTensor<float>(gpu_allocator, kInputShape.data(), kInputShape.size());
+  auto second_output = Ort::Value::CreateTensor<float>(gpu_allocator, kInputShape.data(), kInputShape.size());
+  auto readback = CreateInput(kInputShape, 0.0f);
+
+  auto run = [&](const std::array<float, 4>& weights, const char* graph_id, Ort::Value& output, float expected) {
+    auto adapter = CreateAdapter(weights);
+    Ort::RunOptions options;
+    options.AddActiveLoraAdapter(adapter);
+    options.AddConfigEntry(kOrtRunOptionsConfigCudaGraphAnnotation, graph_id);
+    session.Run(options, kInputNames.data(), &input, 1, kOutputNames.data(), &output, 1);
+    Ort::ThrowOnError(env_.CopyTensor(output, readback, nullptr));
+    EXPECT_FLOAT_EQ(readback.GetTensorData<float>()[0], expected);
+  };
+
+  run({3, 4, 5, 6}, "1", first_output, 154.0f);
+  run({6, 8, 10, 12}, "2", second_output, 280.0f);
+  run({3, 4, 5, 6}, "1", first_output, 154.0f);
+}
+
+TEST_F(WebGpuLoraCacheApiTest, RunWithBindingPreservesExplicitAndDefaultInputs) {
+  auto session = CreateSession();
+  auto input = CreateInput(kInputShape, 1.0f);
+  auto a = CreateInput({4, 1}, 1.0f);
+  auto b = CreateInput({1, 4}, 2.0f);
+  auto adapter = CreateAdapter({3, 4, 5, 6});
+  Ort::RunOptions options;
+  options.AddActiveLoraAdapter(adapter);
+
+  auto output = session.Run(options, kInputNames.data(), &input, 1, kOutputNames.data(), 1);
+  ASSERT_FLOAT_EQ(output[0].GetTensorData<float>()[0], 154.0f);
+
+  auto cpu_memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+  Ort::IoBinding binding(session);
+  binding.BindInput(kInputNames[0], input);
+  binding.BindOutput(kOutputNames[0], cpu_memory);
+  session.Run(options, binding);
+  EXPECT_FLOAT_EQ(binding.GetOutputValues()[0].GetTensorData<float>()[0], 28.0f);
+
+  binding.BindInput(kInputNames[1], a);
+  binding.BindInput(kInputNames[2], b);
+  session.Run(options, binding);
+  EXPECT_FLOAT_EQ(binding.GetOutputValues()[0].GetTensorData<float>()[0], 36.0f);
+}
+
+TEST_F(WebGpuLoraCacheApiTest, RunAsyncPreservesExplicitAndDefaultInputs) {
+  auto session = CreateSession();
+  std::array inputs{CreateInput(kInputShape, 1.0f), CreateInput({4, 1}, 1.0f), CreateInput({1, 4}, 2.0f)};
+  auto adapter = CreateAdapter({3, 4, 5, 6});
+  Ort::RunOptions options;
+  options.AddActiveLoraAdapter(adapter);
+
+  auto output = session.Run(options, kInputNames.data(), inputs.data(), 1, kOutputNames.data(), 1);
+  ASSERT_FLOAT_EQ(output[0].GetTensorData<float>()[0], 154.0f);
+
+  auto check_async = [&](size_t input_count, float expected) {
+    std::promise<OrtStatusPtr> result;
+    auto completion = result.get_future();
+    Ort::Value async_output{nullptr};
+    session.RunAsync(options, kInputNames.data(), inputs.data(), input_count, kOutputNames.data(), &async_output, 1, [](void* state, OrtValue**, size_t, OrtStatusPtr status) { static_cast<std::promise<OrtStatusPtr>*>(state)->set_value(status); }, &result);
+    Ort::ThrowOnError(completion.get());
+    EXPECT_FLOAT_EQ(async_output.GetTensorData<float>()[0], expected);
+  };
+
+  check_async(1, 28.0f);
+  check_async(inputs.size(), 36.0f);
+}
+#endif  // !defined(ORT_USE_EP_API_ADAPTERS) && !defined(__wasm__)
+#endif  // defined(USE_WEBGPU) && !defined(ORT_MINIMAL_BUILD) && !defined(ORT_DISABLE_LORA_INPUT_CACHE)
 
 TEST(LoraAdapterTest, CreateOrtValueOverLoraParameter_ValidParam) {
   // Build a valid adapter with a single float parameter, then call
@@ -622,6 +1287,143 @@ TEST(LoraAdapterTest, CudaPluginRunCopiesMappedValues) {
   for (size_t i = 0; i < expected_output.size(); ++i) {
     EXPECT_NEAR(output[i], expected_output[i], 0.06f);
   }
+}
+#endif
+
+#if defined(ORT_UNIT_TEST_HAS_WEBGPU_PLUGIN_EP) && !defined(ORT_MINIMAL_BUILD) && !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+TEST(LoraAdapterTest, WebGpuPluginCachesLoraInputs) {
+  ScopedWebGpuPluginRegistration registration(*ort_env, "webgpu_lora_cache_test");
+  Ort::ConstEpDevice webgpu_device{nullptr};
+  for (const auto& candidate : registration.GetEpDevices()) {
+    const auto metadata = candidate.Device().Metadata().GetKeyValuePairs();
+    const auto is_virtual = metadata.find(kOrtHardwareDevice_MetadataKey_IsVirtual);
+    if (is_virtual == metadata.end() || is_virtual->second != "1") {
+      webgpu_device = candidate;
+      break;
+    }
+  }
+  if (webgpu_device == nullptr) {
+    GTEST_SKIP() << "Non-virtual WebGPU plugin EP device is unavailable";
+  }
+
+  constexpr const ORTCHAR_T* adapter_path = ORT_TSTR("testdata/lora/two_params_lora_model.onnx_adapter");
+  auto adapter = Ort::LoraAdapter::CreateLoraAdapter(adapter_path, nullptr);
+
+  constexpr std::array<int64_t, 2> input_shape{4, 4};
+  std::array<float, 16> input{};
+  input.fill(1.0f);
+  auto input_value = Ort::Value::CreateTensor<float>(
+      Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeCPU),
+      input.data(), input.size(), input_shape.data(), input_shape.size());
+  constexpr const char* input_names[]{"input_x"};
+  constexpr const char* output_names[]{"output"};
+
+#if !defined(USE_EXTERNAL_DAWN) && !defined(BUILD_DAWN_SHARED_LIBRARY) && GTEST_HAS_DEATH_TEST
+  // Use a death test so replacing the global Dawn proc table is isolated from other tests.
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  ASSERT_EXIT(
+      ([&]() {
+        // Count the two 16-byte LoRA adapter uploads ({4, 1} and {1, 4} float32 tensors) to
+        // storage buffers across both WebGPU upload paths: single-input queueWriteBuffer and
+        // batched MapWrite staging CopyBufferToBuffer. Filtering on 16-byte storage targets
+        // excludes input_x (64 bytes), shader uniform writes (non-Storage), and readbacks.
+        constexpr uint64_t kAdapterParamBytes = 4 * sizeof(float);
+        static std::atomic<size_t> adapter_uploads{0};
+        static DawnProcTable orig_procs{};
+        orig_procs = dawn::native::GetProcs();
+        auto procs = orig_procs;
+        procs.queueWriteBuffer = [](WGPUQueue queue, WGPUBuffer buffer, uint64_t bufferOffset,
+                                    const void* data, size_t size) {
+          if (size == kAdapterParamBytes &&
+              (orig_procs.bufferGetUsage(buffer) & WGPUBufferUsage_Storage) != 0) {
+            adapter_uploads.fetch_add(1, std::memory_order_relaxed);
+          }
+          orig_procs.queueWriteBuffer(queue, buffer, bufferOffset, data, size);
+        };
+        procs.commandEncoderCopyBufferToBuffer = [](WGPUCommandEncoder encoder, WGPUBuffer source,
+                                                    uint64_t sourceOffset, WGPUBuffer destination,
+                                                    uint64_t destinationOffset, uint64_t size) {
+          if (size == kAdapterParamBytes &&
+              (orig_procs.bufferGetUsage(source) & WGPUBufferUsage_MapWrite) != 0 &&
+              (orig_procs.bufferGetUsage(destination) & WGPUBufferUsage_Storage) != 0) {
+            adapter_uploads.fetch_add(1, std::memory_order_relaxed);
+          }
+          orig_procs.commandEncoderCopyBufferToBuffer(encoder, source, sourceOffset, destination,
+                                                      destinationOffset, size);
+        };
+        dawnProcSetProcs(&procs);
+
+        auto measure_two_runs = [&](bool disable_cache, size_t& run1_uploads, size_t& run2_uploads) -> int {
+          Ort::SessionOptions session_options;
+          session_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
+          if (disable_cache) {
+            session_options.AddConfigEntry(kOrtSessionOptionsConfigDisableLoraInputCache, "1");
+          }
+          session_options.AppendExecutionProvider_V2(
+              *ort_env, {webgpu_device},
+              {{"dawnProcTable", std::to_string(reinterpret_cast<uintptr_t>(&procs))}});
+          Ort::Session session(*ort_env, ORT_TSTR("testdata/lora/two_params_lora_model.onnx"), session_options);
+
+          Ort::RunOptions run_options;
+          run_options.AddActiveLoraAdapter(adapter);
+
+          adapter_uploads.store(0, std::memory_order_relaxed);
+          auto out1 = session.Run(run_options, input_names, &input_value, 1, output_names, 1);
+          run1_uploads = adapter_uploads.load(std::memory_order_relaxed);
+          if (std::abs(out1[0].GetTensorData<float>()[0] - 154.0f) > 0.06f) {
+            std::fprintf(stderr, "Unexpected run1 output: %f\n", out1[0].GetTensorData<float>()[0]);
+            return 1;
+          }
+
+          adapter_uploads.store(0, std::memory_order_relaxed);
+          auto out2 = session.Run(run_options, input_names, &input_value, 1, output_names, 1);
+          run2_uploads = adapter_uploads.load(std::memory_order_relaxed);
+          if (std::abs(out2[0].GetTensorData<float>()[0] - 154.0f) > 0.06f) {
+            std::fprintf(stderr, "Unexpected run2 output: %f\n", out2[0].GetTensorData<float>()[0]);
+            return 2;
+          }
+          return 0;
+        };
+
+        // With caching enabled: run 1 uploads both 16-byte LoRA tensors (2); run 2 uploads 0.
+        size_t cached_run1 = 0, cached_run2 = 0;
+        if (int rc = measure_two_runs(/*disable_cache=*/false, cached_run1, cached_run2); rc != 0) {
+          std::_Exit(rc);
+        }
+        if (cached_run1 != 2 || cached_run2 != 0) {
+          std::fprintf(stderr, "Expected cached WebGPU plugin adapter uploads 2 then 0, got %zu then %zu\n",
+                       cached_run1, cached_run2);
+          std::_Exit(3);
+        }
+
+        // Control check with caching disabled: both runs must upload both 16-byte LoRA tensors (2 then 2).
+        size_t uncached_run1 = 0, uncached_run2 = 0;
+        if (int rc = measure_two_runs(/*disable_cache=*/true, uncached_run1, uncached_run2); rc != 0) {
+          std::_Exit(rc + 10);
+        }
+        if (uncached_run1 != 2 || uncached_run2 != 2) {
+          std::fprintf(stderr, "Expected uncached WebGPU plugin adapter uploads 2 then 2, got %zu then %zu\n",
+                       uncached_run1, uncached_run2);
+          std::_Exit(4);
+        }
+
+        std::fputs("WebGPU plugin reused cached LoRA uploads\n", stderr);
+        std::_Exit(0);
+      })(),
+      ::testing::ExitedWithCode(0), "WebGPU plugin reused cached LoRA uploads");
+#else
+  Ort::SessionOptions session_options;
+  session_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
+  session_options.AppendExecutionProvider_V2(*ort_env, {webgpu_device}, Ort::KeyValuePairs{});
+  Ort::Session session(*ort_env, ORT_TSTR("testdata/lora/two_params_lora_model.onnx"), session_options);
+
+  Ort::RunOptions run_options;
+  run_options.AddActiveLoraAdapter(adapter);
+  auto out1 = session.Run(run_options, input_names, &input_value, 1, output_names, 1);
+  auto out2 = session.Run(run_options, input_names, &input_value, 1, output_names, 1);
+  EXPECT_NEAR(out1[0].GetTensorData<float>()[0], 154.0f, 0.06f);
+  EXPECT_NEAR(out2[0].GetTensorData<float>()[0], 154.0f, 0.06f);
+#endif
 }
 #endif
 

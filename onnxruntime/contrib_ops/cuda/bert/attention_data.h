@@ -7,6 +7,7 @@
 #include <iostream>
 #include "contrib_ops/cpu/bert/attention_common.h"
 #include "contrib_ops/cpu/bert/attention_parameters.h"
+#include "core/framework/allocator.h"
 
 namespace onnxruntime {
 namespace contrib {
@@ -127,7 +128,6 @@ struct GroupQueryAttentionData {
   // Both are non-null together (validated in the op) and trigger the fused normalization before RoPE.
   const T* q_norm_weight = nullptr;
   const T* k_norm_weight = nullptr;
-  float qk_norm_epsilon = 1e-6f;
 
   const float* k_scale = nullptr;
   const float* v_scale = nullptr;
@@ -137,11 +137,12 @@ struct GroupQueryAttentionData {
 
   // Past sequence length for each batch (i.e., the offset to append new tokens). Shape [batch_size].
   // For first prompt: past_seq_lens[b] = 0
-  // For token generation or subsequent prompt: past_seq_lens[b] = total_seq_lens[b] - sequence_length
+  // Otherwise: total_seq_lens[b] minus the valid query length (query_seqlens[b], when provided).
   int* past_seq_lens = nullptr;
 
   // Padded sequence length for each batch. Shape [batch_size].
-  // Only used for first prompt: padded_seq_lens[b] = sequence_length
+  // Causal key length: P + S for first prompts and right-padded chunks, T for unpadded continuations.
+  // Windowed calls use the bounded cache-relative append offset plus S instead of absolute P.
   int* padded_seq_lens = nullptr;
 
   // Cache-relative sequence lengths, used when parameters.is_windowed_kv_cache is set. Shape [batch_size].
@@ -179,6 +180,11 @@ struct GroupQueryAttentionData {
   U* present_key = nullptr;
   U* present_value = nullptr;
 
+  // Explicit query lengths make the first-chunk classification device-only.
+  // See DequantizeFlashAttentionFallback.
+  bool has_query_seqlens = false;
+  const int* query_seqlens = nullptr;  // [batch_size], device lengths; physical query stride remains S.
+
   // Kernel Flags
   bool use_flash_attention = false;
   bool use_memory_efficient_attention = false;
@@ -212,6 +218,7 @@ struct GroupQueryAttentionData {
   // cuDNN SDPA path: temp-space allocator and cuDNN handle (stored as void* to avoid pulling the
   // cuDNN headers into this file; cast to cudnnHandle_t in the .cu runner).
   AllocatorPtr allocator = nullptr;
+  std::function<IAllocatorUniquePtr<void>(size_t)> scratch_allocator;
   void* cudnn_handle = nullptr;
 };
 
@@ -231,7 +238,9 @@ struct PagedAttentionData {
   const float* v_scale = nullptr;
   const int* cumulative_seqlens_q = nullptr;
   const int* past_seqlens = nullptr;
+  const int* sequence_validity = nullptr;
   const int* block_table = nullptr;
+  const int* cudnn_block_table = nullptr;
   // Optional explicit write slots, one per query token, into the cache viewed as
   // [num_blocks * block_size, kv_num_heads, head_size]. A value of -1 suppresses the K/V store
   // for that token (prefix cache hit / rejected speculative token). nullptr keeps the legacy
@@ -239,6 +248,7 @@ struct PagedAttentionData {
   const int* slot_mapping = nullptr;
   const T* cos_cache = nullptr;
   const T* sin_cache = nullptr;
+  int rotary_cache_length = 0;
   // Per-head attention sink (num_heads,). nullptr with use_smooth_softmax means a sink value of 0.
   const T* head_sink = nullptr;
   // QK-Norm weights (head_size,), shared across heads. Both are set or neither is.
@@ -299,12 +309,20 @@ struct PagedAttentionData {
   float* xqa_head_sink = nullptr;
   float* xqa_k_scale_norm = nullptr;
   uint32_t* xqa_spec_dec_mask = nullptr;
+  const int32_t* tree_parent_ids = nullptr;
+  // Per-sequence flags (batch_size,) set on device by LaunchClassifyTreeRows: nonzero marks a malformed
+  // tree_parent_ids row, whose K/V is not stored and whose output rows are NaN. nullptr without tree_parent_ids.
+  const int* tree_row_invalid = nullptr;
 
   // Output Tensors
   T* output = nullptr;
 
   // Kernel Flags
   bool use_flash_attention = false;
+  bool use_int8_paged_prefill = false;
+  bool use_int8_vectorized_gather = false;
+  bool use_int8_tiled_prefill = false;
+  bool bf16_tc_supported = false;
   bool use_memory_efficient_attention = false;
   // Paged decode kernel: reads the paged cache in place and dequantizes inside the kernel, so it
   // needs neither the dense staging buffers nor FlashAttention's page-alignment constraint.
@@ -320,10 +338,12 @@ struct PagedAttentionData {
   bool use_cudnn_paged = false;
 
   // cuDNN paged SDPA path: temp-space allocator, cuDNN handle (stored as void* to avoid pulling the
-  // cuDNN headers into this file; cast to cudnnHandle_t in the .cu runner) and per-batch KV length
-  // scratch (int32, [batch_size]) filled from past_seqlens on device before dispatch.
+  // cuDNN headers into this file; cast to cudnnHandle_t in the .cu runner), resolved attention
+  // scale, and per-batch KV length scratch (int32, [batch_size]) filled on device before dispatch.
   AllocatorPtr cudnn_allocator = nullptr;
   void* cudnn_handle = nullptr;
+  float cudnn_scale = 0.0f;
+  bool cudnn_debug_info = false;
   int* cudnn_seqlens_kv = nullptr;
 };
 

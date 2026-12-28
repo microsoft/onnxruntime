@@ -118,7 +118,13 @@ inline __device__ void compute_attn_1rowblock(const Params& params, const int bi
     for (int m = 0; m < size<1>(tOgO); ++m) {
       const int row = get<0>(tOcO(0, m, 0));
       if (row < binfo.actual_seqlen_q - m_block * kBlockM && get<1>(tOcO(0, m, 0)) == 0) {
-        gLSE(row) = kInfinity;
+        if (params.head_sink_ptr != nullptr) {
+          gLSE(row) = float(reinterpret_cast<const Element*>(params.head_sink_ptr)[bidh]);
+        } else if (params.smooth_softmax) {
+          gLSE(row) = 0.0f;
+        } else {
+          gLSE(row) = kInfinity;
+        }
       }
     }
     return;
@@ -481,13 +487,16 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params& params, cons
   // CUDA graph replay keeps the split count and workspace sizes fixed, but varlen sequence lengths
   // remain live device values. Partition the live tiles so a loose replay upper bound does not
   // concentrate all useful work in the first split. Fixed-length callers retain the original extent.
-  const int n_blocks_to_split =
+  // A local window reads only the tiles from its left edge on, so those are the ones partitioned;
+  // splitting the whole cache would leave every split left of the window empty.
+  const int n_blocks_total =
       cute::ceil_div(Is_even_MN ? params.seqlen_k : binfo.actual_seqlen_k, kBlockN);
+  const int n_block_window_min =
+      !Is_local ? 0 : std::max(0, (m_block * kBlockM + binfo.actual_seqlen_k - binfo.actual_seqlen_q - params.window_size_left) / kBlockN);
+  const int n_blocks_to_split = std::max(0, n_blocks_total - n_block_window_min);
   const int n_blocks_per_split = cute::ceil_div(n_blocks_to_split, num_n_splits);
-  const int n_block_min = !Is_local
-                              ? n_split_idx * n_blocks_per_split
-                              : std::max(n_split_idx * n_blocks_per_split, (m_block * kBlockM + binfo.actual_seqlen_k - binfo.actual_seqlen_q - params.window_size_left) / kBlockN);
-  int n_block_max = std::min(cute::ceil_div(binfo.actual_seqlen_k, kBlockN), (n_split_idx + 1) * n_blocks_per_split);
+  const int n_block_min = n_block_window_min + n_split_idx * n_blocks_per_split;
+  int n_block_max = std::min(cute::ceil_div(binfo.actual_seqlen_k, kBlockN), n_block_window_min + (n_split_idx + 1) * n_blocks_per_split);
   if (Is_causal || Is_local) {
     n_block_max = std::min(n_block_max,
                            cute::ceil_div((m_block + 1) * kBlockM + binfo.actual_seqlen_k - binfo.actual_seqlen_q + params.window_size_right, kBlockN));
@@ -524,11 +533,22 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params& params, cons
     // Clear_OOB_K must be false since we don't want to write zeros to gmem
     FLASH_NAMESPACE::copy<Is_even_MN, Is_even_K, /*Clear_OOB_MN=*/false, /*Clear_OOB_K=*/false>(
         gmem_tiled_copy_Oaccum, tOrOaccum, tOgOaccum, tOcO, tOpO, binfo.actual_seqlen_q - m_block * kBlockM);
+    ElementAccum empty_lse = Split ? -kInfinity : kInfinity;
+    if constexpr (!Split) {
+      if (params.head_sink_ptr != nullptr) {
+        // Grouped decode (seqlenq_ngroups_swapped) is disallowed with head_sink because bidh
+        // indexes KV heads rather than Q heads.
+        assert(!params.seqlenq_ngroups_swapped);
+        empty_lse = static_cast<float>(reinterpret_cast<Element*>(params.head_sink_ptr)[bidh]);
+      } else if (params.smooth_softmax) {
+        empty_lse = 0.0f;
+      }
+    }
 #pragma unroll
     for (int m = 0; m < size<1>(tOgOaccum); ++m) {
       const int row = get<0>(tOcO(0, m, 0));
       if (row < binfo.actual_seqlen_q - m_block * kBlockM && get<1>(tOcO(0, m, 0)) == 0) {
-        gLSEaccum(row) = Split ? -kInfinity : kInfinity;
+        gLSEaccum(row) = empty_lse;
       }
     }
     return;
@@ -541,14 +561,26 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params& params, cons
   // We move K and V to the last block.
   const int bidb_cache = params.cache_batch_idx == nullptr ? bidb : params.cache_batch_idx[bidb];
   const int* block_table = params.block_table == nullptr ? nullptr : params.block_table + bidb * params.block_table_batch_stride;
+  const auto page_id = [block_table](int index) {
+    return block_table[index] < 0 ? 0 : block_table[index];
+  };
+  const auto mask_unmapped_page = [block_table, &params](auto& scores, int block) {
+    if (block_table != nullptr &&
+        block_table[block * kBlockN / params.page_block_size] < 0) {
+#pragma unroll
+      for (int i = 0; i < size(scores); ++i) {
+        scores(i) = -kInfinity;
+      }
+    }
+  };
   const int block_table_idx = block_table == nullptr ? 0 : (n_block_max - 1) * kBlockN / params.page_block_size;
   const int block_table_offset = block_table == nullptr ? 0 : (n_block_max - 1) * kBlockN - block_table_idx * params.page_block_size;
   const index_t row_offset_k = block_table == nullptr
                                    ? binfo.k_offset(params.k_batch_stride, params.k_row_stride, bidb_cache) + (n_block_max - 1) * kBlockN * params.k_row_stride + (bidh / params.h_h_k_ratio) * params.k_head_stride
-                                   : block_table[block_table_idx] * params.k_batch_stride + block_table_offset * params.k_row_stride + (bidh / params.h_h_k_ratio) * params.k_head_stride;
+                                   : page_id(block_table_idx) * params.k_batch_stride + block_table_offset * params.k_row_stride + (bidh / params.h_h_k_ratio) * params.k_head_stride;
   const index_t row_offset_v = block_table == nullptr
                                    ? binfo.k_offset(params.v_batch_stride, params.v_row_stride, bidb_cache) + (n_block_max - 1) * kBlockN * params.v_row_stride + (bidh / params.h_h_k_ratio) * params.v_head_stride
-                                   : block_table[block_table_idx] * params.v_batch_stride + block_table_offset * params.v_row_stride + (bidh / params.h_h_k_ratio) * params.v_head_stride;
+                                   : page_id(block_table_idx) * params.v_batch_stride + block_table_offset * params.v_row_stride + (bidh / params.h_h_k_ratio) * params.v_head_stride;
 
   Tensor mQ = make_tensor(make_gmem_ptr(reinterpret_cast<Element*>(params.q_ptr) + binfo.q_offset(params.q_batch_stride, params.q_row_stride, bidb)),
                           make_shape(binfo.actual_seqlen_q, params.h, params.d),
@@ -579,6 +611,13 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params& params, cons
   Tensor tKsK = gmem_thr_copy_QKV.partition_D(sK);
   Tensor tVgV = gmem_thr_copy_QKV.partition_S(gV);  // (VCPY, VCPY_N, VCPY_K)
   Tensor tVsV = gmem_thr_copy_QKV.partition_D(sV);
+  const auto clear_unmapped_v = [block_table, &params, &tVsV](int block) {
+    if (block_table != nullptr &&
+        block_table[block * kBlockN / params.page_block_size] < 0) {
+      clear(tVsV);
+      __syncthreads();
+    }
+  };
 
   typename Kernel_traits::TiledMma tiled_mma;
   auto thr_mma = tiled_mma.get_thread_slice(tidx);
@@ -721,7 +760,7 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params& params, cons
           const int block_table_offset_cur = n_block * kBlockN - block_table_idx_cur * params.page_block_size;
           const int block_table_idx_next = (n_block - 1) * kBlockN / params.page_block_size;
           const int block_table_offset_next = (n_block - 1) * kBlockN - block_table_idx_next * params.page_block_size;
-          const int table_diff = block_table[block_table_idx_next] - block_table[block_table_idx_cur];
+          const int table_diff = page_id(block_table_idx_next) - page_id(block_table_idx_cur);
           const int offset_diff = block_table_offset_next - block_table_offset_cur;
           tVgV.data() = tVgV.data() + table_diff * params.v_batch_stride + offset_diff * params.v_row_stride;
           tKgK.data() = tKgK.data() + table_diff * params.k_batch_stride + offset_diff * params.k_row_stride;
@@ -815,7 +854,7 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params& params, cons
         const int block_table_offset_cur = (n_block + 1) * kBlockN - block_table_idx_cur * params.page_block_size;
         const int block_table_idx_next = n_block * kBlockN / params.page_block_size;
         const int block_table_offset_next = n_block * kBlockN - block_table_idx_next * params.page_block_size;
-        tVgV.data() = tVgV.data() + (block_table[block_table_idx_next] - block_table[block_table_idx_cur]) * params.v_batch_stride + (block_table_offset_next - block_table_offset_cur) * params.v_row_stride;
+        tVgV.data() = tVgV.data() + (page_id(block_table_idx_next) - page_id(block_table_idx_cur)) * params.v_batch_stride + (block_table_offset_next - block_table_offset_cur) * params.v_row_stride;
       }
       FLASH_NAMESPACE::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV, tVgV, tVsV, tKVcKV, tKVpKV);
     } else {
@@ -835,9 +874,11 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params& params, cons
 
     mask.template apply_mask<Is_causal, Is_even_MN>(
         acc_s, n_block * kBlockN, m_block * kBlockM + (tidx / 32) * 16 + (tidx % 32) / 4, kNWarps * 16);
+    mask_unmapped_page(acc_s, n_block);
 
     FLASH_NAMESPACE::cp_async_wait<0>();
     __syncthreads();
+    clear_unmapped_v(n_block);
     // if (tidx == 0 && blockIdx.y == 0 && blockIdx.z == 0) { print(tVsV); }
     // __syncthreads();
 
@@ -850,7 +891,7 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params& params, cons
         const int block_table_offset_cur = n_block * kBlockN - block_table_idx_cur * params.page_block_size;
         const int block_table_idx_next = (n_block - 1) * kBlockN / params.page_block_size;
         const int block_table_offset_next = (n_block - 1) * kBlockN - block_table_idx_next * params.page_block_size;
-        tKgK.data() = tKgK.data() + (block_table[block_table_idx_next] - block_table[block_table_idx_cur]) * params.k_batch_stride + (block_table_offset_next - block_table_offset_cur) * params.k_row_stride;
+        tKgK.data() = tKgK.data() + (page_id(block_table_idx_next) - page_id(block_table_idx_cur)) * params.k_batch_stride + (block_table_offset_next - block_table_offset_cur) * params.k_row_stride;
       }
       FLASH_NAMESPACE::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV, tKgK, tKsK, tKVcKV, tKVpKV);
       // This cp_async_fence needs to be in the if block, otherwise the synchronization
@@ -859,9 +900,19 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params& params, cons
     }
 
     // We have key_padding_mask so we'll need to Check_inf
-    masking_step == 0
-        ? softmax.template softmax_rescale_o</*Is_first=*/true, /*Check_inf=*/Is_causal || Is_local || !Is_even_MN>(acc_s, acc_o, params.scale_softmax_log2)
-        : softmax.template softmax_rescale_o</*Is_first=*/false, /*Check_inf=*/Is_causal || Is_local || !Is_even_MN>(acc_s, acc_o, params.scale_softmax_log2);
+    if (block_table != nullptr) {
+      masking_step == 0
+          ? softmax.template softmax_rescale_o</*Is_first=*/true, /*Check_inf=*/true>(
+                acc_s, acc_o, params.scale_softmax_log2)
+          : softmax.template softmax_rescale_o</*Is_first=*/false, /*Check_inf=*/true>(
+                acc_s, acc_o, params.scale_softmax_log2);
+    } else {
+      masking_step == 0
+          ? softmax.template softmax_rescale_o</*Is_first=*/true, /*Check_inf=*/Is_causal || Is_local || !Is_even_MN>(
+                acc_s, acc_o, params.scale_softmax_log2)
+          : softmax.template softmax_rescale_o</*Is_first=*/false, /*Check_inf=*/Is_causal || Is_local || !Is_even_MN>(
+                acc_s, acc_o, params.scale_softmax_log2);
+    }
     // if (cute::thread0()) { print(scores_max); print(scores_sum); print(scores); }
 
     // Convert acc_s from fp32 to fp16/bf16
@@ -893,7 +944,7 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params& params, cons
       const int block_table_offset_cur = (n_block + 1) * kBlockN - block_table_idx_cur * params.page_block_size;
       const int block_table_idx_next = n_block * kBlockN / params.page_block_size;
       const int block_table_offset_next = n_block * kBlockN - block_table_idx_next * params.page_block_size;
-      tVgV.data() = tVgV.data() + (block_table[block_table_idx_next] - block_table[block_table_idx_cur]) * params.v_batch_stride + (block_table_offset_next - block_table_offset_cur) * params.v_row_stride;
+      tVgV.data() = tVgV.data() + (page_id(block_table_idx_next) - page_id(block_table_idx_cur)) * params.v_batch_stride + (block_table_offset_next - block_table_offset_cur) * params.v_row_stride;
     }
     FLASH_NAMESPACE::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV, tVgV, tVsV, tKVcKV, tKVpKV);
     cute::cp_async_fence();
@@ -907,6 +958,7 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params& params, cons
 
     FLASH_NAMESPACE::cp_async_wait<0>();
     __syncthreads();
+    clear_unmapped_v(n_block);
     if (n_block > n_block_min) {
       // Advance gK
       if (block_table == nullptr) {
@@ -916,7 +968,7 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params& params, cons
         const int block_table_offset_cur = n_block * kBlockN - block_table_idx_cur * params.page_block_size;
         const int block_table_idx_next = (n_block - 1) * kBlockN / params.page_block_size;
         const int block_table_offset_next = (n_block - 1) * kBlockN - block_table_idx_next * params.page_block_size;
-        tKgK.data() = tKgK.data() + (block_table[block_table_idx_next] - block_table[block_table_idx_cur]) * params.k_batch_stride + (block_table_offset_next - block_table_offset_cur) * params.k_row_stride;
+        tKgK.data() = tKgK.data() + (page_id(block_table_idx_next) - page_id(block_table_idx_cur)) * params.k_batch_stride + (block_table_offset_next - block_table_offset_cur) * params.k_row_stride;
       }
       FLASH_NAMESPACE::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV, tKgK, tKsK, tKVcKV, tKVpKV);
       // This cp_async_fence needs to be in the if block, otherwise the synchronization
@@ -926,7 +978,14 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params& params, cons
 
     mask.template apply_mask</*Causal_mask=*/false>(
         acc_s, n_block * kBlockN, m_block * kBlockM + (tidx / 32) * 16 + (tidx % 32) / 4, kNWarps * 16);
-    softmax.template softmax_rescale_o</*Is_first=*/false, /*Check_inf=*/Is_local>(acc_s, acc_o, params.scale_softmax_log2);
+    mask_unmapped_page(acc_s, n_block);
+    if (block_table != nullptr) {
+      softmax.template softmax_rescale_o</*Is_first=*/false, /*Check_inf=*/true>(
+          acc_s, acc_o, params.scale_softmax_log2);
+    } else {
+      softmax.template softmax_rescale_o</*Is_first=*/false, /*Check_inf=*/Is_local>(
+          acc_s, acc_o, params.scale_softmax_log2);
+    }
 
     Tensor rP = FLASH_NAMESPACE::convert_type<Element>(acc_s);
     // Reshape rP from (MMA=4, MMA_M, MMA_N) to ((4, 2), MMA_M, MMA_N / 2)
@@ -937,9 +996,18 @@ inline __device__ void compute_attn_1rowblock_splitkv(const Params& params, cons
   }
 
   // Epilogue
-  float sink = (params.head_sink_ptr != nullptr)
-                   ? reinterpret_cast<Element*>(params.head_sink_ptr)[bidh]
-                   : (params.smooth_softmax ? 0.0f : -kInfinity);
+  // When Split=true, apply the attention sink once during split-KV combine rather than in every split,
+  // otherwise each active split would add exp(sink) to the denominator.
+  // When !Split and head_sink_ptr != nullptr, bidh indexes Q heads (grouped decode is disallowed with head_sink).
+  float sink = -kInfinity;
+  if constexpr (!Split) {
+    if (params.head_sink_ptr != nullptr) {
+      assert(!params.seqlenq_ngroups_swapped);
+      sink = static_cast<float>(reinterpret_cast<Element*>(params.head_sink_ptr)[bidh]);
+    } else if (params.smooth_softmax) {
+      sink = 0.0f;
+    }
+  }
   Tensor lse = softmax.template normalize_softmax_lse<Split>(acc_o, params.scale_softmax, sink);
 
   Tensor sOaccum = make_tensor(make_smem_ptr(reinterpret_cast<ElementO*>(smem_)), typename Kernel_traits::SmemLayoutO{});  // (SMEM_M,SMEM_N)
@@ -1068,6 +1136,23 @@ inline __device__ void combine_attn_seqk_parallel(const Params& params) {
   const index_t lse_size = params.b * params.h * params.seqlen_q;
 
   const index_t row_offset_lse = bidx * kBlockM;
+  const auto valid_row = [&](index_t idx) {
+    if (idx >= lse_size) return false;
+    return params.seqused_q == nullptr ||
+           idx % params.seqlen_q < params.seqused_q[idx / (params.h * params.seqlen_q)];
+  };
+  if (params.seqused_q != nullptr) {
+    bool has_queries = valid_row(row_offset_lse);
+    const index_t last_row = std::min(row_offset_lse + kBlockM, lse_size) - 1;
+    if (!has_queries && row_offset_lse / params.seqlen_q != last_row / params.seqlen_q) {
+#pragma unroll
+      for (int row = 1; row < kBlockM; ++row) {
+        has_queries |= valid_row(row_offset_lse + row);
+      }
+    }
+    // Uniform across the CTA: no split accumulators exist for these padded rows.
+    if (!has_queries) return;
+  }
   Tensor gLSEaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum*>(params.softmax_lseaccum_ptr) + row_offset_lse),
                                  Shape<Int<kMaxSplits>, Int<kBlockM>>{},
                                  make_stride(lse_size, _1{}));
@@ -1094,7 +1179,7 @@ inline __device__ void combine_attn_seqk_parallel(const Params& params) {
   for (int l = 0; l < kNLsePerThread; ++l) {
     const int row = l * kRowsPerLoadLSE + tidx / kBlockM;
     const int col = tidx % kBlockM;
-    ElementAccum lse = (row < params.num_splits && col < lse_size - bidx * kBlockM) ? gLSEaccum(row, col) : -kInfinity;
+    ElementAccum lse = (row < params.num_splits && valid_row(row_offset_lse + col)) ? gLSEaccum(row, col) : -kInfinity;
     if (row < kMaxSplits) {
       sLSE[row][col] = lse;
     }
@@ -1120,6 +1205,20 @@ inline __device__ void combine_attn_seqk_parallel(const Params& params) {
   }
 
   // Compute the logsumexp of the LSE along the split dimension.
+  const int col_idx = tidx / kRowsPerLoadTranspose;
+  const index_t flat_row_idx = row_offset_lse + col_idx;
+  ElementAccum sink = -kInfinity;
+  if (col_idx < kBlockM && valid_row(flat_row_idx)) {
+    if (params.head_sink_ptr != nullptr) {
+      const int q_head_idx = params.seqlenq_ngroups_swapped
+                                 ? static_cast<int>(flat_row_idx % (params.h * params.seqlen_q))
+                                 : static_cast<int>((flat_row_idx / params.seqlen_q) % params.h);
+      sink = static_cast<float>(reinterpret_cast<Element*>(params.head_sink_ptr)[q_head_idx]);
+    } else if (params.smooth_softmax) {
+      sink = 0.0f;
+    }
+  }
+
   ElementAccum lse_max = lse_accum(0);
 #pragma unroll
   for (int l = 1; l < kNLsePerThread; ++l) {
@@ -1127,7 +1226,10 @@ inline __device__ void combine_attn_seqk_parallel(const Params& params) {
   }
   MaxOp<float> max_op;
   lse_max = Allreduce<kRowsPerLoadTranspose>::run(lse_max, max_op);
-  lse_max = lse_max == -kInfinity ? 0.0f : lse_max;  // In case all local LSEs are -inf
+  if (sink != -kInfinity) {
+    lse_max = max(lse_max, sink);
+  }
+  lse_max = lse_max == -kInfinity ? 0.0f : lse_max;  // In case all local LSEs and sink are -inf
   float lse_sum = expf(lse_accum(0) - lse_max);
 #pragma unroll
   for (int l = 1; l < kNLsePerThread; ++l) {
@@ -1135,27 +1237,36 @@ inline __device__ void combine_attn_seqk_parallel(const Params& params) {
   }
   SumOp<float> sum_op;
   lse_sum = Allreduce<kRowsPerLoadTranspose>::run(lse_sum, sum_op);
+  if (sink != -kInfinity) {
+    lse_sum += expf(sink - lse_max);
+  }
   // For the case where all local lse == -kInfinity, we want to set lse_logsum to kInfinity. Otherwise
   // lse_logsum is log(0.0) = -kInfinity and we get NaN when we do lse_accum(l) - lse_logsum.
-  ElementAccum lse_logsum = (lse_sum == 0.f || lse_sum != lse_sum) ? kInfinity : logf(lse_sum) + lse_max;
+  const bool invalid_lse_sum = (lse_sum == 0.f || lse_sum != lse_sum);
+  ElementAccum lse_logsum = invalid_lse_sum ? kInfinity : logf(lse_sum) + lse_max;
+  const float inv_lse_sum = invalid_lse_sum ? 0.f : 1.f / lse_sum;
   // if (bidx == 0 && tidx < 32) { printf("tidx = %d, lse = %f, lse_max = %f, lse_logsum = %f\n", tidx, lse_accum(0), lse_max, lse_logsum); }
   if (tidx % kRowsPerLoadTranspose == 0 && tidx / kRowsPerLoadTranspose < kBlockM) {
     if (params.unpadded_lse) {
       const index_t lse_offset = row_offset_lse + tidx / kRowsPerLoadTranspose;
-      if (lse_offset < lse_size) {
+      if (valid_row(lse_offset)) {
         gLSE_unpadded(lse_offset) = lse_logsum;
       }
     } else {
-      gLSE(tidx / kRowsPerLoadTranspose) = lse_logsum;
+      if (valid_row(row_offset_lse + tidx / kRowsPerLoadTranspose)) {
+        gLSE(tidx / kRowsPerLoadTranspose) = lse_logsum;
+      }
     }
   }
-// Store the scales exp(lse - lse_logsum) in shared memory.
+// Store the normalized split weights exp(lse - lse_max) / lse_sum in shared memory rather than
+// exp(lse - lse_logsum), avoiding precision loss when |lse_max| is large enough that
+// logf(lse_sum) + lse_max rounds to lse_max in FP32.
 #pragma unroll
   for (int l = 0; l < kNLsePerThread; ++l) {
     const int row = l * kRowsPerLoadTranspose + tidx % kRowsPerLoadTranspose;
     const int col = tidx / kRowsPerLoadTranspose;
     if (row < params.num_splits && col < kBlockM) {
-      sLSE[row][col] = expf(lse_accum(l) - lse_logsum);
+      sLSE[row][col] = invalid_lse_sum ? 0.f : expf(lse_accum(l) - lse_max) * inv_lse_sum;
     }
   }
   __syncthreads();
@@ -1189,11 +1300,27 @@ inline __device__ void combine_attn_seqk_parallel(const Params& params) {
   }
   // Load Oaccum in then scale and accumulate to O
   for (int split = 0; split < params.num_splits; ++split) {
-    FLASH_NAMESPACE::copy</*Is_even_MN=*/false, Is_even_K>(
-        gmem_tiled_copy_Oaccum, tOgOaccum, tOrOaccum, tOcOaccum, tOpOaccum, params.b * params.h * params.seqlen_q - bidx * kBlockM);
+    if (params.seqused_q == nullptr) {
+      FLASH_NAMESPACE::copy</*Is_even_MN=*/false, Is_even_K>(
+          gmem_tiled_copy_Oaccum, tOgOaccum, tOrOaccum, tOcOaccum, tOpOaccum, params.b * params.h * params.seqlen_q - bidx * kBlockM);
+    } else {
+      clear(tOrOaccum);
+#pragma unroll
+      for (int m = 0; m < size<1>(tOrOaccum); ++m) {
+        if (valid_row(row_offset_lse + get<0>(tOcOaccum(0, m, 0)))) {
+#pragma unroll
+          for (int k = 0; k < size<2>(tOrOaccum); ++k) {
+            if (Is_even_K || tOpOaccum(k)) {
+              copy(tOgOaccum(_, m, k), tOrOaccum(_, m, k));
+            }
+          }
+        }
+      }
+    }
 #pragma unroll
     for (int m = 0; m < size<1>(tOrOaccum); ++m) {
       int row = get<0>(tOcOaccum(0, m, 0));
+      if (!valid_row(row_offset_lse + row)) continue;
       ElementAccum lse_scale = sLSE[split][row];
 #pragma unroll
       for (int k = 0; k < size<2>(tOrOaccum); ++k) {
@@ -1213,7 +1340,7 @@ inline __device__ void combine_attn_seqk_parallel(const Params& params) {
 #pragma unroll
   for (int m = 0; m < size<1>(rO); ++m) {
     const int idx = bidx * kBlockM + get<0>(tOcOaccum(0, m, 0));
-    if (idx < params.b * params.h * params.seqlen_q) {
+    if (valid_row(idx)) {
       const int batch_idx = idx / (params.h * params.seqlen_q);
       const int head_idx = (idx - batch_idx * (params.h * params.seqlen_q)) / params.seqlen_q;
       // The index to the rows of Q

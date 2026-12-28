@@ -240,24 +240,34 @@ Neither adapter changes runtime
 `GetScratchBuffer()` calls or allocation topology.
 
 The CPU `total_sequence_length` scalar and past/present aliasing are not
-available through `WorkspaceInputShape`. For non-windowed GQA, the scalar can
-exceed the past-cache sequence dimension and directly scale Flash, MEA, and
-unfused workspace. Non-windowed execution can also preserve one full past
-tensor when exactly one past/present pair aliases. The current adapter therefore
-reports non-windowed GQA as unavailable rather than treating the past shape as
-a total-KV bound or omitting alias-preservation scratch.
+available through `WorkspaceInputShape`. For non-windowed GQA, the positive
+caller-declared `ep.cuda.gqa_workspace_max_total_sequence_length` value supplies
+the missing total-KV bound. The estimator requires that envelope to cover the
+query-length bound and sizes cache-dependent work at the greater of the
+allocated past-cache capacity and the envelope. Because graph analysis cannot
+prove aliasing, the aggregate also includes the worst-case full-past
+preservation scratch. The declaration is an estimation contract, not a
+runtime-enforced input limit or a no-OOM guarantee.
 
-Successful estimates are currently limited to sliding-window cache nodes.
-Their final cache capacity remains `C`, while a multi-token step uses a
-transient staged/effective attention extent of `C + S`; a single-token step
-uses `C`. This shape-only bound remains sound even when the scalar
-`total_sequence_length` is much larger. Runtime requires both past/present
-pairs to alias before staging or compaction, excluding the partial-alias
-preservation path. Sliding-window attention bias remains
-unsupported by runtime and is also unavailable to the estimator. If cuDNN can
-be reached anywhere in a graph-free bounded domain, aggregation remains
-unavailable because cuDNN's allocator-based workspace has no sound graph-free
-oracle. Level 1 then uses the generic fallback and Level 2 emits no requirement.
+Successful estimates can cover both sliding-window nodes and positive-envelope
+non-windowed nodes. Sliding-window cache capacity remains `C`, while a
+multi-token step uses a transient staged/effective attention extent of `C + S`;
+a single-token step uses `C`. Runtime requires both past/present pairs to alias
+before sliding-window staging or compaction, excluding the partial-alias
+preservation path. Estimation remains unavailable for missing or invalid shape
+facts, an unset or undersized non-windowed envelope, cache capacity outside the
+runtime int32 ABI, attention bias, or any reachable cuDNN route because cuDNN's
+allocator-based workspace has no sound graph-free oracle. Under capacity-aware
+CUDA placement, unavailable GQA proof declines CUDA assignment; generic
+fallback remains available to unrelated operators, and profile data cannot
+substitute for the missing GQA proof. Level 2 emits no requirement when its
+estimate is unavailable.
+
+The CUDA plugin's host-side accounting path does not yet receive analytical
+estimates, so capacity-aware placement declines new GQA assignments there even
+when an envelope is declared. A fused group containing such a node is declined
+as a whole. Placement without a resource accountant, previously accounted
+assignments, and unrelated operators or plugin EPs retain their existing behavior.
 
 Unlike the log-only PA/PMHA Level-1 probe, a successful GQA Level-1 estimate is
 passed to the #31962 resource accountant as `runtime_workspace_bytes` and can
@@ -286,6 +296,26 @@ Each Attention family must provide:
 
 This document defines operator-estimation work tracks and invariants. It does not prescribe a public framework API.
 
+## L1/L2 reconciliation
+
+The shared verifier distinguishes an unavailable declaration (an empty requirement list) from proven zero workspace
+(a nonempty declaration with zero total bytes). With `session.strict_workspace_verification=1`, a nonzero
+partition-time reservation must have an available kernel declaration, and that declaration must fit the reservation.
+Default sessions retain dynamic allocation and diagnostic reporting.
+
+Post-partition replacements transfer the source reservations as a conservative budget, not as proof of the new
+implementation's workspace. The replacement kernel must declare its own requirements. Explicit removal notifications
+retire reservations for eliminated work; an untracked removal leaves an orphan that strict verification rejects.
+The existing replacement and removal callbacks also cover these obligations in subgraphs.
+
+GQA uses the same resolved envelope and committed phase masks at both levels. MatMulNBits declares its constructed
+legacy dequantization or fpA-intB route, using the same chunking policy as Level 1 and runtime. A dynamic-M hint must
+cover smaller unchunked fpA-intB launches below the size gate, not just the chunked endpoint. Runtime chunking can also
+provide a bound when M is unknown. Max-shape hints remain estimates, not enforced runtime bounds.
+
+This verification does not add planned backing allocation, session-wide lifetime planning, hard session-budget
+enforcement, automatic placement, or plugin C-ABI forwarding.
+
 ## PA/PMHA framework follow-up
 
 The PA/PMHA follow-up connects the graph-free recipes to the current Phase-A framework:
@@ -299,9 +329,9 @@ The PA/PMHA follow-up connects the graph-free recipes to the current Phase-A fra
   malformed geometry, and checked overflow produce no declaration rather than a zero-byte estimate.
 - **Zero-shaped hints:** `WorkspaceInputShape` does not identify whether a shape came from concrete graph metadata or
   max-shape inference. The adapter therefore treats any zero extent as unavailable and emits no declaration rather
-  than interpreting it as a proven empty runtime output. The current Level-2 requirements boundary represents both
-  unavailable estimates and explicit zero estimates as an empty requirement list, so it cannot expose that
-  distinction. Exact-zero behavior remains available in the graph-free single-route recipe.
+  than interpreting it as a proven empty runtime output. A zero-byte slot requires an independent proof of zero
+  workspace; these adapters do not derive that proof from a hint. Exact-zero behavior remains available in the
+  graph-free single-route recipe.
 
 Route aggregation does not evaluate the runtime cascade only at the supplied maximum sequence length: dispatch gates
 such as Flash and FP32 MEA thresholds or attention-bias alignment are non-monotonic across smaller runtime shapes.

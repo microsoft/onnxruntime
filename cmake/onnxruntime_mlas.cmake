@@ -5,6 +5,10 @@ set(MLAS_ROOT ${ONNXRUNTIME_ROOT}/core/mlas)
 set(MLAS_SRC_DIR ${MLAS_ROOT}/lib)
 set(MLAS_INC_DIR ${MLAS_ROOT}/inc)
 
+include(CMakeDependentOption)
+cmake_dependent_option(onnxruntime_ENABLE_MLAS_QMOE_OFFLOAD "Build QMoE CPU offload kernels in MLAS" ON
+  "NOT onnxruntime_DISABLE_CONTRIB_OPS;NOT onnxruntime_MINIMAL_BUILD;NOT onnxruntime_EXTENDED_MINIMAL_BUILD;NOT onnxruntime_ORT_MINIMAL_BUILD" OFF)
+
 
 # mlas_private_compile_definitions contains compile definitions that are private to onnxruntime_mlas and targets which
 # use internal MLAS headers like mlasi.h.
@@ -36,7 +40,6 @@ onnxruntime_add_static_library(onnxruntime_mlas
   ${MLAS_SRC_DIR}/qgemm.cpp
   ${MLAS_SRC_DIR}/qdwconv.cpp
   ${MLAS_SRC_DIR}/convolve.cpp
-  ${MLAS_SRC_DIR}/sconv_nchw_depthwise_multiplier_greater_than_1.cpp
   ${MLAS_SRC_DIR}/convsym.cpp
   ${MLAS_SRC_DIR}/pooling.cpp
   ${MLAS_SRC_DIR}/transpose.cpp
@@ -94,7 +97,178 @@ if (NOT onnxruntime_ORT_MINIMAL_BUILD)
   )
 endif()
 
+if (onnxruntime_ENABLE_MLAS_QMOE_OFFLOAD AND NOT onnxruntime_DISABLE_CONTRIB_OPS AND NOT onnxruntime_MINIMAL_BUILD AND NOT onnxruntime_EXTENDED_MINIMAL_BUILD AND NOT onnxruntime_ORT_MINIMAL_BUILD)
+  include(CheckCXXSourceCompiles)
+  set(MLAS_QMOE_AVX512_FLAGS "")
+  set(MLAS_QMOE_AVX2_FLAGS "")
+  set(MLAS_COMPILER_SUPPORTS_QMOE_AVX2 FALSE)
+  if (MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
+      NOT (onnxruntime_target_platform STREQUAL "ARM64") AND
+      NOT (onnxruntime_target_platform STREQUAL "ARM64EC"))
+    set(MLAS_COMPILER_SUPPORTS_QMOE_AVX2 TRUE)
+    set(MLAS_QMOE_AVX2_FLAGS "/arch:AVX2")
+    set(_OLD_CMAKE_REQUIRED_FLAGS "${CMAKE_REQUIRED_FLAGS}")
+    set(CMAKE_REQUIRED_FLAGS "${_OLD_CMAKE_REQUIRED_FLAGS} /arch:AVX512")
+    check_cxx_source_compiles("
+      #include <immintrin.h>
+      int main() {
+        __m128i x = _mm_setzero_si128();
+        __m512i y = _mm512_cvtepu8_epi32(x);
+        __m512 z = _mm512_permutexvar_ps(y, _mm512_setzero_ps());
+        float f = _mm_cvtss_f32(_mm_cvtph_ps(x));
+        return static_cast<int>(_mm512_reduce_add_ps(z) + f);
+      }"
+      MLAS_COMPILER_SUPPORTS_QMOE_AVX512
+    )
+    set(CMAKE_REQUIRED_FLAGS "${_OLD_CMAKE_REQUIRED_FLAGS}")
+    unset(_OLD_CMAKE_REQUIRED_FLAGS)
+    if (MLAS_COMPILER_SUPPORTS_QMOE_AVX512)
+      set(MLAS_QMOE_AVX512_FLAGS "/arch:AVX512")
+    endif()
+  # The common MLAS target is built for every Apple slice. Use the scalar QMoE
+  # implementation for arm64 and universal targets, including on Intel hosts.
+  elseif (NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND
+          (NOT APPLE OR NOT CMAKE_OSX_ARCHITECTURES OR CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64"))
+    set(MLAS_COMPILER_SUPPORTS_QMOE_AVX2 TRUE)
+    set(MLAS_QMOE_AVX2_FLAGS "-mavx2 -mfma -mf16c")
+    set(_OLD_CMAKE_REQUIRED_FLAGS "${CMAKE_REQUIRED_FLAGS}")
+    set(CMAKE_REQUIRED_FLAGS "${_OLD_CMAKE_REQUIRED_FLAGS} -mavx512f -mavx512bw -mavx512dq -mavx512vl -mfma -mf16c")
+    check_cxx_source_compiles("
+      #include <immintrin.h>
+      int main() {
+        __m128i x = _mm_setzero_si128();
+        __m512i y = _mm512_cvtepu8_epi32(x);
+        __m512 z = _mm512_permutexvar_ps(y, _mm512_setzero_ps());
+        float f = _mm_cvtss_f32(_mm_cvtph_ps(x));
+        return static_cast<int>(_mm512_reduce_add_ps(z) + f);
+      }"
+      MLAS_COMPILER_SUPPORTS_QMOE_AVX512
+    )
+    set(CMAKE_REQUIRED_FLAGS "${_OLD_CMAKE_REQUIRED_FLAGS}")
+    unset(_OLD_CMAKE_REQUIRED_FLAGS)
+    if (MLAS_COMPILER_SUPPORTS_QMOE_AVX512)
+      set(MLAS_QMOE_AVX512_FLAGS "-mavx512f -mavx512bw -mavx512dq -mavx512vl -mfma -mf16c")
+    endif()
+  endif()
+
+  set(_MLAS_QMOE_LAYOUT_SRC "${ONNXRUNTIME_ROOT}/contrib_ops/cpu/moe/qmoe_shared_layout.cc")
+  set(_MLAS_QMOE_AVX512_SRCS
+    "${ONNXRUNTIME_ROOT}/contrib_ops/cpu/moe/qmoe_shared_layout_int4_avx512.cc"
+    "${ONNXRUNTIME_ROOT}/contrib_ops/cpu/moe/qmoe_shared_layout_int2_avx512.cc"
+    "${ONNXRUNTIME_ROOT}/contrib_ops/cpu/moe/qmoe_shared_layout_int3_avx512.cc"
+    "${ONNXRUNTIME_ROOT}/contrib_ops/cpu/moe/qmoe_shared_layout_fp4_avx512.cc"
+  )
+  set(_MLAS_QMOE_AVX2_SRCS
+    "${ONNXRUNTIME_ROOT}/contrib_ops/cpu/moe/qmoe_shared_layout_int4_avx2.cc"
+    "${ONNXRUNTIME_ROOT}/contrib_ops/cpu/moe/qmoe_shared_layout_int2_avx2.cc"
+    "${ONNXRUNTIME_ROOT}/contrib_ops/cpu/moe/qmoe_shared_layout_int3_avx2.cc"
+  )
+  target_sources(onnxruntime_mlas PRIVATE ${_MLAS_QMOE_LAYOUT_SRC})
+  set(_MLAS_QMOE_AVX512_DEF 0)
+  set(_MLAS_QMOE_AVX2_DEF 0)
+  if (MLAS_COMPILER_SUPPORTS_QMOE_AVX2)
+    set(_MLAS_QMOE_AVX2_DEF 1)
+    target_sources(onnxruntime_mlas PRIVATE ${_MLAS_QMOE_AVX2_SRCS})
+    set_source_files_properties(${_MLAS_QMOE_AVX2_SRCS} PROPERTIES
+      COMPILE_FLAGS "${MLAS_QMOE_AVX2_FLAGS}"
+      COMPILE_DEFINITIONS "QMOE_SHARED_USE_MLAS=1;QMOE_SHARED_SEPARATE_AVX2_TU=1;QMOE_COMPILER_SUPPORTS_AVX2=1")
+  endif()
+  if (MLAS_COMPILER_SUPPORTS_QMOE_AVX512 AND MLAS_QMOE_AVX512_FLAGS)
+    set(_MLAS_QMOE_AVX512_DEF 1)
+    message(STATUS "MLAS QMoE offload: compiler supports AVX-512 (${MLAS_QMOE_AVX512_FLAGS})")
+    target_sources(onnxruntime_mlas PRIVATE ${_MLAS_QMOE_AVX512_SRCS})
+    set_source_files_properties(${_MLAS_QMOE_AVX512_SRCS} PROPERTIES
+      COMPILE_FLAGS "${MLAS_QMOE_AVX512_FLAGS}"
+      COMPILE_DEFINITIONS "QMOE_SHARED_USE_MLAS=1;QMOE_SHARED_SEPARATE_AVX512_TU=1;QMOE_COMPILER_SUPPORTS_AVX512=1")
+  else()
+    message(STATUS "MLAS QMoE offload: compiler does not support AVX-512; compiling scalar/AVX2 QMoE CPU kernels only")
+  endif()
+  set_source_files_properties(${_MLAS_QMOE_LAYOUT_SRC} PROPERTIES
+    COMPILE_DEFINITIONS "QMOE_SHARED_USE_MLAS=1;QMOE_SHARED_SEPARATE_AVX512_TU=1;QMOE_SHARED_SEPARATE_AVX2_TU=1;QMOE_COMPILER_SUPPORTS_AVX512=${_MLAS_QMOE_AVX512_DEF};QMOE_COMPILER_SUPPORTS_AVX2=${_MLAS_QMOE_AVX2_DEF}")
+endif()
+
 set(ONNXRUNTIME_MLAS_LIBS onnxruntime_mlas)
+
+#
+# x86-64 C++ kernel sources, grouped by the instruction set they are compiled for. MLAS selects these kernels at
+# runtime via CPUID, so a group's ISA is enabled only for its own translation units. The Windows and non-MSVC x86-64
+# paths both select sources from these groups and apply their compiler's flags to them; assembly sources and
+# compiler-specific exceptions stay with each path. Add new x86-64 C++ kernels to the matching group.
+#
+set(mlas_x64_cxx_srcs_sse2
+  ${MLAS_SRC_DIR}/qgemm_kernel_sse.cpp
+)
+# Built without ISA flags. The scalar 2-bit packers in sqnbitgemm_kernel_avx512_2bit.cpp are also used by the AVX2
+# dispatch tables, so enabling AVX-512 would let the compiler auto-vectorize them into instructions AVX2-only CPUs
+# lack. If the AVX-512 W2 pack becomes a hot spot, move an optimized variant into a separate AVX-512-only file.
+set(mlas_x64_cxx_srcs_baseline
+  ${MLAS_SRC_DIR}/qgemm_kernel_avx2.cpp
+  ${MLAS_SRC_DIR}/sconv_nchw_depthwise_multiplier_greater_than_1.cpp
+  ${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx512_2bit.cpp
+)
+set(mlas_x64_cxx_srcs_avx
+  ${MLAS_SRC_DIR}/intrinsics/avx/min_max_elements.cpp
+)
+set(mlas_x64_cxx_srcs_avx2
+  ${MLAS_SRC_DIR}/intrinsics/avx2/qladd_avx2.cpp
+  ${MLAS_SRC_DIR}/intrinsics/avx2/qdwconv_avx2.cpp
+  ${MLAS_SRC_DIR}/intrinsics/avx2/saturation_check_avx2.cpp
+  ${MLAS_SRC_DIR}/intrinsics/avx2/q2_dq_avx2.cpp
+  ${MLAS_SRC_DIR}/layernorm_kernel_avx2.cpp
+  ${MLAS_SRC_DIR}/qkv_quant_kernel_avx2.cpp
+  ${MLAS_SRC_DIR}/rotary_embedding_kernel_avx2.cpp
+  ${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx2.cpp
+  ${MLAS_SRC_DIR}/sqnbitgemm_lut_kernel_avx2.cpp
+)
+# AVX-VNNI kernels live in their own translation unit so the AVX2 kernels above cannot be auto-vectorized into
+# AVX-VNNI instructions.
+set(mlas_x64_cxx_srcs_avx2vnni
+  ${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx2vnni.cpp
+)
+set(mlas_x64_cxx_srcs_avx512f
+  ${MLAS_SRC_DIR}/intrinsics/avx512/gelu_avx512f.cpp
+  ${MLAS_SRC_DIR}/intrinsics/avx512/silu_avx512f.cpp
+  ${MLAS_SRC_DIR}/intrinsics/avx512/quantize_avx512f.cpp
+  ${MLAS_SRC_DIR}/intrinsics/avx512/sconv_nchw_depthwise_multiplier_greater_than_1_avx512f.cpp
+  ${MLAS_SRC_DIR}/linear_attention_kernel_avx512f.cpp
+  ${MLAS_SRC_DIR}/intrinsics/avx512/reorder_avx512f.cpp
+  ${MLAS_SRC_DIR}/intrinsics/avx512/sconv_depthwise_avx512f.cpp
+)
+set(mlas_x64_cxx_srcs_avx512core
+  ${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx512.cpp
+)
+set(mlas_x64_cxx_srcs_avx512vnni
+  ${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx512vnni.cpp
+  ${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx512vnni_2bit.cpp
+  ${MLAS_SRC_DIR}/qkv_quant_kernel_avx512vnni.cpp
+)
+set(mlas_x64_cxx_srcs_q4gemm_avx512)
+if (NOT onnxruntime_ORT_MINIMAL_BUILD)
+  set(mlas_x64_cxx_srcs_q4gemm_avx512 ${MLAS_SRC_DIR}/q4gemm_avx512.cpp)
+endif()
+set(mlas_x64_cxx_srcs_amx
+  ${MLAS_SRC_DIR}/qgemm_kernel_amx.cpp
+)
+set(mlas_x64_cxx_hdrs
+  ${MLAS_SRC_DIR}/qkv_quant_common.h
+  ${MLAS_SRC_DIR}/qkv_quant_kernel.h
+  ${MLAS_SRC_DIR}/rotary_embedding_kernel_avx2.h
+  ${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx512_2bit.h
+  ${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx512_2bit_blklen32.h
+  ${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx512_2bit_blklen64.h
+  ${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx512_2bit_blklen128.h
+  ${MLAS_SRC_DIR}/sqnbitgemm_lut_kernel_avx2.h
+)
+
+# GNU-style target-feature flags for the groups above, used by GCC/Clang and by clang-cl.
+set(mlas_x64_flags_avx "-mavx")
+set(mlas_x64_flags_avx2 "-mavx2 -mfma -mf16c")
+set(mlas_x64_flags_avx2vnni "${mlas_x64_flags_avx2} -mavxvnni")
+set(mlas_x64_flags_avx512f "-mavx512f")
+set(mlas_x64_flags_avx512core "-mfma -mavx512vnni -mavx512bw -mavx512dq -mavx512vl")
+set(mlas_x64_flags_avx512vnni "-mfma -mf16c -mavx512vnni -mavx512bw -mavx512dq -mavx512vl -mavx512f")
+set(mlas_x64_flags_q4gemm_avx512 "-mfma -mavx512vnni -mavx512bw -mavx512dq -mavx512vl -mavx512f")
+set(mlas_x64_flags_amx "-mavx2 -mavx512bw -mavx512dq -mavx512vl -mavx512f")
 
 #TODO: set MASM flags properly
 function(setup_mlas_source_for_windows)
@@ -248,58 +422,20 @@ function(setup_mlas_source_for_windows)
     )
   elseif(onnxruntime_target_platform STREQUAL "x64")
 
-    file(GLOB_RECURSE mlas_platform_srcs_avx CONFIGURE_DEPENDS
-      "${MLAS_SRC_DIR}/intrinsics/avx/*.cpp"
-    )
-    set_source_files_properties(${mlas_platform_srcs_avx} PROPERTIES COMPILE_FLAGS "/arch:AVX")
-
-    file(GLOB_RECURSE mlas_platform_srcs_avx2 CONFIGURE_DEPENDS
-      "${MLAS_SRC_DIR}/intrinsics/avx2/*.cpp"
-    )
-    set_source_files_properties(${mlas_platform_srcs_avx2} PROPERTIES COMPILE_FLAGS "/arch:AVX2")
-
-    set_source_files_properties(${MLAS_SRC_DIR}/layernorm_kernel_avx2.cpp PROPERTIES COMPILE_FLAGS "/arch:AVX2")
-
-    set(mlas_platform_srcs_avx512
-      ${MLAS_SRC_DIR}/intrinsics/avx512/gelu_avx512f.cpp
-      ${MLAS_SRC_DIR}/intrinsics/avx512/silu_avx512f.cpp
-      ${MLAS_SRC_DIR}/intrinsics/avx512/quantize_avx512f.cpp
-      ${MLAS_SRC_DIR}/intrinsics/avx512/sconv_nchw_depthwise_multiplier_greater_than_1_avx512f.cpp
-      ${MLAS_SRC_DIR}/linear_attention_kernel_avx512f.cpp
-      ${MLAS_SRC_DIR}/intrinsics/avx512/reorder_avx512f.cpp
-    )
-
-    set_source_files_properties(${mlas_platform_srcs_avx512} PROPERTIES COMPILE_FLAGS "/arch:AVX512")
-
     target_sources(onnxruntime_mlas PRIVATE
       ${MLAS_SRC_DIR}/dgemm.cpp
-      ${mlas_platform_srcs_avx}
-      ${mlas_platform_srcs_avx2}
-      ${MLAS_SRC_DIR}/layernorm_kernel_avx2.cpp
-      ${MLAS_SRC_DIR}/rotary_embedding_kernel_avx2.h
-      ${MLAS_SRC_DIR}/rotary_embedding_kernel_avx2.cpp
-      ${MLAS_SRC_DIR}/rotary_embedding_kernel_avx2.cpp
-      ${MLAS_SRC_DIR}/qkv_quant_kernel.h
-      ${MLAS_SRC_DIR}/qkv_quant_common.h
-      ${MLAS_SRC_DIR}/qkv_quant_kernel_avx2.cpp
-      ${MLAS_SRC_DIR}/qgemm_kernel_amx.cpp
-      ${MLAS_SRC_DIR}/qgemm_kernel_avx2.cpp
-      ${MLAS_SRC_DIR}/qgemm_kernel_sse.cpp
+      ${mlas_x64_cxx_srcs_sse2}
       ${MLAS_SRC_DIR}/qgemm_kernel_sse41.cpp
-      ${mlas_platform_srcs_avx512}
-      ${MLAS_SRC_DIR}/sqnbitgemm_lut_kernel_avx2.h
-      ${MLAS_SRC_DIR}/sqnbitgemm_lut_kernel_avx2.cpp
-      ${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx2.cpp
-      ${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx2vnni.cpp
-      ${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx512_2bit.h
-      ${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx512_2bit.cpp
-      ${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx512_2bit_blklen64.h
-      ${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx512_2bit_blklen128.h
-      ${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx512_2bit_blklen32.h
-      ${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx512.cpp
-      ${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx512vnni.cpp
-      ${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx512vnni_2bit.cpp
-      ${MLAS_SRC_DIR}/qkv_quant_kernel_avx512vnni.cpp
+      ${mlas_x64_cxx_srcs_baseline}
+      ${mlas_x64_cxx_srcs_avx}
+      ${mlas_x64_cxx_srcs_avx2}
+      ${mlas_x64_cxx_srcs_avx2vnni}
+      ${mlas_x64_cxx_srcs_avx512f}
+      ${mlas_x64_cxx_srcs_avx512core}
+      ${mlas_x64_cxx_srcs_avx512vnni}
+      ${mlas_x64_cxx_srcs_q4gemm_avx512}
+      ${mlas_x64_cxx_srcs_amx}
+      ${mlas_x64_cxx_hdrs}
       ${MLAS_SRC_DIR}/amd64/QgemmU8S8KernelAmx.asm
       ${MLAS_SRC_DIR}/amd64/QgemmU8S8KernelAvx2.asm
       ${MLAS_SRC_DIR}/amd64/QgemmU8U8KernelAvx2.asm
@@ -338,6 +474,41 @@ function(setup_mlas_source_for_windows)
       ${MLAS_SRC_DIR}/amd64/ErfKernelFma3.asm
     )
 
+    if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+      # clang-cl, unlike cl.exe, only emits an intrinsic when its translation unit enables the matching target
+      # feature, so give each group the same flags as the non-MSVC x86-64 path. The exceptions are below.
+      set_source_files_properties(${mlas_x64_cxx_srcs_avx} PROPERTIES COMPILE_FLAGS "${mlas_x64_flags_avx}")
+      set_source_files_properties(${mlas_x64_cxx_srcs_avx2} PROPERTIES COMPILE_FLAGS "${mlas_x64_flags_avx2}")
+      set_source_files_properties(${mlas_x64_cxx_srcs_avx2vnni} PROPERTIES COMPILE_FLAGS "${mlas_x64_flags_avx2vnni}")
+      set_source_files_properties(${mlas_x64_cxx_srcs_avx512f} PROPERTIES COMPILE_FLAGS "${mlas_x64_flags_avx512f}")
+      set_source_files_properties(${mlas_x64_cxx_srcs_avx512vnni} PROPERTIES
+        COMPILE_FLAGS "${mlas_x64_flags_avx512vnni}")
+      if (mlas_x64_cxx_srcs_q4gemm_avx512)
+        set_source_files_properties(${mlas_x64_cxx_srcs_q4gemm_avx512} PROPERTIES
+          COMPILE_FLAGS "${mlas_x64_flags_q4gemm_avx512}")
+      endif()
+
+      # sqnbitgemm_kernel_avx512.cpp backs MlasSQNBitGemmDispatchAvx512, which is selected on AVX-512 CPUs without
+      # VNNI, so it does not enable VNNI.
+      set_source_files_properties(${mlas_x64_cxx_srcs_avx512core} PROPERTIES
+        COMPILE_FLAGS "-mfma -mavx512f -mavx512bw -mavx512dq -mavx512vl")
+      # On Windows the AMX kernel uses the AMX tile intrinsics rather than inline assembly.
+      set_source_files_properties(${mlas_x64_cxx_srcs_amx} PROPERTIES
+        COMPILE_FLAGS "${mlas_x64_flags_amx} -mfma -mamx-tile -mamx-int8")
+      # qgemm_kernel_sse41.cpp is only built on Windows and uses SSSE3/SSE4.1 intrinsics.
+      set_source_files_properties(${MLAS_SRC_DIR}/qgemm_kernel_sse41.cpp PROPERTIES COMPILE_FLAGS "-msse4.1")
+      # Keep the 2-bit fp-zero-point dequant kernel bit-identical to the scalar kernel, as on the non-MSVC path.
+      set_property(SOURCE ${MLAS_SRC_DIR}/intrinsics/avx2/q2_dq_avx2.cpp
+        APPEND PROPERTY COMPILE_OPTIONS "/clang:-ffp-contract=off")
+    else()
+      # cl.exe does not gate intrinsics on the target ISA; only these kernels are built with /arch.
+      set(mlas_msvc_arch_avx2_srcs ${mlas_x64_cxx_srcs_avx2})
+      list(FILTER mlas_msvc_arch_avx2_srcs INCLUDE REGEX "/intrinsics/avx2/|/layernorm_kernel_avx2\\.cpp$")
+      set_source_files_properties(${mlas_x64_cxx_srcs_avx} PROPERTIES COMPILE_FLAGS "/arch:AVX")
+      set_source_files_properties(${mlas_msvc_arch_avx2_srcs} PROPERTIES COMPILE_FLAGS "/arch:AVX2")
+      set_source_files_properties(${mlas_x64_cxx_srcs_avx512f} PROPERTIES COMPILE_FLAGS "/arch:AVX512")
+    endif()
+
     if(onnxruntime_ENABLE_CONVSYMKERNELAVX2_SAT_CHECKER)
       set_source_files_properties(${MLAS_SRC_DIR}/amd64/ConvSymKernelAvx2.asm PROPERTIES COMPILE_FLAGS "-DENABLE_CONVSYMKERNELAVX2_SAT_CHECKER")
     endif()
@@ -348,11 +519,6 @@ function(setup_mlas_source_for_windows)
       )
     endif()
 
-    if (NOT onnxruntime_ORT_MINIMAL_BUILD)
-      target_sources(onnxruntime_mlas PRIVATE
-        ${MLAS_SRC_DIR}/q4gemm_avx512.cpp
-      )
-    endif()
   else()
     set_source_files_properties(${MLAS_SRC_DIR}/layernorm_kernel_avx2.cpp PROPERTIES COMPILE_FLAGS "/arch:AVX2")
     target_sources(onnxruntime_mlas PRIVATE
@@ -375,6 +541,7 @@ function(setup_kleidiai)
     ${MLAS_SRC_DIR}/kleidiai/convolve_kleidiai.cpp
     ${MLAS_SRC_DIR}/kleidiai/qgemm_kleidiai.cpp
     ${MLAS_SRC_DIR}/kleidiai/qnbitgemm_kleidiai.cpp
+    ${MLAS_SRC_DIR}/kleidiai/dw_conv_kleidiai.cpp
   )
   target_link_libraries(onnxruntime_mlas PRIVATE kleidiai)
   list(APPEND onnxruntime_EXTERNAL_LIBRARIES kleidiai)
@@ -882,7 +1049,7 @@ else()
         # instruction set extension and explicitly set the compiler flag as appropriate.
 
         set(mlas_platform_srcs_sse2
-          ${MLAS_SRC_DIR}/qgemm_kernel_sse.cpp
+          ${mlas_x64_cxx_srcs_sse2}
           ${MLAS_SRC_DIR}/x86_64/DgemmKernelSse2.S
           ${MLAS_SRC_DIR}/x86_64/SgemmKernelSse2.S
           ${MLAS_SRC_DIR}/x86_64/SgemmTransposePackB16x4Sse2.S
@@ -906,9 +1073,9 @@ else()
           ${MLAS_SRC_DIR}/x86_64/SconvKernelAvx.S
           ${MLAS_SRC_DIR}/x86_64/SpoolKernelAvx.S
           ${MLAS_SRC_DIR}/x86_64/SoftmaxKernelAvx.S
-          ${MLAS_SRC_DIR}/intrinsics/avx/min_max_elements.cpp
+          ${mlas_x64_cxx_srcs_avx}
         )
-        set_source_files_properties(${mlas_platform_srcs_avx} PROPERTIES COMPILE_FLAGS "-mavx")
+        set_source_files_properties(${mlas_platform_srcs_avx} PROPERTIES COMPILE_FLAGS "${mlas_x64_flags_avx}")
 
         set(mlas_platform_srcs_avx2
           ${MLAS_SRC_DIR}/x86_64/QgemmU8S8KernelAvx2.S
@@ -924,20 +1091,7 @@ else()
           ${MLAS_SRC_DIR}/x86_64/LogisticKernelFma3.S
           ${MLAS_SRC_DIR}/x86_64/TanhKernelFma3.S
           ${MLAS_SRC_DIR}/x86_64/ErfKernelFma3.S
-          ${MLAS_SRC_DIR}/intrinsics/avx2/qladd_avx2.cpp
-          ${MLAS_SRC_DIR}/intrinsics/avx2/qdwconv_avx2.cpp
-          ${MLAS_SRC_DIR}/intrinsics/avx2/saturation_check_avx2.cpp
-          ${MLAS_SRC_DIR}/intrinsics/avx2/q2_dq_avx2.cpp
-          ${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx2.cpp
-          ${MLAS_SRC_DIR}/sqnbitgemm_lut_kernel_avx2.h
-          ${MLAS_SRC_DIR}/sqnbitgemm_lut_kernel_avx2.cpp
-          ${MLAS_SRC_DIR}/rotary_embedding_kernel_avx2.h
-          ${MLAS_SRC_DIR}/rotary_embedding_kernel_avx2.cpp
-          ${MLAS_SRC_DIR}/rotary_embedding_kernel_avx2.cpp
-          ${MLAS_SRC_DIR}/qkv_quant_kernel.h
-          ${MLAS_SRC_DIR}/qkv_quant_common.h
-          ${MLAS_SRC_DIR}/qkv_quant_kernel_avx2.cpp
-          ${MLAS_SRC_DIR}/layernorm_kernel_avx2.cpp
+          ${mlas_x64_cxx_srcs_avx2}
         )
         if(CMAKE_CXX_COMPILER_VERSION GREATER_EQUAL 13.1 AND NOT(APPLE))
           set(mlas_platform_srcs_avx2
@@ -948,7 +1102,7 @@ else()
 
         include(CheckCXXSourceCompiles)
         set(OLD_CMAKE_REQUIRED_FLAGS_AVXVNNI "${CMAKE_REQUIRED_FLAGS}")
-        set(CMAKE_REQUIRED_FLAGS "${OLD_CMAKE_REQUIRED_FLAGS_AVXVNNI} -mavx2 -mfma -mf16c -mavxvnni")
+        set(CMAKE_REQUIRED_FLAGS "${OLD_CMAKE_REQUIRED_FLAGS_AVXVNNI} ${mlas_x64_flags_avx2vnni}")
         check_cxx_source_compiles("
           #include <immintrin.h>
           int main() {
@@ -966,7 +1120,7 @@ else()
         # sqnbitgemm_kernel_avx2.cpp is now in this set and compiled without
         # -mavxvnni, preventing the auto-vectorizer from emitting AVX-VNNI
         # instructions in the pure-AVX2 kernels.
-        set_source_files_properties(${mlas_platform_srcs_avx2} PROPERTIES COMPILE_FLAGS "-mavx2 -mfma -mf16c")
+        set_source_files_properties(${mlas_platform_srcs_avx2} PROPERTIES COMPILE_FLAGS "${mlas_x64_flags_avx2}")
 
         # sqnbitgemm_kernel_avx2vnni.cpp is always compiled so that
         # MlasSQNBitGemmDispatchAvx2vnni (referenced unconditionally in
@@ -975,22 +1129,22 @@ else()
         # and the VNNI intrinsic paths compile out via the #if guards, leaving
         # only the AVX2 fallback kernels in the dispatch table.
         set(mlas_platform_srcs_avx2vnni
-          ${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx2vnni.cpp
+          ${mlas_x64_cxx_srcs_avx2vnni}
         )
         if(MLAS_COMPILER_SUPPORTS_AVXVNNI)
           message(STATUS "AVX-VNNI supported: compiling sqnbitgemm_kernel_avx2vnni.cpp with -mavx2 -mfma -mf16c -mavxvnni")
           # AVX-VNNI kernels live in a dedicated TU compiled with -mavxvnni.
           # Keeping them separate prevents the auto-vectorizer from emitting
           # VNNI instructions in the pure-AVX2 kernels in sqnbitgemm_kernel_avx2.cpp.
-          set_source_files_properties(${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx2vnni.cpp
-            PROPERTIES COMPILE_FLAGS "-mavx2 -mfma -mf16c -mavxvnni")
+          set_source_files_properties(${mlas_platform_srcs_avx2vnni}
+            PROPERTIES COMPILE_FLAGS "${mlas_x64_flags_avx2vnni}")
         else()
           message(STATUS "AVX-VNNI not supported by compiler/assembler: compiling sqnbitgemm_kernel_avx2vnni.cpp with -mavx2 -mfma -mf16c only (VNNI paths compiled out)")
           # Still compile the TU so MlasSQNBitGemmDispatchAvx2vnni is defined.
           # __AVXVNNI__ is absent, so all VNNI intrinsic blocks are #if-excluded
           # and the dispatch table falls back to pure-AVX2 kernels.
-          set_source_files_properties(${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx2vnni.cpp
-            PROPERTIES COMPILE_FLAGS "-mavx2 -mfma -mf16c")
+          set_source_files_properties(${mlas_platform_srcs_avx2vnni}
+            PROPERTIES COMPILE_FLAGS "${mlas_x64_flags_avx2}")
         endif()
 
         # The 2-bit fp-zero-point dequant kernel relies on separate multiply
@@ -1005,54 +1159,34 @@ else()
           ${MLAS_SRC_DIR}/x86_64/SoftmaxKernelAvx512F.S
           ${MLAS_SRC_DIR}/x86_64/SpoolKernelAvx512F.S
           ${MLAS_SRC_DIR}/x86_64/TransKernelAvx512F.S
-          ${MLAS_SRC_DIR}/intrinsics/avx512/gelu_avx512f.cpp
-          ${MLAS_SRC_DIR}/intrinsics/avx512/silu_avx512f.cpp
-          ${MLAS_SRC_DIR}/intrinsics/avx512/quantize_avx512f.cpp
-          ${MLAS_SRC_DIR}/intrinsics/avx512/sconv_nchw_depthwise_multiplier_greater_than_1_avx512f.cpp
-          ${MLAS_SRC_DIR}/linear_attention_kernel_avx512f.cpp
-          ${MLAS_SRC_DIR}/intrinsics/avx512/reorder_avx512f.cpp
+          ${mlas_x64_cxx_srcs_avx512f}
         )
-        set_source_files_properties(${mlas_platform_srcs_avx512f} PROPERTIES COMPILE_FLAGS "-mavx512f")
+        set_source_files_properties(${mlas_platform_srcs_avx512f} PROPERTIES COMPILE_FLAGS "${mlas_x64_flags_avx512f}")
 
         set(mlas_platform_srcs_avx512core
           ${MLAS_SRC_DIR}/x86_64/QgemvU8S8KernelAvx512Core.S
           ${MLAS_SRC_DIR}/x86_64/QgemvU8S8KernelAvx512Vnni.S
           ${MLAS_SRC_DIR}/x86_64/QgemmU8X8KernelAvx512Core.S
           ${MLAS_SRC_DIR}/x86_64/ConvSymKernelAvx512Core.S
-          ${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx512.cpp
-          ${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx512_2bit.h
-          ${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx512_2bit.cpp
-          ${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx512_2bit_blklen64.h
-          ${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx512_2bit_blklen128.h
-          ${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx512_2bit_blklen32.h
+          ${mlas_x64_cxx_srcs_avx512core}
         )
-        set_source_files_properties(${mlas_platform_srcs_avx512core} PROPERTIES COMPILE_FLAGS "-mfma -mavx512vnni -mavx512bw -mavx512dq -mavx512vl")
-
-        # NOTE: this TU is intrinsic-free scalar helpers reached from both the
-        # AVX2 and AVX-512 W2 dispatch tables at model load. Flags must not
-        # enable any ISA the AVX2-only host lacks, or the compiler may
-        # autovectorize the scalar loops into EVEX instructions and SIGILL.
-        # If the AVX-512 W2 pack ever becomes a perf hot spot, split this
-        # file: keep the scalar pack in a flag-less TU and put an optimized
-        # variant in a separate one only used by the AVX-512 tables.
-        set_source_files_properties(${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx512_2bit.cpp PROPERTIES
-          COMPILE_FLAGS "")
+        set_source_files_properties(${mlas_platform_srcs_avx512core} PROPERTIES
+          COMPILE_FLAGS "${mlas_x64_flags_avx512core}")
 
         set(mlas_platform_srcs_avx512vnni
-          ${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx512vnni.cpp
-          ${MLAS_SRC_DIR}/sqnbitgemm_kernel_avx512vnni_2bit.cpp
-          ${MLAS_SRC_DIR}/qkv_quant_kernel_avx512vnni.cpp
+          ${mlas_x64_cxx_srcs_avx512vnni}
         )
         set_source_files_properties(
           ${mlas_platform_srcs_avx512vnni} PROPERTIES
-          COMPILE_FLAGS "-mfma -mf16c -mavx512vnni -mavx512bw -mavx512dq -mavx512vl -mavx512f")
+          COMPILE_FLAGS "${mlas_x64_flags_avx512vnni}")
 
         set(mlas_platform_srcs
           ${MLAS_SRC_DIR}/activate_fp16.cpp
           ${MLAS_SRC_DIR}/dwconv.cpp
           ${MLAS_SRC_DIR}/dgemm.cpp
           ${MLAS_SRC_DIR}/pooling_fp16.cpp
-          ${MLAS_SRC_DIR}/qgemm_kernel_avx2.cpp
+          ${mlas_x64_cxx_srcs_baseline}
+          ${mlas_x64_cxx_hdrs}
           ${mlas_platform_srcs_sse2}
           ${mlas_platform_srcs_avx}
           ${mlas_platform_srcs_avx2}
@@ -1062,26 +1196,28 @@ else()
           ${mlas_platform_srcs_avx512vnni}
         )
 
-        if (NOT onnxruntime_ORT_MINIMAL_BUILD)
+        if (mlas_x64_cxx_srcs_q4gemm_avx512)
           set(mlas_platform_srcs
             ${mlas_platform_srcs}
-            ${MLAS_SRC_DIR}/q4gemm_avx512.cpp
+            ${mlas_x64_cxx_srcs_q4gemm_avx512}
           )
-          set_source_files_properties(${MLAS_SRC_DIR}/q4gemm_avx512.cpp PROPERTIES COMPILE_FLAGS "-mfma -mavx512vnni -mavx512bw -mavx512dq -mavx512vl -mavx512f")
+          set_source_files_properties(${mlas_x64_cxx_srcs_q4gemm_avx512} PROPERTIES
+            COMPILE_FLAGS "${mlas_x64_flags_q4gemm_avx512}")
         endif()
         if(NOT APPLE)
           set(mlas_platform_srcs
             ${mlas_platform_srcs}
 	        ${MLAS_SRC_DIR}/x86_64/QgemmU8S8KernelAmxCommon.S
-            ${MLAS_SRC_DIR}/qgemm_kernel_amx.cpp
+            ${mlas_x64_cxx_srcs_amx}
             ${MLAS_SRC_DIR}/x86_64/QgemmU8S8KernelAmx.S
             )
-          set_source_files_properties(${MLAS_SRC_DIR}/qgemm_kernel_amx.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mavx512bw -mavx512dq -mavx512vl -mavx512f")
-          set_source_files_properties(${MLAS_SRC_DIR}/x86_64/QgemmU8S8KernelAmx.S PROPERTIES COMPILE_FLAGS "-mavx2 -mavx512bw -mavx512dq -mavx512vl -mavx512f")
+          set_source_files_properties(${mlas_x64_cxx_srcs_amx} ${MLAS_SRC_DIR}/x86_64/QgemmU8S8KernelAmx.S PROPERTIES
+            COMPILE_FLAGS "${mlas_x64_flags_amx}")
         endif()
 
         if(onnxruntime_ENABLE_CONVSYMKERNELAVX2_SAT_CHECKER)
-          set_source_files_properties(${MLAS_SRC_DIR}/x86_64/ConvSymKernelAvx2.S PROPERTIES COMPILE_FLAGS "-mavx2 -mfma -mf16c -DENABLE_CONVSYMKERNELAVX2_SAT_CHECKER")
+          set_source_files_properties(${MLAS_SRC_DIR}/x86_64/ConvSymKernelAvx2.S PROPERTIES
+            COMPILE_FLAGS "${mlas_x64_flags_avx2} -DENABLE_CONVSYMKERNELAVX2_SAT_CHECKER")
         endif()
 
         if(ONNXRUNTIME_MLAS_MULTI_ARCH)

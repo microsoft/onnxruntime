@@ -68,7 +68,28 @@ enum class KVQuantizationType : int {
   NONE = 0,
   PER_TENSOR = 1,
   PER_CHANNEL = 2,
+  PER_TOKEN_HEAD = 3,  // one scale per (token, kv_head) over its head_dim values
+  PER_GROUP = 4,
 };
+
+#if !defined(ORT_MINIMAL_BUILD)
+inline const char* KVQuantizationTypeToString(KVQuantizationType t) {
+  switch (t) {
+    case KVQuantizationType::NONE:
+      return "NONE";
+    case KVQuantizationType::PER_TENSOR:
+      return "PER_TENSOR";
+    case KVQuantizationType::PER_CHANNEL:
+      return "PER_CHANNEL";
+    case KVQuantizationType::PER_TOKEN_HEAD:
+      return "PER_TOKEN_HEAD";
+    case KVQuantizationType::PER_GROUP:
+      return "PER_GROUP";
+    default:
+      return "NONE";
+  }
+}
+#endif
 
 inline KVQuantizationType StringToKVQuantizationType(std::string s) {
   std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::toupper(c); });
@@ -81,8 +102,23 @@ inline KVQuantizationType StringToKVQuantizationType(std::string s) {
   if (s == "PER_CHANNEL") {
     return KVQuantizationType::PER_CHANNEL;
   }
+  // PER_TOKEN_HEAD / PER_GROUP are parsed in every build (including minimal builds) so that saved runtime-format
+  // PagedAttention models still load; consumers without a dynamic side plane reject them explicitly.
+  if (s == "PER_TOKEN_HEAD") {
+    return KVQuantizationType::PER_TOKEN_HEAD;
+  }
+  if (s == "PER_GROUP") {
+    return KVQuantizationType::PER_GROUP;
+  }
   ORT_THROW("Invalid KV quantization type: '", s,
-            "'. Valid values are: NONE, PER_TENSOR, PER_CHANNEL.");
+            "'. Valid values are: NONE, PER_TENSOR, PER_CHANNEL, PER_TOKEN_HEAD, PER_GROUP.");
+}
+
+// NONE / PER_TENSOR / PER_CHANNEL use a static scale tensor. PER_TOKEN_HEAD and PER_GROUP need a dynamic side
+// plane, which only the runtime-format PagedAttention path implements; other consumers must reject them.
+inline bool IsStaticScaleKVQuantizationType(KVQuantizationType t) {
+  return t == KVQuantizationType::NONE || t == KVQuantizationType::PER_TENSOR ||
+         t == KVQuantizationType::PER_CHANNEL;
 }
 
 // Logical element type of a KV cache. Members are named after the ONNX element type they denote.
@@ -171,7 +207,7 @@ constexpr bool LAYOUT_BNSH = true;
 // Upper bound on the `state_window` attribute of LinearAttention and CausalConvWithState. The
 // window only has to cover the tokens a multi-token predictor can propose, and the state tensors
 // grow linearly with it, so cap it rather than let a model request an unbounded allocation.
-constexpr int64_t kMaxStateWindow = 8;
+constexpr int64_t kMaxStateWindow = 32;
 
 namespace sparse_attention {
 // Environment variable to enable or disable sparse attention v1 kernel. Default is 0 (enabled).

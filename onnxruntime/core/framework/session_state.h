@@ -104,8 +104,7 @@ class SessionState {
                profiling::Profiler& profiler,
                const SessionOptions& sess_options,
                PrepackedWeightsContainer* prepacked_weights_container = nullptr,
-               AllocatorMap* parent_allocators = nullptr,
-               AllocatorMap* parent_initializer_allocators = nullptr);
+               const SessionState* parent_session_state = nullptr);
 
   ~SessionState() {
   }
@@ -133,6 +132,11 @@ class SessionState {
 
   /** Get the allocator for a given OrtDevice. The first allocator that matches will be returned. */
   AllocatorPtr GetAllocator(const OrtDevice& device) const noexcept;
+
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+  /** Get the provider that supplied the selected allocator, or nullptr for an environment allocator or missing device. */
+  const IExecutionProvider* GetAllocatorOwner(const OrtDevice& device) const;
+#endif
 
   /**
     Get an allocator for the given OrtDevice that is only used for read-only initializers.
@@ -526,6 +530,10 @@ class SessionState {
 
   AllocatorMap* allocators_;
   AllocatorMap* initializer_allocators_;
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+  InlinedHashMap<OrtDevice, const IExecutionProvider*> allocator_owners_storage_;
+  InlinedHashMap<OrtDevice, const IExecutionProvider*>* allocator_owners_ = &allocator_owners_storage_;
+#endif
 
   OrtValueNameIdxMap ort_value_name_idx_map_;
 
@@ -658,10 +666,12 @@ class SessionState {
     std::vector<std::unique_ptr<DeviceStreamCollection>> device_streams;
   };
 
-  // Lock for thread-affine device stream pools keyed by a per-thread lifetime
-  // token. Buckets for exited threads are pruned lazily on acquire/recycle.
+  // Graph capture and streams without a device-selection callback require thread affinity.
+  // Otherwise, nullptr keys a shared pool so idle streams can be reused across threads.
+  // Buckets for exited threads are pruned lazily on acquire/recycle.
   mutable std::mutex device_stream_pool_mutex_;
   mutable InlinedHashMap<const void*, DeviceStreamPoolBucket> device_stream_pools_;
+  bool use_thread_affine_stream_pool_ = false;
   // flag to indicate whether current session using any EP that create device stream dynamically.
   bool has_device_stream_enabled_ep_ = false;
 #endif

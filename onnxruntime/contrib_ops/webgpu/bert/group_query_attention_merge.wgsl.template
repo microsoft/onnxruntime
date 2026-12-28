@@ -1,0 +1,106 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+#param hadamard
+#param has_sink
+#param head_vec
+#param indirect
+#param tile_size
+#use .getByOffset .setByOffset
+
+const D: u32 = head_vec;
+#if hadamard
+#include "bert/group_query_attention_decode_hadamard.wgsl.template"
+#endif
+const LOW: f32 = -3.4028234663852886e38f;
+var<workgroup> scratch: array<f32, 64>;
+var<workgroup> maxima: array<f32, 8>;
+var<workgroup> pv: array<vec4<f32>, 64>;
+var<workgroup> denominator: f32;
+
+$MAIN {
+  let bh = workgroup_idx;
+  if (bh >= uniforms.batch_heads) { return; }
+  let batch = bh / uniforms.num_heads;
+#if indirect
+  let limit = min(u32(max(total.getByOffset(0u), 0)), uniforms.length_limit);
+#else
+  let limit = uniforms.length_limit;
+#endif
+  let length = min(u32(max(seqlens.getByOffset(batch), 0)) + 1u, limit);
+  let start = select(0u, length - min(length, uniforms.window), uniforms.window != 0u);
+  let first = start / tile_size;
+  let end = min((length + tile_size - 1u) / tile_size, uniforms.tile_stride);
+  let base = bh * uniforms.tile_stride * (D + 1u);
+  var lane_max = LOW;
+  var lane_sum = 0.0f;
+  for (var t = first + local_idx; t < end; t += workgroup_size_x) {
+    let stats = partial.getByOffset(base + t * (D + 1u));
+    if (stats.y > 0.0f) {
+      let new_max = max(lane_max, stats.x);
+      lane_sum = lane_sum * exp(lane_max - new_max) + stats.y * exp(stats.x - new_max);
+      lane_max = new_max;
+    }
+  }
+  scratch[local_idx] = lane_max;
+  workgroupBarrier();
+  if (local_idx < 8u) {
+    var block_max = LOW;
+    for (var i = 0u; i < 8u; i++) { block_max = max(block_max, scratch[8u * local_idx + i]); }
+    maxima[local_idx] = block_max;
+  }
+  workgroupBarrier();
+#if has_sink
+  let sink_score = f32(sink.getByOffset(bh % uniforms.num_heads));
+  var m = sink_score;
+#else
+  var m = LOW;
+#endif
+  for (var i = 0u; i < 8u; i++) { m = max(m, maxima[i]); }
+  scratch[local_idx] = lane_sum * exp(lane_max - m);
+  workgroupBarrier();
+  if (local_idx == 0u) {
+#if has_sink
+    var sum = exp(sink_score - m);
+#else
+    var sum = 0.0f;
+#endif
+    for (var i = 0u; i < workgroup_size_x; i++) { sum += scratch[i]; }
+    denominator = sum;
+  }
+  workgroupBarrier();
+  let inv_denom = 1.0f / select(1.0f, denominator, denominator > 0.0f);
+
+  let rows = workgroup_size_x / D;
+  let d = local_idx % D;
+  var acc = vec4<f32>(0);
+  for (var begin = first; begin < end; begin += workgroup_size_x) {
+    let t = begin + local_idx;
+    var factor = 0.0f;
+    if (t < end) {
+      let stats = partial.getByOffset(base + t * (D + 1u));
+      factor = stats.y * exp(stats.x - m) * inv_denom;
+    }
+    scratch[local_idx] = factor;
+    workgroupBarrier();
+    if (local_idx < rows * D) {
+      for (var i = local_idx / D; i < workgroup_size_x && begin + i < end; i += rows) {
+        if (scratch[i] != 0.0f) {
+          acc += partial.getByOffset(base + (begin + i) * (D + 1u) + 1u + d) * scratch[i];
+        }
+      }
+    }
+    workgroupBarrier();
+  }
+  pv[local_idx] = acc;
+  workgroupBarrier();
+  if (local_idx < D) {
+    for (var i = 1u; i < rows; i++) { acc += pv[i * D + local_idx]; }
+  }
+#if hadamard
+  acc = transform_head(acc, local_idx);
+#endif
+  if (local_idx < D) {
+    output.setByOffset(bh * D + local_idx, output_value_t(acc));
+  }
+}

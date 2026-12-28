@@ -3,7 +3,10 @@
 
 #include "contrib_ops/cuda/llm/moe_gemm/moe_gemv.h"
 
+#include <cstdio>
 #include <cuda_fp16.h>
+#include <cstring>
+#include <math_constants.h>
 #include <type_traits>
 
 #include "core/common/common.h"
@@ -12,6 +15,7 @@
 // which defines SHARED_PROVIDER. That guard suppresses env_var_utils.h's own logging.h include and
 // avoids redefining CREATE_MESSAGE / LOGS_CATEGORY (which would fail under -Werror).
 #include "core/platform/env_var_utils.h"
+#include "contrib_ops/cuda/llm/moe_gemm/moe_gemv_tc.cuh"
 
 namespace onnxruntime::llm {
 namespace kernels {
@@ -33,6 +37,66 @@ __device__ __forceinline__ int act_source_row(const int* permuted_row_to_source_
   }
   static_assert(CtaM == 1, "source-row indirection assumes one expanded row per block");
   return permuted_row_to_source_row[row] % num_rows;
+}
+
+template <typename Details, int GroupSize, typename TypeA>
+__device__ __forceinline__ void dequantize_and_pack_to_vec2(
+    TypeA* tile_w_pack2, TypeA* tile_w, uint8_t* tile_w_quantized,
+    TypeA* scale_lo, TypeA* scale_hi, int col_idx) {
+  static constexpr int StepK = Details::kStepK;
+  if constexpr (GroupSize == 32 && StepK == 64) {
+    using Converter = typename ConverterWrapper<Details>::Converter;
+    Converter::template convert<StepK>(tile_w_quantized, tile_w);
+    typename Details::LayoutDetails::Mapper mapper;
+    const int n0 = col_idx & ~0x1, n1 = col_idx & 0x1;
+    const float s0 = static_cast<float>(*scale_lo);
+    const float s1 = static_cast<float>(*scale_hi);
+#pragma unroll
+    for (int k = 0; k < StepK; ++k) {
+      const int physical_idx = mapper(k);
+      const float sc = (k < 32) ? s0 : s1;
+      tile_w_pack2[n0 * StepK + k * 2 + n1] =
+          static_cast<TypeA>(static_cast<float>(tile_w[physical_idx]) * sc);
+    }
+  } else {
+    dequantize<Details, 1, StepK, false, false>(tile_w, tile_w_quantized, scale_lo, nullptr, 1.0f);
+    pack_to_vec2<Details, StepK>(tile_w_pack2, tile_w, col_idx);
+  }
+}
+
+template <typename Details, int GroupSize, typename TypeA>
+__device__ __forceinline__ float dequantize_and_dot_f32(
+    TypeA* tile_w, uint8_t* tile_w_quantized, TypeA* scale_lo, TypeA* scale_hi,
+    const float2 (&a_phys)[Details::kStepK / 2], float acc) {
+  static constexpr int StepK = Details::kStepK;
+  using DetailsA = typename Details::TypeDetailsA;
+  using Type2 = typename DetailsA::Type2;
+  using Converter = typename ConverterWrapper<Details>::Converter;
+  Converter::template convert<StepK>(tile_w_quantized, tile_w);
+  if constexpr (GroupSize == 32 && StepK == 64) {
+    float sub_acc0 = 0.0f;
+    float sub_acc1 = 0.0f;
+#pragma unroll
+    for (int p = 0; p < StepK / 2; ++p) {
+      const float2 w2 = MathWrapper<DetailsA>::to_float2(reinterpret_cast<const Type2*>(tile_w)[p]);
+      if ((p & 4) == 0) {
+        sub_acc0 = fmaf(w2.x, a_phys[p].x, fmaf(w2.y, a_phys[p].y, sub_acc0));
+      } else {
+        sub_acc1 = fmaf(w2.x, a_phys[p].x, fmaf(w2.y, a_phys[p].y, sub_acc1));
+      }
+    }
+    acc = fmaf(sub_acc0, static_cast<float>(*scale_lo),
+               fmaf(sub_acc1, static_cast<float>(*scale_hi), acc));
+  } else {
+    float sub_acc = 0.0f;
+#pragma unroll
+    for (int p = 0; p < StepK / 2; ++p) {
+      const float2 w2 = MathWrapper<DetailsA>::to_float2(reinterpret_cast<const Type2*>(tile_w)[p]);
+      sub_acc = fmaf(w2.x, a_phys[p].x, fmaf(w2.y, a_phys[p].y, sub_acc));
+    }
+    acc = fmaf(sub_acc, static_cast<float>(*scale_lo), acc);
+  }
+  return acc;
 }
 
 // MoE batched GEMV kernel. One thread-block (CtaM = 1 row) processes a single
@@ -99,6 +163,10 @@ __global__ void moe_gemv_kernel(TypeA* act, uint8_t* weight, TypeA* scales, Type
       scales,
       (GroupSize != 0 ? real_offset_k / GroupSize * n : 0) + real_offset_n,
       (GroupSize != 0 ? CtaK / Details::kInterleave / GroupSize * n : 0), Details::kInterleave);
+  GMemIterator<GroupSize == 32 && StepK == 64, TypeA, CtaN, 1, TypeA> scales_iterator_hi(
+      scales,
+      (GroupSize != 0 ? (real_offset_k / GroupSize + 1) * n : 0) + real_offset_n,
+      (GroupSize != 0 ? CtaK / Details::kInterleave / GroupSize * n : 0), Details::kInterleave);
 
   out += offset_m * n + tile_id_n * CtaN * Details::kInterleave;
   if constexpr (EnableBias) {
@@ -108,7 +176,7 @@ __global__ void moe_gemv_kernel(TypeA* act, uint8_t* weight, TypeA* scales, Type
   AccT tile_acc[CtaM * CtaN];
   fill<CtaM * CtaN>(tile_acc, static_cast<AccT>(0.f));
 
-  TypeA vec_scale[CtaN];
+  TypeA vec_scale[CtaN], vec_scale_hi[CtaN];
   if constexpr (GroupSize == 0) {
 #pragma unroll
     for (int i = 0; i < CtaN; ++i) {
@@ -117,27 +185,58 @@ __global__ void moe_gemv_kernel(TypeA* act, uint8_t* weight, TypeA* scales, Type
   }
 
   for (int idx_k = tid * StepK, iter = 0; idx_k < interleaved_k; idx_k += CtaK, ++iter) {
-    TypeA tile_a[StepK], tile_w[StepK], tile_w_pack2[CtaN * StepK];
-    uint8_t tile_w_quantized[StepK / Details::kElemsPerByteW];
-    if constexpr (GroupSize != 0) {
+    if constexpr (std::is_same_v<AccT, float> && CtaM == 1) {
+      TypeA tile_a[StepK], tile_w[StepK];
+      uint8_t tile_w_quantized[CtaN][StepK / Details::kElemsPerByteW];
+      act_iterator.load(tile_a, iter, 0);
+      if constexpr (GroupSize != 0) {
+#pragma unroll
+        for (int i = 0; i < CtaN; ++i) {
+          scales_iterator.load(vec_scale + i, iter, i);
+          scales_iterator_hi.load(vec_scale_hi + i, iter, i);
+        }
+      }
 #pragma unroll
       for (int i = 0; i < CtaN; ++i) {
-        scales_iterator.load(vec_scale + i, iter, i);
+        weight_iterator.load(tile_w_quantized[i], iter, i);
+      }
+      float2 a_phys[StepK / 2];
+      using DetailsA = typename Details::TypeDetailsA;
+      using Type2 = typename DetailsA::Type2;
+#pragma unroll
+      for (int q = 0; q < StepK / 2; ++q) {
+        a_phys[PairedPhysicalPair<Details>(q)] =
+            MathWrapper<DetailsA>::to_float2(reinterpret_cast<const Type2*>(tile_a)[q]);
+      }
+#pragma unroll
+      for (int i = 0; i < CtaN; ++i) {
+        tile_acc[i] = dequantize_and_dot_f32<Details, GroupSize, TypeA>(
+            tile_w, tile_w_quantized[i], vec_scale + i, vec_scale_hi + i, a_phys, tile_acc[i]);
+      }
+    } else {
+      TypeA tile_a[StepK], tile_w[StepK], tile_w_pack2[CtaN * StepK];
+      uint8_t tile_w_quantized[StepK / Details::kElemsPerByteW];
+      if constexpr (GroupSize != 0) {
+#pragma unroll
+        for (int i = 0; i < CtaN; ++i) {
+          scales_iterator.load(vec_scale + i, iter, i);
+          scales_iterator_hi.load(vec_scale_hi + i, iter, i);
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < CtaN; ++i) {
+        weight_iterator.load(tile_w_quantized, iter, i);
+        dequantize_and_pack_to_vec2<Details, GroupSize, TypeA>(
+            tile_w_pack2, tile_w, tile_w_quantized, vec_scale + i, vec_scale_hi + i, i);
+      }
+#pragma unroll
+      for (int i = 0; i < CtaM; ++i) {
+        act_iterator.load(tile_a, iter, i);
+        mma<Details, 1, CtaN, StepK, AccT>(tile_acc + i * CtaN, tile_w_pack2, tile_a);
       }
     }
-#pragma unroll
-    for (int i = 0; i < CtaN; ++i) {
-      weight_iterator.load(tile_w_quantized, iter, i);
-      dequantize<Details, 1, StepK, false, false>(tile_w, tile_w_quantized, vec_scale + i, nullptr, 1.0f);
-      pack_to_vec2<Details, StepK>(tile_w_pack2, tile_w, i);
-    }
-#pragma unroll
-    for (int i = 0; i < CtaM; ++i) {
-      act_iterator.load(tile_a, iter, i);
-      mma<Details, 1, CtaN, StepK, AccT>(tile_acc + i * CtaN, tile_w_pack2, tile_a);
-    }
   }
-  epilogue<Details, CtaM, CtaN, Threads, EnableBias, false, AccT>(out, n, tile_acc, bias, 1.0f);
+  epilogue<Details, CtaM, CtaN, Threads, EnableBias, false, AccT, true>(out, n, tile_acc, bias, 1.0f);
 #endif
 }
 
@@ -186,6 +285,10 @@ __device__ __forceinline__ void fused_finalize_accumulate(float* out_acc, void* 
 #pragma unroll
     for (int jj = 0; jj < WarpNum; ++jj) {
       val += shmem[jj * CtaN * Interleave + ii];
+    }
+    if constexpr (Details::TypeDetailsW::kElemBits == 2) {
+      // Match the INT2 grouped-prefill boundary: round the projection to the activation type before adding bias.
+      val = static_cast<float>(static_cast<Type>(val));
     }
     out_acc[ii] += row_scale * (val + v_bias);
   }
@@ -269,11 +372,14 @@ __global__ void moe_gemv_fused_finalize_kernel(
     GMemIterator<Mandatory, TypeA, CtaN, 1, TypeA> scales_iterator(
         expert_scales, (GroupSize != 0 ? real_offset_k / GroupSize * n : 0) + real_offset_n,
         (GroupSize != 0 ? CtaK / Interleave / GroupSize * n : 0), Interleave);
+    GMemIterator<GroupSize == 32 && StepK == 64, TypeA, CtaN, 1, TypeA> scales_iterator_hi(
+        expert_scales, (GroupSize != 0 ? (real_offset_k / GroupSize + 1) * n : 0) + real_offset_n,
+        (GroupSize != 0 ? CtaK / Interleave / GroupSize * n : 0), Interleave);
 
     AccT tile_acc[CtaN];
     fill<CtaN>(tile_acc, static_cast<AccT>(0.f));
 
-    TypeA vec_scale[CtaN];
+    TypeA vec_scale[CtaN], vec_scale_hi[CtaN];
     if constexpr (GroupSize == 0) {
 #pragma unroll
       for (int i = 0; i < CtaN; ++i) {
@@ -282,22 +388,53 @@ __global__ void moe_gemv_fused_finalize_kernel(
     }
 
     for (int idx_k = tid * StepK, iter = 0; idx_k < interleaved_k; idx_k += CtaK, ++iter) {
-      TypeA tile_a[StepK], tile_w[StepK], tile_w_pack2[CtaN * StepK];
-      uint8_t tile_w_quantized[StepK / Details::kElemsPerByteW];
-      if constexpr (GroupSize != 0) {
+      if constexpr (std::is_same_v<AccT, float>) {
+        TypeA tile_a[StepK], tile_w[StepK];
+        uint8_t tile_w_quantized[CtaN][StepK / Details::kElemsPerByteW];
+        act_iterator.load(tile_a, iter, 0);
+        if constexpr (GroupSize != 0) {
+#pragma unroll
+          for (int i = 0; i < CtaN; ++i) {
+            scales_iterator.load(vec_scale + i, iter, i);
+            scales_iterator_hi.load(vec_scale_hi + i, iter, i);
+          }
+        }
 #pragma unroll
         for (int i = 0; i < CtaN; ++i) {
-          scales_iterator.load(vec_scale + i, iter, i);
+          weight_iterator.load(tile_w_quantized[i], iter, i);
         }
-      }
+        float2 a_phys[StepK / 2];
+        using DetailsA = typename Details::TypeDetailsA;
+        using Type2 = typename DetailsA::Type2;
 #pragma unroll
-      for (int i = 0; i < CtaN; ++i) {
-        weight_iterator.load(tile_w_quantized, iter, i);
-        dequantize<Details, 1, StepK, false, false>(tile_w, tile_w_quantized, vec_scale + i, nullptr, 1.0f);
-        pack_to_vec2<Details, StepK>(tile_w_pack2, tile_w, i);
+        for (int q = 0; q < StepK / 2; ++q) {
+          a_phys[PairedPhysicalPair<Details>(q)] =
+              MathWrapper<DetailsA>::to_float2(reinterpret_cast<const Type2*>(tile_a)[q]);
+        }
+#pragma unroll
+        for (int i = 0; i < CtaN; ++i) {
+          tile_acc[i] = dequantize_and_dot_f32<Details, GroupSize, TypeA>(
+              tile_w, tile_w_quantized[i], vec_scale + i, vec_scale_hi + i, a_phys, tile_acc[i]);
+        }
+      } else {
+        TypeA tile_a[StepK], tile_w[StepK], tile_w_pack2[CtaN * StepK];
+        uint8_t tile_w_quantized[StepK / Details::kElemsPerByteW];
+        if constexpr (GroupSize != 0) {
+#pragma unroll
+          for (int i = 0; i < CtaN; ++i) {
+            scales_iterator.load(vec_scale + i, iter, i);
+            scales_iterator_hi.load(vec_scale_hi + i, iter, i);
+          }
+        }
+#pragma unroll
+        for (int i = 0; i < CtaN; ++i) {
+          weight_iterator.load(tile_w_quantized, iter, i);
+          dequantize_and_pack_to_vec2<Details, GroupSize, TypeA>(
+              tile_w_pack2, tile_w, tile_w_quantized, vec_scale + i, vec_scale_hi + i, i);
+        }
+        act_iterator.load(tile_a, iter, 0);
+        mma<Details, 1, CtaN, StepK, AccT>(tile_acc, tile_w_pack2, tile_a);
       }
-      act_iterator.load(tile_a, iter, 0);
-      mma<Details, 1, CtaN, StepK, AccT>(tile_acc, tile_w_pack2, tile_a);
     }
 
     const float row_scale = final_scales != nullptr ? final_scales[token * experts_per_token + k_idx] : 1.0f;
@@ -349,17 +486,39 @@ __device__ __forceinline__ void swiglu_epilogue(void* out, void* tile_acc, void*
       gate += shmem[warp * RawCols + gate_idx];
       linear += shmem[warp * RawCols + linear_idx];
     }
+    if constexpr (Details::TypeDetailsW::kElemBits == 2) {
+      // Match the INT2 grouped-prefill projection boundary before bias.
+      gate = static_cast<float>(static_cast<TypeA>(gate));
+      linear = static_cast<float>(static_cast<TypeA>(linear));
+    }
     if constexpr (EnableBias) {
       gate += static_cast<float>(reinterpret_cast<TypeA*>(bias)[gate_idx]);
       linear += static_cast<float>(reinterpret_cast<TypeA*>(bias)[linear_idx]);
     }
+    if (activation_params.is_situ) {
+      const float bg = activation_params.alpha;
+      const float bu = activation_params.beta;
+      const float act_g = (bg * tanhf(gate / bg)) * (1.0f / (1.0f + expf(-gate)));
+      const float act_u = (bu > 0.0f) ? (bu * tanhf(linear / bu)) : linear;
+      reinterpret_cast<TypeA*>(out)[pair] = static_cast<TypeA>(act_g * act_u);
+      continue;
+    }
     if (isfinite(activation_params.limit)) {
-      gate = fminf(gate, activation_params.limit);
+      if (!activation_params.swiglu_limit_after_activation) {
+        gate = fminf(gate, activation_params.limit);
+      }
       linear = fminf(fmaxf(linear, -activation_params.limit), activation_params.limit);
     }
     linear += activation_params.beta;
     const float sigmoid = 1.0f / (1.0f + expf(-activation_params.alpha * gate));
-    reinterpret_cast<TypeA*>(out)[pair] = static_cast<TypeA>(gate * sigmoid * linear);
+    // SiLU's limit is zero where exp(-alpha * gate) overflows.
+    const bool silu_limit_is_zero = (activation_params.alpha > 0.0f && gate == -CUDART_INF_F) ||
+                                    (activation_params.alpha < 0.0f && gate == CUDART_INF_F);
+    float activated = silu_limit_is_zero ? 0.0f : gate * sigmoid;
+    if (activation_params.swiglu_limit_after_activation) {
+      activated = fminf(activated, activation_params.limit);
+    }
+    reinterpret_cast<TypeA*>(out)[pair] = static_cast<TypeA>(activated * linear);
   }
 }
 
@@ -458,6 +617,9 @@ __global__ void moe_gemv_splitk_partials_kernel(
   GMemIterator<Mandatory, TypeA, CtaN, 1, TypeA> scales_iterator(
       scales, (GroupSize != 0 ? real_offset_k / GroupSize * n : 0) + real_offset_n,
       (GroupSize != 0 ? CtaK / Details::kInterleave / GroupSize * n : 0), Details::kInterleave);
+  GMemIterator<GroupSize == 32 && StepK == 64, TypeA, CtaN, 1, TypeA> scales_iterator_hi(
+      scales, (GroupSize != 0 ? (real_offset_k / GroupSize + 1) * n : 0) + real_offset_n,
+      (GroupSize != 0 ? CtaK / Details::kInterleave / GroupSize * n : 0), Details::kInterleave);
 
   partials += (static_cast<int64_t>(split_id) * expanded_num_rows + offset_m) * n +
               tile_id_n * CtaN * Details::kInterleave;
@@ -465,7 +627,7 @@ __global__ void moe_gemv_splitk_partials_kernel(
   AccT tile_acc[CtaM * CtaN];
   fill<CtaM * CtaN>(tile_acc, static_cast<AccT>(0.f));
 
-  TypeA vec_scale[CtaN];
+  TypeA vec_scale[CtaN], vec_scale_hi[CtaN];
   if constexpr (GroupSize == 0) {
 #pragma unroll
     for (int i = 0; i < CtaN; ++i) {
@@ -487,13 +649,14 @@ __global__ void moe_gemv_splitk_partials_kernel(
 #pragma unroll
       for (int i = 0; i < CtaN; ++i) {
         scales_iterator.load(vec_scale + i, iter, i);
+        scales_iterator_hi.load(vec_scale_hi + i, iter, i);
       }
     }
 #pragma unroll
     for (int i = 0; i < CtaN; ++i) {
       weight_iterator.load(tile_w_quantized, iter, i);
-      dequantize<Details, 1, StepK, false, false>(tile_w, tile_w_quantized, vec_scale + i, nullptr, 1.0f);
-      pack_to_vec2<Details, StepK>(tile_w_pack2, tile_w, i);
+      dequantize_and_pack_to_vec2<Details, GroupSize, TypeA>(
+          tile_w_pack2, tile_w, tile_w_quantized, vec_scale + i, vec_scale_hi + i, i);
     }
     act_iterator.load(tile_a, iter, 0);
     mma<Details, 1, CtaN, StepK, AccT>(tile_acc, tile_w_pack2, tile_a);
@@ -549,18 +712,36 @@ __global__ void moe_gemv_splitk_reduce_swiglu_kernel(
     linear += partials[base + linear_idx];
   }
 
+  if constexpr (Details::TypeDetailsW::kElemBits == 2) {
+    gate = static_cast<float>(static_cast<TypeA>(gate));
+    linear = static_cast<float>(static_cast<TypeA>(linear));
+  }
   if constexpr (EnableBias) {
     bias += static_cast<int64_t>(expert) * n;
     gate += static_cast<float>(bias[gate_idx]);
     linear += static_cast<float>(bias[linear_idx]);
   }
+  if (activation_params.is_situ) {
+    const float act_g = (act_alpha * tanhf(gate / act_alpha)) * (1.0f / (1.0f + expf(-gate)));
+    const float act_u = (act_beta > 0.0f) ? (act_beta * tanhf(linear / act_beta)) : linear;
+    out[static_cast<int64_t>(row) * inter_size + col] = static_cast<TypeA>(act_g * act_u);
+    return;
+  }
   if (isfinite(act_limit)) {
-    gate = fminf(gate, act_limit);
+    if (!activation_params.swiglu_limit_after_activation) {
+      gate = fminf(gate, act_limit);
+    }
     linear = fminf(fmaxf(linear, -act_limit), act_limit);
   }
   linear += act_beta;
   const float sigmoid = 1.0f / (1.0f + expf(-act_alpha * gate));
-  out[static_cast<int64_t>(row) * inter_size + col] = static_cast<TypeA>(gate * sigmoid * linear);
+  const bool silu_limit_is_zero = (act_alpha > 0.0f && gate == -CUDART_INF_F) ||
+                                  (act_alpha < 0.0f && gate == CUDART_INF_F);
+  float activated = silu_limit_is_zero ? 0.0f : gate * sigmoid;
+  if (activation_params.swiglu_limit_after_activation) {
+    activated = fminf(activated, act_limit);
+  }
+  out[static_cast<int64_t>(row) * inter_size + col] = static_cast<TypeA>(activated * linear);
 #endif
 }
 
@@ -634,6 +815,10 @@ __global__ void moe_gemv_interleaved_swiglu_kernel(
       scales,
       (GroupSize != 0 ? real_offset_k / GroupSize * n : 0) + real_offset_n,
       (GroupSize != 0 ? CtaK / Details::kInterleave / GroupSize * n : 0), Details::kInterleave);
+  GMemIterator<GroupSize == 32 && StepK == 64, TypeA, CtaN, 1, TypeA> scales_iterator_hi(
+      scales,
+      (GroupSize != 0 ? (real_offset_k / GroupSize + 1) * n : 0) + real_offset_n,
+      (GroupSize != 0 ? CtaK / Details::kInterleave / GroupSize * n : 0), Details::kInterleave);
 
   out += offset_m * inter_size + tile_id_n * CtaN * Details::kInterleave / 2;
   if constexpr (EnableBias) {
@@ -643,7 +828,7 @@ __global__ void moe_gemv_interleaved_swiglu_kernel(
   AccT tile_acc[CtaM * CtaN];
   fill<CtaM * CtaN>(tile_acc, static_cast<AccT>(0.f));
 
-  TypeA vec_scale[CtaN];
+  TypeA vec_scale[CtaN], vec_scale_hi[CtaN];
   if constexpr (GroupSize == 0) {
 #pragma unroll
     for (int i = 0; i < CtaN; ++i) {
@@ -652,24 +837,55 @@ __global__ void moe_gemv_interleaved_swiglu_kernel(
   }
 
   for (int idx_k = tid * StepK, iter = 0; idx_k < interleaved_k; idx_k += CtaK, ++iter) {
-    TypeA tile_a[StepK], tile_w[StepK], tile_w_pack2[CtaN * StepK];
-    uint8_t tile_w_quantized[StepK / Details::kElemsPerByteW];
-    if constexpr (GroupSize != 0) {
+    if constexpr (std::is_same_v<AccT, float> && CtaM == 1) {
+      TypeA tile_a[StepK], tile_w[StepK];
+      uint8_t tile_w_quantized[CtaN][StepK / Details::kElemsPerByteW];
+      act_iterator.load(tile_a, iter, 0);
+      if constexpr (GroupSize != 0) {
+#pragma unroll
+        for (int i = 0; i < CtaN; ++i) {
+          scales_iterator.load(vec_scale + i, iter, i);
+          scales_iterator_hi.load(vec_scale_hi + i, iter, i);
+        }
+      }
 #pragma unroll
       for (int i = 0; i < CtaN; ++i) {
-        scales_iterator.load(vec_scale + i, iter, i);
+        weight_iterator.load(tile_w_quantized[i], iter, i);
       }
-    }
+      float2 a_phys[StepK / 2];
+      using DetailsA = typename Details::TypeDetailsA;
+      using Type2 = typename DetailsA::Type2;
 #pragma unroll
-    for (int i = 0; i < CtaN; ++i) {
-      weight_iterator.load(tile_w_quantized, iter, i);
-      dequantize<Details, 1, StepK, false, false>(tile_w, tile_w_quantized, vec_scale + i, nullptr, 1.0f);
-      pack_to_vec2<Details, StepK>(tile_w_pack2, tile_w, i);
-    }
+      for (int q = 0; q < StepK / 2; ++q) {
+        a_phys[PairedPhysicalPair<Details>(q)] =
+            MathWrapper<DetailsA>::to_float2(reinterpret_cast<const Type2*>(tile_a)[q]);
+      }
 #pragma unroll
-    for (int i = 0; i < CtaM; ++i) {
-      act_iterator.load(tile_a, iter, i);
-      mma<Details, 1, CtaN, StepK, AccT>(tile_acc + i * CtaN, tile_w_pack2, tile_a);
+      for (int i = 0; i < CtaN; ++i) {
+        tile_acc[i] = dequantize_and_dot_f32<Details, GroupSize, TypeA>(
+            tile_w, tile_w_quantized[i], vec_scale + i, vec_scale_hi + i, a_phys, tile_acc[i]);
+      }
+    } else {
+      TypeA tile_a[StepK], tile_w[StepK], tile_w_pack2[CtaN * StepK];
+      uint8_t tile_w_quantized[StepK / Details::kElemsPerByteW];
+      if constexpr (GroupSize != 0) {
+#pragma unroll
+        for (int i = 0; i < CtaN; ++i) {
+          scales_iterator.load(vec_scale + i, iter, i);
+          scales_iterator_hi.load(vec_scale_hi + i, iter, i);
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < CtaN; ++i) {
+        weight_iterator.load(tile_w_quantized, iter, i);
+        dequantize_and_pack_to_vec2<Details, GroupSize, TypeA>(
+            tile_w_pack2, tile_w, tile_w_quantized, vec_scale + i, vec_scale_hi + i, i);
+      }
+#pragma unroll
+      for (int i = 0; i < CtaM; ++i) {
+        act_iterator.load(tile_a, iter, i);
+        mma<Details, 1, CtaN, StepK, AccT>(tile_acc + i * CtaN, tile_w_pack2, tile_a);
+      }
     }
   }
   swiglu_epilogue<Details, CtaM, CtaN, Threads, EnableBias, TypeA, AccT>(out, tile_acc, bias, activation_params);
@@ -886,6 +1102,110 @@ static void dispatch_moe_gemv_fused_finalize_group_size(
 #undef LAUNCH_MOE_GEMV_FUSED_FINALIZE
 }
 
+// Single-token FC2 GEMV with the MoE finalize fused in, for decode (INT8, fp16 activations).
+//
+// moe_gemv_fused_finalize_kernel walks a token's top_k experts one after another inside each
+// block, with two __syncthreads per expert, so for top_k = 8 it is latency bound (about 15 us on
+// A100 for the 12.6 MB FC2 read of a Qwen3-Omni MoE layer). Here one warp owns one output column and
+// every lane issues all of its weight and activation loads, for all top_k experts, before consuming
+// any of them; expert ids and coefficients (routing weight * channel scale) are per warp and ready
+// before the loads, so there is no block-wide barrier.
+//
+// Weights are read in the prepacked SM80 fpA_intB layout (ColumnMajorInterleaved, TileK 64,
+// Interleave 2, int8 stored with a +128 bias): interleaved row r holds columns 2r and 2r+1 in
+// alternating 64-element tiles, so the j-th 16-element chunk of column c (k in [16 j, 16 j + 16)) is
+// at byte ((j / 4) * 2 + c) * 64 + (j % 4) * 16 of the row. Inside a chunk, byte 2m holds k = 16 j + m
+// and byte 2m + 1 holds k = 16 j + 8 + m (FastInterleavedAndBiasedNumericArrayConverter plus the
+// layout's Mapper), so the byte pairs (b0, b2) and (b1, b3) of each 32-bit word are the fp16 pairs
+// (k, k + 1) and (k + 8, k + 9) after the usual 0x6400 magic and subtracting 1024 + 128.
+//
+// Numerics: products and sums are fp32 and the channel scale is applied once per expert, so results
+// are close to, but not bit-identical with, the dequantize-then-fma path of the general kernel.
+//
+// grid = n / Warps, block = Warps * 32. TopK / InterSize are compile time (all loads unrolled).
+template <int Warps, int TopK, int InterSize>
+__global__ void __launch_bounds__(Warps * 32) moe_gemv_int8_fused_finalize_decode_kernel(
+    const half* __restrict__ act, const uint8_t* __restrict__ weight, const half* __restrict__ scales,
+    half* __restrict__ out, const int* __restrict__ permuted_row_to_unpermuted_row,
+    const int* __restrict__ permuted_row_to_expert, const float* __restrict__ final_scales, int num_experts,
+    int64_t weight_expert_stride, int n) {
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750))
+  constexpr int kRowChunks = InterSize / 16;  // 16-element chunks per expert and column
+  constexpr int kChunks = TopK * kRowChunks;
+  static_assert(InterSize % 64 == 0 && kChunks % 32 == 0, "chunks must spread evenly over the lanes");
+  constexpr int kPerLane = kChunks / 32;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int col = static_cast<int>(blockIdx.x) * Warps + warp;
+  const int interleaved_row = col >> 1, col_in_row = col & 1;
+
+  __shared__ int s_expert[Warps][TopK];
+  __shared__ float s_coef[Warps][TopK];
+  if (lane < TopK) {
+    // Permuted row `lane` is one of this token's top_k rows; a row whose expert is not local
+    // contributes nothing (as in moe_gemv_fused_finalize_kernel).
+    int expert = permuted_row_to_expert[lane];
+    float coef = 0.f;
+    if (expert >= 0 && expert < num_experts) {
+      const float routing = final_scales == nullptr ? 1.f : final_scales[permuted_row_to_unpermuted_row[lane]];
+      coef = routing * __half2float(scales[static_cast<int64_t>(expert) * n + col]);
+    } else {
+      expert = 0;
+    }
+    s_expert[warp][lane] = expert;
+    s_coef[warp][lane] = coef;
+  }
+  __syncwarp();
+
+  uint4 q[kPerLane], a0[kPerLane], a1[kPerLane];
+#pragma unroll
+  for (int p = 0; p < kPerLane; ++p) {
+    const int c = p * 32 + lane;
+    const int slot = c / kRowChunks, j = c % kRowChunks;
+    q[p] = __ldg(reinterpret_cast<const uint4*>(weight + s_expert[warp][slot] * weight_expert_stride +
+                                                static_cast<int64_t>(interleaved_row) * (2 * InterSize) +
+                                                ((j >> 2) * 2 + col_in_row) * 64 + (j & 3) * 16));
+    // The FC1 output is a few KB read by every warp: keep it in L1.
+    const half* a = act + slot * InterSize + j * 16;
+    a0[p] = __ldg(reinterpret_cast<const uint4*>(a));
+    a1[p] = __ldg(reinterpret_cast<const uint4*>(a + 8));
+  }
+
+  const uint32_t magic = 0x64646464u;
+  const half2 bias = __halves2half2(__ushort_as_half(0x6480u), __ushort_as_half(0x6480u));  // 1024 + 128
+  float acc = 0.f;
+#pragma unroll
+  for (int p = 0; p < kPerLane; ++p) {
+    const int c = p * 32 + lane;
+    const uint32_t w[4] = {q[p].x, q[p].y, q[p].z, q[p].w};
+    const uint32_t x[8] = {a0[p].x, a0[p].y, a0[p].z, a0[p].w, a1[p].x, a1[p].y, a1[p].z, a1[p].w};
+    float d = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      uint32_t lo, hi;
+      asm("prmt.b32 %0,%1,%2,%3;\n" : "=r"(lo) : "r"(w[i]), "n"(magic), "n"(0x5250));
+      asm("prmt.b32 %0,%1,%2,%3;\n" : "=r"(hi) : "r"(w[i]), "n"(magic), "n"(0x5351));
+      half2 lo_h, hi_h, xl, xh;
+      memcpy(&lo_h, &lo, sizeof(lo));
+      memcpy(&hi_h, &hi, sizeof(hi));
+      memcpy(&xl, &x[i], sizeof(xl));
+      memcpy(&xh, &x[4 + i], sizeof(xh));
+      const float2 wl = __half22float2(__hsub2(lo_h, bias)), wh = __half22float2(__hsub2(hi_h, bias));
+      const float2 al = __half22float2(xl), ah = __half22float2(xh);
+      d = fmaf(wl.x, al.x, d);
+      d = fmaf(wl.y, al.y, d);
+      d = fmaf(wh.x, ah.x, d);
+      d = fmaf(wh.y, ah.y, d);
+    }
+    // Skip, not multiply by zero: a row of a non-local expert may be unwritten (NaN or Inf).
+    const float coef = s_coef[warp][c / kRowChunks];
+    acc = coef != 0.f ? fmaf(coef, d, acc) : acc;
+  }
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, offset);
+  if (lane == 0) out[col] = __float2half(acc);
+#endif
+}
+
 }  // namespace fpA_intB_gemv
 
 namespace moe_gemv {
@@ -925,6 +1245,17 @@ inline bool MoeGemvUseFp32Accum() {
 }
 
 namespace {
+#ifdef ENABLE_BF16
+void LogInt2TensorCoreLaunch(bool swiglu, int64_t rows, int min_rows) {
+  static const bool enabled =
+      ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_SHARED_RESIDENT_LOG", 0) == 1;
+  if (enabled) {
+    std::fprintf(stderr, "QMoE INT2 TensorCore swiglu=%d routes=%lld min_rows=%d\n",
+                 static_cast<int>(swiglu), static_cast<long long>(rows), min_rows);
+  }
+}
+#endif
+
 // Shared shape checks for every MoE GEMV variant. cta_n is the launching variant's CtaN, which sets
 // the n-tiling requirement: the plain GEMVs use kCtaN, the fused-finalize kernel uses the smaller
 // kFusedFinalizeCtaN and therefore accepts n values the plain kernels reject.
@@ -1005,6 +1336,12 @@ bool is_moe_gemv_fused_finalize_supported(int sm, int64_t num_rows, int64_t expe
   if (num_rows * experts_per_token != expanded_num_rows) {
     return false;
   }
+  // Beyond 4 tokens (e.g. S=8 speculative decoding with k=10 -> 80 expanded routes), iterating
+  // serially over experts_per_token inside each CTA is slower than launching the parallel-route
+  // moe_gemv_kernel followed by finalizeMoeRoutingKernel.
+  if (num_rows > 4 && expanded_num_rows > 32) {
+    return false;
+  }
   return true;
 }
 
@@ -1062,12 +1399,34 @@ struct DetailsForTAndWeight<__nv_bfloat16, uint8_t> {
 #endif
 
 template <typename T, typename WeightType>
-void launch_moe_gemv_int_symmetric(const T* act, const WeightType* weight, const T* scales, const T* bias, T* out,
+bool launch_moe_gemv_int_symmetric(const T* act, const WeightType* weight, const T* scales, const T* bias, T* out,
                                    const int64_t* expert_first_token_offset, const int* permuted_row_to_expert,
                                    int num_experts,
                                    int64_t expanded_num_rows, int64_t n, int64_t k, int group_size, int sm,
-                                   cudaStream_t stream) {
+                                   cudaStream_t stream, int tensor_core_min_rows) {
   ORT_UNUSED_PARAMETER(sm);
+#ifdef ENABLE_BF16
+  if constexpr (std::is_same_v<T, __nv_bfloat16> && std::is_same_v<WeightType, cutlass::uint4b_t>) {
+    if (fiv::moe_tc::TryLaunchInt4Bf16(
+            /*swiglu=*/false, act, reinterpret_cast<const uint8_t*>(weight), scales, bias, out,
+            expert_first_token_offset, permuted_row_to_expert, num_experts, expanded_num_rows, n, k, group_size,
+            nullptr, nullptr, nullptr, 1.f, 0.f, 0.f, nullptr, 0, stream, tensor_core_min_rows)) {
+      return true;
+    }
+  }
+  if constexpr (std::is_same_v<T, __nv_bfloat16> && std::is_same_v<WeightType, cutlass::uint2b_t>) {
+    if (fiv::moe_tc::TryLaunchInt2Bf16(
+            /*swiglu=*/false, act, reinterpret_cast<const uint8_t*>(weight), scales, bias, out,
+            expert_first_token_offset, permuted_row_to_expert, num_experts, expanded_num_rows, n, k, group_size,
+            nullptr, nullptr, nullptr, 1.f, 0.f, 0.f, nullptr, 0, stream, tensor_core_min_rows)) {
+      LogInt2TensorCoreLaunch(false, expanded_num_rows, tensor_core_min_rows);
+      return true;
+    }
+  }
+#endif
+  if (reinterpret_cast<uintptr_t>(expert_first_token_offset) == 1u) {
+    expert_first_token_offset = nullptr;
+  }
   using Details = typename DetailsForTAndWeight<T, WeightType>::Details;
   using TypeA = typename DetailsForTAndWeight<T, WeightType>::TypeA;
   // Accumulate fp16 activations in fp16 by default. ORT_MOE_GEMV_FP32_ACCUM=1
@@ -1089,6 +1448,7 @@ void launch_moe_gemv_int_symmetric(const T* act, const WeightType* weight, const
   } else {
     launch(TypeTag<TypeA>{});
   }
+  return false;
 }
 
 template <typename T, typename WeightType>
@@ -1121,14 +1481,63 @@ void launch_moe_gemv_int_symmetric_fused_finalize(
   }
 }
 
+template <typename T>
+bool launch_moe_gemv_int8_fused_finalize_decode(
+    const T* act, const uint8_t* weight, const T* scales, T* out, const int* permuted_row_to_unpermuted_row,
+    const int* permuted_row_to_expert, const float* final_scales, int num_experts, int64_t experts_per_token,
+    int64_t n, int64_t k, cudaStream_t stream) {
+  static_assert(std::is_same_v<T, half>, "the decode FC2 kernel is only instantiated for fp16");
+  using Details = typename DetailsForTAndWeight<T, uint8_t>::Details;
+  // The kernel hard-codes this prepacked layout; fail the build if the prepack layout changes.
+  static_assert(Details::kInterleave == 2 && Details::LayoutDetails::kTileSize == 64 && Details::kStepK == 16 &&
+                    Details::kElemsPerByteW == 1,
+                "moe_gemv_int8_fused_finalize_decode_kernel assumes the SM80 int8 ColumnMajorInterleaved layout");
+  constexpr int kWarps = 2;  // one interleaved row per block
+  if (experts_per_token == 8 && k == 768 && n % kWarps == 0) {
+    fiv::moe_gemv_int8_fused_finalize_decode_kernel<kWarps, 8, 768><<<static_cast<unsigned>(n / kWarps), kWarps * 32, 0, stream>>>(
+        act, weight, scales, out, permuted_row_to_unpermuted_row, permuted_row_to_expert, final_scales, num_experts,
+        n * k, static_cast<int>(n));
+    return true;
+  }
+  return false;
+}
+
 template <typename T, typename WeightType>
-void launch_moe_gemv_int_symmetric_interleaved_swiglu(
+bool launch_moe_gemv_int_symmetric_interleaved_swiglu(
     const T* act, const WeightType* weight, const T* scales, const T* bias, T* out,
     const int64_t* expert_first_token_offset, const int* permuted_row_to_expert, int num_experts,
     int64_t expanded_num_rows, int64_t inter_size, int64_t k, int group_size, int sm,
     cutlass_kernels::ActivationParams activation_params, const int* permuted_row_to_source_row,
-    int64_t num_rows, float* splitk_partials, cudaStream_t stream) {
+    int64_t num_rows, float* splitk_partials, cudaStream_t stream, int tensor_core_min_rows) {
   ORT_UNUSED_PARAMETER(sm);
+#ifdef ENABLE_BF16
+  if constexpr (std::is_same_v<T, __nv_bfloat16> && std::is_same_v<WeightType, cutlass::uint4b_t>) {
+    if (fiv::moe_tc::TryLaunchInt4Bf16(
+            /*swiglu=*/true, act, reinterpret_cast<const uint8_t*>(weight), scales, bias, out,
+            expert_first_token_offset, permuted_row_to_expert, num_experts, expanded_num_rows, inter_size * 2, k,
+            group_size, activation_params.swiglu_alpha, activation_params.swiglu_beta,
+            activation_params.swiglu_limit, activation_params.alpha, activation_params.beta,
+            activation_params.limit, permuted_row_to_source_row, num_rows, stream, tensor_core_min_rows,
+            activation_params.swiglu_limit_after_activation, activation_params.is_situ)) {
+      return true;
+    }
+  }
+  if constexpr (std::is_same_v<T, __nv_bfloat16> && std::is_same_v<WeightType, cutlass::uint2b_t>) {
+    if (!activation_params.is_situ &&
+        fiv::moe_tc::TryLaunchInt2Bf16(
+            /*swiglu=*/true, act, reinterpret_cast<const uint8_t*>(weight), scales, bias, out,
+            expert_first_token_offset, permuted_row_to_expert, num_experts, expanded_num_rows, inter_size * 2, k,
+            group_size, activation_params.swiglu_alpha, activation_params.swiglu_beta,
+            activation_params.swiglu_limit, activation_params.alpha, activation_params.beta,
+            activation_params.limit, permuted_row_to_source_row, num_rows, stream, tensor_core_min_rows)) {
+      LogInt2TensorCoreLaunch(true, expanded_num_rows, tensor_core_min_rows);
+      return true;
+    }
+  }
+#endif
+  if (reinterpret_cast<uintptr_t>(expert_first_token_offset) == 1u) {
+    expert_first_token_offset = nullptr;
+  }
   using Details = typename DetailsForTAndWeight<T, WeightType>::Details;
   using TypeA = typename DetailsForTAndWeight<T, WeightType>::TypeA;
   // Accumulation policy matches launch_moe_gemv_int_symmetric.
@@ -1147,7 +1556,7 @@ void launch_moe_gemv_int_symmetric_interleaved_swiglu(
           reinterpret_cast<TypeA*>(out),
           expert_first_token_offset, permuted_row_to_expert, num_experts, expanded_num_rows, inter_size, k, group_size,
           activation_params, permuted_row_to_source_row, num_rows, splitk_partials, stream);
-      return;
+      return false;
     }
   }
 
@@ -1167,6 +1576,7 @@ void launch_moe_gemv_int_symmetric_interleaved_swiglu(
   } else {
     launch(TypeTag<TypeA>{});
   }
+  return false;
 }
 
 template <typename T>
@@ -1191,30 +1601,36 @@ void launch_moe_gemv_int4_per_channel_interleaved_swiglu(
       /*permuted_row_to_source_row=*/nullptr, /*num_rows=*/expanded_num_rows, nullptr, stream);
 }
 
-template void launch_moe_gemv_int_symmetric<half, cutlass::uint4b_t>(
+template bool launch_moe_gemv_int_symmetric<half, cutlass::uint4b_t>(
     const half*, const cutlass::uint4b_t*, const half*, const half*, half*, const int64_t*, const int*, int,
-    int64_t, int64_t, int64_t, int, int, cudaStream_t);
-template void launch_moe_gemv_int_symmetric<half, cutlass::uint2b_t>(
+    int64_t, int64_t, int64_t, int, int, cudaStream_t, int);
+template bool launch_moe_gemv_int_symmetric<half, cutlass::uint2b_t>(
     const half*, const cutlass::uint2b_t*, const half*, const half*, half*, const int64_t*, const int*, int,
-    int64_t, int64_t, int64_t, int, int, cudaStream_t);
-template void launch_moe_gemv_int_symmetric<half, uint8_t>(
+    int64_t, int64_t, int64_t, int, int, cudaStream_t, int);
+template bool launch_moe_gemv_int_symmetric<half, uint8_t>(
     const half*, const uint8_t*, const half*, const half*, half*, const int64_t*, const int*, int,
-    int64_t, int64_t, int64_t, int, int, cudaStream_t);
+    int64_t, int64_t, int64_t, int, int, cudaStream_t, int);
 template void launch_moe_gemv_int_symmetric_fused_finalize<half, cutlass::uint4b_t>(
     const half*, const cutlass::uint4b_t*, const half*, const half*, half*, const int*, const int*, const float*,
     int, int64_t, int64_t, int64_t, int64_t, int, int, cudaStream_t);
 template void launch_moe_gemv_int_symmetric_fused_finalize<half, uint8_t>(
     const half*, const uint8_t*, const half*, const half*, half*, const int*, const int*, const float*,
     int, int64_t, int64_t, int64_t, int64_t, int, int, cudaStream_t);
-template void launch_moe_gemv_int_symmetric_interleaved_swiglu<half, cutlass::uint4b_t>(
+template bool launch_moe_gemv_int8_fused_finalize_decode<half>(
+    const half*, const uint8_t*, const half*, half*, const int*, const int*, const float*, int, int64_t, int64_t,
+    int64_t, cudaStream_t);
+template bool launch_moe_gemv_int_symmetric_interleaved_swiglu<half, cutlass::uint4b_t>(
     const half*, const cutlass::uint4b_t*, const half*, const half*, half*, const int64_t*, const int*, int,
-    int64_t, int64_t, int64_t, int, int, cutlass_kernels::ActivationParams, const int*, int64_t, float*, cudaStream_t);
-template void launch_moe_gemv_int_symmetric_interleaved_swiglu<half, cutlass::uint2b_t>(
+    int64_t, int64_t, int64_t, int, int, cutlass_kernels::ActivationParams, const int*, int64_t, float*, cudaStream_t,
+    int);
+template bool launch_moe_gemv_int_symmetric_interleaved_swiglu<half, cutlass::uint2b_t>(
     const half*, const cutlass::uint2b_t*, const half*, const half*, half*, const int64_t*, const int*, int,
-    int64_t, int64_t, int64_t, int, int, cutlass_kernels::ActivationParams, const int*, int64_t, float*, cudaStream_t);
-template void launch_moe_gemv_int_symmetric_interleaved_swiglu<half, uint8_t>(
+    int64_t, int64_t, int64_t, int, int, cutlass_kernels::ActivationParams, const int*, int64_t, float*, cudaStream_t,
+    int);
+template bool launch_moe_gemv_int_symmetric_interleaved_swiglu<half, uint8_t>(
     const half*, const uint8_t*, const half*, const half*, half*, const int64_t*, const int*, int,
-    int64_t, int64_t, int64_t, int, int, cutlass_kernels::ActivationParams, const int*, int64_t, float*, cudaStream_t);
+    int64_t, int64_t, int64_t, int, int, cutlass_kernels::ActivationParams, const int*, int64_t, float*, cudaStream_t,
+    int);
 
 template void launch_moe_gemv_int4_per_channel<half>(const half*, const uint8_t*, const half*, const half*, half*,
                                                      const int64_t*, const int*, int, int64_t, int64_t, int64_t,
@@ -1224,33 +1640,33 @@ template void launch_moe_gemv_int4_per_channel_interleaved_swiglu<half>(
     int64_t, int64_t, int, cutlass_kernels::ActivationParams, cudaStream_t);
 
 #ifdef ENABLE_BF16
-template void launch_moe_gemv_int_symmetric<__nv_bfloat16, cutlass::uint2b_t>(
+template bool launch_moe_gemv_int_symmetric<__nv_bfloat16, cutlass::uint2b_t>(
     const __nv_bfloat16*, const cutlass::uint2b_t*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*,
-    const int64_t*, const int*, int, int64_t, int64_t, int64_t, int, int, cudaStream_t);
-template void launch_moe_gemv_int_symmetric<__nv_bfloat16, cutlass::uint4b_t>(
+    const int64_t*, const int*, int, int64_t, int64_t, int64_t, int, int, cudaStream_t, int);
+template bool launch_moe_gemv_int_symmetric<__nv_bfloat16, cutlass::uint4b_t>(
     const __nv_bfloat16*, const cutlass::uint4b_t*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*,
-    const int64_t*, const int*, int, int64_t, int64_t, int64_t, int, int, cudaStream_t);
-template void launch_moe_gemv_int_symmetric<__nv_bfloat16, uint8_t>(
+    const int64_t*, const int*, int, int64_t, int64_t, int64_t, int, int, cudaStream_t, int);
+template bool launch_moe_gemv_int_symmetric<__nv_bfloat16, uint8_t>(
     const __nv_bfloat16*, const uint8_t*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*,
-    const int64_t*, const int*, int, int64_t, int64_t, int64_t, int, int, cudaStream_t);
+    const int64_t*, const int*, int, int64_t, int64_t, int64_t, int, int, cudaStream_t, int);
 template void launch_moe_gemv_int_symmetric_fused_finalize<__nv_bfloat16, cutlass::uint4b_t>(
     const __nv_bfloat16*, const cutlass::uint4b_t*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*,
     const int*, const int*, const float*, int, int64_t, int64_t, int64_t, int64_t, int, int, cudaStream_t);
 template void launch_moe_gemv_int_symmetric_fused_finalize<__nv_bfloat16, uint8_t>(
     const __nv_bfloat16*, const uint8_t*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*,
     const int*, const int*, const float*, int, int64_t, int64_t, int64_t, int64_t, int, int, cudaStream_t);
-template void launch_moe_gemv_int_symmetric_interleaved_swiglu<__nv_bfloat16, cutlass::uint4b_t>(
+template bool launch_moe_gemv_int_symmetric_interleaved_swiglu<__nv_bfloat16, cutlass::uint4b_t>(
     const __nv_bfloat16*, const cutlass::uint4b_t*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*,
     const int64_t*, const int*, int, int64_t, int64_t, int64_t, int, int, cutlass_kernels::ActivationParams,
-    const int*, int64_t, float*, cudaStream_t);
-template void launch_moe_gemv_int_symmetric_interleaved_swiglu<__nv_bfloat16, cutlass::uint2b_t>(
+    const int*, int64_t, float*, cudaStream_t, int);
+template bool launch_moe_gemv_int_symmetric_interleaved_swiglu<__nv_bfloat16, cutlass::uint2b_t>(
     const __nv_bfloat16*, const cutlass::uint2b_t*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*,
     const int64_t*, const int*, int, int64_t, int64_t, int64_t, int, int, cutlass_kernels::ActivationParams,
-    const int*, int64_t, float*, cudaStream_t);
-template void launch_moe_gemv_int_symmetric_interleaved_swiglu<__nv_bfloat16, uint8_t>(
+    const int*, int64_t, float*, cudaStream_t, int);
+template bool launch_moe_gemv_int_symmetric_interleaved_swiglu<__nv_bfloat16, uint8_t>(
     const __nv_bfloat16*, const uint8_t*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*,
     const int64_t*, const int*, int, int64_t, int64_t, int64_t, int, int, cutlass_kernels::ActivationParams,
-    const int*, int64_t, float*, cudaStream_t);
+    const int*, int64_t, float*, cudaStream_t, int);
 
 template void launch_moe_gemv_int4_per_channel<__nv_bfloat16>(
     const __nv_bfloat16*, const uint8_t*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*,

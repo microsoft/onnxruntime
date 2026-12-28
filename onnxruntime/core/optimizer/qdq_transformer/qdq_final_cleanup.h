@@ -36,6 +36,11 @@ namespace onnxruntime {
     */
 class QDQFinalCleanupTransformer : public GraphTransformer {
  public:
+  gsl::span<const std::string_view> GetRequiredOpTypes() const override {
+    static constexpr std::array<std::string_view, 2> kOps = {"QuantizeLinear", "DequantizeLinear"};
+    return kOps;
+  }
+
   QDQFinalCleanupTransformer(bool enable_q_dq_cleanup) noexcept
       : GraphTransformer("QDQFinalCleanupTransformer", {}),
         enable_q_dq_cleanup_{enable_q_dq_cleanup} {

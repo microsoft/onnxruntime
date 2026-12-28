@@ -54,6 +54,14 @@ Module["webgpuInit"] = (setDefaultDevice) => {
    * @type {number|undefined}
    */
   let webgpuCurrentDeviceId = undefined;
+  /**
+   * the number of bytes that webgpuUploadExternalBufferAsync() has written since it last waited for the queue.
+   *
+   * reset after the creation of each WebGPU EP inference session, whether it succeeds or fails.
+   *
+   * @type {number}
+   */
+  let webgpuUploadBytesSinceWait = 0;
 
   /**
    * This function is called only when a custom device is used, during preparation of session options.
@@ -99,6 +107,7 @@ Module["webgpuInit"] = (setDefaultDevice) => {
 
     const deviceId = webgpuCurrentDeviceId;
     webgpuCurrentDeviceId = undefined;
+    webgpuUploadBytesSinceWait = 0;
 
     if (sessionHandle) {
       // when session created successfully
@@ -213,6 +222,9 @@ Module["webgpuInit"] = (setDefaultDevice) => {
     const srcArrayBuffer = data.buffer;
     const srcOffset = data.byteOffset;
     const srcLength = data.byteLength;
+    if (srcLength === 0) {
+      return;
+    }
     const size = Math.ceil(Number(srcLength) / 16) * 16;
 
     const gpuBuffer = WebGPU.getJsObject(bufferHandle);
@@ -257,5 +269,68 @@ Module["webgpuInit"] = (setDefaultDevice) => {
     );
     webgpuCurrentDevice.queue.submit([commandEncoder.finish()]);
     gpuBufferForUploading.destroy();
+  };
+
+  // Setup a callback function for loading external buffers (model weights) asynchronously, used by builds whose
+  // external data loader can wait (JSPI).
+  //
+  // webgpuUploadExternalBuffer() uploads each weight through a mapped staging buffer as large as the weight. The
+  // browser frees that memory only once the copy has run, so while a model loads, the staging memory of many weights
+  // can be alive at the same time. Instead, this writes the data with `GPUQueue.writeBuffer()` in chunks of
+  // UPLOAD_CHUNK_SIZE bytes, and waits for the queue after every UPLOAD_WAIT_SIZE bytes so that the browser can free
+  // the staging memory of the writes before it. (Writing without waiting doesn't help: the browser keeps the data of
+  // every write until it gets to run them.)
+  //
+  // Like the command buffer submitted by the staging copy, each write is ordered on the queue timeline when it is
+  // called, so the order relative to other GPU work is unchanged.
+  const UPLOAD_CHUNK_SIZE = 4 * 1024 * 1024;
+  const UPLOAD_WAIT_SIZE = 64 * 1024 * 1024;
+  Module.webgpuUploadExternalBufferAsync = async (bufferHandle, data) => {
+    const srcArrayBuffer = data.buffer;
+    const srcOffset = data.byteOffset;
+    const srcLength = data.byteLength;
+    if (srcLength === 0) {
+      return;
+    }
+    // Write the same bytes as the staging copy: the size rounded up to 16 bytes, zeros past the data.
+    const size = Math.ceil(Number(srcLength) / 16) * 16;
+    // writeBuffer() needs a size that is a multiple of 4 bytes, so the rest is written from a padded copy.
+    const alignedLength = srcLength - (srcLength % 4);
+
+    const gpuBuffer = WebGPU.getJsObject(bufferHandle);
+
+    // get current device
+    if (!webgpuCurrentDevice) {
+      const deviceHandle = _OrtGetWebGpuDevice(webgpuCurrentDeviceId);
+      webgpuCurrentDevice = WebGPU.getJsObject(deviceHandle);
+    }
+    const device = webgpuCurrentDevice;
+    const queue = device.queue;
+
+    const write = async (offset, buffer, bufferOffset, byteLength) => {
+      if (webgpuUploadBytesSinceWait >= UPLOAD_WAIT_SIZE) {
+        webgpuUploadBytesSinceWait = 0;
+        // Also stop waiting when the device is lost: the browser may then never settle onSubmittedWorkDone(), for
+        // example when its GPU process crashes.
+        await Promise.race([
+          device.lost.then((info) => {
+            throw new Error(`WebGPU device lost (${info.reason}): ${info.message}`);
+          }),
+          queue.onSubmittedWorkDone(),
+        ]);
+      }
+      queue.writeBuffer(gpuBuffer, offset, buffer, bufferOffset, byteLength);
+      webgpuUploadBytesSinceWait += byteLength;
+    };
+
+    for (let offset = 0; offset < alignedLength; offset += UPLOAD_CHUNK_SIZE) {
+      const chunkSize = Math.min(UPLOAD_CHUNK_SIZE, alignedLength - offset);
+      await write(offset, srcArrayBuffer, srcOffset + offset, chunkSize);
+    }
+    if (size > alignedLength) {
+      const tail = new Uint8Array(size - alignedLength);
+      tail.set(new Uint8Array(srcArrayBuffer, srcOffset + alignedLength, srcLength - alignedLength));
+      await write(alignedLength, tail.buffer, 0, tail.byteLength);
+    }
   };
 };

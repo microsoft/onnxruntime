@@ -34,7 +34,7 @@ class ShaderHelper final {
   //       - constants are defined as "const a:f32 = 1.0;". It's hard coded in the shader.
   //       - overridable constants are defined as "override a:f32 = 1.0;"  (may override or not)
   //                                           or "override b:u32;"        (must override)
-  //         the value can be overriden by pipeline creation config.
+  //         the value can be overridden by pipeline creation config.
   //
   // **
   // ** section: inputs and outputs
@@ -79,13 +79,14 @@ class ShaderHelper final {
 
   // Add an input variable to the shader.
   //
-  // depending on the usage of the variable, additional code may be generated.
+  // The name is logical, not a WGSL storage binding. Access storage only through
+  // the returned helper so backing-buffer ownership, offsets and segments apply.
   const ShaderVariableHelper& AddInput(const std::string& name,
                                        ShaderUsage usage = ShaderUsage::UseIndicesTypeAlias | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseUniform);
 
   // Add an output variable to the shader.
   //
-  // depending on the usage of the variable, additional code may be generated.
+  // As with inputs, storage reads and writes must use the returned helper.
   const ShaderVariableHelper& AddOutput(const std::string& name,
                                         ShaderUsage usage = ShaderUsage::UseIndicesTypeAlias | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseUniform);
 
@@ -152,15 +153,22 @@ class ShaderHelper final {
   // Generate source code.
   //
   // This function:
-  // - performs validation if neccessary,
+  // - performs validation if necessary,
   // - appends the ranks for variables to the shape_uniform_ranks.
   //   (The rank value is zero if no uniform is needed for the variable.)
+  // - optionally appends per-binding view-offset alignment requirements (in elements)
+  //   for inputs followed by outputs to view_offset_alignments.
   // - generates the final source code.
   //
   // \param code The generated full WGSL source code.
   // \param shape_uniform_ranks The ranks for variables that need a uniform for the shape.
+  // \param view_offset_alignments Optional per-input/output view-offset alignment requirements.
   //
-  Status GenerateSourceCode(std::string& code, std::vector<int>& shape_uniform_ranks);
+ public:
+  Status GenerateSourceCode(std::string& code, std::vector<int>& shape_uniform_ranks,
+                            std::vector<uint32_t>* view_offset_alignments = nullptr);
+
+ private:
   friend class ProgramManager;
 
   const WebGpuContext& webgpu_context_;
@@ -180,6 +188,7 @@ class ShaderHelper final {
   std::vector<std::unique_ptr<ShaderVariableHelper>> output_vars_;
   std::vector<std::unique_ptr<ShaderIndicesHelper>> indices_vars_;
   OStringStream additional_implementation_ss_;
+  OStringStream main_function_prologue_ss_;
   OStringStream body_ss_;
 };
 

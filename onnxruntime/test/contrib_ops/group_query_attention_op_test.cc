@@ -13,16 +13,23 @@
 #include <string>
 #include <type_traits>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "contrib_ops/cpu/bert/group_query_attention_helper.h"
+#include "core/common/inlined_containers.h"
+#include "core/mlas/inc/mlas.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "core/platform/env.h"
+#include "core/platform/threadpool.h"
 #include "test/common/tensor_op_test_utils.h"
 #include "test/providers/provider_test_utils.h"
+#include "test/unittest_util/framework_test_utils.h"
 #include "test/util/include/default_providers.h"
 #include "test/util/include/scoped_env_vars.h"
 #ifdef USE_CUDA
+#include "contrib_ops/cuda/bert/attention_kernel_options.h"
 #include "test/common/cuda_op_test_utils.h"
 #endif
 #if defined(USE_CUDA) || defined(USE_WEBGPU)
@@ -30,17 +37,343 @@
 #include "core/session/inference_session.h"
 #include "core/session/IOBinding.h"
 #include "test/test_environment.h"
-#include "test/unittest_util/framework_test_utils.h"
 #endif
 #ifdef USE_WEBGPU
 #include "contrib_ops/webgpu/bert/kv_cache_quantization.h"
 #include "core/framework/session_options.h"
+#if !defined(ORT_USE_EP_API_ADAPTERS)
+#include "core/providers/webgpu/webgpu_context.h"
+#endif
 #include "core/providers/webgpu/webgpu_provider_options.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
+#include "test/providers/webgpu/flash_attention_test_utils.h"
 #endif
 
 namespace onnxruntime {
 namespace test {
+
+#ifdef USE_WEBGPU
+#if !defined(ORT_USE_EP_API_ADAPTERS)
+TEST(GroupQueryAttentionTest, WebGpu_DenseMatrixDecode_WorkgroupStorageLimits) {
+  wgpu::Limits limits{};
+  limits.maxComputeInvocationsPerWorkgroup = 256;
+  limits.maxComputeWorkgroupSizeX = 256;
+  limits.maxComputeWorkgroupStorageSize = 16 * 1024;
+  EXPECT_TRUE(contrib::webgpu::FlashAttentionDecodeMatrixFitsDeviceLimits(4, limits));
+  limits.maxComputeWorkgroupStorageSize = 3387;
+  EXPECT_FALSE(contrib::webgpu::FlashAttentionDecodeMatrixFitsDeviceLimits(4, limits));
+}
+#endif
+
+TEST(GroupQueryAttentionTest, WebGpu_DenseMatrixDecode_WindowCoverage) {
+  constexpr int heads = 8, kv_heads = 2, head_size = 128;
+  struct TestCase {
+    int total, window, q_tokens, capacity;
+  };
+  // The four-query case sees keys 510 through 768 across its rows, spanning three 256-key splits.
+  for (const auto& [total, window, q_tokens, capacity] :
+       {TestCase{258, 258, 1, 320}, TestCase{259, 258, 1, 320}, TestCase{769, 256, 4, 832}}) {
+    SCOPED_TRACE(total);
+    auto ep = DefaultWebGpuExecutionProvider();
+    if (!ep) {
+      GTEST_SKIP() << "WebGPU is not available";
+    }
+    const InlinedVector<MLFloat16> q(q_tokens * heads * head_size, MLFloat16(0.0f));
+    const InlinedVector<MLFloat16> k(q_tokens * kv_heads * head_size, MLFloat16(0.0f));
+    const MLFloat16 new_value(2.0f);
+    const InlinedVector<MLFloat16> v(k.size(), new_value);
+    const InlinedVector<MLFloat16> pk(kv_heads * capacity * head_size, MLFloat16(0.0f));
+    InlinedVector<MLFloat16> pv(pk), expected(q);
+    const int past = total - q_tokens;
+    for (int h = 0; h < kv_heads; ++h) {
+      const auto offset = h * capacity * head_size;
+      const float value = h == 0 ? 0.125f : 0.5f;
+      std::fill_n(pv.begin() + offset, past * head_size, MLFloat16(value));
+      std::fill_n(pv.begin() + offset, head_size, MLFloat16(1.0f));
+      for (int row = 0; row < q_tokens; ++row) {
+        const int end = past + row + 1;
+        const int visible = std::min(end, window);
+        const float sum = (row + 1) * new_value.ToFloat() + (visible - row - 1) * value +
+                          (end == visible ? 1.0f - value : 0.0f);
+        std::fill_n(expected.begin() + (row * heads + h * (heads / kv_heads)) * head_size,
+                    (heads / kv_heads) * head_size, MLFloat16(sum / visible));
+      }
+    }
+
+    auto expected_v = pv;
+    for (int h = 0; h < kv_heads; ++h) {
+      std::fill_n(expected_v.begin() + (h * capacity + past) * head_size, q_tokens * head_size, new_value);
+    }
+
+    OpTester test("GroupQueryAttention", 1, kMSDomain);
+    test.AddAttribute<int64_t>("num_heads", heads);
+    test.AddAttribute<int64_t>("kv_num_heads", kv_heads);
+    test.AddAttribute<int64_t>("local_window_size", window);
+    test.AddInput<MLFloat16>("query", {1, q_tokens, heads * head_size}, q);
+    test.AddInput<MLFloat16>("key", {1, q_tokens, kv_heads * head_size}, k);
+    test.AddInput<MLFloat16>("value", {1, q_tokens, kv_heads * head_size}, v);
+    test.AddInput<MLFloat16>("past_key", {1, kv_heads, capacity, head_size}, pk);
+    test.AddInput<MLFloat16>("past_value", {1, kv_heads, capacity, head_size}, pv);
+    test.AddInput<int32_t>("seqlens_k", {1}, {total - 1});
+    test.AddInput<int32_t>("total_sequence_length", {1}, {total}, true);
+    test.AddOutput<MLFloat16>("output", {1, q_tokens, heads * head_size}, expected.data(), expected.size());
+    test.AddOutput<MLFloat16>("present_key", {1, kv_heads, capacity, head_size}, pk.data(), pk.size());
+    test.AddOutput<MLFloat16>("present_value", {1, kv_heads, capacity, head_size}, expected_v.data(), expected_v.size());
+    test.SetOutputTolerance(0.001f);
+    const FlashAttentionProgramTrace trace{*ep};
+    bool expect_matrix = false;
+#if !defined(ORT_USE_EP_API_ADAPTERS)
+    const auto& context = GetWebGpuTestContext(*ep);
+    expect_matrix = SupportsMixedPrecisionDecodeMatrix(context, q_tokens * (heads / kv_heads));
+#endif
+    test.ConfigEp(std::move(ep)).Config(trace.Options()).RunWithConfig();
+    if (expect_matrix) {
+      trace.Check({"FlashAttentionDenseDecodeMatrixReduce"}, "GroupQueryAttentionDecode");
+    } else {
+      trace.Check({}, "FlashAttentionDenseDecodeMatrix");
+    }
+  }
+}
+
+TEST(GroupQueryAttentionTest, WebGpu_MatrixPrefill_Fp32Accumulation) {
+  for (const int head_size : {128, 256}) {
+    SCOPED_TRACE(head_size);
+    auto ep = DefaultWebGpuExecutionProvider();
+    if (!ep) {
+      GTEST_SKIP() << "WebGPU is not available";
+    }
+    constexpr int sequence = 271, past = 17, capacity = 320, heads = 2;
+    constexpr int total = past + sequence;
+    const InlinedVector<MLFloat16> q(sequence * heads * head_size, MLFloat16(32.0f));
+    InlinedVector<MLFloat16> k(sequence * head_size), v(k.size());
+    InlinedVector<MLFloat16> pk(capacity * head_size, MLFloat16(0.0f)), pv(pk);
+    InlinedVector<MLFloat16> expected(q.size());
+    float sum = 0;
+    int count = 0;
+    for (int pos = 0; pos < total; ++pos) {
+      // QK exceeds FP16 range. Only even keys survive the stable softmax.
+      const auto key = MLFloat16(pos % 2 == 0 ? 32.0f : -32.0f);
+      // Isolate QK overflow from FP16 PV accumulation rounding on fallback paths.
+      const auto value = MLFloat16(pos == 0 ? 1.0f : 0.0f);
+      std::fill_n(pk.begin() + pos * head_size, head_size, key);
+      std::fill_n(pv.begin() + pos * head_size, head_size, value);
+      if (pos >= past) {
+        std::fill_n(k.begin() + (pos - past) * head_size, head_size, key);
+        std::fill_n(v.begin() + (pos - past) * head_size, head_size, value);
+      }
+      if (pos % 2 == 0) {
+        sum += value.ToFloat();
+        ++count;
+      }
+      if (pos >= past) {
+        std::fill_n(expected.begin() + (pos - past) * heads * head_size,
+                    heads * head_size, MLFloat16(sum / count));
+      }
+    }
+    OpTester tester("GroupQueryAttention", 1, onnxruntime::kMSDomain);
+    tester.AddAttribute<int64_t>("num_heads", heads);
+    tester.AddAttribute<int64_t>("kv_num_heads", 1);
+    tester.AddAttribute<int64_t>("causal", 1);
+    tester.AddInput<MLFloat16>("query", {1, sequence, heads * head_size}, q);
+    tester.AddInput<MLFloat16>("key", {1, sequence, head_size}, k);
+    tester.AddInput<MLFloat16>("value", {1, sequence, head_size}, v);
+    tester.AddInput<MLFloat16>("past_key", {1, 1, capacity, head_size}, pk);
+    tester.AddInput<MLFloat16>("past_value", {1, 1, capacity, head_size}, pv);
+    tester.AddInput<int32_t>("seqlens_k", {1}, {total - 1});
+    tester.AddInput<int32_t>("total_sequence_length", {1}, {total}, true);
+    tester.AddOutput<MLFloat16>("output", {1, sequence, heads * head_size}, expected.data(), expected.size());
+    tester.AddOutput<MLFloat16>("present_key", {1, 1, capacity, head_size}, pk.data(), pk.size());
+    tester.AddOutput<MLFloat16>("present_value", {1, 1, capacity, head_size}, pv.data(), pv.size());
+    tester.SetOutputTolerance(0.001f);
+    const bool expect_matrix = SupportsMixedPrecisionPrefill(*ep);
+    const FlashAttentionProgramTrace trace{*ep, head_size == 128};
+    tester.ConfigEp(std::move(ep)).Config(trace.Options()).RunWithConfig();
+    if (expect_matrix) {
+      trace.Check({"FlashAttentionPrefillSubgroupMatrix"});
+    } else {
+      trace.Check({"FlashAttention"}, "FlashAttentionPrefillSubgroupMatrix");
+    }
+  }
+}
+
+template <typename T>
+void TestWebGpuMatrixPrefill(int local_window_size) {
+  for (const int head_size : {128, 256}) {
+    constexpr bool causal = true;
+    SCOPED_TRACE(head_size);
+    SCOPED_TRACE(local_window_size);
+    constexpr int sequence = 257, past = 31, capacity = 320, heads = 2;
+    constexpr int total = past + sequence;
+    auto ep = DefaultWebGpuExecutionProvider();
+    if (!ep) {
+      GTEST_SKIP() << "WebGPU is not available";
+    }
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<float> distribution(-0.5f, 0.5f);
+    auto random_data = [&](size_t size) {
+      std::vector<T> data(size);
+      for (auto& value : data) value = T(distribution(rng));
+      return data;
+    };
+    auto q = random_data(sequence * heads * head_size);
+    auto k = random_data(sequence * head_size);
+    auto v = random_data(sequence * head_size);
+    auto pk = random_data(capacity * head_size);
+    auto pv = random_data(capacity * head_size);
+    std::fill(pk.begin() + total * head_size, pk.end(), T(0.0f));
+    std::fill(pv.begin() + total * head_size, pv.end(), T(0.0f));
+    auto expected_k = pk, expected_v = pv;
+    std::copy(k.begin(), k.end(), expected_k.begin() + past * head_size);
+    std::copy(v.begin(), v.end(), expected_v.begin() + past * head_size);
+    std::vector<T> expected(q.size());
+    std::vector<float> scores(total);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_size));
+    for (int row = 0; row < sequence; ++row) {
+      const int visible = past + row + 1;
+      const int first = local_window_size > 0 ? std::max(0, visible - local_window_size) : 0;
+      for (int head = 0; head < heads; ++head) {
+        const int offset = (row * heads + head) * head_size;
+        float maximum = std::numeric_limits<float>::lowest();
+        for (int pos = first; pos < visible; ++pos) {
+          float score = 0;
+          for (int d = 0; d < head_size; ++d) {
+            score += static_cast<float>(q[offset + d]) * static_cast<float>(expected_k[pos * head_size + d]);
+          }
+          scores[pos] = score * scale;
+          maximum = std::max(maximum, scores[pos]);
+        }
+        float denominator = 0;
+        for (int pos = first; pos < visible; ++pos) {
+          scores[pos] = std::exp(scores[pos] - maximum);
+          denominator += scores[pos];
+        }
+        for (int d = 0; d < head_size; ++d) {
+          float value = 0;
+          for (int pos = first; pos < visible; ++pos) {
+            value += scores[pos] * static_cast<float>(expected_v[pos * head_size + d]);
+          }
+          expected[offset + d] = T(value / denominator);
+        }
+      }
+    }
+    OpTester tester("GroupQueryAttention", 1, onnxruntime::kMSDomain);
+    tester.AddAttribute<int64_t>("num_heads", heads);
+    tester.AddAttribute<int64_t>("kv_num_heads", 1);
+    tester.AddAttribute<int64_t>("causal", causal);
+    tester.AddAttribute<int64_t>("local_window_size", local_window_size);
+    tester.AddInput<T>("query", {1, sequence, heads * head_size}, q);
+    tester.AddInput<T>("key", {1, sequence, head_size}, k);
+    tester.AddInput<T>("value", {1, sequence, head_size}, v);
+    tester.AddInput<T>("past_key", {1, 1, capacity, head_size}, pk);
+    tester.AddInput<T>("past_value", {1, 1, capacity, head_size}, pv);
+    tester.AddInput<int32_t>("seqlens_k", {1}, {total - 1});
+    tester.AddInput<int32_t>("total_sequence_length", {1}, {total}, true);
+    tester.AddOutput<T>("output", {1, sequence, heads * head_size}, expected);
+    tester.AddOutput<T>("present_key", {1, 1, capacity, head_size}, expected_k);
+    tester.AddOutput<T>("present_value", {1, 1, capacity, head_size}, expected_v);
+    tester.SetOutputTolerance(0.001f);
+    std::vector<std::unique_ptr<IExecutionProvider>> providers;
+    providers.push_back(std::move(ep));
+    tester.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+  }
+}
+
+TEST(GroupQueryAttentionTest, WebGpu_MatrixPrefill_QueryAndKvTailsWithPast) {
+  TestWebGpuMatrixPrefill<MLFloat16>(-1);
+}
+
+TEST(GroupQueryAttentionTest, WebGpu_MatrixPrefill_LocalWindow) {
+  TestWebGpuMatrixPrefill<MLFloat16>(65);
+  TestWebGpuMatrixPrefill<float>(65);
+}
+
+#endif
+
+#ifdef USE_CUDA
+// Restrict native H512 GQA to supported GPUs and compatible, unquantized grouped-head caches.
+TEST(GroupQueryAttentionTest, NativeH512FallbackEligibility) {
+  contrib::GroupQueryAttentionParameters parameters{};
+  parameters.sequence_length = 1;
+  parameters.is_first_prompt = false;
+  parameters.num_heads = 8;
+  parameters.kv_num_heads = 1;
+  parameters.head_size = 512;
+  parameters.past_kv_format = contrib::AttentionQkvFormat::Q_K_V_BNSH;
+  for (int device_major : {5, 6, 7, 8, 9, 10, 12}) {
+    EXPECT_EQ(contrib::cuda::PreferNativeGqa(parameters, device_major, false, false), device_major >= 8);
+  }
+  parameters.is_first_prompt = true;
+  EXPECT_FALSE(contrib::cuda::PreferNativeGqa(parameters, 8, false, false));
+  parameters.is_first_prompt = false;
+  for (int sequence_length : {0, 2, 8192, 16384}) {
+    parameters.sequence_length = sequence_length;
+    EXPECT_FALSE(contrib::cuda::PreferNativeGqa(parameters, 8, false, false));
+  }
+  parameters.sequence_length = 1;
+  EXPECT_FALSE(contrib::cuda::PreferNativeGqa(parameters, 8, true, false));
+  EXPECT_FALSE(contrib::cuda::PreferNativeGqa(parameters, 8, false, true));
+  parameters.use_smooth_softmax = true;
+  EXPECT_FALSE(contrib::cuda::PreferNativeGqa(parameters, 8, false, false));
+  parameters.use_smooth_softmax = false;
+  parameters.past_kv_format = contrib::AttentionQkvFormat::Q_K_V_BSNH;
+  EXPECT_FALSE(contrib::cuda::PreferNativeGqa(parameters, 8, false, false));
+  parameters.past_kv_format = contrib::AttentionQkvFormat::Q_K_V_BNSH;
+  parameters.kv_num_heads = parameters.num_heads;
+  EXPECT_FALSE(contrib::cuda::PreferNativeGqa(parameters, 8, false, false));
+  parameters.kv_num_heads = 1;
+  for (int head_size : {64, 128, 256}) {
+    parameters.head_size = head_size;
+    EXPECT_FALSE(contrib::cuda::PreferNativeGqa(parameters, 8, false, false));
+  }
+}
+#endif
+
+// Unknown L2 cache sizes retain the conservative FlashAttention block sizes.
+TEST(GroupQueryAttentionTest, FlashAttentionBlockSizesUseFallbackForUnknownL2Cache) {
+  constexpr int head_size = 128;
+
+  const auto zero_cache_sizes =
+      contrib::group_query_attention_helper::GetFlashAttentionBlockSizes(0, head_size);
+  const auto unavailable_cache_sizes =
+      contrib::group_query_attention_helper::GetFlashAttentionBlockSizes(-1, head_size);
+
+  EXPECT_EQ(zero_cache_sizes.q_block_size, 256);
+  EXPECT_EQ(zero_cache_sizes.kv_block_size, 256);
+  EXPECT_EQ(unavailable_cache_sizes.q_block_size, zero_cache_sizes.q_block_size);
+  EXPECT_EQ(unavailable_cache_sizes.kv_block_size, zero_cache_sizes.kv_block_size);
+}
+
+// A detected L2 cache permits the larger FlashAttention KV block.
+TEST(GroupQueryAttentionTest, FlashAttentionBlockSizesUseDetectedL2Cache) {
+  constexpr int head_size = 128;
+  constexpr int l2_cache_size = 4 * 1024 * 1024;
+
+  const auto block_sizes =
+      contrib::group_query_attention_helper::GetFlashAttentionBlockSizes(l2_cache_size, head_size);
+
+  EXPECT_EQ(block_sizes.q_block_size, 256);
+  EXPECT_EQ(block_sizes.kv_block_size, 1024);
+}
+
+TEST(GroupQueryAttentionTest, RequiresEqualQueryKeyValueHeadSizes) {
+  auto allocator = TestCPUExecutionProvider()->CreatePreferredAllocators()[0];
+  Tensor query(DataTypeImpl::GetType<float>(), TensorShape{1, 1, 16}, allocator);
+  Tensor key(DataTypeImpl::GetType<float>(), TensorShape{1, 1, 8}, allocator);
+  Tensor value(DataTypeImpl::GetType<float>(), TensorShape{1, 1, 8}, allocator);
+  Tensor wider_value(DataTypeImpl::GetType<float>(), TensorShape{1, 1, 16}, allocator);
+  int batch_size = 0, sequence_length = 0, kv_sequence_length = 0;
+  int q_hidden_size = 0, kv_hidden_size = 0, head_size = 0;
+  auto check_value = [&](const Tensor& input_value) {
+    return contrib::group_query_attention_helper::Check_Q_K_V(
+        &query, &key, &input_value, 2, 1, batch_size, sequence_length, kv_sequence_length,
+        q_hidden_size, kv_hidden_size, head_size);
+  };
+  ASSERT_STATUS_OK(check_value(value));
+  EXPECT_EQ(head_size, 8);
+  const auto status = check_value(wider_value);
+  ASSERT_FALSE(status.IsOK());
+  EXPECT_EQ(status.ErrorMessage(), "Input 'value' is expected to have same hidden size as key.");
+}
 
 // Selects which EP backs a GQA test helper. Modeled as a single enum (rather
 // than two bools) so adding a new EP later does not silently fall through to
@@ -191,7 +524,8 @@ static void RunGQACausalMaskTest(
     const std::vector<float>& expected_output,
     OpTester::ExpectResult expect = OpTester::ExpectResult::kExpectSuccess,
     const std::string& expected_message = "",
-    std::optional<int64_t> local_window_size = std::nullopt) {
+    std::optional<int64_t> local_window_size = std::nullopt,
+    std::optional<int32_t> query_seqlens = std::nullopt) {
   constexpr int batch_size = 1;
   constexpr int sequence_length = 2;
   constexpr int num_heads = 1;
@@ -242,6 +576,13 @@ static void RunGQACausalMaskTest(
   tester.AddOptionalInputEdge<int64_t>();  // position_ids
   tester.AddOptionalInputEdge<T>();        // attention_bias
   tester.AddOptionalInputEdge<T>();        // head_sink
+  if (query_seqlens.has_value()) {
+    tester.AddOptionalInputEdge<T>();  // k_scale
+    tester.AddOptionalInputEdge<T>();  // v_scale
+    tester.AddOptionalInputEdge<T>();  // q_norm_weight
+    tester.AddOptionalInputEdge<T>();  // k_norm_weight
+    tester.AddInput<int32_t>("query_seqlens", {batch_size}, {*query_seqlens});
+  }
 
   tester.AddOutput<T>("output", {batch_size, sequence_length, hidden_size}, convert(expected_output));
   tester.AddOutput<T>("present_key", {batch_size, kv_num_heads, sequence_length, head_size},
@@ -367,11 +708,9 @@ TEST(GroupQueryAttentionTest, QuantizedWindowedCacheRaggedBiasOffsetsDecode_CPU)
   constexpr int head_size = 256;
   constexpr int hidden_size = num_heads * head_size;
 
-  const int l2_cache_size = std::max(Env::Default().GetL2CacheSize(), 1);
-  const int kv_block_size = std::max(l2_cache_size / (static_cast<int>(sizeof(float)) * 4 *
-                                                      (head_size + head_size)),
-                                     1);
-  const int cache_capacity = 2 * kv_block_size;
+  const auto block_sizes =
+      contrib::group_query_attention_helper::GetFlashAttentionBlockSizes(Env::Default().GetL2CacheSize(), head_size);
+  const int cache_capacity = 2 * block_sizes.kv_block_size;
   const int total_sequence_length = cache_capacity + 2;
   const size_t cache_elements = static_cast<size_t>(batch_size) * kv_num_heads * cache_capacity * head_size;
 
@@ -478,17 +817,21 @@ struct WindowedCacheState {
 // Runs one GroupQueryAttention step against a windowed cache of `capacity` positions and returns
 // the present buffers. Queries are zero, so attention is uniform over the unmasked positions and
 // the output of a query is the mean of the values it can see. The step's keys encode the absolute
-// positions `[past_length, past_length + S)`.
+// positions `[past_length, past_length + S)`. A positive `valid_step_length` marks the step as a
+// right-padded chunk of which only that many leading rows are real tokens (query_seqlens).
 WindowedCacheState RunWindowedCacheStep(int capacity,
                                         int window,
                                         int past_length,
                                         const std::vector<float>& step_values,
-                                        const WindowedCacheState& past) {
+                                        const WindowedCacheState& past,
+                                        int valid_step_length = -1) {
   constexpr int batch_size = 1;
   constexpr int num_heads = 1;
   constexpr int kv_num_heads = 1;
   const int step_length = static_cast<int>(step_values.size()) / kWindowedHeadSize;
+  const int effective_step_length = valid_step_length > 0 ? valid_step_length : step_length;
   const int total_length = past_length + step_length;
+  const int valid_total_length = past_length + effective_step_length;
   const size_t cache_elements = static_cast<size_t>(capacity) * kWindowedHeadSize;
 
   OpTester tester("GroupQueryAttention", 1, onnxruntime::kMSDomain);
@@ -504,13 +847,21 @@ WindowedCacheState RunWindowedCacheStep(int capacity,
   tester.AddInput<float>("value", {batch_size, step_length, kWindowedHeadSize}, step_values);
   tester.AddInput<float>("past_key", {batch_size, kv_num_heads, capacity, kWindowedHeadSize}, past.key);
   tester.AddInput<float>("past_value", {batch_size, kv_num_heads, capacity, kWindowedHeadSize}, past.value);
-  tester.AddInput<int32_t>("seqlens_k", {batch_size}, {total_length - 1});
+  tester.AddInput<int32_t>("seqlens_k", {batch_size}, {valid_total_length - 1});
   tester.AddInput<int32_t>("total_sequence_length", {1}, {total_length}, /*is_initializer=*/true);
   tester.AddOptionalInputEdge<float>();    // cos_cache
   tester.AddOptionalInputEdge<float>();    // sin_cache
   tester.AddOptionalInputEdge<int64_t>();  // position_ids
   tester.AddOptionalInputEdge<float>();    // attention_bias
   tester.AddOptionalInputEdge<float>();    // head_sink
+  if (valid_step_length > 0) {
+    // A right-padded chunk: only the first `valid_step_length` rows of the step are real tokens.
+    tester.AddOptionalInputEdge<float>();  // k_scale
+    tester.AddOptionalInputEdge<float>();  // v_scale
+    tester.AddOptionalInputEdge<float>();  // q_norm_weight
+    tester.AddOptionalInputEdge<float>();  // k_norm_weight
+    tester.AddInput<int32_t>("query_seqlens", {batch_size}, {valid_step_length});
+  }
 
   // Declared expected values are placeholders; the custom verifier below captures the fetches.
   tester.AddOutput<float>("output", {batch_size, step_length, kWindowedHeadSize}, zeros);
@@ -622,6 +973,44 @@ TEST(GroupQueryAttentionTest, WindowedCacheMultiTokenStepMatchesSingleTokenSteps
   }
 }
 
+TEST(GroupQueryAttentionTest, WindowedCacheRightPaddedChunkMatchesUnpadded_CPU) {
+  constexpr int capacity = 6;
+  constexpr int window = 4;
+  constexpr int padded_chunk_length = 4;
+
+  // The prefill lengths put the chunk before, across and past the first eviction boundary, so the
+  // step runs both in place and through the staging cache.
+  for (const int prefill_length : {3, 5, 8, 11}) {
+    const WindowedCacheState prefill =
+        RunWindowedCacheStep(capacity, window, 0, WindowedValueRows(0, prefill_length),
+                             EmptyWindowedCache(capacity));
+
+    for (int valid_chunk_length = 1; valid_chunk_length <= padded_chunk_length; ++valid_chunk_length) {
+      SCOPED_TRACE(MakeString("prefill_length=", prefill_length, " valid_chunk_length=", valid_chunk_length));
+      std::vector<float> padded_values = WindowedValueRows(prefill_length, valid_chunk_length);
+      padded_values.resize(static_cast<size_t>(padded_chunk_length) * kWindowedHeadSize, 999.0f);
+
+      const WindowedCacheState padded_step =
+          RunWindowedCacheStep(capacity, window, prefill_length, padded_values, prefill, valid_chunk_length);
+      const WindowedCacheState unpadded_step =
+          RunWindowedCacheStep(capacity, window, prefill_length, WindowedValueRows(prefill_length, valid_chunk_length),
+                               prefill);
+
+      const int total_length = prefill_length + valid_chunk_length;
+      ExpectResidentRange(padded_step, total_length, capacity, window);
+      const int resident = WindowedResidentCount(total_length, capacity, window);
+      const size_t resident_elements = static_cast<size_t>(resident) * kWindowedHeadSize;
+      for (size_t i = 0; i < resident_elements; ++i) {
+        EXPECT_EQ(padded_step.value[i], unpadded_step.value[i]) << "present_value element " << i;
+        EXPECT_EQ(padded_step.key[i], unpadded_step.key[i]) << "present_key element " << i;
+      }
+      for (size_t i = 0; i < unpadded_step.output.size(); ++i) {
+        EXPECT_NEAR(padded_step.output[i], unpadded_step.output[i], 1e-4f) << "output element " << i;
+      }
+    }
+  }
+}
+
 TEST(GroupQueryAttentionTest, WindowedCacheRejectedDraftTokensNeedNoCacheEdit_CPU) {
   constexpr int capacity = 6;
   constexpr int window = 4;
@@ -700,6 +1089,571 @@ TEST(GroupQueryAttentionTest, InvalidCausalValue_CUDA) {
       OpTester::ExpectResult::kExpectFailure, "causal must be 0 or 1.");
 }
 
+TEST(GroupQueryAttentionTest, QuerySeqlensBidirectionalRejected_CPU) {
+  RunGQACausalMaskTest<float>(
+      GqaTargetEp::kCpu, 0, std::vector<float>(16, 0.0f),
+      OpTester::ExpectResult::kExpectFailure,
+      "GroupQueryAttention (CPU): query_seqlens requires causal=1.", std::nullopt, 2);
+}
+
+// A query chunk without a KV cache has no past tokens, so right-padded chunks are not expressible.
+TEST(GroupQueryAttentionTest, QuerySeqlensWithoutPastRejected_CPU) {
+  RunGQACausalMaskTest<float>(
+      GqaTargetEp::kCpu, 1, std::vector<float>(16, 0.0f),
+      OpTester::ExpectResult::kExpectFailure,
+      "query_seqlens requires past_key and past_value to be present.", std::nullopt, 2);
+}
+
+TEST(GroupQueryAttentionTest, QuerySeqlensBidirectionalRejected_CUDA) {
+  RunGQACausalMaskTest<MLFloat16>(
+      GqaTargetEp::kCuda, 0, std::vector<float>(16, 0.0f),
+      OpTester::ExpectResult::kExpectFailure,
+      "GroupQueryAttention (CUDA): query_seqlens requires causal=1.", std::nullopt, 2);
+}
+
+// A query chunk without a KV cache has no past tokens, so right-padded chunks are not expressible.
+TEST(GroupQueryAttentionTest, QuerySeqlensWithoutPastRejected_CUDA) {
+  RunGQACausalMaskTest<MLFloat16>(
+      GqaTargetEp::kCuda, 1, std::vector<float>(16, 0.0f),
+      OpTester::ExpectResult::kExpectFailure,
+      "query_seqlens requires past_key and past_value to be present.", std::nullopt, 2);
+}
+
+struct GqaQuerySeqlensCase {
+  int batch_size = 1;
+  int sequence_length = 8;                // S: length of the (padded) query chunk
+  int cache_capacity = 32;                // C: length of the present KV buffers
+  std::optional<int> past_buffer_length;  // length of the past KV buffers when the cache grows to C (default C)
+  int total_sequence_length = 32;         // X: input 6, only an upper bound when query_seqlens is given
+  std::vector<int32_t> seqlens_k;         // T - 1 per batch entry
+  std::vector<int32_t> query_seqlens;     // Q per batch entry
+  std::optional<std::vector<int64_t>> query_seqlens_shape;
+  std::optional<int> kv_sequence_length;  // length of the new key/value when it differs from S
+  bool omit_present_outputs = false;      // leave present_key / present_value unconnected
+};
+
+// Appends one right-padded query chunk to a past/present KV cache through query_seqlens (input 16) and
+// compares the result with closed-form values. The query is zero, so attention is uniform over the causal
+// window. Cache row k holds k + 1 below the past length P and -100 above it, the valid new rows hold
+// P + r + 1, and the padding rows hold 1000. A valid query row s therefore outputs (P + s + 2) / 2 only if
+// the chunk was appended at P, masked against P + s, and never read a stale or a padding row.
+template <typename T>
+static void RunGQAQuerySeqlensTest(GqaTargetEp target_ep,
+                                   const GqaQuerySeqlensCase& test_case,
+                                   OpTester::ExpectResult expect = OpTester::ExpectResult::kExpectSuccess,
+                                   const std::string& expected_message = "") {
+  constexpr int num_heads = 2;
+  constexpr int kv_num_heads = 1;
+  constexpr int head_size = 8;
+  constexpr int hidden_size = num_heads * head_size;
+  constexpr int kv_hidden_size = kv_num_heads * head_size;
+  const int batch_size = test_case.batch_size;
+  const int sequence_length = test_case.sequence_length;
+  const int kv_sequence_length = test_case.kv_sequence_length.value_or(sequence_length);
+  const int capacity = test_case.cache_capacity;
+  const int past_rows = test_case.past_buffer_length.value_or(capacity);
+
+  auto execution_provider = MakeExecutionProviderForGqaTest(target_ep);
+  if (!execution_provider) {
+    GTEST_SKIP() << "Requested execution provider is not available";
+  }
+
+  std::vector<int> past_length(batch_size, 0);
+  std::vector<int> valid_length(batch_size, 0);
+  if (expect == OpTester::ExpectResult::kExpectSuccess) {
+    for (int b = 0; b < batch_size; ++b) {
+      valid_length[b] = test_case.query_seqlens[b];
+      past_length[b] = test_case.seqlens_k[b] + 1 - valid_length[b];
+    }
+  }
+
+  std::vector<T> query(static_cast<size_t>(batch_size) * sequence_length * hidden_size, T(0.0f));
+  std::vector<T> key(static_cast<size_t>(batch_size) * kv_sequence_length * kv_hidden_size);
+  std::vector<T> value(key.size());
+  std::vector<T> past_key(static_cast<size_t>(batch_size) * past_rows * head_size);
+  std::vector<T> past_value(past_key.size());
+  for (int b = 0; b < batch_size; ++b) {
+    for (int r = 0; r < kv_sequence_length; ++r) {
+      const T row_value(r < valid_length[b] ? static_cast<float>(past_length[b] + r + 1) : 1000.0f);
+      const auto offset = (static_cast<size_t>(b) * kv_sequence_length + r) * kv_hidden_size;
+      std::fill_n(key.begin() + offset, kv_hidden_size, row_value);
+      std::fill_n(value.begin() + offset, kv_hidden_size, row_value);
+    }
+    for (int k = 0; k < past_rows; ++k) {
+      const T row_value(k < past_length[b] ? static_cast<float>(k + 1) : -100.0f);
+      const auto offset = (static_cast<size_t>(b) * past_rows + k) * head_size;
+      std::fill_n(past_key.begin() + offset, head_size, row_value);
+      std::fill_n(past_value.begin() + offset, head_size, row_value);
+    }
+  }
+
+  OpTester tester("GroupQueryAttention", 1, onnxruntime::kMSDomain);
+  tester.AddAttribute<int64_t>("num_heads", num_heads);
+  tester.AddAttribute<int64_t>("kv_num_heads", kv_num_heads);
+  tester.AddInput<T>("query", {batch_size, sequence_length, hidden_size}, query);
+  tester.AddInput<T>("key", {batch_size, kv_sequence_length, kv_hidden_size}, key);
+  tester.AddInput<T>("value", {batch_size, kv_sequence_length, kv_hidden_size}, value);
+  tester.AddInput<T>("past_key", {batch_size, kv_num_heads, past_rows, head_size}, past_key);
+  tester.AddInput<T>("past_value", {batch_size, kv_num_heads, past_rows, head_size}, past_value);
+  tester.AddInput<int32_t>("seqlens_k", {batch_size}, test_case.seqlens_k);
+  tester.AddInput<int32_t>("total_sequence_length", {1}, {test_case.total_sequence_length});
+  tester.AddOptionalInputEdge<T>();        // cos_cache
+  tester.AddOptionalInputEdge<T>();        // sin_cache
+  tester.AddOptionalInputEdge<int64_t>();  // position_ids
+  tester.AddOptionalInputEdge<T>();        // attention_bias
+  tester.AddOptionalInputEdge<T>();        // head_sink
+  tester.AddOptionalInputEdge<float>();    // k_scale
+  tester.AddOptionalInputEdge<float>();    // v_scale
+  tester.AddOptionalInputEdge<T>();        // q_norm_weight
+  tester.AddOptionalInputEdge<T>();        // k_norm_weight
+  tester.AddInput<int32_t>("query_seqlens", test_case.query_seqlens_shape.value_or(std::vector<int64_t>{batch_size}),
+                           test_case.query_seqlens);
+
+  tester.AddOutput<T>("output", {batch_size, sequence_length, hidden_size},
+                      std::vector<T>(static_cast<size_t>(batch_size) * sequence_length * hidden_size, T(0.0f)));
+  if (test_case.omit_present_outputs) {
+    tester.AddOptionalOutputEdge<T>();  // present_key
+    tester.AddOptionalOutputEdge<T>();  // present_value
+  } else {
+    tester.AddOutput<T>("present_key", {batch_size, kv_num_heads, capacity, head_size},
+                        std::vector<T>(static_cast<size_t>(batch_size) * capacity * head_size, T(0.0f)));
+    tester.AddOutput<T>("present_value", {batch_size, kv_num_heads, capacity, head_size},
+                        std::vector<T>(static_cast<size_t>(batch_size) * capacity * head_size, T(0.0f)));
+  }
+
+  tester.SetCustomOutputVerifier([=](const std::vector<OrtValue>& fetches, const std::string& /*provider_type*/) {
+    ASSERT_EQ(fetches.size(), size_t{3});
+    const T* output = fetches[0].Get<Tensor>().Data<T>();
+    const T* present_key = fetches[1].Get<Tensor>().Data<T>();
+    const T* present_value = fetches[2].Get<Tensor>().Data<T>();
+    ASSERT_EQ(fetches[1].Get<Tensor>().Shape().Size(), static_cast<int64_t>(batch_size) * capacity * head_size);
+    for (int b = 0; b < batch_size; ++b) {
+      for (int s = 0; s < valid_length[b]; ++s) {
+        const float expected = static_cast<float>(past_length[b] + s + 2) / 2.0f;
+        for (int d = 0; d < hidden_size; ++d) {
+          const float actual = static_cast<float>(output[(static_cast<size_t>(b) * sequence_length + s) * hidden_size + d]);
+          EXPECT_NEAR(actual, expected, 0.1f) << "batch=" << b << " row=" << s << " channel=" << d
+                                              << " past=" << past_length[b] << " valid=" << valid_length[b];
+        }
+      }
+      // Rows [0, P + Q) of the cache are the past followed by the valid new rows; later rows are unspecified.
+      for (int k = 0; k < past_length[b] + valid_length[b]; ++k) {
+        for (int d = 0; d < head_size; ++d) {
+          const auto index = (static_cast<size_t>(b) * capacity + k) * head_size + d;
+          EXPECT_EQ(static_cast<float>(present_key[index]), static_cast<float>(k + 1))
+              << "present_key batch=" << b << " row=" << k;
+          EXPECT_EQ(static_cast<float>(present_value[index]), static_cast<float>(k + 1))
+              << "present_value batch=" << b << " row=" << k;
+        }
+      }
+    }
+  });
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(std::move(execution_provider));
+  tester.Run(expect, expected_message, {}, nullptr, &execution_providers);
+}
+
+template <typename T>
+static void RunGQAQuerySeqlensGoldenTest(GqaTargetEp target_ep) {
+  // Chunks of 8 rows on a 32-row cache. (seqlens_k, query_seqlens) -> (past, valid) = (T - Q, Q) with T = seqlens_k + 1.
+  struct Step {
+    int32_t seqlens_k;
+    int32_t query_seqlens;
+  };
+  const std::vector<Step> steps = {
+      {7, 8},   // (0, 8): first chunk, full
+      {15, 8},  // (8, 8): later chunk, full
+      {18, 3},  // (16, 3): last chunk of a prompt, right-padded
+      {4, 5},   // (0, 5): short first chunk, right-padded
+      {23, 1},  // (23, 1): a single valid row in a padded chunk
+  };
+  for (const auto& step : steps) {
+    // total_sequence_length is an upper bound: the tightest value that passes the existing input checks
+    // (at least the chunk length) and the cache capacity must give the same result.
+    for (int32_t total_sequence_length : {std::max(step.seqlens_k + 1, 8), 32}) {
+      SCOPED_TRACE(MakeString("seqlens_k=", step.seqlens_k, " query_seqlens=", step.query_seqlens,
+                              " total_sequence_length=", total_sequence_length));
+      GqaQuerySeqlensCase test_case;
+      test_case.total_sequence_length = total_sequence_length;
+      test_case.seqlens_k = {step.seqlens_k};
+      test_case.query_seqlens = {step.query_seqlens};
+      RunGQAQuerySeqlensTest<T>(target_ep, test_case);
+    }
+  }
+
+  // Single-token decode honors explicit lengths, including an idle batch entry.
+  GqaQuerySeqlensCase decode;
+  decode.batch_size = 2;
+  decode.sequence_length = 1;
+  decode.seqlens_k = {19, 7};
+  decode.query_seqlens = {0, 1};
+  RunGQAQuerySeqlensTest<T>(target_ep, decode);
+
+  // A cache that grows between steps: past_key/past_value hold only the `past_rows` cached tokens, while the
+  // present buffers have total_sequence_length rows. total_sequence_length is just an upper bound, so it need not
+  // equal past_rows + sequence_length (8).
+  struct GrowingCache {
+    int past_rows;
+    int32_t seqlens_k;
+    int32_t query_seqlens;
+    int32_t total_sequence_length;
+  };
+  for (const auto& grow : std::vector<GrowingCache>{{4, 4, 1, 12}, {4, 4, 1, 16}, {4, 6, 3, 16}, {10, 12, 3, 32}}) {
+    SCOPED_TRACE(MakeString("growing cache: past_rows=", grow.past_rows, " seqlens_k=", grow.seqlens_k,
+                            " query_seqlens=", grow.query_seqlens,
+                            " total_sequence_length=", grow.total_sequence_length));
+    GqaQuerySeqlensCase growing;
+    growing.past_buffer_length = grow.past_rows;
+    growing.cache_capacity = grow.total_sequence_length;
+    growing.total_sequence_length = grow.total_sequence_length;
+    growing.seqlens_k = {grow.seqlens_k};
+    growing.query_seqlens = {grow.query_seqlens};
+    RunGQAQuerySeqlensTest<T>(target_ep, growing);
+  }
+}
+
+TEST(GroupQueryAttentionTest, QuerySeqlensRightPaddedChunk_CUDA) {
+  if (!DefaultCudaExecutionProvider()) {
+    GTEST_SKIP() << "CUDA EP not available";
+  }
+  // Fused kernels (flash, memory-efficient) and the unfused fallback have separate masking code.
+  for (const auto& [disable_flash, disable_memory_efficient] :
+       std::vector<std::pair<const char*, const char*>>{{"0", "0"}, {"1", "0"}, {"1", "1"}}) {
+    SCOPED_TRACE(MakeString("ORT_DISABLE_FLASH_ATTENTION=", disable_flash,
+                            " ORT_DISABLE_MEMORY_EFFICIENT_ATTENTION=", disable_memory_efficient));
+    ScopedEnvironmentVariables scoped_env_vars{{
+        {"ORT_DISABLE_FLASH_ATTENTION", disable_flash},
+        {"ORT_DISABLE_MEMORY_EFFICIENT_ATTENTION", disable_memory_efficient},
+        {"ORT_ENABLE_CUDNN_FLASH_ATTENTION", "0"},
+    }};
+    RunGQAQuerySeqlensGoldenTest<MLFloat16>(GqaTargetEp::kCuda);
+#ifdef USE_CUDA
+    if (HasCudaEnvironment(800)) {
+      RunGQAQuerySeqlensGoldenTest<BFloat16>(GqaTargetEp::kCuda);
+    }
+#endif
+  }
+}
+
+TEST(GroupQueryAttentionTest, QuerySeqlensBatchedChunks_CUDA) {
+  for (const auto& [disable_flash, disable_memory_efficient] :
+       std::vector<std::pair<const char*, const char*>>{{"0", "0"}, {"1", "0"}, {"1", "1"}}) {
+    ScopedEnvironmentVariables scoped_env_vars{{
+        {"ORT_DISABLE_FLASH_ATTENTION", disable_flash},
+        {"ORT_DISABLE_MEMORY_EFFICIENT_ATTENTION", disable_memory_efficient},
+        {"ORT_ENABLE_CUDNN_FLASH_ATTENTION", "0"},
+        {"ORT_ENABLE_XQA", "0"},
+    }};
+    for (const auto& valid : std::vector<std::vector<int32_t>>{{1, 8}, {0, 3}, {0, 0}}) {
+      GqaQuerySeqlensCase test_case;
+      test_case.batch_size = 2;
+      test_case.seqlens_k = {15, 15};
+      test_case.query_seqlens = valid;
+      RunGQAQuerySeqlensTest<MLFloat16>(GqaTargetEp::kCuda, test_case);
+    }
+    GqaQuerySeqlensCase mixed;
+    mixed.batch_size = 2;
+    mixed.seqlens_k = {7, 15};
+    mixed.query_seqlens = {8, 8};
+    RunGQAQuerySeqlensTest<MLFloat16>(GqaTargetEp::kCuda, mixed);
+  }
+}
+
+TEST(GroupQueryAttentionTest, QuerySeqlensWrongShapeRejected_CUDA) {
+  GqaQuerySeqlensCase test_case;
+  test_case.seqlens_k = {7};
+  test_case.query_seqlens = {8, 8};
+  test_case.query_seqlens_shape = std::vector<int64_t>{2};
+  RunGQAQuerySeqlensTest<MLFloat16>(
+      GqaTargetEp::kCuda, test_case, OpTester::ExpectResult::kExpectFailure,
+      "query_seqlens must be a 1D tensor of shape (batch_size=1)");
+}
+
+// The CPU flash and non-flash attention paths have separate masking and KV-concat code, so both run.
+TEST(GroupQueryAttentionTest, QuerySeqlensRightPaddedChunk_CPU) {
+  for (const char* disable_flash : {"0", "1"}) {
+    SCOPED_TRACE(MakeString("ORT_GQA_DISABLE_FLASH_ATTENTION=", disable_flash));
+    ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{{"ORT_GQA_DISABLE_FLASH_ATTENTION", disable_flash}}};
+    RunGQAQuerySeqlensGoldenTest<float>(GqaTargetEp::kCpu);
+    RunGQAQuerySeqlensGoldenTest<MLFloat16>(GqaTargetEp::kCpu);
+  }
+}
+
+// The goldens above use zero queries and constant values, which cannot see rotary positions or how a packed
+// QKV row is split. Here the inputs depend on the position and the rotary cache differs per position, so a padded
+// chunk only matches the unpadded chunk of its valid rows if the valid rows are rotated at [P, P + Q) rather than
+// at the positions the padded length would imply, and if the padding rows stay out of the cache and the scores.
+static void RunQuerySeqlensChunkMatchesUnpaddedTest(bool packed_qkv, bool do_rotary) {
+  constexpr int num_heads = 2;
+  constexpr int kv_num_heads = 1;
+  constexpr int head_size = 16;
+  constexpr int half_rotary = head_size / 2;
+  constexpr int hidden_size = num_heads * head_size;
+  constexpr int kv_hidden_size = kv_num_heads * head_size;
+  constexpr int packed_width = hidden_size + 2 * kv_hidden_size;
+  constexpr int capacity = 32;
+  constexpr int past_length = 5;
+  constexpr int padded_length = 4;
+
+  auto pattern = [](int count, float phase) {
+    std::vector<float> values(count);
+    for (int i = 0; i < count; ++i) {
+      values[i] = std::sin(0.37f * static_cast<float>(i) + phase);
+    }
+    return values;
+  };
+  std::vector<float> cos_cache(capacity * half_rotary);
+  std::vector<float> sin_cache(cos_cache.size());
+  for (int position = 0; position < capacity; ++position) {
+    for (int d = 0; d < half_rotary; ++d) {
+      const float angle = 0.25f * static_cast<float>(position) / static_cast<float>(d + 1);
+      cos_cache[position * half_rotary + d] = std::cos(angle);
+      sin_cache[position * half_rotary + d] = std::sin(angle);
+    }
+  }
+
+  const std::vector<float> query = pattern(padded_length * hidden_size, 0.1f);
+  const std::vector<float> key = pattern(padded_length * kv_hidden_size, 0.7f);
+  const std::vector<float> value = pattern(padded_length * kv_hidden_size, 1.3f);
+  // Row r of a packed QKV input is [q_r | k_r | v_r].
+  std::vector<float> packed(static_cast<size_t>(padded_length) * packed_width);
+  for (int r = 0; r < padded_length; ++r) {
+    auto row = packed.begin() + static_cast<size_t>(r) * packed_width;
+    row = std::copy_n(query.begin() + r * hidden_size, hidden_size, row);
+    row = std::copy_n(key.begin() + r * kv_hidden_size, kv_hidden_size, row);
+    std::copy_n(value.begin() + r * kv_hidden_size, kv_hidden_size, row);
+  }
+  // Rows [0, P) of the cache are past tokens; the rows after them are stale and must never be read.
+  std::vector<float> past_key = pattern(capacity * head_size, 2.1f);
+  std::vector<float> past_value = pattern(capacity * head_size, 2.9f);
+  std::fill(past_key.begin() + past_length * head_size, past_key.end(), -100.0f);
+  std::fill(past_value.begin() + past_length * head_size, past_value.end(), -100.0f);
+
+  struct StepResult {
+    std::vector<float> output;
+    std::vector<float> present_key;
+    std::vector<float> present_value;
+  };
+
+  // `padded` runs a chunk of padded_length rows of which the first `valid` are real, with the cache capacity as
+  // total_sequence_length; otherwise the chunk is just the `valid` real rows.
+  auto run_chunk = [&](int valid, bool padded) {
+    const int rows = padded ? padded_length : valid;
+    auto chunk_rows = [&](std::vector<float> data, int row_width) {
+      data.resize(static_cast<size_t>(rows) * row_width);
+      std::fill(data.begin() + valid * row_width, data.end(), 1000.0f);
+      return data;
+    };
+
+    OpTester tester("GroupQueryAttention", 1, onnxruntime::kMSDomain);
+    tester.AddAttribute<int64_t>("num_heads", num_heads);
+    tester.AddAttribute<int64_t>("kv_num_heads", kv_num_heads);
+    tester.AddAttribute<int64_t>("do_rotary", do_rotary ? 1 : 0);
+    if (packed_qkv) {
+      tester.AddInput<float>("query", {1, rows, packed_width}, chunk_rows(packed, packed_width));
+      tester.AddOptionalInputEdge<float>();  // key
+      tester.AddOptionalInputEdge<float>();  // value
+    } else {
+      tester.AddInput<float>("query", {1, rows, hidden_size}, chunk_rows(query, hidden_size));
+      tester.AddInput<float>("key", {1, rows, kv_hidden_size}, chunk_rows(key, kv_hidden_size));
+      tester.AddInput<float>("value", {1, rows, kv_hidden_size}, chunk_rows(value, kv_hidden_size));
+    }
+    tester.AddInput<float>("past_key", {1, kv_num_heads, capacity, head_size}, past_key);
+    tester.AddInput<float>("past_value", {1, kv_num_heads, capacity, head_size}, past_value);
+    tester.AddInput<int32_t>("seqlens_k", {1}, {past_length + valid - 1});
+    tester.AddInput<int32_t>("total_sequence_length", {1}, {padded ? capacity : past_length + valid});
+    if (do_rotary) {
+      tester.AddInput<float>("cos_cache", {capacity, half_rotary}, cos_cache);
+      tester.AddInput<float>("sin_cache", {capacity, half_rotary}, sin_cache);
+    } else if (padded) {
+      tester.AddOptionalInputEdge<float>();  // cos_cache
+      tester.AddOptionalInputEdge<float>();  // sin_cache
+    }
+    if (padded) {
+      tester.AddOptionalInputEdge<int64_t>();  // position_ids
+      tester.AddOptionalInputEdge<float>();    // attention_bias
+      tester.AddOptionalInputEdge<float>();    // head_sink
+      tester.AddOptionalInputEdge<float>();    // k_scale
+      tester.AddOptionalInputEdge<float>();    // v_scale
+      tester.AddOptionalInputEdge<float>();    // q_norm_weight
+      tester.AddOptionalInputEdge<float>();    // k_norm_weight
+      tester.AddInput<int32_t>("query_seqlens", {1}, {valid});
+    }
+    tester.AddOutput<float>("output", {1, rows, hidden_size},
+                            std::vector<float>(static_cast<size_t>(rows) * hidden_size, 0.0f));
+    tester.AddOutput<float>("present_key", {1, kv_num_heads, capacity, head_size},
+                            std::vector<float>(past_key.size(), 0.0f));
+    tester.AddOutput<float>("present_value", {1, kv_num_heads, capacity, head_size},
+                            std::vector<float>(past_value.size(), 0.0f));
+
+    StepResult result;
+    tester.SetCustomOutputVerifier([&result](const std::vector<OrtValue>& fetches, const std::string& /*provider*/) {
+      ASSERT_EQ(fetches.size(), size_t{3});
+      auto capture = [](const OrtValue& fetch, std::vector<float>& dst) {
+        const Tensor& tensor = fetch.Get<Tensor>();
+        dst.assign(tensor.Data<float>(), tensor.Data<float>() + tensor.Shape().Size());
+      };
+      capture(fetches[0], result.output);
+      capture(fetches[1], result.present_key);
+      capture(fetches[2], result.present_value);
+    });
+
+    std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+    execution_providers.push_back(DefaultCpuExecutionProvider());
+    tester.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+    return result;
+  };
+
+  for (const char* disable_flash : {"0", "1"}) {
+    ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{{"ORT_GQA_DISABLE_FLASH_ATTENTION", disable_flash}}};
+    for (int valid = 1; valid <= padded_length; ++valid) {
+      SCOPED_TRACE(MakeString("ORT_GQA_DISABLE_FLASH_ATTENTION=", disable_flash, " valid=", valid));
+      const StepResult padded = run_chunk(valid, /*padded=*/true);
+      const StepResult unpadded = run_chunk(valid, /*padded=*/false);
+
+      ASSERT_EQ(padded.output.size(), static_cast<size_t>(padded_length) * hidden_size);
+      for (size_t i = 0; i < static_cast<size_t>(valid) * hidden_size; ++i) {
+        EXPECT_NEAR(padded.output[i], unpadded.output[i], 1e-4f) << "output element " << i;
+      }
+      for (size_t i = 0; i < static_cast<size_t>(past_length + valid) * head_size; ++i) {
+        EXPECT_NEAR(padded.present_key[i], unpadded.present_key[i], 1e-5f) << "present_key element " << i;
+        EXPECT_NEAR(padded.present_value[i], unpadded.present_value[i], 1e-5f) << "present_value element " << i;
+      }
+
+      // Guard against a vacuous comparison: the appended key rows must have been rotated, or copied as they are
+      // without rotary.
+      float max_rotation_change = 0.0f;
+      for (int i = 0; i < head_size; ++i) {
+        max_rotation_change = std::max(max_rotation_change,
+                                       std::abs(padded.present_key[past_length * head_size + i] - key[i]));
+      }
+      if (do_rotary) {
+        EXPECT_GT(max_rotation_change, 1e-2f);
+      } else {
+        EXPECT_LT(max_rotation_change, 1e-6f);
+      }
+    }
+  }
+}
+
+TEST(GroupQueryAttentionTest, QuerySeqlensRightPaddedChunkMatchesUnpadded_CPU) {
+  for (bool packed_qkv : {false, true}) {
+    for (bool do_rotary : {false, true}) {
+      SCOPED_TRACE(MakeString("packed_qkv=", packed_qkv, " do_rotary=", do_rotary));
+      RunQuerySeqlensChunkMatchesUnpaddedTest(packed_qkv, do_rotary);
+    }
+  }
+}
+
+// The CPU EP reads query_seqlens on the host, so every out-of-range entry is rejected instead of clamped.
+TEST(GroupQueryAttentionTest, QuerySeqlensOutOfRangeRejected_CPU) {
+  struct InvalidCase {
+    int32_t seqlens_k;
+    int32_t query_seqlens;
+    int32_t total_sequence_length;
+    const char* expected_message;
+  };
+  const std::vector<InvalidCase> cases = {
+      {15, -1, 32, "query_seqlens[0] = -1 must be in [0, min(sequence_length, seqlens_k[0] + 1)] = [0, 8]."},
+      {15, 9, 32, "query_seqlens[0] = 9 must be in [0, min(sequence_length, seqlens_k[0] + 1)] = [0, 8]."},
+      {2, 5, 32, "query_seqlens[0] = 5 must be in [0, min(sequence_length, seqlens_k[0] + 1)] = [0, 3]."},
+      {-1, 0, 32, "seqlens_k[0] = -1 must not be negative when query_seqlens is given."},
+      {15, 8, 8, "seqlens_k[0] + 1 = 16 exceeds total_sequence_length (8) when query_seqlens is given."},
+      // P = 25 cached tokens plus the padded chunk of 8 rows needs 33 rows on a 32-row cache.
+      {27, 3, 32, "does not fit in the KV cache capacity (32)."},
+  };
+  for (const auto& invalid : cases) {
+    SCOPED_TRACE(MakeString("seqlens_k=", invalid.seqlens_k, " query_seqlens=", invalid.query_seqlens,
+                            " total_sequence_length=", invalid.total_sequence_length));
+    GqaQuerySeqlensCase test_case;
+    test_case.total_sequence_length = invalid.total_sequence_length;
+    test_case.seqlens_k = {invalid.seqlens_k};
+    test_case.query_seqlens = {invalid.query_seqlens};
+    RunGQAQuerySeqlensTest<float>(GqaTargetEp::kCpu, test_case, OpTester::ExpectResult::kExpectFailure,
+                                  invalid.expected_message);
+  }
+}
+
+TEST(GroupQueryAttentionTest, QuerySeqlensBatchedChunks_CPU) {
+  for (const char* disable_flash : {"0", "1"}) {
+    ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{{"ORT_GQA_DISABLE_FLASH_ATTENTION", disable_flash}}};
+    for (const auto& valid : std::vector<std::vector<int32_t>>{{1, 8}, {0, 3}, {0, 0}}) {
+      GqaQuerySeqlensCase test_case;
+      test_case.batch_size = 2;
+      test_case.seqlens_k = {15, 15};
+      test_case.query_seqlens = valid;
+      RunGQAQuerySeqlensTest<float>(GqaTargetEp::kCpu, test_case);
+      RunGQAQuerySeqlensTest<MLFloat16>(GqaTargetEp::kCpu, test_case);
+    }
+    GqaQuerySeqlensCase mixed;
+    mixed.batch_size = 2;
+    mixed.seqlens_k = {7, 15};
+    mixed.query_seqlens = {8, 8};
+    RunGQAQuerySeqlensTest<float>(GqaTargetEp::kCpu, mixed);
+    RunGQAQuerySeqlensTest<MLFloat16>(GqaTargetEp::kCpu, mixed);
+  }
+}
+
+TEST(GroupQueryAttentionTest, QuerySeqlensWrongShapeRejected_CPU) {
+  GqaQuerySeqlensCase test_case;
+  test_case.seqlens_k = {7};
+  test_case.query_seqlens = {8, 8};
+  test_case.query_seqlens_shape = std::vector<int64_t>{2};
+  RunGQAQuerySeqlensTest<float>(
+      GqaTargetEp::kCpu, test_case, OpTester::ExpectResult::kExpectFailure,
+      "query_seqlens must be a 1D tensor of shape (batch_size=1)");
+}
+
+// A shared-KV step has no new key/value (kv_sequence_length == 0), so there is nothing to append. A length
+// other than 0 or sequence_length is already rejected by CheckInputs.
+TEST(GroupQueryAttentionTest, QuerySeqlensWithoutNewKeyValueRejected_CPU) {
+  GqaQuerySeqlensCase test_case;
+  test_case.seqlens_k = {15};
+  test_case.query_seqlens = {8};
+  test_case.kv_sequence_length = 0;
+  RunGQAQuerySeqlensTest<float>(
+      GqaTargetEp::kCpu, test_case, OpTester::ExpectResult::kExpectFailure,
+      "query_seqlens requires new key/value with kv_sequence_length == sequence_length.");
+}
+
+// New key/value rows of a padded chunk are appended to the present cache, so it must be an output.
+TEST(GroupQueryAttentionTest, QuerySeqlensWithoutPresentOutputsRejected_CPU) {
+  GqaQuerySeqlensCase test_case;
+  test_case.seqlens_k = {15};
+  test_case.query_seqlens = {8};
+  test_case.omit_present_outputs = true;
+  RunGQAQuerySeqlensTest<float>(
+      GqaTargetEp::kCpu, test_case, OpTester::ExpectResult::kExpectFailure,
+      "query_seqlens requires the present_key and present_value outputs.");
+}
+
+// The requirement on the outputs does not depend on the chunk length.
+TEST(GroupQueryAttentionTest, QuerySeqlensSingleTokenWithoutPresentOutputsRejected_CPU) {
+  GqaQuerySeqlensCase test_case;
+  test_case.sequence_length = 1;
+  test_case.seqlens_k = {7};
+  test_case.query_seqlens = {1};
+  test_case.omit_present_outputs = true;
+  RunGQAQuerySeqlensTest<float>(
+      GqaTargetEp::kCpu, test_case, OpTester::ExpectResult::kExpectFailure,
+      "query_seqlens requires the present_key and present_value outputs.");
+}
+
+// The T - Q cached tokens of a chunk are read from past_key/past_value, which are shorter than the present
+// buffers while the cache grows.
+TEST(GroupQueryAttentionTest, QuerySeqlensPastLongerThanPastBuffersRejected_CPU) {
+  GqaQuerySeqlensCase test_case;
+  test_case.past_buffer_length = 4;
+  test_case.cache_capacity = 16;
+  test_case.total_sequence_length = 16;
+  test_case.seqlens_k = {9};      // T = 10
+  test_case.query_seqlens = {3};  // P = 7 cached tokens, but the past buffers hold 4 rows
+  RunGQAQuerySeqlensTest<float>(
+      GqaTargetEp::kCpu, test_case, OpTester::ExpectResult::kExpectFailure,
+      "past_key and past_value hold only 4 rows.");
+}
+
 #ifdef USE_WEBGPU
 TEST(GroupQueryAttentionTest, LocalWindowMultiToken_WebGPU) {
   std::vector<float> expected(16, 1.0f);
@@ -758,6 +1712,17 @@ TEST(GroupQueryAttentionTest, InvalidCausalValue_WebGPU) {
   RunGQACausalMaskTest<float>(
       GqaTargetEp::kWebGpu, 2, std::vector<float>(16, 0.0f),
       OpTester::ExpectResult::kExpectFailure, "causal must be 0 or 1.");
+}
+
+// The kernel has no right-padded query support, so it must reject query_seqlens (input 16) instead of reading
+// the padded rows as real tokens. The other WebGPU tests here cover the same op with the input absent.
+TEST(GroupQueryAttentionTest, QuerySeqlensNotImplemented_WebGPU) {
+  GqaQuerySeqlensCase test_case;
+  test_case.seqlens_k = {15};
+  test_case.query_seqlens = {8};
+  RunGQAQuerySeqlensTest<float>(
+      GqaTargetEp::kWebGpu, test_case, OpTester::ExpectResult::kExpectFailure,
+      "GroupQueryAttention (WebGPU): query_seqlens input is not supported.");
 }
 #endif
 
@@ -820,7 +1785,9 @@ static void RunCudaQKNormInputContractTest(
     bool include_q_norm_weight = true,
     bool include_k_norm_weight = true,
     int q_norm_weight_size = 8,
-    int k_norm_weight_size = 8) {
+    int k_norm_weight_size = 8,
+    std::optional<float> q_norm_epsilon = std::nullopt,
+    std::optional<float> k_norm_epsilon = std::nullopt) {
   auto cuda_ep = DefaultCudaExecutionProvider();
   if (!cuda_ep) {
     GTEST_SKIP() << "CUDA EP not available";
@@ -840,6 +1807,8 @@ static void RunCudaQKNormInputContractTest(
   if (qk_norm_epsilon.has_value()) {
     tester.AddAttribute<float>("qk_norm_epsilon", *qk_norm_epsilon);
   }
+  if (q_norm_epsilon.has_value()) tester.AddAttribute<float>("q_norm_epsilon", *q_norm_epsilon);
+  if (k_norm_epsilon.has_value()) tester.AddAttribute<float>("k_norm_epsilon", *k_norm_epsilon);
 
   tester.AddInput<MLFloat16>("query", {batch_size, sequence_length, hidden_size},
                              std::vector<MLFloat16>(batch_size * sequence_length * hidden_size, MLFloat16(0.1f)));
@@ -923,6 +1892,19 @@ TEST(GroupQueryAttentionTest, CudaRejectsNegativeQKNormEpsilon) {
   RunCudaQKNormInputContractTest(OpTester::ExpectResult::kExpectFailure,
                                  "qk_norm_epsilon must be finite and positive",
                                  -1.0e-6f);
+}
+
+TEST(GroupQueryAttentionTest, CudaRejectsInvalidSeparateQKNormEpsilons) {
+  for (float epsilon : {0.0f, -1e-6f, std::numeric_limits<float>::infinity(),
+                        std::numeric_limits<float>::quiet_NaN()}) {
+    SCOPED_TRACE(epsilon);
+    RunCudaQKNormInputContractTest(OpTester::ExpectResult::kExpectFailure,
+                                   "q_norm_epsilon must be finite and positive",
+                                   std::nullopt, true, true, 8, 8, epsilon, std::nullopt);
+    RunCudaQKNormInputContractTest(OpTester::ExpectResult::kExpectFailure,
+                                   "k_norm_epsilon must be finite and positive",
+                                   std::nullopt, true, true, 8, 8, std::nullopt, epsilon);
+  }
 }
 
 // Regression: negative seqlens_k wraps to huge size_t, causing GEMM OOB.
@@ -1310,7 +2292,11 @@ static std::vector<float> RunGQARotaryWithOptionalQKNorm(
     int num_heads,
     int kv_num_heads,
     int head_size,
-    float qk_norm_epsilon) {
+    float qk_norm_epsilon,
+    std::optional<float> q_norm_epsilon = std::nullopt,
+    std::optional<float> k_norm_epsilon = std::nullopt,
+    OpTester::ExpectResult expect = OpTester::ExpectResult::kExpectSuccess,
+    const std::string& expected_message = "") {
   const int hidden_size = num_heads * head_size;
   const int kv_hidden_size = kv_num_heads * head_size;
   const int total_sequence_length = past_seq_len + sequence_length;
@@ -1320,6 +2306,8 @@ static std::vector<float> RunGQARotaryWithOptionalQKNorm(
   tester.AddAttribute<int64_t>("kv_num_heads", static_cast<int64_t>(kv_num_heads));
   tester.AddAttribute<int64_t>("do_rotary", static_cast<int64_t>(1));
   tester.AddAttribute<float>("qk_norm_epsilon", qk_norm_epsilon);
+  if (q_norm_epsilon.has_value()) tester.AddAttribute<float>("q_norm_epsilon", *q_norm_epsilon);
+  if (k_norm_epsilon.has_value()) tester.AddAttribute<float>("k_norm_epsilon", *k_norm_epsilon);
 
   tester.AddInput<float>("query", {batch_size, sequence_length, hidden_size}, query_data);
   tester.AddInput<float>("key", {batch_size, sequence_length, kv_hidden_size}, key_data);
@@ -1399,11 +2387,82 @@ static std::vector<float> RunGQARotaryWithOptionalQKNorm(
   } else {
     execution_providers.push_back(DefaultCpuExecutionProvider());
   }
-  tester.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+  SessionOptions session_options;
+  if (use_webgpu) {
+    ORT_THROW_IF_ERROR(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  }
+  tester.Run(session_options, expect, expected_message, {}, nullptr, &execution_providers);
+  if (expect == OpTester::ExpectResult::kExpectFailure) return {};
 
   auto fetches = tester.GetFetches();
   const float* out_data = fetches[0].Get<Tensor>().Data<float>();
   return std::vector<float>(out_data, out_data + output_size);
+}
+
+TEST(GroupQueryAttentionTest, WebGpuRejectsInvalidQKNormEpsilonOverrides) {
+  if (!DefaultWebGpuExecutionProvider()) {
+    GTEST_SKIP() << "WebGPU EP not available";
+  }
+  const std::vector<float> data(16, 0.1f);
+  const std::vector<float> weight(16, 1.0f);
+  for (float epsilon : {0.0f, -1e-6f, std::numeric_limits<float>::infinity(),
+                        std::numeric_limits<float>::quiet_NaN()}) {
+    SCOPED_TRACE(epsilon);
+    RunGQARotaryWithOptionalQKNorm(
+        true, data, data, data, data, data, &weight, &weight,
+        1, 1, 1, 1, 1, 16, 1e-6f, epsilon, std::nullopt,
+        OpTester::ExpectResult::kExpectFailure, "q_norm_epsilon must be finite and positive");
+    RunGQARotaryWithOptionalQKNorm(
+        true, data, data, data, data, data, &weight, &weight,
+        1, 1, 1, 1, 1, 16, 1e-6f, std::nullopt, epsilon,
+        OpTester::ExpectResult::kExpectFailure, "k_norm_epsilon must be finite and positive");
+  }
+}
+
+TEST(GroupQueryAttentionTest, WebGpuQKNormEpsilonOverrides) {
+  if (!DefaultWebGpuExecutionProvider()) {
+    GTEST_SKIP() << "WebGPU EP not available";
+  }
+
+  constexpr int num_heads = 2;
+  constexpr int head_size = 16;
+  constexpr float shared_epsilon = 1e-9f;
+  const std::vector<float> q_weight(head_size, 1.0f);
+  const std::vector<float> k_weight(head_size, 1.0f);
+  const std::vector<float> past_key(head_size, 0.25f);
+  const std::vector<float> past_value(head_size, -0.5f);
+  for (int sequence_length : {1, 3}) {
+    SCOPED_TRACE(sequence_length);
+    std::vector<float> query(sequence_length * num_heads * head_size);
+    std::vector<float> key(sequence_length * head_size);
+    std::vector<float> value(key.size());
+    for (size_t i = 0; i < query.size(); ++i) query[i] = 1e-4f * std::sin(static_cast<float>(i + 1));
+    for (size_t i = 0; i < key.size(); ++i) {
+      key[i] = 1e-4f * std::cos(static_cast<float>(i + 1));
+      value[i] = std::sin(static_cast<float>(i + 1));
+    }
+    for (bool override_q : {false, true}) {
+      for (bool override_k : {false, true}) {
+        SCOPED_TRACE(override_q);
+        SCOPED_TRACE(override_k);
+        const std::optional<float> q_epsilon = override_q ? std::make_optional(3e-9f) : std::nullopt;
+        const std::optional<float> k_epsilon = override_k ? std::make_optional(1.9e-9f) : std::nullopt;
+        auto ref_query = query;
+        auto ref_key = key;
+        ApplyPerHeadRmsNormBSNH(ref_query, 1, sequence_length, num_heads, head_size,
+                                q_weight, q_epsilon.value_or(shared_epsilon));
+        ApplyPerHeadRmsNormBSNH(ref_key, 1, sequence_length, 1, head_size,
+                                k_weight, k_epsilon.value_or(shared_epsilon));
+        const auto expected = RunGQARotaryWithOptionalQKNorm(
+            false, ref_query, ref_key, value, past_key, past_value, nullptr, nullptr,
+            1, sequence_length, 1, num_heads, 1, head_size, shared_epsilon);
+        const auto actual = RunGQARotaryWithOptionalQKNorm(
+            true, query, key, value, past_key, past_value, &q_weight, &k_weight,
+            1, sequence_length, 1, num_heads, 1, head_size, shared_epsilon, q_epsilon, k_epsilon);
+        ExpectOutputsMatch(actual, expected, 1e-4f, "WebGpuQKNormEpsilonOverrides");
+      }
+    }
+  }
 }
 
 TEST(GroupQueryAttentionTest, WebGpuQKNormWeightRotaryDecodeFunctional) {
@@ -1641,13 +2700,18 @@ static std::vector<float> RunGQASharedKVFp16(
     const std::vector<float>& past_value_data,
     int num_heads,
     int kv_num_heads,
-    int head_size) {
+    int head_size,
+    bool omit_present_outputs = false,
+    int local_window_size = -1,
+    const std::vector<int32_t>& cache_lengths = {}) {
   const int hidden_size = num_heads * head_size;
-  const int total_seq_len = past_seq_len;
+  const int total_seq_len = cache_lengths.empty() ? past_seq_len
+                                                  : *std::max_element(cache_lengths.begin(), cache_lengths.end()) + 1;
 
   OpTester tester("GroupQueryAttention", 1, onnxruntime::kMSDomain);
   tester.AddAttribute<int64_t>("num_heads", static_cast<int64_t>(num_heads));
   tester.AddAttribute<int64_t>("kv_num_heads", static_cast<int64_t>(kv_num_heads));
+  tester.AddAttribute<int64_t>("local_window_size", local_window_size);
 
   tester.AddInput<MLFloat16>("query", {batch_size, q_seq_len, hidden_size}, ToFloat16(query_data));
   const int kv_hidden_size = kv_num_heads * head_size;
@@ -1658,6 +2722,7 @@ static std::vector<float> RunGQASharedKVFp16(
   tester.AddInput<MLFloat16>("past_value", {batch_size, kv_num_heads, past_seq_len, head_size}, ToFloat16(past_value_data));
 
   std::vector<int32_t> seqlens_k_data(batch_size, static_cast<int32_t>(total_seq_len - 1));
+  if (!cache_lengths.empty()) seqlens_k_data = cache_lengths;
   tester.AddInput<int32_t>("seqlens_k", {batch_size}, seqlens_k_data);
   tester.AddInput<int32_t>("total_sequence_length", {1}, {static_cast<int32_t>(total_seq_len)});
 
@@ -1671,17 +2736,22 @@ static std::vector<float> RunGQASharedKVFp16(
   tester.AddOutput<MLFloat16>("output", {batch_size, q_seq_len, hidden_size},
                               std::vector<MLFloat16>(output_size, MLFloat16(0.0f)));
 
-  const int present_size = batch_size * kv_num_heads * past_seq_len * head_size;
-  tester.AddOutput<MLFloat16>("present_key", {batch_size, kv_num_heads, past_seq_len, head_size},
-                              std::vector<MLFloat16>(present_size, MLFloat16(0.0f)));
-  tester.AddOutput<MLFloat16>("present_value", {batch_size, kv_num_heads, past_seq_len, head_size},
-                              std::vector<MLFloat16>(present_size, MLFloat16(0.0f)));
+  if (!omit_present_outputs) {
+    const int present_size = batch_size * kv_num_heads * past_seq_len * head_size;
+    tester.AddOutput<MLFloat16>("present_key", {batch_size, kv_num_heads, past_seq_len, head_size},
+                                std::vector<MLFloat16>(present_size, MLFloat16(0.0f)));
+    tester.AddOutput<MLFloat16>("present_value", {batch_size, kv_num_heads, past_seq_len, head_size},
+                                std::vector<MLFloat16>(present_size, MLFloat16(0.0f)));
+  }
 
   tester.SetOutputTolerance(1e6f);
 
   std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
   execution_providers.push_back(DefaultCudaExecutionProvider());
-  tester.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+  SessionOptions session_options;
+  // A CPU fallback would hide a missing CUDA implementation for omitted present outputs.
+  ORT_THROW_IF_ERROR(session_options.config_options.AddConfigEntry("session.disable_cpu_ep_fallback", "1"));
+  tester.Run(session_options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
 
   auto fetches = tester.GetFetches();
   // Convert fp16 output back to float for comparison
@@ -1691,6 +2761,344 @@ static std::vector<float> RunGQASharedKVFp16(
     result[i] = out_fp16[i].ToFloat();
   }
   return result;
+}
+
+// Compare borrowing with the outputs-present path using ragged valid lengths within a larger cache capacity.
+TEST(GroupQueryAttentionTest, SharedKV_ReadOnlyCache_CUDA) {
+  if (!DefaultCudaExecutionProvider()) {
+    GTEST_SKIP() << "CUDA EP not available";
+  }
+  constexpr int batch_size = 2;
+  constexpr int num_heads = 8;
+  constexpr int kv_num_heads = 1;
+  constexpr int cache_capacity = 800;
+  for (int head_size : {256, 512}) {
+    for (int query_length : {1, 7}) {
+      for (int window_size : {-1, 512}) {
+        SCOPED_TRACE(testing::Message() << "head=" << head_size << " query=" << query_length
+                                        << " window=" << window_size);
+        std::vector<int32_t> lengths = query_length == 1 ? std::vector<int32_t>{792, 779}
+                                                         : std::vector<int32_t>{6, 4};
+        std::vector<float> query(batch_size * query_length * num_heads * head_size);
+        std::vector<float> key(batch_size * cache_capacity * head_size);
+        std::vector<float> value(key.size());
+        std::mt19937 random(42);
+        std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+        for (auto& element : query) element = distribution(random);
+        for (auto& element : key) element = distribution(random);
+        for (auto& element : value) element = distribution(random);
+        const auto expected = RunGQASharedKVFp16(batch_size, query_length, cache_capacity, query, key, value,
+                                                 num_heads, kv_num_heads, head_size, false, window_size, lengths);
+        const auto actual = RunGQASharedKVFp16(batch_size, query_length, cache_capacity, query, key, value,
+                                               num_heads, kv_num_heads, head_size, true, window_size, lengths);
+        EXPECT_EQ(actual, expected);
+      }
+    }
+  }
+}
+
+// Reject either one-sided cache output before flash or generic attention can use inconsistent padded-cache strides.
+TEST(GroupQueryAttentionTest, SharedKV_AsymmetricPresentOutputsRejected_CPU) {
+  constexpr int batch_size = 2;
+  constexpr int num_heads = 4;
+  constexpr int kv_num_heads = 2;
+  constexpr int head_size = 8;
+  constexpr int cache_capacity = 8;
+  constexpr int total_length = 4;
+  const std::vector<float> query(batch_size * num_heads * head_size, 0.0f);
+  const std::vector<float> cache(batch_size * kv_num_heads * cache_capacity * head_size, 0.0f);
+  for (bool omit_present_key : {false, true}) {
+    for (float softcap : {0.0f, 1.0f}) {
+      SCOPED_TRACE(testing::Message() << "omit_present_key=" << omit_present_key << " softcap=" << softcap);
+      OpTester tester("GroupQueryAttention", 1, onnxruntime::kMSDomain);
+      tester.AddAttribute<int64_t>("num_heads", num_heads);
+      tester.AddAttribute<int64_t>("kv_num_heads", kv_num_heads);
+      tester.AddAttribute<float>("softcap", softcap);
+      tester.AddInput<float>("query", {batch_size, 1, num_heads * head_size}, query);
+      tester.AddInput<float>("key", {batch_size, 0, kv_num_heads * head_size}, {});
+      tester.AddInput<float>("value", {batch_size, 0, kv_num_heads * head_size}, {});
+      tester.AddInput<float>("past_key", {batch_size, kv_num_heads, cache_capacity, head_size}, cache);
+      tester.AddInput<float>("past_value", {batch_size, kv_num_heads, cache_capacity, head_size}, cache);
+      tester.AddInput<int32_t>("seqlens_k", {batch_size}, {total_length - 1, total_length - 1});
+      tester.AddInput<int32_t>("total_sequence_length", {1}, {total_length});
+      tester.AddOutput<float>("output", {batch_size, 1, num_heads * head_size}, query);
+      if (omit_present_key) {
+        tester.AddOptionalOutputEdge<float>();
+        tester.AddOutput<float>("present_value", {batch_size, kv_num_heads, cache_capacity, head_size}, cache);
+      } else {
+        tester.AddOutput<float>("present_key", {batch_size, kv_num_heads, cache_capacity, head_size}, cache);
+        tester.AddOptionalOutputEdge<float>();
+      }
+      std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+      execution_providers.push_back(DefaultCpuExecutionProvider());
+      tester.Run(OpTester::ExpectResult::kExpectFailure,
+                 "present_key and present_value must both be provided or both omitted", {}, nullptr,
+                 &execution_providers);
+    }
+  }
+}
+
+// Explicit split partials cover batch/chunk/head scheduling with wholly and partially masked chunks.
+// NaN-poisoned masked and unused cache rows must not contribute to the independent FP64 reference.
+TEST(GroupQueryAttentionTest, FlashDecoding_LocalWindow_Reference_CPU) {
+  constexpr int batch_size = 2;
+  constexpr int num_heads = 4;
+  constexpr int kv_num_heads = 2;
+  constexpr int total_length = 61;
+  constexpr int cache_capacity = 67;
+  constexpr int kv_block_size = 16;
+  constexpr int kv_chunk_count = (total_length + kv_block_size - 1) / kv_block_size;
+  constexpr int thread_count = 12;
+  // thread_count fixes the MLAS task count, not the pool's DegreeOfParallelism (which varies by machine).
+  concurrency::ThreadPool thread_pool(&Env::Default(), ThreadOptions{}, nullptr, thread_count,
+                                      concurrency::kSpinDurationDefault, false);
+  for (int head_size : {8, 24, 256}) {
+    for (int window_size : {-1, 1, 24, 40}) {
+      SCOPED_TRACE(testing::Message() << "head_size=" << head_size << " window=" << window_size);
+      const int first_token = window_size < 0 ? 0 : total_length - window_size;
+      const float scale = 1.0f / std::sqrt(static_cast<float>(head_size));
+      InlinedVector<float> query(batch_size * num_heads * head_size);
+      InlinedVector<float> key(batch_size * kv_num_heads * cache_capacity * head_size);
+      InlinedVector<float> value(key.size());
+      InlinedVector<float> bias(batch_size * num_heads * total_length);
+      std::mt19937 random(42);
+      std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+      for (auto& element : query) element = distribution(random);
+      for (auto& element : key) element = distribution(random);
+      for (auto& element : value) element = distribution(random);
+      for (auto& element : bias) element = distribution(random);
+      for (int cache_head = 0; cache_head < batch_size * kv_num_heads; ++cache_head) {
+        for (int token = 0; token < cache_capacity; ++token) {
+          if (token < first_token || token >= total_length) {
+            const size_t offset = (cache_head * cache_capacity + token) * head_size;
+            std::fill_n(key.begin() + offset, head_size, std::numeric_limits<float>::quiet_NaN());
+            std::fill_n(value.begin() + offset, head_size, std::numeric_limits<float>::quiet_NaN());
+          }
+        }
+      }
+
+      const int partial_stride = 2 + head_size;
+      InlinedVector<float> scratch(thread_count * kv_block_size);
+      InlinedVector<float> partials(batch_size * num_heads * kv_chunk_count * partial_stride,
+                                    std::numeric_limits<float>::quiet_NaN());
+      InlinedVector<float> output(query.size(), std::numeric_limits<float>::quiet_NaN());
+      MlasFlashAttentionGQAArgs args{};
+      args.batch_size = batch_size;
+      args.num_heads = num_heads;
+      args.kv_num_heads = kv_num_heads;
+      args.sequence_length = 1;
+      args.total_seqlen = total_length;
+      args.head_size = head_size;
+      args.past_seqlen = total_length - 1;
+      args.local_window_size = window_size;
+      args.seqlen_present_kv = cache_capacity;
+      args.q_block_size = 1;
+      args.kv_block_size = kv_block_size;
+      args.scale = scale;
+      args.thread_count = thread_count;
+      args.buffer = scratch.data();
+      args.buffer_size_per_thread = kv_block_size * sizeof(float);
+      args.query = query.data();
+      args.q_batch_stride = num_heads * head_size;
+      args.k_cache = key.data();
+      args.v_cache = value.data();
+      args.output = output.data();
+      args.attention_bias = bias.data();
+      args.attention_bias_seqlen_stride = total_length;
+      args.flash_decoding_partials = partials.data();
+      args.kv_chunk_count = kv_chunk_count;
+      MlasFlashAttentionGQA(&args, &thread_pool);
+
+      for (int batch = 0; batch < batch_size; ++batch) {
+        for (int head = 0; head < num_heads; ++head) {
+          const int query_offset = (batch * num_heads + head) * head_size;
+          const int kv_head = head / (num_heads / kv_num_heads);
+          const int cache_offset = (batch * kv_num_heads + kv_head) * cache_capacity * head_size;
+          InlinedVector<double> scores(total_length);
+          double maximum = -std::numeric_limits<double>::infinity();
+          for (int token = first_token; token < total_length; ++token) {
+            double score = 0.0;
+            for (int channel = 0; channel < head_size; ++channel) {
+              score += static_cast<double>(query[query_offset + channel]) *
+                       key[cache_offset + token * head_size + channel];
+            }
+            scores[token] = score * scale + bias[(batch * num_heads + head) * total_length + token];
+            maximum = std::max(maximum, scores[token]);
+          }
+          double denominator = 0.0;
+          for (int token = first_token; token < total_length; ++token) {
+            scores[token] = std::exp(scores[token] - maximum);
+            denominator += scores[token];
+          }
+          for (int channel = 0; channel < head_size; ++channel) {
+            double weighted_value = 0.0;
+            for (int token = first_token; token < total_length; ++token) {
+              weighted_value += scores[token] * value[cache_offset + token * head_size + channel];
+            }
+            EXPECT_NEAR(output[query_offset + channel], weighted_value / denominator, 2e-5);
+          }
+          for (int chunk = 0; chunk < kv_chunk_count; ++chunk) {
+            const int partial_offset = ((batch * num_heads + head) * kv_chunk_count + chunk) * partial_stride;
+            if ((chunk + 1) * kv_block_size <= first_token) {
+              EXPECT_EQ(partials[partial_offset + 1], 0.0f);
+            } else {
+              EXPECT_GT(partials[partial_offset + 1], 0.0f);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// Borrowed CPU caches must match an FP64 reference with sliding windows and unused cache capacity.
+TEST(GroupQueryAttentionTest, SharedKV_ReadOnlyCache_Reference_CPU) {
+  constexpr int num_heads = 8;
+  constexpr int cache_length = 800;
+  constexpr int total_length = 793;
+  for (int head_size : {8, 16, 24, 32, 40, 256, 512}) {
+    for (int window_size : {-1, 1, 32, 512, 793}) {
+      SCOPED_TRACE(testing::Message() << "head_size=" << head_size << " window=" << window_size);
+      std::vector<float> query(num_heads * head_size);
+      std::vector<float> key(cache_length * head_size);
+      std::vector<float> value(cache_length * head_size);
+      std::mt19937 random(42);
+      std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+      for (auto& element : query) element = distribution(random);
+      for (auto& element : key) element = distribution(random);
+      for (auto& element : value) element = distribution(random);
+
+      // Independent FP64 reference excludes both sliding-window history and unused cache capacity.
+      const int first_token = window_size < 0 ? 0 : std::max(0, total_length - window_size);
+      std::vector<float> expected(query.size());
+      for (int head = 0; head < num_heads; ++head) {
+        std::vector<double> scores(total_length);
+        double maximum = -std::numeric_limits<double>::infinity();
+        for (int token = first_token; token < total_length; ++token) {
+          double score = 0.0;
+          for (int channel = 0; channel < head_size; ++channel) {
+            score += static_cast<double>(query[head * head_size + channel]) * key[token * head_size + channel];
+          }
+          scores[token] = score / std::sqrt(static_cast<double>(head_size));
+          maximum = std::max(maximum, scores[token]);
+        }
+        double denominator = 0.0;
+        for (int token = first_token; token < total_length; ++token) {
+          scores[token] = std::exp(scores[token] - maximum);
+          denominator += scores[token];
+        }
+        for (int channel = 0; channel < head_size; ++channel) {
+          double weighted_value = 0.0;
+          for (int token = first_token; token < total_length; ++token) {
+            weighted_value += scores[token] * value[token * head_size + channel];
+          }
+          expected[head * head_size + channel] = static_cast<float>(weighted_value / denominator);
+        }
+      }
+
+      OpTester tester("GroupQueryAttention", 1, onnxruntime::kMSDomain);
+      tester.AddAttribute<int64_t>("num_heads", num_heads);
+      tester.AddAttribute<int64_t>("kv_num_heads", 1);
+      tester.AddAttribute<int64_t>("local_window_size", window_size);
+      tester.AddInput<float>("query", {1, 1, num_heads * head_size}, query);
+      tester.AddInput<float>("key", {1, 0, head_size}, {});
+      tester.AddInput<float>("value", {1, 0, head_size}, {});
+      tester.AddInput<float>("past_key", {1, 1, cache_length, head_size}, key);
+      tester.AddInput<float>("past_value", {1, 1, cache_length, head_size}, value);
+      tester.AddInput<int32_t>("seqlens_k", {1}, {total_length - 1});
+      tester.AddInput<int32_t>("total_sequence_length", {1}, {total_length});
+      tester.AddOutput<float>("output", {1, 1, num_heads * head_size}, expected);
+      std::fill(key.begin() + total_length * head_size, key.end(), 0.0f);
+      std::fill(value.begin() + total_length * head_size, value.end(), 0.0f);
+      tester.AddOutput<float>("present_key", {1, 1, cache_length, head_size}, key);
+      tester.AddOutput<float>("present_value", {1, 1, cache_length, head_size}, value);
+      tester.SetOutputTolerance(2e-5f);
+      SessionOptions session_options;
+      session_options.intra_op_param.thread_pool_size = 12;
+      std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+      execution_providers.push_back(DefaultCpuExecutionProvider());
+      tester.Run(session_options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+
+      OpTester read_only_tester("GroupQueryAttention", 1, onnxruntime::kMSDomain);
+      read_only_tester.AddAttribute<int64_t>("num_heads", num_heads);
+      read_only_tester.AddAttribute<int64_t>("kv_num_heads", 1);
+      read_only_tester.AddAttribute<int64_t>("local_window_size", window_size);
+      read_only_tester.AddInput<float>("query", {1, 1, num_heads * head_size}, query);
+      read_only_tester.AddInput<float>("key", {1, 0, head_size}, {});
+      read_only_tester.AddInput<float>("value", {1, 0, head_size}, {});
+      read_only_tester.AddInput<float>("past_key", {1, 1, cache_length, head_size}, key);
+      read_only_tester.AddInput<float>("past_value", {1, 1, cache_length, head_size}, value);
+      read_only_tester.AddInput<int32_t>("seqlens_k", {1}, {total_length - 1});
+      read_only_tester.AddInput<int32_t>("total_sequence_length", {1}, {total_length});
+      read_only_tester.AddOutput<float>("output", {1, 1, num_heads * head_size}, expected);
+      read_only_tester.SetOutputTolerance(2e-5f);
+      execution_providers.clear();
+      execution_providers.push_back(DefaultCpuExecutionProvider());
+      read_only_tester.Run(session_options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr,
+                           &execution_providers);
+    }
+  }
+}
+
+// Compare borrowed and writable CPU caches across ragged batches, prefill, and decode.
+TEST(GroupQueryAttentionTest, SharedKV_ReadOnlyCache_BatchedPrefillAndDecode_CPU) {
+  constexpr int batch_size = 2;
+  constexpr int num_heads = 2;
+  constexpr int head_size = 16;
+  constexpr int cache_length = 800;
+  for (int total_length : {1, 7, 793}) {
+    for (int query_length : {1, 7}) {
+      if (query_length > total_length) continue;
+      if (query_length > 1 && query_length != total_length) continue;
+      for (bool ragged : {false, true}) {
+        SCOPED_TRACE(testing::Message() << "total=" << total_length << " query=" << query_length
+                                        << " ragged=" << ragged);
+        std::vector<int32_t> lengths{total_length - 1, total_length - 1};
+        if (ragged && total_length > query_length) lengths[1] = query_length - 1;
+        std::vector<float> query(batch_size * query_length * num_heads * head_size);
+        std::vector<float> key(batch_size * cache_length * head_size);
+        std::vector<float> value(key.size());
+        std::mt19937 random(42);
+        std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+        for (auto& element : query) element = distribution(random);
+        for (auto& element : key) element = distribution(random);
+        for (auto& element : value) element = distribution(random);
+        std::vector<float> expected;
+        for (bool omit_outputs : {false, true}) {
+          OpTester tester("GroupQueryAttention", 1, onnxruntime::kMSDomain);
+          tester.AddAttribute<int64_t>("num_heads", num_heads);
+          tester.AddAttribute<int64_t>("kv_num_heads", 1);
+          tester.AddAttribute<int64_t>("local_window_size", 512);
+          tester.AddInput<float>("query", {batch_size, query_length, num_heads * head_size}, query);
+          tester.AddInput<float>("key", {batch_size, 0, head_size}, {});
+          tester.AddInput<float>("value", {batch_size, 0, head_size}, {});
+          tester.AddInput<float>("past_key", {batch_size, 1, cache_length, head_size}, key);
+          tester.AddInput<float>("past_value", {batch_size, 1, cache_length, head_size}, value);
+          tester.AddInput<int32_t>("seqlens_k", {batch_size}, lengths);
+          tester.AddInput<int32_t>("total_sequence_length", {1}, {total_length});
+          tester.AddOutput<float>("output", {batch_size, query_length, num_heads * head_size},
+                                  omit_outputs ? expected : std::vector<float>(query.size(), 0.0f));
+          if (!omit_outputs) {
+            tester.AddOutput<float>("present_key", {batch_size, 1, cache_length, head_size}, key);
+            tester.AddOutput<float>("present_value", {batch_size, 1, cache_length, head_size}, value);
+          }
+          // The outputs-present run supplies the baseline; only the borrowed-cache run is compared to it.
+          tester.SetOutputTolerance(omit_outputs ? 1e-6f : 1e6f);
+          SessionOptions session_options;
+          session_options.intra_op_param.thread_pool_size = 12;
+          std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+          execution_providers.push_back(DefaultCpuExecutionProvider());
+          tester.Run(session_options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+          if (!omit_outputs) {
+            const auto fetches = tester.GetFetches();
+            ASSERT_EQ(fetches.size(), 3U);
+            const auto& output = fetches[0].Get<Tensor>();
+            expected.assign(output.Data<float>(), output.Data<float>() + output.Shape().Size());
+          }
+        }
+      }
+    }
+  }
 }
 
 // CPU: kv_sequence_length=0 with past_key/past_value (shared KV decode).
@@ -3567,6 +4975,86 @@ TEST(GroupQueryAttentionTest, CudaAttentionBiasParityVsCpu) {
 }
 
 #ifdef USE_CUDA
+template <typename T, int SequenceLength = 32>
+static void RunGQAH512PrefillMemoryEfficientTest() {
+#if USE_MEMORY_EFFICIENT_ATTENTION
+  if (!HasCudaEnvironment(900)) {
+    GTEST_SKIP() << "H512 MEA numerical regression requires SM90+ shared-memory capacity";
+  }
+  auto cuda_ep = DefaultCudaExecutionProvider();
+  if (!cuda_ep) {
+    GTEST_SKIP() << "CUDA EP not available";
+  }
+  ScopedEnvironmentVariables scoped_env_vars{{
+      {"ORT_ENABLE_XQA", "0"},
+      {"ORT_ENABLE_CUDNN_FLASH_ATTENTION", "0"},
+      {"ORT_DISABLE_FLASH_ATTENTION", "1"},
+      {"ORT_DISABLE_MEMORY_EFFICIENT_ATTENTION", "0"},
+      {"ORT_ENABLE_ATTENTION_KERNEL_DEBUG_INFO", "1"},
+  }};
+  constexpr int sequence_length = SequenceLength;
+  constexpr int num_heads = 32;
+  constexpr int kv_num_heads = 8;
+  constexpr int head_size = 512;
+  constexpr int hidden_size = num_heads * head_size;
+  constexpr int kv_hidden_size = kv_num_heads * head_size;
+  std::vector<T> value(sequence_length * kv_hidden_size);
+  std::vector<T> present_value(sequence_length * kv_hidden_size);
+  std::vector<T> expected(sequence_length * hidden_size);
+  for (int token = 0; token < sequence_length; ++token) {
+    for (int head = 0; head < kv_num_heads; ++head) {
+      std::fill_n(value.begin() + token * kv_hidden_size + head * head_size, head_size,
+                  T(static_cast<float>(token + 1) / 32.0f + static_cast<float>(head) / 8.0f));
+      std::fill_n(present_value.begin() + (head * sequence_length + token) * head_size, head_size,
+                  T(static_cast<float>(token + 1) / 32.0f + static_cast<float>(head) / 8.0f));
+    }
+    for (int head = 0; head < num_heads; ++head) {
+      const int kv_head = head / (num_heads / kv_num_heads);
+      std::fill_n(expected.begin() + token * hidden_size + head * head_size, head_size,
+                  T(static_cast<float>(token + 2) / 64.0f + static_cast<float>(kv_head) / 8.0f));
+    }
+  }
+
+  OpTester tester("GroupQueryAttention", 1, onnxruntime::kMSDomain);
+  tester.AddAttribute<int64_t>("num_heads", num_heads);
+  tester.AddAttribute<int64_t>("kv_num_heads", kv_num_heads);
+  tester.AddInput<T>("query", {1, sequence_length, hidden_size},
+                     std::vector<T>(sequence_length * hidden_size, T(0.0f)));
+  tester.AddInput<T>("key", {1, sequence_length, kv_hidden_size},
+                     std::vector<T>(sequence_length * kv_hidden_size, T(0.0f)));
+  tester.AddInput<T>("value", {1, sequence_length, kv_hidden_size}, value);
+  tester.AddOptionalInputEdge<T>();
+  tester.AddOptionalInputEdge<T>();
+  tester.AddInput<int32_t>("seqlens_k", {1}, {sequence_length - 1});
+  tester.AddInput<int32_t>("total_sequence_length", {1}, {sequence_length}, true);
+  tester.AddOutput<T>("output", {1, sequence_length, hidden_size}, expected);
+  tester.AddOutput<T>("present_key", {1, kv_num_heads, sequence_length, head_size},
+                      std::vector<T>(sequence_length * kv_hidden_size, T(0.0f)));
+  tester.AddOutput<T>("present_value", {1, kv_num_heads, sequence_length, head_size}, present_value);
+  tester.SetOutputTolerance(0.005f);
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(std::move(cuda_ep));
+  SessionOptions options;
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  testing::internal::CaptureStdout();
+  tester.Run(options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+  const std::string kernel_log = testing::internal::GetCapturedStdout();
+  EXPECT_NE(kernel_log.find("SdpaKernel=EFFICIENT_ATTENTION"), std::string::npos) << kernel_log;
+#else
+  GTEST_SKIP() << "Memory Efficient Attention is not compiled";
+#endif
+}
+
+TEST(GroupQueryAttentionTest, CudaH512PrefillMemoryEfficientFp16) {
+  RunGQAH512PrefillMemoryEfficientTest<MLFloat16, 1>();
+  RunGQAH512PrefillMemoryEfficientTest<MLFloat16>();
+}
+
+TEST(GroupQueryAttentionTest, CudaH512PrefillMemoryEfficientBf16) {
+  RunGQAH512PrefillMemoryEfficientTest<BFloat16, 1>();
+  RunGQAH512PrefillMemoryEfficientTest<BFloat16>();
+}
+
 static void RunGQACudaCacheAliasingTest(
     bool use_flash,
     bool sliding_window_cache = false,
@@ -3574,7 +5062,9 @@ static void RunGQACudaCacheAliasingTest(
     std::vector<float>* captured_output = nullptr,
     std::optional<int32_t> decode_seqlens_k = std::nullopt,
     bool shared_cache_only = false,
-    bool enable_flash_fast_decode = false) {
+    bool enable_flash_fast_decode = false,
+    bool packed_qkv = false,
+    std::optional<int32_t> query_seqlens = std::nullopt) {
   ScopedEnvironmentVariables scoped_env_vars{{
       {"ORT_DISABLE_FLASH_ATTENTION", use_flash ? "0" : "1"},
       {"ORT_DISABLE_MEMORY_EFFICIENT_ATTENTION", "1"},
@@ -3611,11 +5101,21 @@ static void RunGQACudaCacheAliasingTest(
   fp16_type.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16);
   int32_type.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT32);
   std::vector<NodeArg*> inputs;
-  for (const char* name : {"query", "key", "value", "past_key", "past_value"}) {
+  inputs.push_back(&graph.GetOrCreateNodeArg("query", &fp16_type));
+  for (const char* name : {"key", "value"}) {
+    inputs.push_back(&graph.GetOrCreateNodeArg(packed_qkv ? "" : name, packed_qkv ? nullptr : &fp16_type));
+  }
+  for (const char* name : {"past_key", "past_value"}) {
     inputs.push_back(&graph.GetOrCreateNodeArg(name, &fp16_type));
   }
   inputs.push_back(&graph.GetOrCreateNodeArg("seqlens_k", &int32_type));
   inputs.push_back(&graph.GetOrCreateNodeArg("total_sequence_length", &int32_type));
+  if (query_seqlens.has_value()) {
+    for (int index = 7; index < 16; ++index) {
+      inputs.push_back(&graph.GetOrCreateNodeArg("", nullptr));
+    }
+    inputs.push_back(&graph.GetOrCreateNodeArg("query_seqlens", &int32_type));
+  }
   std::vector<NodeArg*> outputs;
   for (const char* name : {"output", "present_key", "present_value"}) {
     outputs.push_back(&graph.GetOrCreateNodeArg(name, &fp16_type));
@@ -3673,12 +5173,31 @@ static void RunGQACudaCacheAliasingTest(
   const auto value_data = make_data(kv_shape.Size(), 5);
   const auto past_key_data = make_data(cache_shape.Size(), 7);
   const auto past_value_data = make_data(cache_shape.Size(), 11);
-  auto query_value = make_gpu_value(make_data(query_shape.Size(), 1), query_shape);
+  const auto query_data = make_data(query_shape.Size(), 1);
+  OrtValue query_value;
+  if (packed_qkv) {
+    constexpr int packed_hidden_size = hidden_size + 2 * kv_hidden_size;
+    std::vector<MLFloat16> packed_data(static_cast<size_t>(batch_size) * sequence_length * packed_hidden_size);
+    for (int token = 0; token < batch_size * sequence_length; ++token) {
+      auto destination = packed_data.begin() + token * packed_hidden_size;
+      std::copy_n(query_data.begin() + token * hidden_size, hidden_size, destination);
+      std::copy_n(key_data.begin() + token * kv_hidden_size, kv_hidden_size, destination + hidden_size);
+      std::copy_n(value_data.begin() + token * kv_hidden_size, kv_hidden_size,
+                  destination + hidden_size + kv_hidden_size);
+    }
+    query_value = make_gpu_value(packed_data, {batch_size, sequence_length, packed_hidden_size});
+  } else {
+    query_value = make_gpu_value(query_data, query_shape);
+  }
   auto key_value = make_gpu_value(key_data, kv_shape);
   auto value_value = make_gpu_value(value_data, kv_shape);
-  const int32_t seqlens_k_value = decode_seqlens_k.value_or(total_length - sequence_length);
+  const int32_t seqlens_k_value = decode_seqlens_k.value_or(total_length - 1);
   auto seqlens_value =
       make_gpu_value(std::vector<int32_t>(batch_size, seqlens_k_value), {batch_size});
+  OrtValue query_seqlens_value;
+  if (query_seqlens.has_value()) {
+    query_seqlens_value = make_gpu_value(std::vector<int32_t>(batch_size, *query_seqlens), {batch_size});
+  }
   std::vector<int32_t> total_length_data{total_length};
   OrtValue total_length_value;
   Tensor::InitOrtValue(DataTypeImpl::GetType<int32_t>(), TensorShape{1}, total_length_data.data(),
@@ -3705,12 +5224,17 @@ static void RunGQACudaCacheAliasingTest(
       std::unique_ptr<IOBinding> binding;
       ASSERT_STATUS_OK(session.NewIOBinding(&binding));
       ASSERT_STATUS_OK(binding->BindInput("query", query_value));
-      ASSERT_STATUS_OK(binding->BindInput("key", key_value));
-      ASSERT_STATUS_OK(binding->BindInput("value", value_value));
+      if (!packed_qkv) {
+        ASSERT_STATUS_OK(binding->BindInput("key", key_value));
+        ASSERT_STATUS_OK(binding->BindInput("value", value_value));
+      }
       ASSERT_STATUS_OK(binding->BindInput("past_key", past_key_value));
       ASSERT_STATUS_OK(binding->BindInput("past_value", past_value_value));
       ASSERT_STATUS_OK(binding->BindInput("seqlens_k", seqlens_value));
       ASSERT_STATUS_OK(binding->BindInput("total_sequence_length", total_length_value));
+      if (query_seqlens.has_value()) {
+        ASSERT_STATUS_OK(binding->BindInput("query_seqlens", query_seqlens_value));
+      }
       ASSERT_STATUS_OK(binding->BindOutput("output", output_value));
       ASSERT_STATUS_OK(binding->BindOutput("present_key", present_key_value));
       ASSERT_STATUS_OK(binding->BindOutput("present_value", present_value_value));
@@ -3756,19 +5280,22 @@ static void RunGQACudaCacheAliasingTest(
       ASSERT_EQ(actual.size(), 3u);
       for (int batch = 0; batch < batch_size; ++batch) {
         for (int head = 0; head < kv_num_heads; ++head) {
+          const int valid_q_len = !valid_windowed_cache ? sequence_length
+                                  : query_seqlens.has_value()
+                                      ? *query_seqlens
+                                      : std::clamp(seqlens_k_value + 1 - (total_length - sequence_length),
+                                                   0, sequence_length);
           const int expected_cache_length =
               decode_seqlens_k.has_value() ? cache_capacity : (valid_windowed_cache ? cache_capacity : total_length);
-          const int append_offset = decode_seqlens_k.has_value()
+          const int append_offset = decode_seqlens_k.has_value() && !valid_windowed_cache
                                         ? std::clamp(seqlens_k_value, 0, cache_capacity - sequence_length)
                                         : (valid_windowed_cache ? cache_capacity : past_length);
           for (int token = 0; token < expected_cache_length; ++token) {
             for (int channel = 0; channel < head_size; ++channel) {
               const size_t cache_index = ((batch * kv_num_heads + head) * cache_capacity + token) * head_size + channel;
-              const int source_token = valid_windowed_cache && !decode_seqlens_k.has_value()
-                                           ? token + sequence_length
-                                           : token;
+              const int source_token = valid_windowed_cache ? token + valid_q_len : token;
               const bool from_new =
-                  source_token >= append_offset && source_token < append_offset + sequence_length;
+                  source_token >= append_offset && source_token < append_offset + valid_q_len;
               const size_t past_index =
                   ((batch * kv_num_heads + head) * cache_capacity + source_token) *
                       head_size +
@@ -3797,8 +5324,201 @@ static void RunGQACudaCacheAliasingTest(
   }
 }
 
+static void RunGQACudaPackedPreparationTest(bool use_flash, int windowed_sequence_length = 0) {
+  if (!DefaultCudaExecutionProvider()) {
+    GTEST_SKIP() << "CUDA EP not available";
+  }
+  if (use_flash && !HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "FlashAttention requires SM80 or later";
+  }
+  std::vector<float> separate_output;
+  std::vector<float> packed_output;
+  const bool windowed = windowed_sequence_length > 0;
+  RunGQACudaCacheAliasingTest(use_flash, windowed, windowed_sequence_length, &separate_output);
+  RunGQACudaCacheAliasingTest(
+      use_flash, windowed, windowed_sequence_length, &packed_output, std::nullopt, false, false, true);
+  ASSERT_FALSE(separate_output.empty());
+  ASSERT_FALSE(packed_output.empty());
+  ExpectOutputsMatch(packed_output, separate_output, 0.002f, "packed preparation matches separate inputs");
+}
+
+// total_sequence_length computed by a CUDA node reaches GQA through MemcpyToHost, so it is in host-accessible memory
+// rather than on OrtDevice::CPU. GQA must still read it. Q and K are zero, so each output token is the running mean
+// of V.
+static void RunGQATotalSequenceLengthFromCudaNodeTest(bool with_bias, bool static_cache) {
+  auto cuda_ep = DefaultCudaExecutionProvider();
+  if (!cuda_ep) {
+    GTEST_SKIP() << "CUDA EP not available";
+  }
+  constexpr int batch_size = 2;
+  constexpr int sequence_length = 8;
+  constexpr int cache_capacity = 16;
+  constexpr int num_heads = 4;
+  constexpr int kv_num_heads = 2;
+  constexpr int head_size = 128;
+  constexpr int hidden_size = num_heads * head_size;
+  constexpr int kv_hidden_size = kv_num_heads * head_size;
+
+  Model model("gqa_total_from_cuda_node", true, ModelMetaData(), PathString(),
+              IOnnxRuntimeOpSchemaRegistryList(), {{kOnnxDomain, 17}, {kMSDomain, 1}},
+              {}, DefaultLoggingManager().DefaultLogger(), ModelOptions(true, true));
+  auto& graph = model.MainGraph();
+  ONNX_NAMESPACE::TypeProto fp16_type, float_type, int32_type;
+  fp16_type.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16);
+  float_type.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+  int32_type.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT32);
+
+  auto& ones = graph.GetOrCreateNodeArg("ones", &float_type);
+  auto& count = graph.GetOrCreateNodeArg("count", &float_type);
+  auto& total = graph.GetOrCreateNodeArg("total", &int32_type);
+  graph.AddNode("sum", "ReduceSum", "", {&ones}, {&count}).AddAttribute("keepdims", int64_t{0});
+  graph.AddNode("cast", "Cast", "", {&count}, {&total})
+      .AddAttribute("to", static_cast<int64_t>(ONNX_NAMESPACE::TensorProto_DataType_INT32));
+
+  auto& absent = graph.GetOrCreateNodeArg("", nullptr);
+  std::vector<NodeArg*> inputs{&graph.GetOrCreateNodeArg("query", &fp16_type),
+                               &graph.GetOrCreateNodeArg("key", &fp16_type),
+                               &graph.GetOrCreateNodeArg("value", &fp16_type)};
+  inputs.push_back(static_cache ? &graph.GetOrCreateNodeArg("past_key", &fp16_type) : &absent);
+  inputs.push_back(static_cache ? &graph.GetOrCreateNodeArg("past_value", &fp16_type) : &absent);
+  inputs.push_back(&graph.GetOrCreateNodeArg("seqlens_k", &int32_type));
+  inputs.push_back(&total);
+  inputs.insert(inputs.end(), 3, &absent);  // cos_cache, sin_cache, position_ids
+  inputs.push_back(with_bias ? &graph.GetOrCreateNodeArg("attention_bias", &fp16_type) : &absent);
+  std::vector<NodeArg*> outputs;
+  for (const char* name : {"output", "present_key", "present_value"}) {
+    outputs.push_back(&graph.GetOrCreateNodeArg(name, &fp16_type));
+  }
+  auto& node = graph.AddNode("gqa", "GroupQueryAttention", "", inputs, outputs, nullptr, kMSDomain);
+  node.AddAttribute("num_heads", static_cast<int64_t>(num_heads));
+  node.AddAttribute("kv_num_heads", static_cast<int64_t>(kv_num_heads));
+  ASSERT_STATUS_OK(graph.Resolve());
+  std::string model_data;
+  ASSERT_TRUE(model.ToProto().SerializeToString(&model_data));
+
+  SessionOptions options;
+  options.graph_optimization_level = TransformerLevel::Default;
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  InferenceSession session(options, GetEnvironment());
+  ASSERT_STATUS_OK(session.RegisterExecutionProvider(std::move(cuda_ep)));
+  std::istringstream model_stream(model_data);
+  ASSERT_STATUS_OK(session.Load(model_stream));
+  ASSERT_STATUS_OK(session.Initialize());
+
+  std::vector<MLFloat16> query(batch_size * sequence_length * hidden_size, MLFloat16(0.0f));
+  std::vector<MLFloat16> key(batch_size * sequence_length * kv_hidden_size, MLFloat16(0.0f));
+  std::vector<MLFloat16> value(batch_size * sequence_length * kv_hidden_size);
+  for (int b = 0; b < batch_size; ++b) {
+    for (int token = 0; token < sequence_length; ++token) {
+      for (int head = 0; head < kv_num_heads; ++head) {
+        const MLFloat16 v(static_cast<float>(token + 1) / sequence_length + static_cast<float>(head) / 4.0f);
+        std::fill_n(value.begin() + (b * sequence_length + token) * kv_hidden_size + head * head_size, head_size, v);
+      }
+    }
+  }
+  std::vector<MLFloat16> past(batch_size * cache_capacity * kv_hidden_size, MLFloat16(0.0f));
+  std::vector<MLFloat16> bias(batch_size * sequence_length * sequence_length, MLFloat16(0.0f));
+  std::vector<int32_t> seqlens_k(batch_size, sequence_length - 1);
+  std::vector<float> ones_data(sequence_length, 1.0f);
+
+  auto cpu_allocator = TestCPUExecutionProvider()->CreatePreferredAllocators()[0];
+  auto make_value = [&](auto& values, const TensorShape& shape) {
+    using Element = typename std::decay_t<decltype(values)>::value_type;
+    OrtValue result;
+    Tensor::InitOrtValue(DataTypeImpl::GetType<Element>(), shape, values.data(), cpu_allocator->Info(), result);
+    return result;
+  };
+  NameMLValMap feeds{{"query", make_value(query, {batch_size, sequence_length, hidden_size})},
+                     {"key", make_value(key, {batch_size, sequence_length, kv_hidden_size})},
+                     {"value", make_value(value, {batch_size, sequence_length, kv_hidden_size})},
+                     {"seqlens_k", make_value(seqlens_k, {batch_size})},
+                     {"ones", make_value(ones_data, {sequence_length})}};
+  if (static_cache) {
+    const TensorShape past_shape{batch_size, kv_num_heads, cache_capacity, head_size};
+    feeds.emplace("past_key", make_value(past, past_shape));
+    feeds.emplace("past_value", make_value(past, past_shape));
+  }
+  if (with_bias) {
+    feeds.emplace("attention_bias", make_value(bias, {batch_size, 1, sequence_length, sequence_length}));
+  }
+
+  const std::vector<std::string> output_names{"output", "present_key", "present_value"};
+  std::vector<OrtValue> fetches;
+  ASSERT_STATUS_OK(session.Run(feeds, output_names, &fetches));
+  ASSERT_EQ(fetches.size(), 3u);
+
+  const TensorShape expected_present_shape{batch_size, kv_num_heads, static_cache ? cache_capacity : sequence_length,
+                                           head_size};
+  EXPECT_EQ(fetches[1].Get<Tensor>().Shape(), expected_present_shape);
+  EXPECT_EQ(fetches[2].Get<Tensor>().Shape(), expected_present_shape);
+
+  const Tensor& output = fetches[0].Get<Tensor>();
+  ASSERT_EQ(output.Shape(), TensorShape({batch_size, sequence_length, hidden_size}));
+  const auto actual = output.DataAsSpan<MLFloat16>();
+  int mismatches = 0;
+  for (int b = 0; b < batch_size; ++b) {
+    for (int token = 0; token < sequence_length; ++token) {
+      for (int head = 0; head < num_heads; ++head) {
+        const int kv_head = head / (num_heads / kv_num_heads);
+        const float expected =
+            static_cast<float>(token + 2) / (2 * sequence_length) + static_cast<float>(kv_head) / 4.0f;
+        const size_t row = static_cast<size_t>((b * sequence_length + token) * hidden_size + head * head_size);
+        for (int d = 0; d < head_size; ++d) {
+          const float got = actual[row + d].ToFloat();
+          if ((!std::isfinite(got) || std::abs(got - expected) > 0.005f) && mismatches++ == 0) {
+            ADD_FAILURE() << "batch " << b << " token " << token << " head " << head << " dim " << d << ": got " << got
+                          << ", expected " << expected;
+          }
+        }
+      }
+    }
+  }
+  EXPECT_EQ(mismatches, 0);
+}
+
+TEST(GroupQueryAttentionTest, CudaTotalSequenceLengthFromCudaNodeWithBias) {
+  RunGQATotalSequenceLengthFromCudaNodeTest(/*with_bias=*/true, /*static_cache=*/false);
+}
+
+TEST(GroupQueryAttentionTest, CudaTotalSequenceLengthFromCudaNodeWithBiasStaticCache) {
+  RunGQATotalSequenceLengthFromCudaNodeTest(/*with_bias=*/true, /*static_cache=*/true);
+}
+
+TEST(GroupQueryAttentionTest, CudaTotalSequenceLengthFromCudaNodeNoBias) {
+  RunGQATotalSequenceLengthFromCudaNodeTest(/*with_bias=*/false, /*static_cache=*/false);
+}
+
+// With cuDNN SDPA this case raises no error: a total read as 0 returned an all-zero output.
+TEST(GroupQueryAttentionTest, CudaTotalSequenceLengthFromCudaNodeNoBiasStaticCache) {
+  RunGQATotalSequenceLengthFromCudaNodeTest(/*with_bias=*/false, /*static_cache=*/true);
+}
+
 TEST(GroupQueryAttentionTest, CudaCacheAliasingUnfused) {
   RunGQACudaCacheAliasingTest(false);
+}
+
+TEST(GroupQueryAttentionTest, CudaPackedPreparationUnfused) {
+  RunGQACudaPackedPreparationTest(false);
+}
+
+TEST(GroupQueryAttentionTest, CudaWindowedPackedPreparationUnfused) {
+  RunGQACudaPackedPreparationTest(false, 3);
+}
+
+TEST(GroupQueryAttentionTest, CudaPackedPreparationFlash) {
+#if USE_FLASH_ATTENTION
+  RunGQACudaPackedPreparationTest(true);
+#else
+  GTEST_SKIP() << "FlashAttention is not compiled";
+#endif
+}
+
+TEST(GroupQueryAttentionTest, CudaWindowedPackedPreparationFlash) {
+#if USE_FLASH_ATTENTION
+  RunGQACudaPackedPreparationTest(true, 3);
+#else
+  GTEST_SKIP() << "FlashAttention is not compiled";
+#endif
 }
 
 TEST(GroupQueryAttentionTest, CudaCacheAliasingFlash) {
@@ -3811,6 +5531,9 @@ TEST(GroupQueryAttentionTest, CudaCacheAliasingFlash) {
 
 TEST(GroupQueryAttentionTest, CudaFlashFastDecodeClampsNegativeSeqlensK) {
 #if USE_FLASH_ATTENTION
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "FlashAttention requires SM80 or later";
+  }
   std::vector<float> invalid_output;
   std::vector<float> clamped_output;
   RunGQACudaCacheAliasingTest(true, false, 0, &invalid_output, -5, true, true);
@@ -3823,6 +5546,9 @@ TEST(GroupQueryAttentionTest, CudaFlashFastDecodeClampsNegativeSeqlensK) {
 
 TEST(GroupQueryAttentionTest, CudaFlashFastDecodeClampsOversizedSeqlensK) {
 #if USE_FLASH_ATTENTION
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "FlashAttention requires SM80 or later";
+  }
   std::vector<float> invalid_output;
   std::vector<float> clamped_output;
   constexpr int cache_capacity = 8;
@@ -3868,6 +5594,172 @@ TEST(GroupQueryAttentionTest, CudaWindowedStagingFlashUsesEffectiveKvLength) {
   GTEST_SKIP() << "FlashAttention is not compiled";
 #endif
 }
+
+TEST(GroupQueryAttentionTest, CudaWindowedRightPaddedChunkPrefill) {
+  constexpr int sequence_length = 3;
+  // The cache holds 254 tokens before the chunk. seqlens_k = 254 means 255 tokens afterwards, so the chunk
+  // has query_seqlens = 1 valid row and 2 right-padding rows. total_sequence_length (257) is only an
+  // upper bound here.
+  constexpr int32_t right_padded_seqlens_k = 254;
+  constexpr int32_t valid_query_length = 1;
+  for (bool packed_qkv : {false, true}) {
+    SCOPED_TRACE(MakeString("packed_qkv=", packed_qkv));
+    RunGQACudaCacheAliasingTest(false, true, sequence_length, nullptr, right_padded_seqlens_k,
+                                false, false, packed_qkv, valid_query_length);
+#if USE_FLASH_ATTENTION
+    if (HasCudaEnvironment(800)) {
+      RunGQACudaCacheAliasingTest(true, true, sequence_length, nullptr, right_padded_seqlens_k,
+                                  false, false, packed_qkv, valid_query_length);
+    }
+#endif
+  }
+}
+
+template <typename CacheT>
+static void RunGQAXqaOmittedBitWidthTest() {
+  ScopedEnvironmentVariables scoped_env_vars{{
+      {"ORT_ENABLE_XQA", "1"},
+      {"ORT_ENABLE_ATTENTION_KERNEL_DEBUG_INFO", "1"},
+  }};
+  constexpr int minimum_sm = std::is_same_v<CacheT, int8_t> ? 800 : 890;
+  if (!HasCudaEnvironment(minimum_sm)) {
+    GTEST_SKIP() << "Quantized XQA requires SM" << minimum_sm / 10 << " or later";
+  }
+
+  constexpr int num_heads = 4;
+  constexpr int kv_num_heads = 1;
+  constexpr int head_size = 64;
+  constexpr int hidden_size = num_heads * head_size;
+  constexpr int cache_capacity = 2;
+  for (bool omit_bit_width : {false, true}) {
+    SCOPED_TRACE(omit_bit_width ? "omitted bit width" : "explicit eight-bit width");
+    auto cuda_ep = DefaultCudaExecutionProvider();
+    if (!cuda_ep) {
+      GTEST_SKIP() << "CUDA EP not available";
+    }
+
+    Model model("gqa_xqa_bit_width", true, ModelMetaData(), PathString(),
+                IOnnxRuntimeOpSchemaRegistryList(), {{kOnnxDomain, 17}, {kMSDomain, 1}},
+                {}, DefaultLoggingManager().DefaultLogger(), ModelOptions(true, true));
+    auto& graph = model.MainGraph();
+    ONNX_NAMESPACE::TypeProto fp16_type, cache_type, int32_type, scale_type;
+    fp16_type.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16);
+    cache_type.mutable_tensor_type()->set_elem_type(utils::ToTensorProtoElementType<CacheT>());
+    int32_type.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT32);
+    scale_type.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+    std::vector<NodeArg*> inputs;
+    for (const char* name : {"query", "key", "value"}) {
+      inputs.push_back(&graph.GetOrCreateNodeArg(name, &fp16_type));
+    }
+    for (const char* name : {"past_key", "past_value"}) {
+      inputs.push_back(&graph.GetOrCreateNodeArg(name, &cache_type));
+    }
+    for (const char* name : {"seqlens_k", "total_sequence_length"}) {
+      inputs.push_back(&graph.GetOrCreateNodeArg(name, &int32_type));
+    }
+    for (int index = 7; index < 12; ++index) {
+      inputs.push_back(&graph.GetOrCreateNodeArg("", nullptr));
+    }
+    for (const char* name : {"k_scale", "v_scale"}) {
+      inputs.push_back(&graph.GetOrCreateNodeArg(name, &scale_type));
+    }
+    std::vector<NodeArg*> outputs{
+        &graph.GetOrCreateNodeArg("output", &fp16_type),
+        &graph.GetOrCreateNodeArg("present_key", &cache_type),
+        &graph.GetOrCreateNodeArg("present_value", &cache_type)};
+    auto& node = graph.AddNode("gqa", "GroupQueryAttention", "", inputs, outputs, nullptr, kMSDomain);
+    node.AddAttribute("num_heads", int64_t{num_heads});
+    node.AddAttribute("kv_num_heads", int64_t{kv_num_heads});
+    node.AddAttribute("k_quant_type", std::string{"PER_TENSOR"});
+    node.AddAttribute("v_quant_type", std::string{"PER_TENSOR"});
+    if (!omit_bit_width) {
+      node.AddAttribute("kv_cache_bit_width", int64_t{8});
+    }
+    ASSERT_STATUS_OK(graph.Resolve());
+    std::string model_data;
+    ASSERT_TRUE(model.ToProto().SerializeToString(&model_data));
+
+    SessionOptions options;
+    options.graph_optimization_level = TransformerLevel::Default;
+    ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    InferenceSession session(options, GetEnvironment());
+    IExecutionProvider* ep = cuda_ep.get();
+    ASSERT_STATUS_OK(session.RegisterExecutionProvider(std::move(cuda_ep)));
+    std::istringstream model_stream(model_data);
+    ASSERT_STATUS_OK(session.Load(model_stream));
+    ASSERT_STATUS_OK(session.Initialize());
+    auto gpu_allocators = ep->CreatePreferredAllocators();
+    auto gpu_allocator = std::find_if(gpu_allocators.begin(), gpu_allocators.end(), [](const auto& allocator) {
+      return allocator->Info().device.Type() == OrtDevice::GPU &&
+             allocator->Info().mem_type == OrtMemTypeDefault;
+    });
+    ASSERT_NE(gpu_allocator, gpu_allocators.end());
+    auto allocator = session.GetAllocator((*gpu_allocator)->Info());
+    ASSERT_NE(allocator, nullptr);
+    auto cpu_allocator = TestCPUExecutionProvider()->CreatePreferredAllocators()[0];
+    auto make_gpu_value = [&](const auto& values, const TensorShape& shape) {
+      using Element = typename std::decay_t<decltype(values)>::value_type;
+      Tensor cpu_tensor(DataTypeImpl::GetType<Element>(), shape,
+                        const_cast<Element*>(values.data()), cpu_allocator->Info());
+      Tensor gpu_tensor(DataTypeImpl::GetType<Element>(), shape, allocator);
+      ORT_THROW_IF_ERROR(ep->GetDataTransfer()->CopyTensor(cpu_tensor, gpu_tensor));
+      OrtValue result;
+      Tensor::InitOrtValue(std::move(gpu_tensor), result);
+      return result;
+    };
+    auto query = make_gpu_value(std::vector<MLFloat16>(hidden_size, MLFloat16(0.0f)), {1, 1, hidden_size});
+    auto key = make_gpu_value(std::vector<MLFloat16>(head_size, MLFloat16(0.0f)), {1, 1, head_size});
+    auto value = make_gpu_value(std::vector<MLFloat16>(head_size, MLFloat16(1.0f)), {1, 1, head_size});
+    const TensorShape cache_shape{1, kv_num_heads, cache_capacity, head_size};
+    auto past_key = make_gpu_value(std::vector<CacheT>(cache_shape.Size(), CacheT{}), cache_shape);
+    auto past_value = make_gpu_value(std::vector<CacheT>(cache_shape.Size(), CacheT(1.0f)), cache_shape);
+    auto seqlens = make_gpu_value(std::vector<int32_t>{1}, {1});
+    auto scale = make_gpu_value(std::vector<float>{1.0f}, {1});
+    std::vector<int32_t> total_length_data{2};
+    OrtValue total_length;
+    Tensor::InitOrtValue(DataTypeImpl::GetType<int32_t>(), TensorShape{1}, total_length_data.data(),
+                         cpu_allocator->Info(), total_length);
+    std::unique_ptr<IOBinding> binding;
+    ASSERT_STATUS_OK(session.NewIOBinding(&binding));
+    ASSERT_STATUS_OK(binding->BindInput("query", query));
+    ASSERT_STATUS_OK(binding->BindInput("key", key));
+    ASSERT_STATUS_OK(binding->BindInput("value", value));
+    ASSERT_STATUS_OK(binding->BindInput("past_key", past_key));
+    ASSERT_STATUS_OK(binding->BindInput("past_value", past_value));
+    ASSERT_STATUS_OK(binding->BindInput("seqlens_k", seqlens));
+    ASSERT_STATUS_OK(binding->BindInput("total_sequence_length", total_length));
+    ASSERT_STATUS_OK(binding->BindInput("k_scale", scale));
+    ASSERT_STATUS_OK(binding->BindInput("v_scale", scale));
+    ASSERT_STATUS_OK(binding->BindOutput("output", allocator->Info().device));
+    ASSERT_STATUS_OK(binding->BindOutput("present_key", past_key));
+    ASSERT_STATUS_OK(binding->BindOutput("present_value", past_value));
+    ASSERT_STATUS_OK(binding->SynchronizeInputs());
+    testing::internal::CaptureStdout();
+    const auto status = session.Run(RunOptions{}, *binding);
+    const std::string kernel_log = testing::internal::GetCapturedStdout();
+    ASSERT_STATUS_OK(status);
+    ASSERT_NE(kernel_log.find("SdpaKernel=XQA"), std::string::npos) << kernel_log;
+    ASSERT_STATUS_OK(binding->SynchronizeOutputs());
+    ASSERT_EQ(binding->GetOutputs().size(), 3u);
+    const auto& output = binding->GetOutputs()[0].Get<Tensor>();
+    ASSERT_EQ(output.Shape(), (TensorShape{1, 1, hidden_size}));
+    Tensor cpu_output(DataTypeImpl::GetType<MLFloat16>(), output.Shape(), cpu_allocator);
+    ASSERT_STATUS_OK(ep->GetDataTransfer()->CopyTensor(output, cpu_output));
+    for (MLFloat16 element : cpu_output.DataAsSpan<MLFloat16>()) {
+      EXPECT_NEAR(element.ToFloat(), 1.0f, 0.002f);
+    }
+  }
+}
+
+TEST(GroupQueryAttentionTest, CudaXqaInt8SupportsOmittedBitWidth) {
+  RunGQAXqaOmittedBitWidthTest<int8_t>();
+}
+
+#ifdef USE_FP8_KV_CACHE
+TEST(GroupQueryAttentionTest, CudaXqaFp8SupportsOmittedBitWidth) {
+  RunGQAXqaOmittedBitWidthTest<Float8E4M3FN>();
+}
+#endif
 #endif
 
 #ifdef USE_WEBGPU
@@ -4393,10 +6285,63 @@ static void RunOnWebGpu(OpTester& tester, std::unique_ptr<IExecutionProvider> we
   tester.Config(session_options).ConfigEp(std::move(webgpu_ep)).RunWithConfig();
 }
 
+TEST(GroupQueryAttentionTest, WebGPU_SharedKV_EmptyKV_WithQNorm) {
+  constexpr int heads = 2, dim = 16, length = 2;
+  for (const bool with_sink : {false, true}) {
+    SCOPED_TRACE(with_sink);
+    auto ep = DefaultWebGpuExecutionProvider();
+    if (!ep) {
+      GTEST_SKIP() << "WebGPU EP not available";
+    }
+    OpTester test("GroupQueryAttention", 1, kMSDomain);
+    test.AddAttribute<int64_t>("num_heads", heads);
+    test.AddAttribute<int64_t>("kv_num_heads", 1);
+    test.AddAttribute<int64_t>("do_rotary", 1);
+    test.AddAttribute<int64_t>("smooth_softmax", with_sink);
+    test.AddAttribute<float>("scale", 1.0f);
+    test.AddAttribute<float>("q_norm_epsilon", 0.1875f);
+    std::vector<float> q(heads * dim), pk(length * dim), pv(length * dim), qw(dim, 1.0f);
+    q[0] = 1.0f;
+    q[dim] = -1.0f;
+    qw[0] = 1.5f;
+    pk[dim + dim / 2] = 1.0f;
+    std::fill(pv.begin() + dim, pv.end(), 1.0f);
+    test.AddInput<float>("query", {1, 1, heads * dim}, q);
+    test.AddInput<float>("key", {1, 0, dim}, {});
+    test.AddInput<float>("value", {1, 0, dim}, {});
+    test.AddInput<float>("past_key", {1, 1, length, dim}, pk);
+    test.AddInput<float>("past_value", {1, 1, length, dim}, pv);
+    test.AddInput<int32_t>("seqlens_k", {1}, {length - 1});
+    test.AddInput<int32_t>("total_sequence_length", {1}, {length}, true);
+    test.AddInput<float>("cos_cache", {length, dim / 2}, std::vector<float>(length * dim / 2, 0.0f));
+    test.AddInput<float>("sin_cache", {length, dim / 2}, std::vector<float>(length * dim / 2, 1.0f));
+    test.AddOptionalInputEdge<int64_t>();  // position_ids
+    test.AddOptionalInputEdge<float>();    // attention_bias
+    if (with_sink) {
+      test.AddInput<float>("head_sink", {heads}, {2.0f, 2.0f});
+    } else {
+      test.AddOptionalInputEdge<float>();
+    }
+    test.AddOptionalInputEdge<float>();  // k_scale
+    test.AddOptionalInputEdge<float>();  // v_scale
+    test.AddInput<float>("q_norm_weight", {dim}, qw);
+    test.AddInput<float>("k_norm_weight", {dim}, std::vector<float>(dim, 0.0f));
+    // Q normalization maps +/-1 to +/-3; RoPE moves it to the cached key's nonzero channel.
+    std::vector<float> expected(heads * dim);
+    for (int h = 0; h < heads; ++h) {
+      const float weight = std::exp(h == 0 ? 3.0f : -3.0f);
+      std::fill_n(expected.begin() + h * dim, dim, weight / (1.0f + weight + (with_sink ? std::exp(2.0f) : 0.0f)));
+    }
+    test.AddOutput<float>("output", {1, 1, heads * dim}, expected);
+    RunOnWebGpu(test, std::move(ep));
+  }
+}
+
 struct WebGpuEpForGqaOptions {
   bool enable_graph_capture = false;
   uint32_t kv_cache_quant_bits = 0;
   uint32_t multi_rotary_cache_concat_offset = 0;
+  uint32_t max_storage_buffers = 0;
 };
 
 static std::unique_ptr<IExecutionProvider> CreateWebGpuEpForGqa(const WebGpuEpForGqaOptions& options);
@@ -4623,7 +6568,7 @@ TEST(GroupQueryAttentionTest, NegativeSeqlensKBelowMinusOne_PackedRotary_WebGPU)
 }
 
 static std::unique_ptr<IExecutionProvider> CreateWebGpuEpForGqa(const WebGpuEpForGqaOptions& options) {
-  const auto& [enable_graph_capture, kv_cache_quant_bits, multi_rotary_cache_concat_offset] = options;
+  const auto& [enable_graph_capture, kv_cache_quant_bits, multi_rotary_cache_concat_offset, max_storage_buffers] = options;
   ORT_ENFORCE(kv_cache_quant_bits == 0 || kv_cache_quant_bits == 4 || kv_cache_quant_bits == 8,
               "KV cache quantization bit width must be 0, 4, or 8, got ", kv_cache_quant_bits);
   ConfigOptions config_options{};
@@ -4645,7 +6590,251 @@ static std::unique_ptr<IExecutionProvider> CreateWebGpuEpForGqa(const WebGpuEpFo
         webgpu::options::kMultiRotaryCacheConcatOffset,
         std::to_string(multi_rotary_cache_concat_offset).c_str()));
   }
+  if (max_storage_buffers > 0) {
+    ORT_THROW_IF_ERROR(config_options.AddConfigEntry(
+        webgpu::options::kMaxStorageBuffersPerShaderStage, std::to_string(max_storage_buffers).c_str()));
+  }
   return WebGpuExecutionProviderWithOptions(config_options);
+}
+
+static void RunDenseMatrixDecodeGraphCaptureReplayTest(bool shared_kv, int head_size = 128,
+                                                       uint32_t max_storage_buffers = 0) {
+  constexpr int heads = 8, kv_heads = 2, capacity = 384, window = 64;
+  const TensorShape query_shape{1, 1, heads * head_size};
+  const TensorShape kv_shape{1, shared_kv ? 0 : 1, kv_heads * head_size};
+  const TensorShape cache_shape{1, kv_heads, capacity, head_size};
+  const TensorShape length_shape{1};
+  // Cross the window boundary, then grow from one live split to two and drop the first split.
+  constexpr std::array<int32_t, 9> lengths{63, 64, 65, 66, 256, 257, 319, 320, 321};
+
+  Model model("dense_matrix_decode_capture", true, ModelMetaData(), PathString(),
+              IOnnxRuntimeOpSchemaRegistryList(), {{kOnnxDomain, 17}, {kMSDomain, 1}},
+              std::vector<ONNX_NAMESPACE::FunctionProto>{}, DefaultLoggingManager().DefaultLogger(),
+              ModelOptions(true, true));
+  auto& graph = model.MainGraph();
+  ONNX_NAMESPACE::TypeProto fp16, int32;
+  fp16.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16);
+  int32.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT32);
+  std::vector<NodeArg*> outputs{&graph.GetOrCreateNodeArg("output", &fp16)};
+  if (!shared_kv) {
+    outputs.push_back(&graph.GetOrCreateNodeArg("present_key", &fp16));
+    outputs.push_back(&graph.GetOrCreateNodeArg("present_value", &fp16));
+  }
+  auto& node = graph.AddNode("gqa", "GroupQueryAttention", "",
+                             {&graph.GetOrCreateNodeArg("query", &fp16),
+                              &graph.GetOrCreateNodeArg("key", &fp16),
+                              &graph.GetOrCreateNodeArg("value", &fp16),
+                              &graph.GetOrCreateNodeArg("past_key", &fp16),
+                              &graph.GetOrCreateNodeArg("past_value", &fp16),
+                              &graph.GetOrCreateNodeArg("seqlens_k", &int32),
+                              &graph.GetOrCreateNodeArg("total_sequence_length", &int32)},
+                             outputs, nullptr, kMSDomain);
+  node.AddAttribute("num_heads", int64_t{heads});
+  node.AddAttribute("kv_num_heads", int64_t{kv_heads});
+  node.AddAttribute("local_window_size", int64_t{window});
+  ASSERT_STATUS_OK(graph.Resolve());
+
+  const auto key_element = [](int head, int pos, int channel) {
+    const float sign = (head + channel) % 2 == 0 ? 1.0f : -1.0f;
+    const float weight = pos % 64 == 0 ? 0.5f : 0.0625f * static_cast<float>(pos % 7 - 3);
+    return MLFloat16(sign * weight + 0.015625f * static_cast<float>((pos + channel / 2) % 5 - 2));
+  };
+  const MLFloat16 new_value(0.25f);
+  const InlinedVector<MLFloat16> v(kv_shape.Size(), new_value);
+  InlinedVector<MLFloat16> pk(cache_shape.Size());
+  InlinedVector<MLFloat16> pv(cache_shape.Size());
+  for (int h = 0; h < kv_heads; ++h) {
+    for (int pos = 0; pos < capacity; ++pos) {
+      // Give high-scoring positions distinct values so a wrong key address changes the output.
+      const auto offset = (h * capacity + pos) * head_size;
+      const float value = pos % 64 == 0 ? 4.0f : 0.125f * static_cast<float>(h + pos % 7);
+      std::fill_n(pv.begin() + offset, head_size, MLFloat16(value));
+      for (int d = 0; d < head_size; ++d) {
+        pk[offset + d] = key_element(h, pos, d);
+      }
+    }
+  }
+
+  std::array<InlinedVector<MLFloat16>, lengths.size()> eager_outputs;
+  for (bool capture : {false, true}) {
+    auto provider = CreateWebGpuEpForGqa({.enable_graph_capture = capture, .max_storage_buffers = max_storage_buffers});
+    if (!provider) {
+      GTEST_SKIP() << "WebGPU EP not available";
+    }
+    bool expect_matrix = false;
+#if !defined(ORT_USE_EP_API_ADAPTERS)
+    const auto& context = GetWebGpuTestContext(*provider);
+    if (max_storage_buffers > 0) {
+      ASSERT_EQ(context.DeviceLimits().maxStorageBuffersPerShaderStage, max_storage_buffers);
+    }
+    expect_matrix = head_size == 128 && SupportsMixedPrecisionDecodeMatrix(context, heads / kv_heads, capture);
+#endif
+    const FlashAttentionProgramTrace trace{*provider, capture};
+    SessionOptions options;
+    ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    if (const auto* profile = trace.Options()) {
+      // Profiling must start before capture so replay has the saved shader metadata.
+      options.enable_profiling = true;
+      options.profile_file_prefix = profile->profile_file_prefix;
+    }
+    InferenceSession session{options, GetEnvironment()};
+    auto* ep = provider.get();
+    ASSERT_STATUS_OK(session.RegisterExecutionProvider(std::move(provider)));
+    std::istringstream model_stream(model.ToProto().SerializeAsString());
+    ASSERT_STATUS_OK(session.Load(model_stream));
+    ASSERT_STATUS_OK(session.Initialize());
+
+    const OrtMemoryInfo gpu_memory(WEBGPU_BUFFER, OrtAllocatorType::OrtDeviceAllocator,
+                                   OrtDevice(OrtDevice::GPU, OrtDevice::MemType::DEFAULT, OrtDevice::VendorIds::NONE, 0));
+    auto gpu_allocator = session.GetAllocator(gpu_memory);
+    auto cpu_allocator = TestCPUExecutionProvider()->CreatePreferredAllocators()[0];
+    auto copy_to_gpu = [&](const void* data, Tensor& gpu) {
+      Tensor cpu(gpu.DataType(), gpu.Shape(), const_cast<void*>(data), cpu_allocator->Info());
+      ORT_THROW_IF_ERROR(ep->GetDataTransfer()->CopyTensor(cpu, gpu));
+    };
+    auto make_gpu_value = [&](MLDataType type, const TensorShape& shape, const void* data = nullptr) {
+      Tensor gpu(type, shape, gpu_allocator);
+      if (data != nullptr) {
+        copy_to_gpu(data, gpu);
+      }
+      OrtValue value;
+      Tensor::InitOrtValue(std::move(gpu), value);
+      return value;
+    };
+
+    const auto* half_type = DataTypeImpl::GetType<MLFloat16>();
+    const auto* length_type = DataTypeImpl::GetType<int32_t>();
+    auto pk_value = make_gpu_value(half_type, cache_shape, pk.data());
+    auto pv_value = make_gpu_value(half_type, cache_shape, pv.data());
+    auto query = make_gpu_value(half_type, query_shape);
+    auto key = make_gpu_value(half_type, kv_shape);
+    auto seqlens = make_gpu_value(length_type, length_shape);
+    auto output = make_gpu_value(half_type, query_shape);
+    OrtValue total_length;
+    int32_t total = lengths.front();
+    if (capture) {
+      total_length = make_gpu_value(length_type, length_shape);
+    } else {
+      Tensor::InitOrtValue(length_type, length_shape, &total, cpu_allocator->Info(), total_length);
+    }
+
+    std::unique_ptr<IOBinding> binding;
+    ASSERT_STATUS_OK(session.NewIOBinding(&binding));
+    ASSERT_STATUS_OK(binding->BindInput("query", query));
+    ASSERT_STATUS_OK(binding->BindInput("key", key));
+    ASSERT_STATUS_OK(binding->BindInput("value", make_gpu_value(half_type, kv_shape, shared_kv ? nullptr : v.data())));
+    ASSERT_STATUS_OK(binding->BindInput("past_key", pk_value));
+    ASSERT_STATUS_OK(binding->BindInput("past_value", pv_value));
+    ASSERT_STATUS_OK(binding->BindInput("seqlens_k", seqlens));
+    ASSERT_STATUS_OK(binding->BindInput("total_sequence_length", total_length));
+    ASSERT_STATUS_OK(binding->BindOutput("output", output));
+    if (!shared_kv) {
+      ASSERT_STATUS_OK(binding->BindOutput("present_key", pk_value));
+      ASSERT_STATUS_OK(binding->BindOutput("present_value", pv_value));
+    }
+
+    Tensor cpu_output(half_type, query_shape, cpu_allocator);
+    InlinedVector<MLFloat16> q(query_shape.Size()), k(kv_shape.Size());
+    auto reference_key = pk;
+    auto reference_value = pv;
+    std::vector<float> q_fp32(q.size()), expected(q.size());
+    const auto to_float = [](MLFloat16 element) { return element.ToFloat(); };
+    for (size_t step = 0; step < lengths.size(); ++step) {
+      total = lengths[step];
+      SCOPED_TRACE(testing::Message() << "capture=" << capture << ", total=" << total);
+      const int32_t last = total - 1;
+      for (int h = 0; h < heads; ++h) {
+        for (int d = 0; d < head_size; ++d) {
+          const float sign = d % 2 == 0 ? 1.0f : -1.0f;
+          const float weight = 0.375f + 0.0625f * static_cast<float>((h + last + d / 2) % 7);
+          q[h * head_size + d] = MLFloat16(sign * weight);
+        }
+      }
+      copy_to_gpu(q.data(), *query.GetMutable<Tensor>());
+      if (!shared_kv) {
+        for (int h = 0; h < kv_heads; ++h) {
+          const auto offset = (h * capacity + last) * head_size;
+          for (int d = 0; d < head_size; ++d) {
+            const auto element = key_element(h, last + 17, d);
+            k[h * head_size + d] = element;
+            reference_key[offset + d] = element;
+          }
+          std::fill_n(reference_value.begin() + offset, head_size, new_value);
+        }
+        copy_to_gpu(k.data(), *key.GetMutable<Tensor>());
+      }
+
+      // Compact the visible rows of each KV head for the CPU reference. Shared KV uses full attention.
+      const int visible = shared_kv ? total : std::min(total, window);
+      const int first = total - visible;
+      const int visible_elements = visible * head_size;
+      std::vector<float> keys(kv_heads * visible_elements), values(kv_heads * visible_elements);
+      for (int h = 0; h < kv_heads; ++h) {
+        const auto begin = (h * capacity + first) * head_size;
+        const auto end = begin + visible_elements;
+        std::transform(reference_key.begin() + begin, reference_key.begin() + end,
+                       keys.begin() + h * visible_elements, to_float);
+        std::transform(reference_value.begin() + begin, reference_value.begin() + end,
+                       values.begin() + h * visible_elements, to_float);
+      }
+      std::transform(q.begin(), q.end(), q_fp32.begin(), to_float);
+      ReferenceGQA(q_fp32.data(), keys.data(), values.data(), expected.data(), 1, heads, kv_heads,
+                   1, visible, head_size, /*causal=*/false);
+
+      // Exercise the GPU total-length clamp when captured matrix decode reads a borrowed cache.
+      const bool test_length_clamp = shared_kv && capture && expect_matrix;
+      const int32_t seqlen_k = test_length_clamp ? last + 2 : last;
+      copy_to_gpu(&seqlen_k, *seqlens.GetMutable<Tensor>());
+      if (capture) {
+        copy_to_gpu(&total, *total_length.GetMutable<Tensor>());
+      }
+      ASSERT_STATUS_OK(session.Run(RunOptions{}, *binding));
+      ASSERT_EQ(ep->IsGraphCaptured(0), capture);
+      ASSERT_STATUS_OK(ep->GetDataTransfer()->CopyTensor(output.Get<Tensor>(), cpu_output));
+      const auto output_values = cpu_output.DataAsSpan<MLFloat16>();
+      constexpr float tolerance = 0.002f;
+      for (size_t i = 0; i < output_values.size(); ++i) {
+        EXPECT_NEAR(output_values[i].ToFloat(), expected[i], tolerance) << "capture=" << capture << ", element=" << i;
+      }
+      if (capture) {
+        for (size_t i = 0; i < output_values.size(); ++i) {
+          EXPECT_NEAR(output_values[i].ToFloat(), eager_outputs[step][i].ToFloat(), tolerance) << "element=" << i;
+        }
+      } else {
+        eager_outputs[step].assign(output_values.begin(), output_values.end());
+      }
+    }
+    if (trace.Options()) {
+      static_cast<void>(session.EndProfiling());
+      if (expect_matrix) {
+        trace.Check({"PrepareDenseDecodeMatrixDispatch", "FlashAttentionDenseDecodeMatrixReduce"}, "GroupQueryAttentionDecode");
+        if (shared_kv) {
+          trace.Check({}, "PrepareIndirectDispatch");
+        }
+      } else if (shared_kv && max_storage_buffers == 6) {
+        trace.Check({"GroupQueryAttentionDecodeMerge"}, "FlashAttentionDenseDecodeMatrix");
+        trace.Check({}, "PrepareIndirectDispatch");
+      } else if (shared_kv && head_size == 96) {
+        trace.Check({"PrepareIndirectDispatch", "GroupQueryAttentionDecodeMerge"}, "FlashAttentionDenseDecodeMatrix");
+      }
+    }
+  }
+}
+
+TEST(GroupQueryAttentionTest, WebGpu_DenseMatrixDecode_GraphCaptureReplay) {
+  RunDenseMatrixDecodeGraphCaptureReplayTest(false);
+}
+
+TEST(GroupQueryAttentionTest, WebGpu_DenseMatrixDecode_SharedKvGraphCaptureReplay) {
+  RunDenseMatrixDecodeGraphCaptureReplayTest(true);
+}
+
+TEST(GroupQueryAttentionTest, WebGpu_DenseMatrixDecode_SharedKvFallbackGraphCaptureReplay) {
+  RunDenseMatrixDecodeGraphCaptureReplayTest(true, /*head_size=*/96);
+}
+
+TEST(GroupQueryAttentionTest, WebGpu_DenseMatrixDecode_SharedKvGraphCaptureSixBindings) {
+  RunDenseMatrixDecodeGraphCaptureReplayTest(true, /*head_size=*/128, /*max_storage_buffers=*/6);
 }
 
 static std::unique_ptr<IExecutionProvider> WebGpuEPWithKVCacheQuantization(
@@ -4693,6 +6882,7 @@ struct IndirectDispatchGraphCaptureTestOptions {
 enum class IndirectDispatchGraphCaptureVerification {
   kOutput,
   kCompletionOnly,
+  kQuantizedDecodeImpulse,
 };
 
 static void RunIndirectDispatchGraphCaptureTestImpl(
@@ -4814,6 +7004,24 @@ static void RunIndirectDispatchGraphCaptureTestImpl(
                                  0.001f, 19);
   auto past_value_data = make_data(batch_size * kv_num_heads * cache_sequence_length * cache_head_size,
                                    0.002f, 17);
+  const bool decode_impulse = verification == IndirectDispatchGraphCaptureVerification::kQuantizedDecodeImpulse;
+  if (decode_impulse) {
+    ASSERT_EQ(sequence_length, 1);
+    ASSERT_TRUE(enable_graph_capture);
+    ASSERT_TRUE(kv_cache_quant_bits == 4 || kv_cache_quant_bits == 8);
+    std::fill(query_data.begin(), query_data.end(), 0.0f);
+    std::fill(key_data.begin(), key_data.end(), 0.0f);
+    std::fill(value_data.begin(), value_data.end(), 0.0f);
+    std::fill(past_key_data.begin(), past_key_data.end(), 0.0f);
+    std::fill(past_value_data.begin(), past_value_data.end(), 0.0f);
+    for (int b = 0; b < batch_size; ++b) {
+      if (do_rotary) {
+        query_data[b * packed_hidden_size + hidden_size + kv_hidden_size] = static_cast<float>(b + 1);
+      } else {
+        value_data[b * kv_hidden_size] = static_cast<float>(b + 1);
+      }
+    }
+  }
   auto query_data_swapped = swap_batches(query_data);
   auto key_data_swapped = swap_batches(key_data);
   auto value_data_swapped = swap_batches(value_data);
@@ -4861,10 +7069,12 @@ static void RunIndirectDispatchGraphCaptureTestImpl(
   auto value_value = make_gpu_value(value_data.data(), DataTypeImpl::GetType<float>(), kv_shape);
   auto past_key_value = make_gpu_value(past_key_data.data(), DataTypeImpl::GetType<float>(), cache_shape);
   auto past_value_value = make_gpu_value(past_value_data.data(), DataTypeImpl::GetType<float>(), cache_shape);
-  std::vector<int32_t> seqlens_data{short_total_sequence_length - 1, cache_sequence_length - 1};
+  // Capture one KV tile and replay three without recapturing or rebinding buffers.
+  const int first_long_length = decode_impulse ? 64 : cache_sequence_length;
+  std::vector<int32_t> seqlens_data{short_total_sequence_length - 1, first_long_length - 1};
   auto seqlens_value = make_gpu_value(seqlens_data.data(), DataTypeImpl::GetType<int32_t>(), seqlens_shape);
   std::vector<int32_t> total_sequence_length_data{
-      device_total_sequence_length.value_or(cache_sequence_length)};
+      device_total_sequence_length.value_or(first_long_length)};
   OrtValue total_sequence_length_value;
   if (enable_graph_capture) {
     total_sequence_length_value = make_gpu_value(total_sequence_length_data.data(),
@@ -4965,7 +7175,7 @@ static void RunIndirectDispatchGraphCaptureTestImpl(
                            initial_bytes + padding_offset))
         << cache_name << " padded static-cache slots were overwritten";
   };
-  if (kv_cache_quant_bits != 0) {
+  if (kv_cache_quant_bits != 0 && sequence_length > short_total_sequence_length) {
     expect_padding_unchanged(read_gpu_bytes(past_key_value), past_key_data, "key");
     expect_padding_unchanged(read_gpu_bytes(past_value_value), past_value_data, "value");
   }
@@ -5023,8 +7233,29 @@ static void RunIndirectDispatchGraphCaptureTestImpl(
   update_gpu_value(past_value_value, past_value_data_swapped.data(), DataTypeImpl::GetType<float>(), cache_shape);
   seqlens_data = {cache_sequence_length - 1, short_total_sequence_length - 1};
   update_gpu_value(seqlens_value, seqlens_data.data(), DataTypeImpl::GetType<int32_t>(), seqlens_shape);
+  if (decode_impulse) {
+    total_sequence_length_data[0] = cache_sequence_length;
+    update_gpu_value(total_sequence_length_value, total_sequence_length_data.data(),
+                     DataTypeImpl::GetType<int32_t>(), total_sequence_length_shape);
+  }
   ORT_THROW_IF_ERROR(session.Run(run_options, *io_binding));
   auto second_output = read_output();
+  if (decode_impulse) {
+    // Q=0 gives equal weights, so only the newly appended impulse contributes.
+    // Q8 represents it exactly. Q4 maps its uniform Hadamard coordinates
+    // (1/sqrt(128)) to the nearest centroid, then applies the inverse transform.
+    const float gain = kv_cache_quant_bits == 8 ? 1.0f : std::sqrt(static_cast<float>(head_size)) * 0.0829f;
+    for (int b = 0; b < batch_size; ++b) {
+      for (int i = 0; i < hidden_size; ++i) {
+        const float amplitude = i % head_size == 0 ? gain * static_cast<float>(b + 1) : 0.0f;
+        EXPECT_NEAR(first_output[b * hidden_size + i],
+                    amplitude / (b == 0 ? short_total_sequence_length : first_long_length), 1e-5f);
+        EXPECT_NEAR(second_output[(batch_size - 1 - b) * hidden_size + i],
+                    amplitude / (b == 0 ? short_total_sequence_length : cache_sequence_length), 1e-5f);
+      }
+    }
+    return;
+  }
   if (replay_output != nullptr) {
     *replay_output = second_output;
   }
@@ -5090,6 +7321,14 @@ TEST(GroupQueryAttentionTest, WebGPU_BlockQuantInt8_IndirectDispatch_Interleaved
 
 TEST(GroupQueryAttentionTest, WebGPU_BlockQuantInt8_IndirectDispatch_NoRotary) {
   RunIndirectDispatchGraphCaptureTest({.do_rotary = false, .kv_cache_quant_bits = 8});
+}
+
+TEST(GroupQueryAttentionTest, WebGPU_QuantizedDecode_ReplayAcrossTiles) {
+  for (uint32_t bits : {4u, 8u}) {
+    SCOPED_TRACE(bits);
+    RunIndirectDispatchGraphCaptureTestImpl({.do_rotary = bits == 4, .kv_cache_quant_bits = bits, .sequence_length = 1},
+                                            IndirectDispatchGraphCaptureVerification::kQuantizedDecodeImpulse);
+  }
 }
 
 TEST(GroupQueryAttentionTest, WebGPU_GraphCapture_IndirectDispatch_NegativeDeviceTotal) {
@@ -6535,7 +8774,7 @@ TEST(GroupQueryAttentionTest, WebGPU_BlockQuantInt8_CrossValidate_FlashPrefill) 
                             /*max_absolute_error=*/0.03f);
 }
 
-static void RunFp16HighMagnitudeAttention(int sequence_length, uint32_t bit_width) {
+static void RunFp16HighMagnitudeAttention(int sequence_length, uint32_t bit_width, int head_size = 128) {
   auto ep = bit_width == 0 ? DefaultWebGpuExecutionProvider() : WebGpuEPWithKVCacheQuantization(bit_width);
   if (!ep) {
     GTEST_SKIP() << "WebGPU EP not available";
@@ -6544,9 +8783,8 @@ static void RunFp16HighMagnitudeAttention(int sequence_length, uint32_t bit_widt
   constexpr int batch_size = 1;
   constexpr int num_heads = 2;
   constexpr int kv_num_heads = 1;
-  constexpr int head_size = 128;
-  constexpr int hidden_size = num_heads * head_size;
-  constexpr int kv_hidden_size = kv_num_heads * head_size;
+  const int hidden_size = num_heads * head_size;
+  const int kv_hidden_size = kv_num_heads * head_size;
 
   std::mt19937 rng(1234);
   std::bernoulli_distribution sign_dist(0.5);
@@ -6590,6 +8828,25 @@ static void RunFp16HighMagnitudeAttention(int sequence_length, uint32_t bit_widt
 
 TEST(GroupQueryAttentionTest, WebGPU_FP16_HighMagnitude_FlashPrefill) {
   RunFp16HighMagnitudeAttention(/*sequence_length=*/40, /*bit_width=*/0);
+}
+
+TEST(GroupQueryAttentionTest, WebGPU_FP16_HighMagnitude_FlashPrefillUnrollBoundary) {
+  for (int head_size : {64, 128, 192, 256, 512}) {
+    SCOPED_TRACE(head_size);
+    // Cross a query-tile boundary and leave a partial K tile. On NVIDIA, heads
+    // 64/128 use the expanded reductions and larger heads retain loops.
+    // Large Q/K values also catch accidental FP16 score accumulation.
+    RunFp16HighMagnitudeAttention(/*sequence_length=*/65, /*bit_width=*/0, head_size);
+  }
+}
+
+// head_size / 4 is neither a power of two nor a multiple of 16, which exercises partial V slices in flash prefill.
+TEST(GroupQueryAttentionTest, WebGPU_FP16_HighMagnitude_FlashPrefill_HeadSize80) {
+  RunFp16HighMagnitudeAttention(/*sequence_length=*/40, /*bit_width=*/0, /*head_size=*/80);
+}
+
+TEST(GroupQueryAttentionTest, WebGPU_FP16_HighMagnitude_FlashPrefill_HeadSize96) {
+  RunFp16HighMagnitudeAttention(/*sequence_length=*/40, /*bit_width=*/0, /*head_size=*/96);
 }
 
 TEST(GroupQueryAttentionTest, WebGPU_FP16_HighMagnitude_SplitReduce) {
@@ -6820,6 +9077,307 @@ TEST(GroupQueryAttentionTest, WebGPU_BlockQuantInt8_NonPowerOfTwoHeadSize) {
                                              /*bit_width=*/8);
   ExpectBlockQuantInt8Close(reference, actual, /*max_relative_rmse=*/0.02f,
                             /*max_absolute_error=*/0.03f);
+}
+
+TEST(GroupQueryAttentionTest, WebGPU_Fp32DeferredNorm_HeadSink_TileBoundary) {
+  // Exercises FP32 deferred-normalization path (defer_shm_norm on NVIDIA) with head_sink and
+  // causal masking across the WG=64 (seq_len=64) vs WG=128 (seq_len=65) tile boundary.
+  constexpr int64_t kBatch = 1;
+  constexpr int64_t kNumHeads = 4;
+  constexpr int64_t kKvNumHeads = 2;
+  constexpr int64_t kHeadSize = 64;
+  constexpr int64_t kHidden = kNumHeads * kHeadSize;
+  constexpr int64_t kKvHidden = kKvNumHeads * kHeadSize;
+  constexpr int64_t kReps = kNumHeads / kKvNumHeads;
+
+  for (const int64_t seq_len : {int64_t{64}, int64_t{65}}) {
+    auto ep = DefaultWebGpuExecutionProvider();
+    if (!ep) {
+      GTEST_SKIP() << "WebGPU EP not available";
+    }
+
+    std::vector<float> q(static_cast<size_t>(kBatch * seq_len * kHidden));
+    std::vector<float> k(static_cast<size_t>(kBatch * seq_len * kKvHidden));
+    std::vector<float> v(static_cast<size_t>(kBatch * seq_len * kKvHidden));
+    std::vector<float> head_sink = {0.5f, -0.25f, 1.25f, 2.0f};
+    for (size_t i = 0; i < q.size(); ++i) q[i] = std::sin(static_cast<float>(i) * 0.037f) * 0.6f;
+    for (size_t i = 0; i < k.size(); ++i) k[i] = std::cos(static_cast<float>(i) * 0.029f) * 0.6f;
+    for (size_t i = 0; i < v.size(); ++i) v[i] = std::sin(static_cast<float>(i) * 0.019f + 0.4f);
+
+    const double scale = 1.0 / std::sqrt(static_cast<double>(kHeadSize));
+    std::vector<float> expected(static_cast<size_t>(kBatch * seq_len * kHidden), 0.0f);
+    std::vector<double> scores(static_cast<size_t>(seq_len));
+    for (int64_t h = 0; h < kNumHeads; ++h) {
+      const int64_t kv_h = h / kReps;
+      const double sink = static_cast<double>(head_sink[static_cast<size_t>(h)]);
+      for (int64_t sq = 0; sq < seq_len; ++sq) {
+        double max_score = sink;
+        for (int64_t sk = 0; sk <= sq; ++sk) {
+          double dot = 0.0;
+          for (int64_t d = 0; d < kHeadSize; ++d) {
+            dot += static_cast<double>(q[static_cast<size_t>(sq * kHidden + h * kHeadSize + d)]) *
+                   static_cast<double>(k[static_cast<size_t>(sk * kKvHidden + kv_h * kHeadSize + d)]);
+          }
+          const double s = dot * scale;
+          scores[static_cast<size_t>(sk)] = s;
+          max_score = std::max(max_score, s);
+        }
+        double denom = std::exp(sink - max_score);
+        for (int64_t sk = 0; sk <= sq; ++sk) {
+          scores[static_cast<size_t>(sk)] = std::exp(scores[static_cast<size_t>(sk)] - max_score);
+          denom += scores[static_cast<size_t>(sk)];
+        }
+        for (int64_t d = 0; d < kHeadSize; ++d) {
+          double acc = 0.0;
+          for (int64_t sk = 0; sk <= sq; ++sk) {
+            acc += (scores[static_cast<size_t>(sk)] / denom) *
+                   static_cast<double>(v[static_cast<size_t>(sk * kKvHidden + kv_h * kHeadSize + d)]);
+          }
+          expected[static_cast<size_t>(sq * kHidden + h * kHeadSize + d)] = static_cast<float>(acc);
+        }
+      }
+    }
+
+    std::vector<float> expected_present_k(static_cast<size_t>(kBatch * kKvNumHeads * seq_len * kHeadSize));
+    std::vector<float> expected_present_v(static_cast<size_t>(kBatch * kKvNumHeads * seq_len * kHeadSize));
+    for (int64_t kv_h = 0; kv_h < kKvNumHeads; ++kv_h) {
+      for (int64_t s = 0; s < seq_len; ++s) {
+        for (int64_t d = 0; d < kHeadSize; ++d) {
+          const size_t src = static_cast<size_t>(s * kKvHidden + kv_h * kHeadSize + d);
+          const size_t dst = static_cast<size_t>((kv_h * seq_len + s) * kHeadSize + d);
+          expected_present_k[dst] = k[src];
+          expected_present_v[dst] = v[src];
+        }
+      }
+    }
+
+    OpTester tester("GroupQueryAttention", 1, onnxruntime::kMSDomain);
+    tester.AddAttribute<int64_t>("num_heads", kNumHeads);
+    tester.AddAttribute<int64_t>("kv_num_heads", kKvNumHeads);
+    tester.AddInput<float>("query", {kBatch, seq_len, kHidden}, q);
+    tester.AddInput<float>("key", {kBatch, seq_len, kKvHidden}, k);
+    tester.AddInput<float>("value", {kBatch, seq_len, kKvHidden}, v);
+    tester.AddInput<float>("past_key", {kBatch, kKvNumHeads, 0, kHeadSize}, {});
+    tester.AddInput<float>("past_value", {kBatch, kKvNumHeads, 0, kHeadSize}, {});
+    tester.AddInput<int32_t>("seqlens_k", {kBatch}, {static_cast<int32_t>(seq_len - 1)});
+    tester.AddInput<int32_t>("total_sequence_length", {1}, {static_cast<int32_t>(seq_len)}, /*is_initializer=*/true);
+    tester.AddOptionalInputEdge<float>();    // cos_cache
+    tester.AddOptionalInputEdge<float>();    // sin_cache
+    tester.AddOptionalInputEdge<int64_t>();  // position_ids
+    tester.AddOptionalInputEdge<float>();    // attention_bias
+    tester.AddInput<float>("head_sink", {kNumHeads}, head_sink);
+    tester.AddOutput<float>("output", {kBatch, seq_len, kHidden}, expected);
+    tester.AddOutput<float>("present_key", {kBatch, kKvNumHeads, seq_len, kHeadSize}, expected_present_k);
+    tester.AddOutput<float>("present_value", {kBatch, kKvNumHeads, seq_len, kHeadSize}, expected_present_v);
+    tester.SetOutputAbsErr("output", 1e-4f);
+    tester.SetOutputRelErr("output", 1e-4f);
+    tester.ConfigEp(std::move(ep)).RunWithConfig();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// WebGPU: compact softcap golden-reference tests across all eligible GQA paths
+// (S=1 decode, S>=32 dense/Intel prefill, S=2..31 split-reduce, non-flash
+// smooth_softmax, extreme score/softcap ratios, bias/mask/sink ordering).
+// ---------------------------------------------------------------------------
+namespace {
+
+struct SoftcapCase {
+  const char* name;
+  int batch, seq, past, heads, kv_heads, head_size;
+  float softcap, scale, qk_amp;
+  int window;
+  bool smooth, bias, sink, fp16;
+  // 0: none, 1: intra-vec4 FP32 dot cancellation (300*300), 2: cross-vec4 FP32 accum + scale>1 (200*200 per vec4).
+  int cancel_f16;
+};
+
+static void RunWebGpuSoftcapCase(const SoftcapCase& c, uint32_t seed) {
+  auto ep = DefaultWebGpuExecutionProvider();
+  if (!ep) GTEST_SKIP() << "WebGPU EP not available";
+#if !defined(ORT_USE_EP_API_ADAPTERS)
+  if (c.fp16 && !webgpu::WebGpuContextFactory::GetContext(ep->GetDeviceId())
+                     .DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
+    return;
+  }
+#else
+  if (c.fp16) return;
+#endif
+  const int H = c.heads * c.head_size, KVH = c.kv_heads * c.head_size, T = c.past + c.seq, reps = c.heads / c.kv_heads;
+  std::mt19937 rng(seed);
+  auto gen = [&](size_t n, float lo, float hi) {
+    std::uniform_real_distribution<float> dist(lo, hi);
+    std::vector<float> v(n);
+    for (float& x : v) x = c.fp16 ? MLFloat16(dist(rng)).ToFloat() : dist(rng);
+    return v;
+  };
+  auto q = gen(static_cast<size_t>(c.batch) * c.seq * H, -c.qk_amp, c.qk_amp);
+  auto k_all = gen(static_cast<size_t>(c.batch) * c.kv_heads * T * c.head_size, -c.qk_amp, c.qk_amp);
+  auto v_all = gen(k_all.size(), -1.0f, 1.0f);
+  if (c.cancel_f16 == 1) {
+    // 300*300 = 90000 overflows fp16 if dot/mul is not widened to f32; +/- pairs cancel in f32.
+    auto set_cancel = [](std::vector<float>& buf, int hd, bool is_q) {
+      for (size_t i = 0; i < buf.size(); ++i) {
+        const int d = static_cast<int>(i % static_cast<size_t>(hd));
+        if (d % 4 == 2)
+          buf[i] = 300.0f;
+        else if (d % 4 == 3)
+          buf[i] = is_q ? -300.0f : 300.0f;
+        else if (d % 4 == 1)
+          buf[i] = is_q ? 40000.0f : 0.0f;  // 2 * Q must not overflow before multiplication by zero.
+      }
+    };
+    set_cancel(q, c.head_size, true);
+    set_cancel(k_all, c.head_size, false);
+  } else if (c.cancel_f16 == 2) {
+    // Each 4-element dot stays within fp16 (+/-40000), while the sum across vec4s (+80000/-80000)
+    // requires f32 accumulation and Q=40000 with scale=2 requires post-dot f32 alpha scaling.
+    auto set_cross_vec4_cancel = [](std::vector<float>& buf, int hd, bool is_q) {
+      for (size_t i = 0; i < buf.size(); ++i) {
+        const int d = static_cast<int>(i % static_cast<size_t>(hd));
+        if (d == 1)
+          buf[i] = is_q ? 40000.0f : 0.0f;
+        else if (d == 4 || d == 8)
+          buf[i] = 200.0f;
+        else if (d == 12 || d == 16)
+          buf[i] = is_q ? -200.0f : 200.0f;
+      }
+    };
+    set_cross_vec4_cancel(q, c.head_size, true);
+    set_cross_vec4_cancel(k_all, c.head_size, false);
+  }
+  auto bias = c.bias ? gen(static_cast<size_t>(c.batch) * c.heads * c.seq * T, -5.0f, 5.0f) : std::vector<float>{};
+  std::vector<float> sink(c.sink ? c.heads : 0);
+  for (size_t h = 0; h < sink.size(); ++h) sink[h] = c.fp16 ? MLFloat16(4.0f - 1.5f * h).ToFloat() : 4.0f - 1.5f * h;
+
+  // Split k_all/v_all [B, Nkv, T, D] into past [B, Nkv, past, D] and new [B, S, Nkv*D].
+  std::vector<float> pk(static_cast<size_t>(c.batch) * c.kv_heads * c.past * c.head_size), pv(pk.size());
+  std::vector<float> k(static_cast<size_t>(c.batch) * c.seq * KVH), v(k.size());
+  for (int b = 0; b < c.batch; ++b) {
+    for (int kvh = 0; kvh < c.kv_heads; ++kvh) {
+      const size_t base = static_cast<size_t>(b * c.kv_heads + kvh) * T * c.head_size;
+      if (c.past > 0) {
+        std::copy_n(&k_all[base], static_cast<size_t>(c.past) * c.head_size,
+                    &pk[static_cast<size_t>(b * c.kv_heads + kvh) * c.past * c.head_size]);
+        std::copy_n(&v_all[base], static_cast<size_t>(c.past) * c.head_size,
+                    &pv[static_cast<size_t>(b * c.kv_heads + kvh) * c.past * c.head_size]);
+      }
+      for (int s = 0; s < c.seq; ++s) {
+        const size_t dst = (static_cast<size_t>(b * c.seq + s) * c.kv_heads + kvh) * c.head_size;
+        std::copy_n(&k_all[base + static_cast<size_t>(c.past + s) * c.head_size], c.head_size, &k[dst]);
+        std::copy_n(&v_all[base + static_cast<size_t>(c.past + s) * c.head_size], c.head_size, &v[dst]);
+      }
+    }
+  }
+
+  // Exact golden reference: scale -> softcap (>0) -> bias -> causal/window mask -> softmax (+ un-softcapped sink).
+  const double alpha = c.scale == 0.0f ? 1.0 / std::sqrt(static_cast<double>(c.head_size)) : c.scale;
+  std::vector<float> expected(q.size(), 0.0f);
+  for (int b = 0; b < c.batch; ++b) {
+    for (int h = 0; h < c.heads; ++h) {
+      for (int s = 0; s < c.seq; ++s) {
+        const int end = c.past + s + 1, start = (c.window > 0 && end > c.window) ? end - c.window : 0;
+        std::vector<double> w(static_cast<size_t>(end - start));
+        double mx = (c.sink || c.smooth) ? (c.sink ? sink[h] : 0.0) : -std::numeric_limits<double>::infinity();
+        for (int t = start; t < end; ++t) {
+          double dot = 0.0;
+          for (int d = 0; d < c.head_size; ++d) {
+            dot += static_cast<double>(q[((b * c.seq + s) * c.heads + h) * c.head_size + d]) *
+                   static_cast<double>(k_all[((b * c.kv_heads + h / reps) * T + t) * c.head_size + d]);
+          }
+          double x = dot * alpha;
+          if (c.softcap > 0.0f) x = static_cast<double>(c.softcap) * std::tanh(x / c.softcap);
+          if (c.bias) x += bias[((b * c.heads + h) * c.seq + s) * T + t];
+          w[static_cast<size_t>(t - start)] = x;
+          mx = std::max(mx, x);
+        }
+        double denom = (c.sink || c.smooth) ? std::exp((c.sink ? sink[h] : 0.0) - mx) : 0.0;
+        for (double& x : w) denom += (x = std::exp(x - mx));
+        for (int d = 0; d < c.head_size; ++d) {
+          double acc = 0.0;
+          for (int t = start; t < end; ++t) {
+            acc += (w[static_cast<size_t>(t - start)] / denom) *
+                   v_all[((b * c.kv_heads + h / reps) * T + t) * c.head_size + d];
+          }
+          expected[((b * c.seq + s) * c.heads + h) * c.head_size + d] = static_cast<float>(acc);
+        }
+      }
+    }
+  }
+
+  OpTester tester("GroupQueryAttention", 1, onnxruntime::kMSDomain);
+  tester.AddAttribute<int64_t>("num_heads", c.heads);
+  tester.AddAttribute<int64_t>("kv_num_heads", c.kv_heads);
+  if (c.scale != 0.0f) tester.AddAttribute<float>("scale", c.scale);
+  if (c.softcap != 0.0f) tester.AddAttribute<float>("softcap", c.softcap);
+  if (c.smooth) tester.AddAttribute<int64_t>("smooth_softmax", 1);
+  if (c.window > 0) tester.AddAttribute<int64_t>("local_window_size", c.window);
+  auto add_t = [&](const char* name, std::vector<int64_t> shape, const std::vector<float>& d, bool opt = false) {
+    if (c.fp16) {
+      if (opt)
+        tester.AddOptionalInputEdge<MLFloat16>();
+      else
+        tester.AddInput<MLFloat16>(name, shape, ToFloat16(d));
+    } else {
+      if (opt)
+        tester.AddOptionalInputEdge<float>();
+      else
+        tester.AddInput<float>(name, shape, d);
+    }
+  };
+  add_t("query", {c.batch, c.seq, H}, q);
+  add_t("key", {c.batch, c.seq, KVH}, k);
+  add_t("value", {c.batch, c.seq, KVH}, v);
+  add_t("past_key", {c.batch, c.kv_heads, c.past, c.head_size}, pk);
+  add_t("past_value", {c.batch, c.kv_heads, c.past, c.head_size}, pv);
+  tester.AddInput<int32_t>("seqlens_k", {c.batch}, std::vector<int32_t>(c.batch, T - 1));
+  tester.AddInput<int32_t>("total_sequence_length", {1}, {T}, /*is_initializer=*/true);
+  add_t("", {}, {}, true);
+  add_t("", {}, {}, true);
+  tester.AddOptionalInputEdge<int64_t>();
+  add_t("attention_bias", {c.batch, c.heads, c.seq, T}, bias, !c.bias);
+  add_t("head_sink", {c.heads}, sink, !c.sink);
+  if (c.fp16) {
+    tester.AddOutput<MLFloat16>("output", {c.batch, c.seq, H}, ToFloat16(expected));
+    tester.AddOutput<MLFloat16>("present_key", {c.batch, c.kv_heads, T, c.head_size}, ToFloat16(k_all));
+    tester.AddOutput<MLFloat16>("present_value", {c.batch, c.kv_heads, T, c.head_size}, ToFloat16(v_all));
+  } else {
+    tester.AddOutput<float>("output", {c.batch, c.seq, H}, expected);
+    tester.AddOutput<float>("present_key", {c.batch, c.kv_heads, T, c.head_size}, k_all);
+    tester.AddOutput<float>("present_value", {c.batch, c.kv_heads, T, c.head_size}, v_all);
+  }
+  tester.SetOutputAbsErr("output", c.fp16 ? 2e-2f : 1e-3f);
+  RunOnWebGpu(tester, std::move(ep));
+}
+
+}  // namespace
+
+TEST(GroupQueryAttentionTest, WebGPU_Softcap_PathsAndOrdering) {
+  const SoftcapCase cases[] = {
+      // S=1: 64/65 boundary + extreme score/softcap (>100) + bias/sink > softcap.
+      {"Decode_Extreme_F32", 1, 1, 64, 4, 2, 64, 1.5f, 1.0f, 12.0f, -1, false, true, true, false, 0},
+      {"Decode_Extreme_F16", 1, 1, 64, 4, 2, 64, 1.5f, 1.0f, 12.0f, -1, false, true, true, true, 1},
+      // S>=32 dense/Intel prefill: extreme logits, softcap-before-bias/mask/sink, and fp16 post-dot alpha scaling.
+      {"Prefill_BiasSinkWindow_F32", 2, 36, 0, 4, 2, 64, 1.5f, 0.5f, 12.0f, 16, false, true, true, false, 0},
+      {"Prefill_Scale2F16", 1, 34, 0, 2, 1, 64, 1.5f, 2.0f, 1.0f, -1, false, true, true, true, 2},
+      // S=2..31 split-reduce across 64/65 boundary with B=1 + past, bias/sink/window.
+      {"SplitReduce_Chunk_F32", 1, 6, 64, 4, 2, 64, 1.5f, 0.4f, 3.0f, 20, false, true, true, false, 0},
+      {"SplitReduce_Chunk_F16", 1, 6, 64, 4, 2, 64, 1.5f, 0.4f, 3.0f, 20, false, true, true, true, 0},
+      {"SplitReduce_LargeHead", 1, 1, 70, 2, 1, 320, 1.5f, 0.4f, 3.0f, -1, false, true, true, false, 0},
+      // Non-flash (smooth_softmax=1): softcap-before-bias + window + fp16 cancelling multiply.
+      {"NonFlash_Smooth_F32", 1, 8, 6, 4, 2, 16, 1.5f, 0.5f, 3.0f, 5, true, true, false, false, 0},
+      {"NonFlash_CancelF16", 1, 6, 4, 2, 1, 16, 1.5f, 0.5f, 1.0f, -1, true, true, false, true, 1},
+      {"NonFlash_CancelF16_NoSoftcap", 1, 6, 4, 2, 1, 16, 0.0f, 0.5f, 1.0f, -1, true, true, false, true, 1},
+      // Default / negative softcap disabled across prefill, split-reduce, and non-flash.
+      {"Disabled_Prefill_Zero", 1, 32, 0, 2, 1, 32, 0.0f, 0.5f, 2.0f, -1, false, true, false, false, 0},
+      {"Disabled_SplitReduce_Neg", 1, 4, 4, 2, 1, 32, -5.0f, 0.5f, 2.0f, -1, false, true, false, false, 0},
+      {"Disabled_NonFlash_Neg", 1, 4, 4, 2, 1, 16, -5.0f, 0.5f, 2.0f, -1, true, true, false, false, 0},
+  };
+  uint32_t seed = 9100u;
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    RunWebGpuSoftcapCase(c, seed++);
+  }
 }
 
 #endif  // USE_WEBGPU

@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <cmath>
 #include <limits>
 
 #include "contrib_ops/webgpu/bert/paged_attention.h"
@@ -11,7 +12,9 @@
 #include "contrib_ops/webgpu/bert/flash_attention.h"
 #include "contrib_ops/webgpu/webgpu_contrib_kernels.h"
 #include "core/common/logging/logging.h"
+#include "core/framework/kv_cache_format.h"
 #include "core/framework/tensorprotoutils.h"
+#include "core/providers/webgpu/nn/layer_norm.h"
 #include "core/providers/webgpu/webgpu_utils.h"
 
 namespace onnxruntime {
@@ -34,9 +37,13 @@ ONNX_OPERATOR_KERNEL_EX(
     kWebGpuExecutionProvider,
     (*KernelDefBuilder::Create())
         .TypeConstraint("T", DataTypeImpl::GetTensorType<MLFloat16>())
-        .TypeConstraint("T_CACHE", DataTypeImpl::GetTensorType<MLFloat16>())
-        .TypeConstraint("T_KV_SCALE", DataTypeImpl::GetTensorType<float>())
+        .TypeConstraint("T_CACHE_K", DataTypeImpl::GetTensorType<MLFloat16>())
+        .TypeConstraint("T_CACHE_V", DataTypeImpl::GetTensorType<MLFloat16>())
+        .TypeConstraint("T_K_SCALE", DataTypeImpl::GetTensorType<float>())
+        .TypeConstraint("T_V_SCALE", DataTypeImpl::GetTensorType<float>())
+        .TypeConstraint("T_PARAM", DataTypeImpl::GetTensorType<float>())
         .TypeConstraint("S", DataTypeImpl::GetTensorType<int32_t>())
+        .TypeConstraint("TI64", DataTypeImpl::GetTensorType<int64_t>())
         .InputMemoryType(OrtMemTypeCPUInput, 16)
         .MayInplace(3, 1)
         .MayInplace(4, 2),
@@ -67,20 +74,23 @@ Status ScatterKVToPagedCacheProgram::GenerateShaderCode(ShaderHelper& sh) const 
 // (validated at Compute time), these are actually the same GPU buffers as the
 // cache inputs. Writes only touch the slots computed from block_table, so
 // other entries in the cache remain intact.
-static Status RunScatterKVToPagedCache(onnxruntime::webgpu::ComputeContext& context,
-                                       const PagedAttentionParameters& parameters,
-                                       const Tensor* key,
-                                       const Tensor* value,
-                                       const Tensor* cumulative_seqlens_q,
-                                       const Tensor* past_seqlens,
-                                       const Tensor* block_table,
-                                       Tensor* key_cache_out,
-                                       Tensor* value_cache_out) {
+Status RunPagedAttentionScatterKVToPagedCache(onnxruntime::webgpu::ComputeContext& context,
+                                              const PagedAttentionParameters& parameters,
+                                              const Tensor* key,
+                                              const Tensor* value,
+                                              const Tensor* cumulative_seqlens_q,
+                                              const Tensor* past_seqlens,
+                                              const Tensor* block_table,
+                                              Tensor* key_cache_out,
+                                              Tensor* value_cache_out) {
   const uint32_t token_count = static_cast<uint32_t>(parameters.token_count);
   const uint32_t batch_size = static_cast<uint32_t>(parameters.batch_size);
   const uint32_t kv_num_heads = static_cast<uint32_t>(parameters.kv_num_heads);
   const uint32_t head_size = static_cast<uint32_t>(parameters.head_size);
   const uint32_t block_size = static_cast<uint32_t>(parameters.block_size);
+  const uint32_t num_blocks = static_cast<uint32_t>(parameters.num_blocks);
+  const uint32_t max_num_blocks_per_seq =
+      static_cast<uint32_t>(parameters.max_num_blocks_per_seq);
   const uint32_t dispatch_size = token_count * kv_num_heads * head_size;
 
   ScatterKVToPagedCacheProgram program{};
@@ -102,6 +112,8 @@ static Status RunScatterKVToPagedCache(onnxruntime::webgpu::ComputeContext& cont
           {kv_num_heads},
           {head_size},
           {block_size},
+          {num_blocks},
+          {max_num_blocks_per_seq},
           {dispatch_size},
       })
       .SetDispatchGroupSize((dispatch_size + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE);
@@ -128,16 +140,16 @@ Status PagedAttentionRotaryProgram::GenerateShaderCode(ShaderHelper& sh) const {
 // (input : (token_count, n_heads * head_size)). Rotated Q and K each call
 // this once with the appropriate `n_heads` (num_heads for Q, kv_num_heads
 // for K). V is not rotated.
-static Status RunRotaryEmbedding(onnxruntime::webgpu::ComputeContext& context,
-                                 const PagedAttentionParameters& parameters,
-                                 uint32_t n_heads,
-                                 bool interleaved,
-                                 const Tensor* input,
-                                 const Tensor* cos_cache,
-                                 const Tensor* sin_cache,
-                                 const Tensor* cumulative_seqlens_q,
-                                 const Tensor* past_seqlens,
-                                 Tensor* output) {
+Status RunPagedAttentionRotaryEmbedding(onnxruntime::webgpu::ComputeContext& context,
+                                        const PagedAttentionParameters& parameters,
+                                        uint32_t n_heads,
+                                        bool interleaved,
+                                        const Tensor* input,
+                                        const Tensor* cos_cache,
+                                        const Tensor* sin_cache,
+                                        const Tensor* cumulative_seqlens_q,
+                                        const Tensor* past_seqlens,
+                                        Tensor* output) {
   const uint32_t token_count = static_cast<uint32_t>(parameters.token_count);
   const uint32_t batch_size = static_cast<uint32_t>(parameters.batch_size);
   const uint32_t head_size = static_cast<uint32_t>(parameters.head_size);
@@ -184,12 +196,12 @@ Status PagedAttentionSplitPackedQKVProgram::GenerateShaderCode(ShaderHelper& sh)
 // Dispatch the split-packed-QKV program: slice the packed query into three
 // standalone Q, K, V tensors (each with the non-packed hidden layout) so the
 // rest of the pipeline can consume them unchanged.
-static Status RunSplitPackedQKV(onnxruntime::webgpu::ComputeContext& context,
-                                const PagedAttentionParameters& parameters,
-                                const Tensor* packed_qkv,
-                                Tensor* q_out,
-                                Tensor* k_out,
-                                Tensor* v_out) {
+Status RunPagedAttentionSplitPackedQKV(onnxruntime::webgpu::ComputeContext& context,
+                                       const PagedAttentionParameters& parameters,
+                                       const Tensor* packed_qkv,
+                                       Tensor* q_out,
+                                       Tensor* k_out,
+                                       Tensor* v_out) {
   const uint32_t token_count = static_cast<uint32_t>(parameters.token_count);
   const uint32_t q_hidden_size = static_cast<uint32_t>(parameters.hidden_size);
   const uint32_t kv_hidden_size = static_cast<uint32_t>(parameters.kv_hidden_size);
@@ -475,9 +487,37 @@ PagedAttention::PagedAttention(const OpKernelInfo& info) : WebGpuKernel(info) {
   v_head_size_ = static_cast<int>(info.GetAttrOrDefault<int64_t>("v_head_size", 0));
   rotary_offset_ = static_cast<int>(info.GetAttrOrDefault<int64_t>("rotary_offset", 0));
   use_smooth_softmax_ = info.GetAttrOrDefault<int64_t>("use_smooth_softmax", 0) == 1;
+  // Any non-default value, including an invalid negative or NaN one, requests an unsupported extension.
+  ORT_ENFORCE(info.GetAttrOrDefault<float>("qk_clip", 0.0f) == 0.0f &&
+                  info.GetAttrOrDefault<float>("rel_clip", 0.0f) == 0.0f &&
+                  info.GetAttrOrDefault<int64_t>("v_rms_norm", 0) == 0 &&
+                  info.GetAttrOrDefault<float>("log_scale_alpha", 0.0f) == 0.0f,
+              "WebGPU PagedAttention does not support relative-position attention / QK-clip / V-RMSNorm / "
+              "log-temperature extensions (CUDA only).");
+  for (auto [attr, format_type] :
+       {std::pair{"k_cache_format", &k_cache_format_type_}, std::pair{"v_cache_format", &v_cache_format_type_}}) {
+    const std::string spec = info.GetAttrOrDefault<std::string>(attr, "");
+    std::string reason;
+    if (!kv_cache::IsNativeKvFormatSpec(spec, reason)) {
+      ORT_NOT_IMPLEMENTED("PagedAttention (WebGPU): runtime KV cache format ", attr, " is not implemented: ",
+                          reason);
+    }
+    kv_cache::KvFormat format;
+    if (kv_cache::ParseKvFormat(spec, format, reason) && !format.IsAuto()) {
+      *format_type = format.StorageDataType(kv_cache::kDataTypeUndefined);
+    }
+  }
 }
 
 Status PagedAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext& context) const {
+  for (int idx = 3; idx <= 4 && context.OutputCount() > idx; ++idx) {
+    ORT_RETURN_IF(context.Output(idx, TensorShape({0})) != nullptr,
+                  "PagedAttention (WebGPU): KV side-plane outputs are only supported by CUDA.");
+  }
+  for (int idx = 17; idx <= kv_cache::kPagedCptcCacheGenerationInput; ++idx) {
+    ORT_RETURN_IF(context.InputCount() > idx && context.Input<Tensor>(idx) != nullptr,
+                  "WebGPU PagedAttention does not support extended input ", idx, " (CUDA only).");
+  }
   // See docs/design/webgpu_paged_attention.md for the phased plan and reuse strategy.
   const Tensor* query = context.Input<Tensor>(0);
   const Tensor* key = context.Input<Tensor>(1);
@@ -496,10 +536,20 @@ Status PagedAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext& cont
   const Tensor* k_scale = context.InputCount() > 14 ? context.Input<Tensor>(14) : nullptr;
   const Tensor* v_scale = context.InputCount() > 15 ? context.Input<Tensor>(15) : nullptr;
   const Tensor* attention_metadata = context.InputCount() > 16 ? context.Input<Tensor>(16) : nullptr;
+  ORT_RETURN_IF((k_cache_format_type_ != 0 && key_cache != nullptr &&
+                 key_cache->GetElementType() != k_cache_format_type_) ||
+                    (v_cache_format_type_ != 0 && value_cache != nullptr &&
+                     value_cache->GetElementType() != v_cache_format_type_),
+                "PagedAttention (WebGPU): k_cache_format / v_cache_format do not match the cache element types.");
 
   PagedAttentionParameters parameters{};
   const KVQuantizationType k_quant_type = StringToKVQuantizationType(k_quant_type_);
   const KVQuantizationType v_quant_type = StringToKVQuantizationType(v_quant_type_);
+  if (!IsStaticScaleKVQuantizationType(k_quant_type) || !IsStaticScaleKVQuantizationType(v_quant_type)) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                           "PagedAttention (WebGPU): k_quant_type / v_quant_type must be NONE, PER_TENSOR or "
+                           "PER_CHANNEL.");
+  }
   const KVCacheDataType k_cache_dtype = StringToKVCacheDataType(k_cache_dtype_);
   const KVCacheDataType v_cache_dtype = StringToKVCacheDataType(v_cache_dtype_);
   const bool is_latent_kv = (kv_cache_layout_ == "LATENT");
@@ -583,9 +633,9 @@ Status PagedAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext& cont
     return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
                            "PagedAttention (WebGPU): slot_mapping input is not supported yet.");
   }
-  if (q_norm_weight != nullptr || k_norm_weight != nullptr) {
-    return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
-                           "PagedAttention (WebGPU): q_norm_weight/k_norm_weight inputs are not supported yet.");
+  if (parameters.use_qk_norm && !std::isfinite(qk_norm_epsilon_)) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                           "PagedAttention (WebGPU): qk_norm_epsilon must be a positive finite number.");
   }
   if (k_scale != nullptr || v_scale != nullptr) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
@@ -670,9 +720,9 @@ Status PagedAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext& cont
         dtype, TensorShape({parameters.token_count, parameters.kv_hidden_size}));
     packed_v_tensor = context.CreateGPUTensor(
         dtype, TensorShape({parameters.token_count, parameters.kv_hidden_size}));
-    ORT_RETURN_IF_ERROR(RunSplitPackedQKV(context, parameters, query,
-                                          &packed_q_tensor, &packed_k_tensor,
-                                          &packed_v_tensor));
+    ORT_RETURN_IF_ERROR(RunPagedAttentionSplitPackedQKV(context, parameters, query,
+                                                        &packed_q_tensor, &packed_k_tensor,
+                                                        &packed_v_tensor));
     // Re-point the local Q/K/V so the rest of the routine sees the
     // non-packed layout and needs no further branching.
     query = &packed_q_tensor;
@@ -817,29 +867,43 @@ Status PagedAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext& cont
                                   static_cast<uint64_t>(max_seqlen_q) *
                                   static_cast<uint64_t>(parameters.hidden_size) * sizeof(MLFloat16);
   const bool has_local_window = local_window_size_ > 0;
-  const bool use_direct_paged_decode = max_seqlen_q < 32 && !has_local_window;
+  const bool uniform_q_lens =
+      static_cast<int64_t>(parameters.batch_size) * max_seqlen_q == parameters.token_count;
+  // A windowed call reads the paged cache directly only on FlashAttentionPagedDecodeMatrix. Every other
+  // windowed call gathers K/V. This must match the gate in ApplySplitReduce.
+  const bool windowed_matrix_decode =
+      has_local_window && max_seqlen_q < 32 && uniform_q_lens &&
+      head_sink == nullptr && !context.KvCacheQuantizationEnabled() &&
+      CanApplyPagedDecodeMatrixShape(context, query, key_cache_out, value_cache_out, block_table,
+                                     parameters.batch_size, parameters.num_heads, parameters.kv_num_heads,
+                                     parameters.head_size, static_cast<int>(max_seqlen_q), max_kv_len,
+                                     static_cast<uint32_t>(parameters.block_size), local_window_size_);
+  const bool use_direct_paged_decode = max_seqlen_q < 32 && (!has_local_window || windowed_matrix_decode);
   // Direct-paged prefill is only safe when the fused paged-prefill shader
   // will actually run for this (adapter, dtype, shape, block_size) tuple.
   // If the helper rejects, dense FA would interpret the paged cache as a
   // BSNH tensor. Same predicate is consulted by ApplyFlashAttention.
   const bool is_fp16_q =
       query->GetElementType() == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
+  // Windowed calls require the FP32 softmax in matrix prefill or the dense fallback.
   const bool use_direct_paged_prefill =
-      !has_local_window && head_sink == nullptr &&
-      ShouldRunFusedPagedPrefill(context, is_fp16_q,
-                                 static_cast<int>(max_seqlen_q),
-                                 parameters.head_size,
-                                 parameters.block_size);
+      head_sink == nullptr &&
+      CanApplyFlashAttentionPagedPrefill(context, is_fp16_q,
+                                         static_cast<int>(max_seqlen_q),
+                                         parameters.head_size,
+                                         parameters.block_size) &&
+      (!has_local_window ||
+       (uniform_q_lens &&
+        SelectPagedPrefillSubgroupMatrixConfig(context, *query, *key_cache_out, *value_cache_out,
+                                               parameters.batch_size, max_seqlen_q, parameters.head_size,
+                                               static_cast<uint32_t>(parameters.block_size))
+            .has_value()));
   const bool use_direct_paged_attention = use_direct_paged_decode || use_direct_paged_prefill;
   // Unpack/Repack fast paths (see full explanation below at the Q/output view
   // construction). skip_unpack_repack must be computed before the
   // q_padded_bytes check because those fast paths do not allocate q_padded /
   // output_padded and legitimately exceed the binding limit on sparse varlen
   // batches (B * max_seqlen_q * hidden > limit while token_count * hidden fits).
-  const bool uniform_q_lens =
-      (static_cast<int64_t>(parameters.batch_size) *
-           static_cast<int64_t>(max_seqlen_q) ==
-       static_cast<int64_t>(parameters.token_count));
   const bool varlen_mode = !uniform_q_lens && use_direct_paged_prefill;
   const bool skip_unpack_repack = uniform_q_lens || varlen_mode;
   const uint64_t kv_padded_bytes = static_cast<uint64_t>(parameters.batch_size) *
@@ -859,36 +923,55 @@ Status PagedAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext& cont
                            max_storage_buffer_binding_size, ".");
   }
 
-  // Fused rotary path. Rotate Q and K into scratch tensors, then scatter the
-  // rotated K + untouched V into the paged cache. Metadata validation above
-  // must complete before either shader can use device-derived cache positions.
   const Tensor* query_for_fa = query;
   const Tensor* key_for_scatter = key;
+  Tensor normalized_query_tensor;
+  Tensor normalized_key_tensor;
+  if (parameters.use_qk_norm) {
+    // Normalize each packed token/head in f32, then materialize in T before RoPE,
+    // matching CUDA's prologue. Only incoming K participates, never cached K.
+    normalized_query_tensor = context.CreateGPUTensor(query->DataType(), query->Shape());
+    normalized_key_tensor = context.CreateGPUTensor(key->DataType(), key->Shape());
+    ORT_RETURN_IF_ERROR(RunLayerNormProgram(
+        context, query, q_norm_weight, nullptr, qk_norm_epsilon_,
+        onnxruntime::narrow<uint32_t>(query->Shape().Size() / parameters.head_size),
+        parameters.head_size, /*simplified=*/true, &normalized_query_tensor, nullptr, nullptr,
+        /*fp32_normalization=*/true));
+    ORT_RETURN_IF_ERROR(RunLayerNormProgram(
+        context, key, k_norm_weight, nullptr, qk_norm_epsilon_,
+        onnxruntime::narrow<uint32_t>(key->Shape().Size() / parameters.head_size),
+        parameters.head_size, /*simplified=*/true, &normalized_key_tensor, nullptr, nullptr,
+        /*fp32_normalization=*/true));
+    query_for_fa = &normalized_query_tensor;
+    key_for_scatter = &normalized_key_tensor;
+  }
+
+  // Metadata validation must precede shaders that use device-derived cache positions.
   Tensor rotated_query_tensor;
   Tensor rotated_key_tensor;
   if (do_rotary_) {
     rotated_query_tensor = context.CreateGPUTensor(query->DataType(), query->Shape());
-    ORT_RETURN_IF_ERROR(RunRotaryEmbedding(context, parameters,
-                                           static_cast<uint32_t>(parameters.num_heads),
-                                           rotary_interleaved_,
-                                           query, cos_cache, sin_cache,
-                                           cumulative_seqlens_q, past_seqlens,
-                                           &rotated_query_tensor));
+    ORT_RETURN_IF_ERROR(RunPagedAttentionRotaryEmbedding(context, parameters,
+                                                         static_cast<uint32_t>(parameters.num_heads),
+                                                         rotary_interleaved_,
+                                                         query_for_fa, cos_cache, sin_cache,
+                                                         cumulative_seqlens_q, past_seqlens,
+                                                         &rotated_query_tensor));
     query_for_fa = &rotated_query_tensor;
 
     rotated_key_tensor = context.CreateGPUTensor(key->DataType(), key->Shape());
-    ORT_RETURN_IF_ERROR(RunRotaryEmbedding(context, parameters,
-                                           static_cast<uint32_t>(parameters.kv_num_heads),
-                                           rotary_interleaved_,
-                                           key, cos_cache, sin_cache,
-                                           cumulative_seqlens_q, past_seqlens,
-                                           &rotated_key_tensor));
+    ORT_RETURN_IF_ERROR(RunPagedAttentionRotaryEmbedding(context, parameters,
+                                                         static_cast<uint32_t>(parameters.kv_num_heads),
+                                                         rotary_interleaved_,
+                                                         key_for_scatter, cos_cache, sin_cache,
+                                                         cumulative_seqlens_q, past_seqlens,
+                                                         &rotated_key_tensor));
     key_for_scatter = &rotated_key_tensor;
   }
 
-  ORT_RETURN_IF_ERROR(RunScatterKVToPagedCache(context, parameters, key_for_scatter, value,
-                                               cumulative_seqlens_q, past_seqlens,
-                                               block_table, key_cache_out, value_cache_out));
+  ORT_RETURN_IF_ERROR(RunPagedAttentionScatterKVToPagedCache(context, parameters, key_for_scatter, value,
+                                                             cumulative_seqlens_q, past_seqlens,
+                                                             block_table, key_cache_out, value_cache_out));
 
   const auto* dtype = query->DataType();
 
@@ -919,7 +1002,7 @@ Status PagedAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext& cont
   //       [token_count, 1, N, H] view and cumulative_seqlens_q. Only the
   //       fused paged-prefill shader knows how to consume this
   //       (q_varlen #param), so mode (b) is only safe when
-  //       ShouldRunFusedPagedPrefill would return true — which is exactly
+  //       CanApplyFlashAttentionPagedPrefill would return true — which is exactly
   //       use_direct_paged_prefill (see storage-binding block above).
   //
   // If neither mode applies, we fall back to Unpack + BSNH-padded scratch.

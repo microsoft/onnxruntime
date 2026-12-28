@@ -3,6 +3,10 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cmath>
+
+#include "core/common/float16.h"
 #include "core/common/common.h"
 #include "core/platform/threadpool.h"
 #include "core/framework/op_kernel.h"
@@ -27,6 +31,56 @@ struct Celu : public ElementWiseRangedTransform<T> {
     ConstEigenVectorArrayMap<T> xm(this->input + first, len);
     EigenVectorArrayMap<T> ym(output_ptr, len);
     ym = xm.cwiseMax(0.0f) + (((T)alpha * ((xm / (T)alpha).exp() - 1)).cwiseMin(0.0f));
+  }
+};
+
+template <>
+struct Celu<MLFloat16> : public ElementWiseRangedTransform<MLFloat16> {
+  float alpha;
+  Status Init(const onnxruntime::NodeAttributes& attributes) {
+    return GetFloatParam("alpha", attributes, alpha);
+  }
+  GSL_SUPPRESS(r.11)
+  ElementWiseRangedTransform<MLFloat16>* Copy() const final {
+    return new Celu<MLFloat16>(*this);
+  }
+
+  float Cost() const final {
+    return 1.0f;
+  }
+  void operator()(std::ptrdiff_t first, std::ptrdiff_t last) const final {
+    const float typed_alpha = MLFloat16(alpha).ToFloat();
+    for (auto i = first; i < last; ++i) {
+      const float x = this->input[i].ToFloat();
+      this->output[i] = std::isnan(x) ? this->input[i]
+                                      : MLFloat16(std::max(0.0f, x) +
+                                                  std::min(0.0f, typed_alpha * (std::exp(x / typed_alpha) - 1.0f)));
+    }
+  }
+};
+
+template <>
+struct Celu<BFloat16> : public ElementWiseRangedTransform<BFloat16> {
+  float alpha;
+  Status Init(const onnxruntime::NodeAttributes& attributes) {
+    return GetFloatParam("alpha", attributes, alpha);
+  }
+  GSL_SUPPRESS(r.11)
+  ElementWiseRangedTransform<BFloat16>* Copy() const final {
+    return new Celu<BFloat16>(*this);
+  }
+
+  float Cost() const final {
+    return 1.0f;
+  }
+  void operator()(std::ptrdiff_t first, std::ptrdiff_t last) const final {
+    const float typed_alpha = BFloat16(alpha).ToFloat();
+    for (auto i = first; i < last; ++i) {
+      const float x = this->input[i].ToFloat();
+      this->output[i] = std::isnan(x) ? this->input[i]
+                                      : BFloat16(std::max(0.0f, x) +
+                                                 std::min(0.0f, typed_alpha * (std::exp(x / typed_alpha) - 1.0f)));
+    }
   }
 };
 
@@ -170,7 +224,14 @@ struct Softsign : public ElementWiseRangedTransform<T> {
     T* output_ptr = this->output + first;
     ConstEigenVectorArrayMap<T> xm(this->input + first, len);
     EigenVectorArrayMap<T> ym(output_ptr, len);
-    ym = (1 + xm.abs()).inverse() * xm;
+    // Do not rewrite this as (1 + xm.abs()).inverse() * xm. Eigen's packet version of inverse() is
+    // internal::preciprocal(), which is a reciprocal estimate instruction plus a Newton-Raphson step
+    // rather than a real division on both x86 (rcp_ps, when built with FMA available) and ARM32
+    // (NEON). Those instructions do not produce subnormal results, so for x = +/-FLT_MAX, where
+    // 1 / (1 + |x|) ~= 2.94e-39 is subnormal, the estimate is 0 and Newton-Raphson cannot recover
+    // from it. That yields +/-0 instead of +/-1. pdiv(), which this expression maps to, is a true
+    // IEEE division on x86 and rescales its operands to avoid the same underflow on NEON.
+    ym = xm / (1 + xm.abs());
   }
 };
 

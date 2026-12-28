@@ -1,10 +1,12 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-import { Backend, env, InferenceSession, InferenceSessionHandler } from 'onnxruntime-common';
+import { Backend, env, InferenceSession, InferenceSessionHandler, LoraAdapterHandler } from 'onnxruntime-common';
 
+import { OnnxruntimeWebAssemblyLoraAdapterHandler } from './wasm/lora-adapter-handler';
 import { initializeOrtEp, initializeWebAssemblyAndOrtRuntime } from './wasm/proxy-wrapper';
 import { OnnxruntimeWebAssemblySessionHandler } from './wasm/session-handler-inference';
+import { validateSessionOptions } from './validate-session-options';
 
 /**
  * This function initializes all flags for WebAssembly.
@@ -34,6 +36,12 @@ export const initializeFlags = (): void => {
     env.wasm.trace = false;
   }
 
+  if (env.wasm.jspi !== undefined && typeof env.wasm.jspi !== 'boolean') {
+    // eslint-disable-next-line no-console
+    console.warn(`Property "env.wasm.jspi" is set to unknown value "${env.wasm.jspi}". Reset it to \`undefined\`.`);
+    env.wasm.jspi = undefined;
+  }
+
   if (typeof env.wasm.numThreads !== 'number' || !Number.isInteger(env.wasm.numThreads) || env.wasm.numThreads <= 0) {
     // The following logic only applies when `ort.env.wasm.numThreads` is not set by user. We will always honor user's
     // setting if it is provided.
@@ -56,6 +64,8 @@ export const initializeFlags = (): void => {
   }
 };
 
+let deprecatedJspiWarned = false;
+
 export class OnnxruntimeWebAssemblyBackend implements Backend {
   /**
    * This function initializes the WebAssembly backend.
@@ -66,6 +76,18 @@ export class OnnxruntimeWebAssemblyBackend implements Backend {
    * @param backendName - the registered backend name.
    */
   async init(backendName: string): Promise<void> {
+    if (BUILD_DEFS.DEPRECATED_JSPI_BUNDLE && !deprecatedJspiWarned) {
+      deprecatedJspiWarned = true;
+      if (env.logLevel !== 'error' && env.logLevel !== 'fatal') {
+        // eslint-disable-next-line no-console
+        console.warn(
+          'onnxruntime-web/jspi and dist/ort.jspi.* are deprecated and will be removed in a future release. ' +
+            'Use onnxruntime-web/webgpu (or dist/ort.webgpu.*) instead, which automatically uses JSPI when supported ' +
+            'and falls back to Asyncify otherwise.',
+        );
+      }
+    }
+
     // populate wasm flags
     initializeFlags();
 
@@ -87,8 +109,14 @@ export class OnnxruntimeWebAssemblyBackend implements Backend {
     pathOrBuffer: string | Uint8Array,
     options?: InferenceSession.SessionOptions,
   ): Promise<InferenceSessionHandler> {
+    validateSessionOptions(options);
     const handler = new OnnxruntimeWebAssemblySessionHandler();
     await handler.loadModel(pathOrBuffer, options);
+    return handler;
+  }
+  async createLoraAdapterHandler(pathOrBuffer: string | Uint8Array): Promise<LoraAdapterHandler> {
+    const handler = new OnnxruntimeWebAssemblyLoraAdapterHandler();
+    await handler.loadAdapter(pathOrBuffer);
     return handler;
   }
 }

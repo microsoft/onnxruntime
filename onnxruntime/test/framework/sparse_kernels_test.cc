@@ -2060,6 +2060,48 @@ TEST(SparseTensorConversionTests, SparseTensorProtoToDense_RejectsValuesForZeroE
       "data field count (1) does not match expected count from shape (0)");
 }
 
+TEST(SparseTensorConversionTests, SparseTensorProtoToDense_RejectsSubByteValues) {
+  const std::array sub_byte_types{
+      TensorProto_DataType_UINT4, TensorProto_DataType_INT4, TensorProto_DataType_FLOAT4E2M1,
+      TensorProto_DataType_UINT2, TensorProto_DataType_INT2,
+      TensorProto_DataType_FLOAT6E2M3, TensorProto_DataType_FLOAT6E3M2};
+
+  for (const auto type : sub_byte_types) {
+    SCOPED_TRACE(TensorProto_DataType_Name(type));
+    for (const int64_t dense_size : {int64_t{0}, int64_t{4}}) {
+      SCOPED_TRACE(dense_size);
+      for (const int64_t nnz : {int64_t{0}, int64_t{1}}) {
+        if (nnz > dense_size) {
+          continue;
+        }
+        SCOPED_TRACE(nnz);
+        SparseTensorProto sparse;
+        sparse.add_dims(dense_size);
+
+        auto* values = sparse.mutable_values();
+        values->set_name("sub_byte_values");
+        values->set_data_type(type);
+        values->add_dims(nnz);
+        if (nnz != 0) {
+          values->set_raw_data("\x01", 1);
+        }
+
+        auto* indices = sparse.mutable_indices();
+        indices->set_data_type(TensorProto_DataType_INT64);
+        indices->add_dims(nnz);
+        if (nnz != 0) {
+          indices->add_int64_data(3);
+        }
+
+        TensorProto dense;
+        const auto status = utils::SparseTensorProtoToDenseTensorProto(sparse, {}, dense);
+        EXPECT_EQ(status.Code(), common::INVALID_GRAPH);
+        EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("values of sub-byte type"));
+      }
+    }
+  }
+}
+
 #if !defined(DISABLE_FLOAT8_TYPES)
 TEST(SparseTensorConversionTests, SparseTensorProtoToDense_RejectsFloat8E8M0) {
   SparseTensorProto sparse;
@@ -2429,6 +2471,74 @@ TEST(SparseTensorConversionTests, SparseTensorProtoToDense_ValuesSizeMismatch_Ra
   auto status = utils::SparseTensorProtoToDenseTensorProto(sparse, {}, dense);
   EXPECT_FALSE(status.IsOK());
   EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("raw_data size"));
+}
+
+TEST(SparseTensorConversionTests, SparseTensorProtoToDense_IndicesSizeMismatch) {
+  ONNX_NAMESPACE::SparseTensorProto sparse;
+  sparse.mutable_values()->set_name("test_tensor_idx_size_mismatch");
+  sparse.add_dims(utils::kMaxEmbeddedInitializerSizeInBytes / sizeof(float) + 1);
+
+  auto* val = sparse.mutable_values();
+  val->add_dims(2);
+  val->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+  val->add_float_data(1.0f);
+  val->add_float_data(2.0f);
+
+  auto* ind = sparse.mutable_indices();
+  ind->set_name("test_tensor_idx_size_mismatch_indices");
+  ind->add_dims(2);
+  ind->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+  ind->add_int64_data(0);
+
+  ONNX_NAMESPACE::TensorProto dense;
+  auto status = utils::SparseTensorProtoToDenseTensorProto(sparse, {}, dense);
+  EXPECT_FALSE(status.IsOK());
+  EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("data field count"));
+}
+
+TEST(SparseTensorConversionTests, SparseTensorProtoToDense_IndicesSizeMismatch_RawData) {
+  ONNX_NAMESPACE::SparseTensorProto sparse;
+  sparse.mutable_values()->set_name("test_tensor_idx_size_mismatch_raw");
+  sparse.add_dims(utils::kMaxEmbeddedInitializerSizeInBytes / sizeof(float) + 1);
+
+  auto* val = sparse.mutable_values();
+  val->add_dims(2);
+  val->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+  val->add_float_data(1.0f);
+  val->add_float_data(2.0f);
+
+  auto* ind = sparse.mutable_indices();
+  ind->set_name("test_tensor_idx_size_mismatch_raw_indices");
+  ind->add_dims(2);
+  ind->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+
+  int64_t raw_index = 0;
+  onnxruntime::utils::SetRawDataInTensorProto(*ind, &raw_index, sizeof(raw_index));
+
+  ONNX_NAMESPACE::TensorProto dense;
+  auto status = utils::SparseTensorProtoToDenseTensorProto(sparse, {}, dense);
+  EXPECT_FALSE(status.IsOK());
+  EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("raw_data size"));
+}
+
+TEST(SparseTensorConversionTests, SparseTensorProtoToDense_RejectsUnsupportedIndexTypeForEmptyTensor) {
+  ONNX_NAMESPACE::SparseTensorProto sparse;
+  sparse.mutable_values()->set_name("unsupported_index_type");
+  sparse.add_dims(0);
+
+  auto* values = sparse.mutable_values();
+  values->add_dims(0);
+  values->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+
+  auto* indices = sparse.mutable_indices();
+  indices->add_dims(0);
+  indices->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+
+  ONNX_NAMESPACE::TensorProto dense;
+  const auto status = utils::SparseTensorProtoToDenseTensorProto(sparse, {}, dense);
+  ASSERT_FALSE(status.IsOK());
+  EXPECT_EQ(status.Code(), common::INVALID_GRAPH);
+  EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("indices. Should be one of the following types"));
 }
 
 // Tests for SparseTensorProtoToDenseTensorProto with negative indices (model-loading path)

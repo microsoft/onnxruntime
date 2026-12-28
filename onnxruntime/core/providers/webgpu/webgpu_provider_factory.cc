@@ -1,23 +1,32 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
 #include <charconv>
-#include <mutex>
+#include <cstdint>
+#include <limits>
 
-#include "core/framework/error_code_helper.h"
+#include "core/framework/ortdevice.h"
 #include "core/providers/webgpu/buffer_manager.h"
 #include "core/providers/webgpu/webgpu_execution_provider.h"
 #include "core/providers/webgpu/webgpu_provider_factory_creator.h"
 #include "core/providers/webgpu/webgpu_context.h"
 #include "core/session/abi_session_options_impl.h"
+#include "core/session/onnxruntime_cxx_api.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
-#include "core/session/ort_apis.h"
 
 #include "core/providers/webgpu/webgpu_provider_options.h"
 #include "core/providers/webgpu/data_transfer.h"
 
+#if !defined(__wasm__)
+#include "core/providers/webgpu/webgpu_provider_factory.h"
+#endif
+
 #if defined(ORT_USE_EP_API_ADAPTERS)
+#include "core/providers/webgpu/ep/runtime_compatibility.h"
 #include "core/providers/webgpu/ep/sync_stream.h"
+#else
+#include "core/framework/error_code_helper.h"
 #endif
 
 using namespace onnxruntime::webgpu;
@@ -45,8 +54,88 @@ struct WebGpuProviderFactory : IExecutionProviderFactory {
 
 namespace {
 
-WebGpuExecutionProviderConfig ParseEpConfig(const ConfigOptions& config_options) {
+constexpr const char* WeightLoadAccelerationModeName(
+    WeightLoadAccelerationMode mode) {
+  switch (mode) {
+    case WeightLoadAccelerationMode::Off:
+      return kWeightLoadAcceleration_Off;
+    case WeightLoadAccelerationMode::Preferred:
+      return kWeightLoadAcceleration_Preferred;
+    case WeightLoadAccelerationMode::Required:
+      return kWeightLoadAcceleration_Required;
+  }
+  return "unknown";
+}
+
+WeightLoadAccelerationMode ParseWeightLoadAccelerationMode(
+    const ConfigOptions& config_options) {
+  std::string value;
+  if (!config_options.TryGetConfigEntry(kWeightLoadAcceleration, value) ||
+      value == kWeightLoadAcceleration_Off) {
+    return WeightLoadAccelerationMode::Off;
+  }
+  if (value == kWeightLoadAcceleration_Preferred) {
+    return WeightLoadAccelerationMode::Preferred;
+  }
+  if (value == kWeightLoadAcceleration_Required) {
+    return WeightLoadAccelerationMode::Required;
+  }
+  ORT_THROW(
+      "Invalid weightLoadAcceleration value: ", value,
+      ". Must be \"off\", \"preferred\", or \"required\".");
+}
+
+WeightLoadAccelerationMode ResolveWeightLoadAccelerationMode(
+    const ConfigOptions& config_options) {
+  const auto mode =
+      ParseWeightLoadAccelerationMode(config_options);
+  const bool use_environment_allocators =
+      config_options.GetConfigOrDefault(
+          kOrtSessionOptionsConfigUseEnvAllocators, "0") == "1";
+  if (!use_environment_allocators ||
+      mode == WeightLoadAccelerationMode::Off) {
+    return mode;
+  }
+  ORT_ENFORCE(
+      mode != WeightLoadAccelerationMode::Required,
+      "weightLoadAcceleration=\"required\" is incompatible with "
+      "session.use_env_allocators=1.");
+  LOGS_DEFAULT(WARNING)
+      << "weightLoadAcceleration=\"preferred\" is disabled because "
+         "session.use_env_allocators=1.";
+  return WeightLoadAccelerationMode::Off;
+}
+
+WebGpuExecutionProviderConfig ParseEpConfig(
+    const ConfigOptions& config_options,
+    WeightLoadAccelerationMode weight_load_acceleration_mode) {
   WebGpuExecutionProviderConfig webgpu_ep_config{};
+
+  for (const auto& [key, enabled] : {std::pair{kEnableFeatures, true}, std::pair{kDisableFeatures, false}}) {
+    std::string value;
+    if (!config_options.TryGetConfigEntry(key, value) || value.empty()) {
+      continue;
+    }
+    std::string_view remaining{value};
+    while (true) {
+      const auto separator = remaining.find(',');
+      auto name = remaining.substr(0, separator);
+      constexpr std::string_view kWhitespace = " \t\r\n";
+      name.remove_prefix(std::min(name.find_first_not_of(kWhitespace), name.size()));
+      name.remove_suffix(name.size() - (name.find_last_not_of(kWhitespace) + 1));
+      const auto feature = std::find_if(kWebGpuFeatures.begin(), kWebGpuFeatures.end(),
+                                        [name](const auto& entry) { return entry.name == name; });
+      ORT_ENFORCE(feature != kWebGpuFeatures.end(), "Unknown WebGPU feature: ", name);
+      const auto index = static_cast<size_t>(feature - kWebGpuFeatures.begin());
+      ORT_ENFORCE(!webgpu_ep_config.feature_requests[index].has_value(),
+                  "Duplicate or conflicting WebGPU feature: ", name);
+      webgpu_ep_config.feature_requests[index] = enabled;
+      if (separator == std::string_view::npos) {
+        break;
+      }
+      remaining.remove_prefix(separator + 1);
+    }
+  }
 
   if (std::string preferred_layout_str;
       config_options.TryGetConfigEntry(kPreferredLayout, preferred_layout_str)) {
@@ -69,6 +158,9 @@ WebGpuExecutionProviderConfig ParseEpConfig(const ConfigOptions& config_options)
       ORT_THROW("Invalid enable graph capture: ", enable_graph_capture_str);
     }
   }
+
+  webgpu_ep_config.weight_load_acceleration_mode =
+      weight_load_acceleration_mode;
 
   if (std::string pool_generations_str;
       config_options.TryGetConfigEntry(kSessionBufferPoolGenerations, pool_generations_str)) {
@@ -165,6 +257,10 @@ WebGpuExecutionProviderConfig ParseEpConfig(const ConfigOptions& config_options)
 
   LOGS_DEFAULT(VERBOSE) << "WebGPU EP preferred layout: " << int(webgpu_ep_config.data_layout);
   LOGS_DEFAULT(VERBOSE) << "WebGPU EP graph capture enable: " << webgpu_ep_config.enable_graph_capture;
+  LOGS_DEFAULT(VERBOSE) << "WebGPU EP weight load acceleration mode: "
+                        << WeightLoadAccelerationModeName(webgpu_ep_config.weight_load_acceleration_mode);
+  LOGS_DEFAULT(VERBOSE) << "WebGPU EP weightLoadUma enabled: "
+                        << IsWebGpuFeatureEnabled(webgpu_ep_config.feature_requests, WebGpuFeature::WeightLoadUma);
   LOGS_DEFAULT(VERBOSE) << "WebGPU EP force CPU node count: " << webgpu_ep_config.force_cpu_node_names.size();
   LOGS_DEFAULT(VERBOSE) << "WebGPU EP pix capture enable: " << webgpu_ep_config.enable_pix_capture;
   LOGS_DEFAULT(VERBOSE) << "WebGPU EP enable int64: " << webgpu_ep_config.enable_int64;
@@ -174,13 +270,22 @@ WebGpuExecutionProviderConfig ParseEpConfig(const ConfigOptions& config_options)
   return webgpu_ep_config;
 }
 
-WebGpuContextConfig ParseWebGpuContextConfig(const ConfigOptions& config_options) {
+WebGpuContextConfig ParseWebGpuContextConfig(
+    const ConfigOptions& config_options,
+    WeightLoadAccelerationMode weight_load_acceleration_mode) {
   WebGpuContextConfig config{};
+
+  config.weight_load_acceleration_mode =
+      weight_load_acceleration_mode;
 
   if (std::string context_id_str;
       config_options.TryGetConfigEntry(kDeviceId, context_id_str)) {
-    ORT_ENFORCE(std::errc{} ==
-                std::from_chars(context_id_str.data(), context_id_str.data() + context_id_str.size(), config.context_id).ec);
+    const auto result = std::from_chars(context_id_str.data(), context_id_str.data() + context_id_str.size(),
+                                        config.context_id);
+    ORT_ENFORCE(result.ec == std::errc{} && result.ptr == context_id_str.data() + context_id_str.size() &&
+                    config.context_id >= 0 && config.context_id <= std::numeric_limits<OrtDevice::DeviceId>::max(),
+                "Invalid deviceId value: ", context_id_str, ". Must be an integer in the range 0 to ",
+                std::numeric_limits<OrtDevice::DeviceId>::max(), ".");
   }
 
   if (std::string adapter_index_str;
@@ -218,12 +323,53 @@ WebGpuContextConfig ParseWebGpuContextConfig(const ConfigOptions& config_options
     config.device = reinterpret_cast<WGPUDevice>(webgpu_device);
   }
 
+#if !defined(__wasm__)
+  if (std::string cache_interface_str;
+      config_options.TryGetConfigEntry(kDawnCacheInterface, cache_interface_str)) {
+    config.dawn_cache_interface_explicitly_set = true;
+    uintptr_t cache_address = 0;
+    const auto result = std::from_chars(
+        cache_interface_str.data(),
+        cache_interface_str.data() + cache_interface_str.size(),
+        cache_address);
+    ORT_ENFORCE(result.ec == std::errc{} &&
+                    result.ptr == cache_interface_str.data() + cache_interface_str.size() &&
+                    cache_address % alignof(OrtDawnCacheInterface) == 0,
+                "Invalid dawnCacheInterface: expected an aligned decimal pointer.");
+    config.dawn_cache_interface =
+        reinterpret_cast<const OrtDawnCacheInterface*>(cache_address);
+    if (config.dawn_cache_interface != nullptr) {
+      ORT_ENFORCE(config.dawn_cache_interface->version == ORT_DAWN_CACHE_INTERFACE_VERSION,
+                  "Unsupported dawnCacheInterface version.");
+      ORT_ENFORCE(config.dawn_cache_interface->load != nullptr &&
+                      config.dawn_cache_interface->store != nullptr,
+                  "dawnCacheInterface requires both load and store callbacks.");
+      ORT_ENFORCE(config.device == nullptr,
+                  "dawnCacheInterface cannot be attached to an externally supplied device.");
+    }
+  }
+#else
+  ORT_ENFORCE(config_options.GetConfigOrDefault(kDawnCacheInterface, "0") == "0",
+              "dawnCacheInterface is only supported by native WebGPU.");
+#endif
+
   if (std::string dawn_proc_table_str;
       config_options.TryGetConfigEntry(kDawnProcTable, dawn_proc_table_str)) {
     size_t dawn_proc_table = 0;
     ORT_ENFORCE(std::errc{} ==
                 std::from_chars(dawn_proc_table_str.data(), dawn_proc_table_str.data() + dawn_proc_table_str.size(), dawn_proc_table).ec);
     config.dawn_proc_table = reinterpret_cast<const void*>(dawn_proc_table);
+  }
+
+  if (std::string value; config_options.TryGetConfigEntry(kClockCalibration, value)) {
+    uintptr_t address = 0;
+    const auto parsed = std::from_chars(value.data(), value.data() + value.size(), address);
+    ORT_ENFORCE(parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size() && address != 0,
+                "Invalid clockCalibration address.");
+    const auto* info = reinterpret_cast<const OrtWebGpuClockCalibrationCallbackInfo*>(address);
+    ORT_ENFORCE(info->version == 1, "Unsupported clockCalibration version.");
+    ORT_ENFORCE(info->callback != nullptr, "clockCalibration requires a callback.");
+    config.clock_calibration = *info;
   }
 
   if (std::string validation_mode_str;
@@ -267,7 +413,7 @@ WebGpuContextConfig ParseWebGpuContextConfig(const ConfigOptions& config_options
 
   // Compile-only mode (skip Dawn adapter/device creation so graph transformation can run device-free)
   // is derived from the session config kOrtSessionOptionCompileOnly, which the Compile API sets
-  // automatically -- same signal other EPs use (e.g. NV TensorRT RTX). Not a WebGPU-specific option.
+  // automatically. This is not a WebGPU-specific option.
   config.compile_only = config_options.GetConfigOrDefault(kOrtSessionOptionCompileOnly, "0") == "1";
 
   std::string max_storage_buffer_binding_size_str;
@@ -398,13 +544,26 @@ WebGpuContextConfig ParseWebGpuContextConfig(const ConfigOptions& config_options
 }  // namespace
 
 static std::shared_ptr<IExecutionProviderFactory> CreateWebGpuProviderFactory(
-    const ConfigOptions& config_options, uint64_t test_only_max_storage_buffer_binding_size) {
+    const ConfigOptions& config_options, const WebGpuExecutionProviderTestOptions& test_options) {
+  const auto weight_load_acceleration_mode =
+      ResolveWeightLoadAccelerationMode(config_options);
+
   // prepare WebGpuExecutionProviderConfig
-  WebGpuExecutionProviderConfig webgpu_ep_config = ParseEpConfig(config_options);
+  WebGpuExecutionProviderConfig webgpu_ep_config =
+      ParseEpConfig(config_options, weight_load_acceleration_mode);
+  webgpu_ep_config.forced_matmul_algorithm = test_options.forced_matmul_algorithm;
 
   // prepare WebGpuContextConfig
-  WebGpuContextConfig config = ParseWebGpuContextConfig(config_options);
-  config.test_only_max_storage_buffer_binding_size = test_only_max_storage_buffer_binding_size;
+  WebGpuContextConfig config =
+      ParseWebGpuContextConfig(config_options, weight_load_acceleration_mode);
+  if (test_options.reuse_default_device && config.context_id == 0 && !config.compile_only) {
+    config.preserve_device = true;
+    config.test_only_default_device = true;
+  }
+  config.test_only_max_storage_buffer_binding_size = test_options.max_storage_buffer_binding_size;
+  config.test_only_max_compute_workgroups_per_dimension = test_options.max_compute_workgroups_per_dimension;
+  config.test_only_max_compute_workgroup_size_x = test_options.max_compute_workgroup_size_x;
+  config.test_only_max_compute_invocations_per_workgroup = test_options.max_compute_invocations_per_workgroup;
 
   // Load the Dawn library and create the WebGPU instance.
   auto& context = WebGpuContextFactory::CreateContext(config);
@@ -414,23 +573,17 @@ static std::shared_ptr<IExecutionProviderFactory> CreateWebGpuProviderFactory(
 }
 
 std::shared_ptr<IExecutionProviderFactory> WebGpuProviderFactoryCreator::Create(const ConfigOptions& config_options) {
-  return CreateWebGpuProviderFactory(config_options, 0);
+  return CreateWebGpuProviderFactory(config_options, {});
 }
 
 std::shared_ptr<IExecutionProviderFactory> WebGpuProviderFactoryCreator::CreateForTesting(
-    const ConfigOptions& config_options, uint64_t max_storage_buffer_binding_size) {
-  return CreateWebGpuProviderFactory(config_options, max_storage_buffer_binding_size);
+    const ConfigOptions& config_options, const WebGpuExecutionProviderTestOptions& test_options) {
+  return CreateWebGpuProviderFactory(config_options, test_options);
 }
 
-// WebGPU DataTransfer implementation wrapper for the C API with lazy initialization
+// WebGPU DataTransfer implementation wrapper for the C API
 struct WebGpuDataTransferImpl : OrtDataTransferImpl {
-  WebGpuDataTransferImpl(const OrtApi& ort_api_in, int context_id)
-      : ort_api{ort_api_in},
-        ep_api{*ort_api_in.GetEpApi()},
-        recording_{},
-        data_transfer_{nullptr},
-        context_id_{context_id},
-        init_mutex_{} {
+  WebGpuDataTransferImpl() {
     ort_version_supported = ORT_API_VERSION;
     CanCopy = CanCopyImpl;          // OrtDataTransferImpl::CanCopy callback
     CopyTensors = CopyTensorsImpl;  // OrtDataTransferImpl::CopyTensors callback
@@ -438,12 +591,12 @@ struct WebGpuDataTransferImpl : OrtDataTransferImpl {
   }
 
   static bool ORT_API_CALL CanCopyImpl(
-      const OrtDataTransferImpl* this_ptr,
+      const OrtDataTransferImpl* /*this_ptr*/,
       const OrtMemoryDevice* src_memory_device,
       const OrtMemoryDevice* dst_memory_device) noexcept {
-    const auto& impl = *static_cast<const WebGpuDataTransferImpl*>(this_ptr);
-    OrtMemoryInfoDeviceType src_type = impl.ep_api.MemoryDevice_GetDeviceType(src_memory_device);
-    OrtMemoryInfoDeviceType dst_type = impl.ep_api.MemoryDevice_GetDeviceType(dst_memory_device);
+    const OrtEpApi& ep_api = Ort::GetEpApi();
+    OrtMemoryInfoDeviceType src_type = ep_api.MemoryDevice_GetDeviceType(src_memory_device);
+    OrtMemoryInfoDeviceType dst_type = ep_api.MemoryDevice_GetDeviceType(dst_memory_device);
 
     // Check if at least one device is GPU
     bool has_gpu = (src_type == OrtMemoryInfoDeviceType_GPU) || (dst_type == OrtMemoryInfoDeviceType_GPU);
@@ -454,14 +607,14 @@ struct WebGpuDataTransferImpl : OrtDataTransferImpl {
     // WebGPU uses vendor ID 0 (VendorIds::NONE). Only handle GPU devices with vendor ID 0.
     // This prevents attempting to copy data for other EPs' fake GPU devices (e.g., example EP with vendor 0xBE57)
     if (src_type == OrtMemoryInfoDeviceType_GPU) {
-      uint32_t src_vendor = impl.ep_api.MemoryDevice_GetVendorId(src_memory_device);
+      uint32_t src_vendor = ep_api.MemoryDevice_GetVendorId(src_memory_device);
       if (src_vendor != 0) {
         return false;  // Not a WebGPU device
       }
     }
 
     if (dst_type == OrtMemoryInfoDeviceType_GPU) {
-      uint32_t dst_vendor = impl.ep_api.MemoryDevice_GetVendorId(dst_memory_device);
+      uint32_t dst_vendor = ep_api.MemoryDevice_GetVendorId(dst_memory_device);
       if (dst_vendor != 0) {
         return false;  // Not a WebGPU device
       }
@@ -469,9 +622,9 @@ struct WebGpuDataTransferImpl : OrtDataTransferImpl {
 
     // If both are GPU, they must have the same device ID
     if (src_type == OrtMemoryInfoDeviceType_GPU && dst_type == OrtMemoryInfoDeviceType_GPU) {
-      int src_device_id = impl.ep_api.MemoryDevice_GetDeviceId(src_memory_device);
-      int dst_device_id = impl.ep_api.MemoryDevice_GetDeviceId(dst_memory_device);
-      if (src_device_id != impl.context_id_ || dst_device_id != impl.context_id_) {
+      int src_device_id = ep_api.MemoryDevice_GetDeviceId(src_memory_device);
+      int dst_device_id = ep_api.MemoryDevice_GetDeviceId(dst_memory_device);
+      if (src_device_id != dst_device_id) {
         return false;  // Cannot copy between different devices
       }
     }
@@ -491,9 +644,17 @@ struct WebGpuDataTransferImpl : OrtDataTransferImpl {
       OrtValue** dst_tensors,
       OrtSyncStream** streams,
       size_t num_tensors) noexcept {
+#if defined(ORT_USE_EP_API_ADAPTERS)
+    // In a plugin EP, we must use the public ORT API to create OrtStatus instances as they will be handed back to ORT.
+    // DO NOT use API_IMPL_BEGIN/END here since they create an OrtStatus using internal functions.
+    EXCEPTION_TO_RETURNED_STATUS_BEGIN
+    return CopyTensorsOrThrow(this_ptr, src_tensors, dst_tensors, streams, num_tensors);
+    EXCEPTION_TO_RETURNED_STATUS_END
+#else
     API_IMPL_BEGIN
     return CopyTensorsOrThrow(this_ptr, src_tensors, dst_tensors, streams, num_tensors);
     API_IMPL_END
+#endif
   }
 
   static OrtStatus* CopyTensorsOrThrow(
@@ -502,27 +663,101 @@ struct WebGpuDataTransferImpl : OrtDataTransferImpl {
       OrtValue** dst_tensors,
       OrtSyncStream** streams,
       size_t num_tensors) {
-    auto& impl = *static_cast<WebGpuDataTransferImpl*>(this_ptr);
+    const OrtEpApi& ep_api = Ort::GetEpApi();
 
     if (num_tensors == 0) {
       return nullptr;
     }
 
-    {
-      std::lock_guard<std::mutex> lock(impl.init_mutex_);
-      if (impl.data_transfer_ == nullptr) {
-        // Always create a new context with context_id 0
-        if (impl.context_id_ != 0) {
-          return OrtApis::CreateStatus(ORT_RUNTIME_EXCEPTION, "Shared data transfer can only be created for the default device (0).");
-        }
-
-        auto& context = WebGpuContextFactory::DefaultContext();
-
-        impl.data_transfer_ = std::make_unique<DataTransferImpl>(context.BufferManager(), impl.recording_);
+#if defined(ORT_USE_EP_API_ADAPTERS)
+    // Batch unmapped inputs on the owning Session timeline, including on UMA devices.
+    // Check the entire list before copying so mixed transfers retain their original ordering.
+    if (num_tensors > 1 && streams != nullptr && streams[0] != nullptr) {
+      InlinedVector<BufferManager::UploadInfo> uploads;
+      uploads.reserve(num_tensors);
+      int device_id = -1;
+      for (size_t idx = 0; idx < num_tensors; ++idx) {
+        if (streams[idx] != streams[0]) break;
+        Ort::ConstValue src_value{src_tensors[idx]};
+        Ort::UnownedValue dst_value{dst_tensors[idx]};
+        auto src_info = src_value.GetTensorMemoryInfo();
+        auto dst_info = dst_value.GetTensorMemoryInfo();
+        if (src_info.GetDeviceType() != OrtMemoryInfoDeviceType_CPU ||
+            dst_info.GetDeviceType() != OrtMemoryInfoDeviceType_GPU) break;
+        const auto* src_device = ep_api.MemoryInfo_GetMemoryDevice(src_info);
+        const auto* dst_device = ep_api.MemoryInfo_GetMemoryDevice(dst_info);
+        if (!CanCopyImpl(this_ptr, src_device, dst_device)) break;
+        const int dst_device_id = ep_api.MemoryDevice_GetDeviceId(dst_device);
+        if (idx == 0) device_id = dst_device_id;
+        if (dst_device_id != device_id) break;
+        const size_t size = src_value.GetTensorSizeInBytes();
+        auto target = static_cast<WGPUBuffer>(dst_value.GetTensorMutableRawData());
+        if (size != 0 && wgpuBufferGetMapState(target) != WGPUBufferMapState_Unmapped) break;
+        uploads.push_back({src_value.GetTensorRawData(), target, size});
       }
+      if (uploads.size() == num_tensors) {
+        webgpu::ep::UploadTensorsOnWebGpuStream(streams[0], device_id, uploads);
+        return nullptr;
+      }
+    }
+#endif
+
+    // A streamless vector owns one recording, submitted before any later Session can consume it.
+    // Preflight the whole vector so streams, CPU transfers and mixed contexts keep their old path.
+    bool batch_device_copies = num_tensors > 1;
+    int batch_context_id = -1;
+    for (size_t idx = 0; batch_device_copies && idx < num_tensors; ++idx) {
+      const auto src_info = Ort::ConstValue{src_tensors[idx]}.GetTensorMemoryInfo();
+      const auto dst_info = Ort::ConstValue{dst_tensors[idx]}.GetTensorMemoryInfo();
+      const auto* src_device = ep_api.MemoryInfo_GetMemoryDevice(src_info);
+      const auto* dst_device = ep_api.MemoryInfo_GetMemoryDevice(dst_info);
+      const int context_id = ep_api.MemoryDevice_GetDeviceId(src_device);
+      batch_device_copies = (streams == nullptr || streams[idx] == nullptr) &&
+                            ep_api.MemoryDevice_GetDeviceType(src_device) == OrtMemoryInfoDeviceType_GPU &&
+                            ep_api.MemoryDevice_GetDeviceType(dst_device) == OrtMemoryInfoDeviceType_GPU &&
+                            CanCopyImpl(this_ptr, src_device, dst_device) &&
+                            (idx == 0 || batch_context_id == context_id);
+      batch_context_id = context_id;
+    }
+    if (batch_device_copies) {
+      WebGpuContextFactory::RetainContext(batch_context_id);
+      auto release_context = gsl::finally([batch_context_id]() {
+        WebGpuContextFactory::ReleaseContext(batch_context_id);
+      });
+      auto& context = WebGpuContextFactory::GetContext(batch_context_id);
+#if defined(ORT_USE_EP_API_ADAPTERS)
+      if (webgpu::ep::UseSerializedExecutionMode()) {
+        if (auto* active_recording = context.ActiveSerializedRecording()) {
+          ORT_THROW_IF_ERROR(context.Flush(context.BufferManager(), *active_recording));
+        }
+      }
+#endif
+      CommandRecordingState recording;
+      DataTransferImpl data_transfer{context.BufferManager(), recording};
+      for (size_t idx = 0; idx < num_tensors; ++idx) {
+#if defined(ORT_USE_EP_API_ADAPTERS)
+        Ort::ConstValue src{src_tensors[idx]};
+        Ort::UnownedValue dst{dst_tensors[idx]};
+        ORT_THROW_IF_ERROR(data_transfer.CopyTensor(src.GetTensorRawData(), true, dst.GetTensorMutableRawData(), true,
+                                                    src.GetTensorSizeInBytes()));
+#else
+        const auto& src = src_tensors[idx]->Get<Tensor>();
+        auto& dst = *dst_tensors[idx]->GetMutable<Tensor>();
+        ORT_THROW_IF_ERROR(data_transfer.CopyTensor(src.DataRaw(), true, dst.MutableDataRaw(), true, src.SizeInBytes()));
+#endif
+      }
+      ORT_THROW_IF_ERROR(context.Flush(context.BufferManager(), recording));
+      return nullptr;
     }
 
     for (size_t idx = 0; idx < num_tensors; ++idx) {
+      const auto src_memory_info = Ort::ConstValue{src_tensors[idx]}.GetTensorMemoryInfo();
+      const auto dst_memory_info = Ort::ConstValue{dst_tensors[idx]}.GetTensorMemoryInfo();
+      const auto* src_device = ep_api.MemoryInfo_GetMemoryDevice(src_memory_info);
+      const auto* dst_device = ep_api.MemoryInfo_GetMemoryDevice(dst_memory_info);
+      if (!CanCopyImpl(this_ptr, src_device, dst_device)) {
+        return Ort::Status{"Unsupported memory devices for WebGPU copy.", ORT_INVALID_ARGUMENT}.release();
+      }
 #if defined(ORT_USE_EP_API_ADAPTERS)
       Ort::ConstValue src_value{src_tensors[idx]};
       const void* src_data = src_value.GetTensorRawData();
@@ -542,23 +777,36 @@ struct WebGpuDataTransferImpl : OrtDataTransferImpl {
       void* dst_data = dst_tensor.MutableDataRaw();
       bool dst_is_gpu = dst_tensor.Location().device.Type() == OrtDevice::GPU;
 #endif
+      common::Status status;
 #if defined(ORT_USE_EP_API_ADAPTERS)
-      auto status = streams != nullptr && streams[idx] != nullptr
-                        ? webgpu::ep::CopyTensorOnWebGpuStream(streams[idx], src_data, src_is_gpu, dst_data, dst_is_gpu, size)
-                        : impl.data_transfer_->CopyTensor(src_data, src_is_gpu, dst_data, dst_is_gpu, size);
+      if (streams != nullptr && streams[idx] != nullptr) {
+        status = webgpu::ep::CopyTensorOnWebGpuStream(streams[idx], src_data, src_is_gpu, dst_data, dst_is_gpu, size);
+      } else
 #else
       ORT_UNUSED_PARAMETER(streams);
-      auto status = impl.data_transfer_->CopyTensor(src_data, src_is_gpu, dst_data, dst_is_gpu, size);
 #endif
-      if (!status.IsOK()) {
-        return OrtApis::CreateStatus(ORT_RUNTIME_EXCEPTION, status.ErrorMessage().c_str());
+      {
+        const int context_id = ep_api.MemoryDevice_GetDeviceId(src_is_gpu ? src_device : dst_device);
+        WebGpuContextFactory::RetainContext(context_id);
+        auto release_context = gsl::finally([context_id]() { WebGpuContextFactory::ReleaseContext(context_id); });
+        auto& context = WebGpuContextFactory::GetContext(context_id);
+#if defined(ORT_USE_EP_API_ADAPTERS)
+        if (webgpu::ep::UseSerializedExecutionMode()) {
+          // Old hosts can drop the stream on framework copies. Submit the active Session first.
+          if (auto* active_recording = context.ActiveSerializedRecording()) {
+            ORT_THROW_IF_ERROR(context.Flush(context.BufferManager(), *active_recording));
+          }
+        }
+#endif
+        CommandRecordingState recording;
+        DataTransferImpl data_transfer{context.BufferManager(), recording};
+        status = data_transfer.CopyTensor(src_data, src_is_gpu, dst_data, dst_is_gpu, size);
+        if (status.IsOK() && src_is_gpu && dst_is_gpu) {
+          ORT_THROW_IF_ERROR(context.Flush(context.BufferManager(), recording));
+        }
       }
-      if (src_is_gpu && dst_is_gpu && (streams == nullptr || streams[idx] == nullptr)) {
-        // Env copies use a separate recording: a subsequent Session::Run cannot submit this copy.
-        // Flush here so later Session work on the same queue is ordered after it, without a CPU wait.
-        auto& context = WebGpuContextFactory::GetContext(impl.context_id_);
-        std::lock_guard<std::recursive_mutex> lock{impl.recording_.mutex};
-        ORT_THROW_IF_ERROR(context.Flush(context.BufferManager(), impl.recording_));
+      if (!status.IsOK()) {
+        return Ort::Status{status.ErrorMessage().c_str(), ORT_RUNTIME_EXCEPTION}.release();
       }
     }
     return nullptr;
@@ -566,39 +814,12 @@ struct WebGpuDataTransferImpl : OrtDataTransferImpl {
 
   static void ORT_API_CALL ReleaseImpl(
       OrtDataTransferImpl* this_ptr) noexcept {
-    auto* p_impl = static_cast<WebGpuDataTransferImpl*>(this_ptr);
-    int context_id = p_impl->context_id_;
-    bool data_transfer_initialized = false;
-    {
-      std::lock_guard<std::mutex> lock(p_impl->init_mutex_);
-      data_transfer_initialized = (p_impl->data_transfer_ != nullptr);
-    }
-    delete p_impl;
-    if (data_transfer_initialized) {
-      WebGpuContextFactory::ReleaseContext(context_id);
-    }
+    delete static_cast<WebGpuDataTransferImpl*>(this_ptr);
   }
-
-  const OrtApi& ort_api;
-  const OrtEpApi& ep_api;
-  CommandRecordingState recording_;
-  std::unique_ptr<DataTransferImpl> data_transfer_;  // Lazy-initialized
-  int context_id_;                                   // Track which context we're using
-  std::mutex init_mutex_;                            // Protects lazy initialization
 };
 
-OrtDataTransferImpl* OrtWebGpuCreateDataTransfer(int context_id /* = 0 */) {
-#if defined(ORT_USE_EP_API_ADAPTERS)
-  return new WebGpuDataTransferImpl(onnxruntime::ep::Api().ort, context_id);
-#else
-  // Validate API version is supported
-  const OrtApi* api = OrtApis::GetApi(ORT_API_VERSION);
-  if (!api) {
-    // API version not supported - return nullptr to indicate failure
-    return nullptr;
-  }
-  return new WebGpuDataTransferImpl(*api, context_id);
-#endif
+OrtDataTransferImpl* OrtWebGpuCreateDataTransfer() {
+  return new WebGpuDataTransferImpl();
 }
 
 }  // namespace onnxruntime

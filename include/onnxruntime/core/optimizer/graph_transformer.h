@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #pragma once
+#include <array>
 #include <string>
 
 #include "core/common/common.h"
@@ -37,11 +38,38 @@ class GraphTransformer {
 
   /** Apply the in-place transformation defined by this transformer to the provided Graph instance.
   @param[out] modified Set to true if the Graph was modified.
+  @param[in] defer_resolve If true, skip calling Graph::Resolve() when modified so the caller can batch it.
   @returns Status with success or error information.
   */
-  Status Apply(Graph& graph, bool& modified, const logging::Logger& logger) const;
+  Status Apply(Graph& graph, bool& modified, const logging::Logger& logger, bool defer_resolve = false) const;
 
   virtual bool ShouldOnlyApplyOnce() const { return false; }
+
+  /** Returns true if Graph::Resolve() can be deferred across this transformer in GraphTransformerManager.
+
+      GraphTransformerManager flushes any pending deferred Graph::Resolve() before running a transformer
+      that returns false, and at the end of the step. A transformer should only return true when ALL of
+      the following hold:
+      1. It leaves all graph edges, topological connectivity, and producer/consumer NodeArg lookups
+         (via AddConsumerNode/RemoveConsumerNode/UpdateProducerNode) valid, unlike transformers that
+         rely on Graph::Resolve() to rebuild connections or lookups.
+      2. It preserves valid types and shapes on all modified/output NodeArgs (e.g., by reusing existing
+         NodeArgs rather than introducing untyped/unshaped ones).
+      3. It binds OpSchemas on any newly added nodes (via SetOpSchemaFromRegistryForNode) so later
+         same-step transformers never observe null Op() pointers.
+      4. It can safely run when an immediately preceding defer-capable transformer left a pending resolve
+         (i.e., it does not require !graph.GraphResolveNeeded()). */
+  virtual bool CanDeferGraphResolve() const { return false; }
+
+  /** Returns operator types such that at least one must be present in the graph (or its subgraphs)
+      for this transformer to match anything. Returning an empty span means the transformer always runs. */
+  virtual gsl::span<const std::string_view> GetRequiredOpTypes() const { return {}; }
+
+  /** Returns true if GraphTransformerManager may skip this transformer when none of the execution
+      providers in GetCompatibleExecutionProviders() are present in the graph (or its subgraphs).
+      Defaults to false so transformers that do not enforce GetCompatibleExecutionProviders() in
+      ApplyImpl preserve their existing behavior. */
+  virtual bool CanPreFilterByCompatibleExecutionProviders() const { return false; }
 
  protected:
   /** Helper method to call ApplyImpl on any subgraphs in the Node. */

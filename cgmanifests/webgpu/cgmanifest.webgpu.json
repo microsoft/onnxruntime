@@ -6,9 +6,9 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+          "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
           "repositoryUrl": "https://github.com/google/dawn.git",
-          "tag": "v20260916.214021"
+          "tag": "v20261207.211936"
         }
       },
       "comments": "runtime; WebGPU EP root dependency pinned in cmake/deps.txt and patched by cmake/external/onnxruntime_external_deps.cmake.",
@@ -22,23 +22,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "b4711839eb9a87da7c3436d9b212e0492359fbbd",
-          "repositoryUrl": "https://github.com/microsoft/DirectXShaderCompiler.git",
-          "tag": "v1.8.2502"
-        }
-      },
-      "comments": "runtime; redistributed by Windows WebGPU plugin packages as dxcompiler.dll. Release zip: https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.8.2502/dxc_2025_02_20.zip; SHA256: 70B1913A1BFCE4A3E1A5311D16246F4ECDF3A3E613ABEC8AA529E57668426F85.",
-      "detectedComponentLocations": [
-        "{SourceFileRoot}/tools/ci_build/github/azure-pipelines/stages/plugin-win-webgpu-stage.yml",
-        "{SourceFileRoot}/plugin-ep-webgpu/csharp/pack_nuget.py",
-        "{SourceFileRoot}/plugin-ep-webgpu/python/build_wheel.py"
-      ]
-    },
-    {
-      "component": {
-        "type": "git",
-        "git": {
-          "commitHash": "2d78d7ce09549caca58fc28b442bbad3a19da432",
+          "commitHash": "0ae72b8d8f558a4e711d087951c107033ddfcc45",
           "repositoryUrl": "https://chromium.googlesource.com/chromium/src/third_party/abseil-cpp"
         }
       },
@@ -47,7 +31,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -60,7 +44,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "398c57e93a383373546bc6ae5ac2052b6155f2ba",
+          "commitHash": "5b338923e53c901224ff0a646aaff5f2e1cc4a25",
           "repositoryUrl": "https://chromium.googlesource.com/chromium/src/third_party/protobuf"
         }
       },
@@ -69,7 +53,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -82,7 +66,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "04fd3caa1e8267e4d95c806cad901181728e1006",
+          "commitHash": "fb7d5ab23313c09950e95d55d88366a2ce6f40c6",
           "repositoryUrl": "https://github.com/KhronosGroup/SPIRV-Headers.git"
         }
       },
@@ -91,7 +75,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -101,7 +85,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "25318da789b94854908a15b4c718145e4e63fc87",
+          "commitHash": "4032a7e10e840871c64604f0cf81f499ea248ce1",
           "repositoryUrl": "https://github.com/KhronosGroup/SPIRV-Tools.git"
         }
       },
@@ -110,7 +94,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -120,7 +104,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "ee2ec5fd83dafce291024683b50dc89219333076",
+          "commitHash": "ca4ece43971296ea761ab4d80425b2bdc142db71",
           "repositoryUrl": "https://github.com/KhronosGroup/Vulkan-Headers.git"
         }
       },
@@ -129,7 +113,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -139,7 +123,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "930a38bce146cf85c5bd7cb00fa33a66c640c0c6",
+          "commitHash": "b4017aa3e6fed086b9147825265bd9e5616e5148",
           "repositoryUrl": "https://github.com/KhronosGroup/Vulkan-Utility-Libraries.git"
         }
       },
@@ -148,7 +132,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -167,7 +151,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -177,7 +161,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "13395eebe853e811d274f7bd9b71fb7d9b5a5851",
+          "commitHash": "6c58acf8b576ffb36af94ff5eedded7a0f3edb66",
           "repositoryUrl": "https://chromium.googlesource.com/chromium/src/third_party/zlib"
         }
       },
@@ -186,7 +170,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -196,7 +180,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "0fb0e3e45aeab84781a0c515298b40363f2bf312",
+          "commitHash": "8a31bee1f727076df5ff1217675ef2e2cf708942",
           "repositoryUrl": "https://chromium.googlesource.com/chromium/src/base/allocator/partition_allocator.git"
         }
       },
@@ -205,7 +189,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -215,16 +199,16 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "397ffb2264b4650c97b2418ec9a0f07228719317",
+          "commitHash": "4488d1caffcd10dc9400378a2552317b00122632",
           "repositoryUrl": "https://github.com/microsoft/DirectXShaderCompiler.git"
         }
       },
-      "comments": "runtime; Dawn DEPS third_party/directx-shader-compiler/src used when ORT builds Dawn's built DXC path for Windows WebGPU builds.",
+      "comments": "runtime; Dawn DEPS third_party/directx-shader-compiler/src built when ORT builds Dawn's built DXC path for Windows WebGPU builds. Redistributed as dxcompiler.dll in Windows WebGPU packages.",
       "dependencyRoots": [
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -234,7 +218,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "980971e835876dc0cde415e8f9bc646e64667bf7",
+          "commitHash": "61c7718954ec73dbdd43c723240fe1a0452a3724",
           "repositoryUrl": "https://github.com/microsoft/DirectX-Headers.git"
         }
       },
@@ -243,7 +227,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -253,7 +237,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "c202b4a9dac30e789ed6e3b2354efa94357a56f3",
+          "commitHash": "4afc162a958b2ecf31399846a5acc2d76110bd22",
           "repositoryUrl": "https://chromium.googlesource.com/chromium/src/buildtools"
         }
       },
@@ -263,7 +247,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -273,7 +257,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "70510081984cfcdb14a15b3e08dfe9776dc7ed37",
+          "commitHash": "65b9a76faeba5f10c1f331ad729b3bae89defbbb",
           "repositoryUrl": "https://chromium.googlesource.com/external/github.com/llvm/llvm-project/clang/tools/clang-format.git"
         }
       },
@@ -283,7 +267,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -293,7 +277,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "e5285b2d6e5a51de33b19d41cf0b76cef329cdee",
+          "commitHash": "2eb244887ed0a8863c7fa5ac2f118cb767c78dc4",
           "repositoryUrl": "https://chromium.googlesource.com/chromium/tools/depot_tools.git"
         }
       },
@@ -303,7 +287,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -313,7 +297,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "97b436da4c33663581d394f4ee0a5977fc38c2f4",
+          "commitHash": "0b2639570f95c55377a156b4787549316352296e",
           "repositoryUrl": "https://chromium.googlesource.com/external/github.com/llvm/llvm-project/libcxx.git"
         }
       },
@@ -323,7 +307,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -333,7 +317,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "14024f8f89421ba73a3d28c9b8f9fbd745d92dff",
+          "commitHash": "2013ab71edbfc3789eec693ce90283fbc49cd71d",
           "repositoryUrl": "https://chromium.googlesource.com/external/github.com/llvm/llvm-project/libcxxabi.git"
         }
       },
@@ -343,7 +327,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -353,7 +337,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "91b3328166da1db7db15cb49c714d59198e56cab",
+          "commitHash": "2ec50d6df2bbdec8f2834878804e799f96a571f6",
           "repositoryUrl": "https://chromium.googlesource.com/external/github.com/llvm/llvm-project/libc.git"
         }
       },
@@ -363,7 +347,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -383,7 +367,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -393,7 +377,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "9eae7c82c57b9e64a85bcf3a246821dffd9d4d5e",
+          "commitHash": "204248ddb8c2f61bdbb02f271023ce359459e029",
           "repositoryUrl": "https://chromium.googlesource.com/chromium/src/build"
         }
       },
@@ -403,7 +387,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -413,7 +397,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "7fb0953a310546e26de3fc0bc1e87b7618998f57",
+          "commitHash": "97683f06ffdcb31a4cad340900b5db4b945aa567",
           "repositoryUrl": "https://chromium.googlesource.com/chromium/src/tools/clang"
         }
       },
@@ -423,7 +407,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -433,7 +417,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "0732f7097d066a81e673f90862994f76886fc638",
+          "commitHash": "db1b13009b4ae8a321f7055bcce8e7267ef74729",
           "repositoryUrl": "https://chromium.googlesource.com/chromium/src/tools/memory"
         }
       },
@@ -443,7 +427,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -453,7 +437,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "81110bd0de83ed91ed9e998b52e70717f66b69a6",
+          "commitHash": "22e749bda3c779dfc1b0a1dae8c7b2bee933d975",
           "repositoryUrl": "https://chromium.googlesource.com/chromium/src/tools/valgrind"
         }
       },
@@ -463,7 +447,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -473,7 +457,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "13cb6e5d223dc49eadd082d3aef4c2a5b0e4c0a0",
+          "commitHash": "3e4f38b01ed7dc8380cf62a69edfba4754f07789",
           "repositoryUrl": "https://chromium.googlesource.com/chromium/src/tools/win"
         }
       },
@@ -483,7 +467,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -493,7 +477,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "661c2e320f2e8d2bf13eb8acb035156da4c0b187",
+          "commitHash": "968a8c3af36ace917d9515995818890e463f8154",
           "repositoryUrl": "https://chromium.googlesource.com/chromium/src/tools/mb"
         }
       },
@@ -503,7 +487,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -513,7 +497,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "c643e243d3c79b5c411a4232f264b718cb740c83",
+          "commitHash": "98a7b32829d94dcf282c0e88fe8f71efb3a83b1d",
           "repositoryUrl": "https://chromium.googlesource.com/chromium/src/testing"
         }
       },
@@ -523,7 +507,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -533,7 +517,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "adc3407201e641a73a551d2f1181c684c33eea56",
+          "commitHash": "dbe5bfb371c7e09c0fce372594e40c41f134bad4",
           "repositoryUrl": "https://chromium.googlesource.com/external/github.com/llvm/llvm-project/compiler-rt/lib/fuzzer.git"
         }
       },
@@ -543,7 +527,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -553,7 +537,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "4fe3307fb2d9f86d19777c7eb0e4809e9694dde7",
+          "commitHash": "be8e93c4af1a74234d7d3e3bc2ff0bfa99443bd5",
           "repositoryUrl": "https://github.com/google/googletest.git"
         }
       },
@@ -563,7 +547,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -573,7 +557,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "471aa8aec31a4de79a96b72815180bc9dc71c420",
+          "commitHash": "defd765185e07d3bd55d7024d2f6d6a1b1b7964f",
           "repositoryUrl": "https://chromium.googlesource.com/catapult.git"
         }
       },
@@ -583,7 +567,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -593,7 +577,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "8abf1e701fbd88c8170f48fe0558247e2e5f8e7d",
+          "commitHash": "a6b4a9f00b36c19af9997d68a1cf6e0b5b3d032c",
           "repositoryUrl": "https://github.com/google/benchmark.git"
         }
       },
@@ -603,7 +587,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -613,7 +597,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "2e683eb7385c54f872acc47b371210d2282bc103",
+          "commitHash": "b3068ad7f048cfb68f4da8515b9a39b64b09627b",
           "repositoryUrl": "https://gitlab.freedesktop.org/mesa/mesa.git"
         }
       },
@@ -623,7 +607,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -633,27 +617,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "d389906a136c2aac9820ded0f38d1e25ef25fb9a",
-          "repositoryUrl": "https://github.com/mesonbuild/meson.git"
-        }
-      },
-      "comments": "build-tool; Dawn DEPS third_party/meson/src, condition: dawn_standalone and checkout_mesa.",
-      "developmentDependency": true,
-      "dependencyRoots": [
-        {
-          "type": "git",
-          "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
-            "repositoryUrl": "https://github.com/google/dawn.git"
-          }
-        }
-      ]
-    },
-    {
-      "component": {
-        "type": "git",
-        "git": {
-          "commitHash": "c3027d884967773057bf74b957e3fea87e5df4d7",
+          "commitHash": "fde3c16799bd5937e4f15aedc9037c89f96236b9",
           "repositoryUrl": "https://chromium.googlesource.com/chromium/src/third_party/jinja2"
         }
       },
@@ -663,7 +627,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -683,7 +647,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -703,7 +667,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -716,7 +680,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "9fda9a70a68cc860213fd0181f1a1020dee10896",
+          "commitHash": "63ca6dbc76b6aa53f74bec8d8b522dcdc966f7c8",
           "repositoryUrl": "https://chromium.googlesource.com/angle/angle"
         }
       },
@@ -726,7 +690,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -739,7 +703,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "694585a05946e1ed49b6bd577ca6537cbb57f025",
+          "commitHash": "391ec386e00f0918de2aff8841419bda24cdbf71",
           "repositoryUrl": "https://swiftshader.googlesource.com/SwiftShader"
         }
       },
@@ -749,7 +713,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -759,7 +723,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "0bd3b32840486c11b8b35ad64028302ec3a4582b",
+          "commitHash": "57d36868bc9e1377392c52b429a21c078e6682cc",
           "repositoryUrl": "https://chromium.googlesource.com/vulkan-deps"
         }
       },
@@ -769,7 +733,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -779,7 +743,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "81f3df51ab1cf14ea35ff35f921241625cfbd7ca",
+          "commitHash": "eadc336415f50a628aba3a902f4aaf597931925c",
           "repositoryUrl": "https://github.com/KhronosGroup/glslang.git"
         }
       },
@@ -789,7 +753,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -802,7 +766,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "e146980907071e728176acfb8612641d25aacf09",
+          "commitHash": "bf7b4584ba10b662d1e45640313412a7dda7240e",
           "repositoryUrl": "https://github.com/KhronosGroup/Vulkan-Loader.git"
         }
       },
@@ -812,7 +776,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -822,7 +786,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "462d9819e5953e064e1dcdc04d3edc5fc6bc9431",
+          "commitHash": "3013c784b9227d953e405510c176fe6145c01da4",
           "repositoryUrl": "https://github.com/KhronosGroup/Vulkan-Tools.git"
         }
       },
@@ -832,7 +796,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -842,7 +806,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "80c4ae25ee567668585e53a9c98e9fdc41b03456",
+          "commitHash": "16a0af0451783ff0443a4477339585e63eb97fa5",
           "repositoryUrl": "https://github.com/KhronosGroup/Vulkan-ValidationLayers.git"
         }
       },
@@ -852,7 +816,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -865,7 +829,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "1cdd228e34966dd6b95bd203e9f84faba0f371a1",
+          "commitHash": "6af574a14089ccfee87efe230ebcdd8742859813",
           "repositoryUrl": "https://github.com/KhronosGroup/OpenGL-Registry.git"
         }
       },
@@ -875,7 +839,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -888,7 +852,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "5961a7fe64cf8a126890ced6f13d69e0a1e1b83e",
+          "commitHash": "aa39a34729e6d20b0b982e279c351976a5c91075",
           "repositoryUrl": "https://github.com/KhronosGroup/EGL-Registry.git"
         }
       },
@@ -898,7 +862,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -911,7 +875,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "32cc9f03ad14135b5f6f833dba83e7e80edc256f",
+          "commitHash": "b6185711a9cdbb47cf57ae3c180810503d7db3f7",
           "repositoryUrl": "https://github.com/gpuweb/cts.git"
         }
       },
@@ -921,7 +885,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -941,7 +905,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -961,7 +925,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -981,7 +945,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -991,7 +955,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "e95743d3940e0ff3c267ab55ced9ae6120c7d416",
+          "commitHash": "22507c95ccb9e705eddc7cab8f28aa46b134f5fe",
           "repositoryUrl": "https://github.com/gpuweb/gpuweb.git"
         }
       },
@@ -1001,7 +965,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -1011,7 +975,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "b5ff182caa90e53293f47939716281342c0812ba",
+          "commitHash": "a1dc77409bb2b8bd80540cbf4b8db219e123e909",
           "repositoryUrl": "https://github.com/webgpu-native/webgpu-headers.git"
         }
       },
@@ -1021,7 +985,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -1031,7 +995,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "e9dbe1bf6a2a5d2d4973725874259eed587cf18d",
+          "commitHash": "f4d807a32a69da74fb0766058de0cbed71cfbc17",
           "repositoryUrl": "https://chromium.googlesource.com/chromium/src/tools/protoc_wrapper"
         }
       },
@@ -1041,7 +1005,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }
@@ -1051,7 +1015,7 @@
       "component": {
         "type": "git",
         "git": {
-          "commitHash": "c1c950eae0440c3808f2b8bd7c57d0c6a42c1a90",
+          "commitHash": "a0448e5055e4740774e00d496f016d9fcd572200",
           "repositoryUrl": "https://github.com/google/libprotobuf-mutator.git"
         }
       },
@@ -1061,7 +1025,7 @@
         {
           "type": "git",
           "git": {
-            "commitHash": "202b044ac73a82216bf1e8e706138bb7aedd3a15",
+            "commitHash": "f3b09eff31f7ef8a68c1157276474154a14c5cc5",
             "repositoryUrl": "https://github.com/google/dawn.git"
           }
         }

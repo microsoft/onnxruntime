@@ -11,7 +11,6 @@
     "karma-chrome-launcher": "^3.2.0",
     "karma-mocha": "^2.0.1",
     "karma-mocha-reporter": "^2.2.5",
-    "light-server": "^2.9.1",
     "minimist": "^1.2.8",
     "mocha": "^12.0.2",
     "parcel": "^2.12.0",
@@ -20,7 +19,7 @@
     "rollup": "^4.13.2",
     "rollup-plugin-copy": "^3.5.0",
     "tree-kill": "^1.2.2",
-    "vite": ">=7.1.12 <=7.3.2",
+    "vite": ">=7.1.12 <=7.3.7",
     "webpack-cli": "^5.1.4"
   },
   "overrides": {

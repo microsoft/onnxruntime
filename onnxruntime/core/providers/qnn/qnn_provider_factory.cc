@@ -51,7 +51,13 @@ struct QNNProviderFactory : IExecutionProviderFactory {
       }
     }
 
-    auto qnn_ep = std::make_unique<QNNExecutionProvider>(provider_options, &config_options);
+    qnn::EpContextDataCallbacks ep_context_data_callbacks;
+    session_options.GetEpContextDataCallbacks(&ep_context_data_callbacks.read_func,
+                                              &ep_context_data_callbacks.read_state,
+                                              &ep_context_data_callbacks.write_func,
+                                              &ep_context_data_callbacks.write_state);
+    auto qnn_ep = std::make_unique<QNNExecutionProvider>(provider_options, &config_options,
+                                                         ep_context_data_callbacks);
     qnn_ep->SetLogger(reinterpret_cast<const logging::Logger*>(&session_logger));
     return qnn_ep;
   }
@@ -208,7 +214,8 @@ struct QnnEpFactory : OrtEpFactory {
   QnnEpFactory(const OrtApi& ort_api_in,
                const OrtLogger& default_logger_in,
                const char* ep_name)
-      : ort_api{ort_api_in},
+      : OrtEpFactory{},
+        ort_api{ort_api_in},
         default_logger{default_logger_in},
         ep_name{ep_name} {
     ort_version_supported = ORT_API_VERSION;

@@ -33,6 +33,8 @@ class EpFactoryInternalImpl {
                                          _In_ size_t max_ep_devices,
                                          _Out_ size_t* num_ep_devices) noexcept = 0;
 
+  // Do not mark implementations of this method noexcept. EpFactoryInternal::CreateIExecutionProvider catches
+  // their exceptions and returns an error status. With noexcept, the process would terminate instead.
   virtual OrtStatus* CreateIExecutionProvider(_In_reads_(num_devices) const OrtHardwareDevice* const* devices,
                                               _In_reads_(num_devices) const OrtKeyValuePairs* const* ep_metadata_pairs,
                                               _In_ size_t num_devices,
@@ -81,6 +83,15 @@ class EpFactoryInternalImpl {
     *stream = nullptr;
     return OrtApis::CreateStatus(ORT_NOT_IMPLEMENTED,
                                  "CreateSyncStreamForDevice is not implemented for this EP factory.");
+  }
+
+  virtual OrtStatus* GetDeviceMemoryCapacity(
+      _In_ const OrtEpDevice* /*ep_device*/,
+      _In_ OrtDeviceMemoryType /*memory_type*/,
+      _Out_opt_ uint64_t* /*total_memory_bytes*/,
+      _Out_opt_ uint64_t* /*available_memory_bytes*/) noexcept {
+    return OrtApis::CreateStatus(ORT_NOT_IMPLEMENTED,
+                                 "GetDeviceMemoryCapacity is not implemented for this EP factory.");
   }
 
   virtual OrtStatus* CreateExternalResourceImporterForDevice(

@@ -10,6 +10,8 @@
 
 #include "core/providers/webgpu/webgpu_external_header.h"
 
+#include "core/common/inlined_containers.h"
+#include "core/common/status.h"
 #include "core/framework/execution_provider.h"
 
 namespace onnxruntime {
@@ -91,14 +93,23 @@ class BufferManager {
  public:
   BufferManager(WebGpuContext& context, BufferCacheMode storage_buffer_cache_mode, BufferCacheMode uniform_buffer_cache_mode, BufferCacheMode query_resolve_buffer_cache_mode, BufferCacheMode default_buffer_cache_mode);
   void Upload(CommandRecordingState& recording, void* src, WGPUBuffer dst, size_t size) const;
+  struct UploadInfo {
+    const void* source;
+    WGPUBuffer target;
+    size_t size;
+  };
+  void UploadBatch(CommandRecordingState& recording, gsl::span<const UploadInfo> uploads) const;
   void MemCpy(CommandRecordingState& recording, WGPUBuffer src, WGPUBuffer dst, size_t size) const;
   WGPUBuffer Create(CommandRecordingState& recording, size_t size, wgpu::BufferUsage usage,
                     bool initialize_to_zero = false,
                     bool submit_zero_initialize = false) const;
   bool SupportsUMA() const;  // Check if CreateUMA is supported (i.e., the device has BufferMapExtendedUsages feature)
-  void Release(CommandRecordingState& recording, WGPUBuffer buffer) const;
-  void Download(CommandRecordingState& recording, WGPUBuffer src, void* dst, size_t size) const;
-  void RefreshPendingBuffers(CommandRecordingState& recording) const;
+  // A null recording releases directly to the cache (e.g., plugin Env allocations).
+  void Release(WGPUBuffer buffer, const CommandRecordingState* recording = nullptr) const;
+  common::Status Download(CommandRecordingState& recording, WGPUBuffer src, void* dst, size_t size) const;
+  void RefreshPendingBuffers(CommandRecordingState& recording, GraphCaptureState graph_capture_state) const;
+  // Drop retained references when a recording is abandoned instead of submitted.
+  void DiscardPendingBuffers(CommandRecordingState& recording) const;
 
   std::vector<std::pair<size_t, WGPUBuffer>> ExtractCachedBuffers(wgpu::BufferUsage usage);
   void AbsorbCachedBuffers(wgpu::BufferUsage usage,
@@ -108,11 +119,14 @@ class BufferManager {
   IBufferCacheManager& GetCacheManager(wgpu::BufferUsage usage) const;
   IBufferCacheManager& GetCacheManager(WGPUBuffer buffer) const;
   WebGpuContext& context_;
+  // Protects both the caches and pending_buffers_.
   mutable std::mutex mutex_;
   std::unique_ptr<IBufferCacheManager> storage_cache_;
   std::unique_ptr<IBufferCacheManager> uniform_cache_;
   std::unique_ptr<IBufferCacheManager> query_resolve_cache_;
   std::unique_ptr<IBufferCacheManager> default_cache_;
+  // Created on release, only for reusable buffers waiting for this recording's submission.
+  mutable InlinedHashMap<const CommandRecordingState*, InlinedVector<wgpu::Buffer>> pending_buffers_;
 };
 
 class BufferManagerFactory {
