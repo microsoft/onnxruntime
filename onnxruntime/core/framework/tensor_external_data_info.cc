@@ -89,17 +89,19 @@ Status ExternalDataInfo::NormalizeRelativeFileSourceKey(std::basic_string_view<P
                            "Initializer file names must be safe non-empty relative paths.");
   }
 
-  normalized.clear();
+  PathString candidate;
+  candidate.reserve(file_name.size());
   for (size_t i = 0; i < segments.size(); ++i) {
     if (i != 0) {
-      normalized.push_back(ORT_TSTR('/'));
+      candidate.push_back(ORT_TSTR('/'));
     }
-    normalized.append(segments[i].data(), segments[i].size());
+    candidate.append(segments[i].data(), segments[i].size());
   }
-  if (IsReservedExternalDataMemoryAddressTag(normalized)) {
+  if (IsReservedExternalDataMemoryAddressTag(candidate)) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                            "Initializer file names must not use reserved internal tags.");
   }
+  normalized = std::move(candidate);
   return Status::OK();
 }
 

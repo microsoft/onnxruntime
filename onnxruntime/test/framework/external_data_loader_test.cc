@@ -523,6 +523,14 @@ TEST(ExternalDataLoaderManagerTest, NormalizeRelativeFileSourceKeyNormalizesSafe
       ExternalDataInfo::NormalizeRelativeFileSourceKey(ORT_TSTR("./sub\\dir/./shard//weights.bin"), normalized));
   EXPECT_EQ(normalized, PathString(ORT_TSTR("sub/dir/shard/weights.bin")));
 
+  PathString in_place_short = ORT_TSTR("weights.bin");
+  ASSERT_STATUS_OK(ExternalDataInfo::NormalizeRelativeFileSourceKey(in_place_short, in_place_short));
+  EXPECT_EQ(in_place_short, PathString(ORT_TSTR("weights.bin")));
+
+  PathString in_place_long = ORT_TSTR("./sub\\dir/./very_long_shard_directory_name//weights.bin");
+  ASSERT_STATUS_OK(ExternalDataInfo::NormalizeRelativeFileSourceKey(in_place_long, in_place_long));
+  EXPECT_EQ(in_place_long, PathString(ORT_TSTR("sub/dir/very_long_shard_directory_name/weights.bin")));
+
   for (const auto& invalid : {
            PathString{},
            PathString(ORT_TSTR(".")),
