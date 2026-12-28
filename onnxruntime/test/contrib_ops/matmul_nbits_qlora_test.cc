@@ -1003,13 +1003,16 @@ void RunAdrenoQLoRAWithDispatchCheck(OpTester& test, std::unique_ptr<IExecutionP
 #endif
 
 template <typename T>
-void RunAdrenoTiledPrefillUpProjection() {
+void RunAdrenoTiledPrefillUpProjection(bool enable_fp32_accumulation) {
 #if defined(ORT_USE_EP_API_ADAPTERS)
+  ORT_UNUSED_PARAMETER(enable_fp32_accumulation);
   GTEST_SKIP() << "Requires direct adapter capability inspection.";
 #else
   ConfigOptions options;
   ASSERT_STATUS_OK(options.AddConfigEntry(webgpu::options::kEnableMatmulFp32Accumulation,
-                                          webgpu::options::kEnableMatmulFp32Accumulation_ON));
+                                          enable_fp32_accumulation
+                                              ? webgpu::options::kEnableMatmulFp32Accumulation_ON
+                                              : webgpu::options::kEnableMatmulFp32Accumulation_OFF));
   auto ep = WebGpuExecutionProviderWithOptions(options);
   ASSERT_NE(ep, nullptr);
   if (!HasAdrenoWave128DP4A(ep->GetDeviceId())) {
@@ -1081,14 +1084,26 @@ void RunAdrenoTiledPrefillUpProjection() {
   test.AddInput<uint8_t>("BQ", {n, 1, rank}, up_weights);
   test.AddInput<T>("BS", {n, 1}, up_scales);
   test.AddOutput<T>("Y", {m, n}, expected);
-  test.SetOutputAbsErr("Y", std::is_same_v<T, MLFloat16> ? 0.001f : 0.00001f);
+  // The dense reference rounds at storage boundaries. Allow FP16 rounding
+  // within the up reduction as well when FP32 accumulation is disabled.
+  const float abs_error = std::is_same_v<T, MLFloat16> ? (enable_fp32_accumulation ? 0.0005f : 0.001f) : 0.00001f;
+  test.SetOutputAbsErr("Y", abs_error);
   test.SetOutputRelErr("Y", std::is_same_v<T, MLFloat16> ? 0.001f : 0.00001f);
   RunAdrenoQLoRAWithDispatchCheck(test, std::move(ep), "QLoRAOutputTiled");
 #endif
 }
 
-TEST(MatMulNBitsQLoRA, AdrenoTiledPrefillUpProjectionFp16) { RunAdrenoTiledPrefillUpProjection<MLFloat16>(); }
-TEST(MatMulNBitsQLoRA, AdrenoTiledPrefillUpProjectionFp32) { RunAdrenoTiledPrefillUpProjection<float>(); }
+TEST(MatMulNBitsQLoRA, AdrenoTiledPrefillUpProjectionFp16) {
+  RunAdrenoTiledPrefillUpProjection<MLFloat16>(/*enable_fp32_accumulation=*/false);
+}
+
+TEST(MatMulNBitsQLoRA, AdrenoTiledPrefillUpProjectionFp16Fp32Accumulation) {
+  RunAdrenoTiledPrefillUpProjection<MLFloat16>(/*enable_fp32_accumulation=*/true);
+}
+
+TEST(MatMulNBitsQLoRA, AdrenoTiledPrefillUpProjectionFp32) {
+  RunAdrenoTiledPrefillUpProjection<float>(/*enable_fp32_accumulation=*/true);
+}
 
 TEST(MatMulNBitsQLoRA, AdrenoNarrowPrefillFp16UpCancellation) {
 #if defined(ORT_USE_EP_API_ADAPTERS)
