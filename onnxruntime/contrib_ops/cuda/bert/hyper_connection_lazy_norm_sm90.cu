@@ -6,9 +6,12 @@
 // RMSNorm multiplies every row of a branch by one number, so it commutes with the matrix product:
 //   (stream * inv_rms * norm_scale) @ down = inv_rms * (stream @ (norm_scale * down)).
 // The down kernel therefore multiplies the streams as they are, adds up their squares while the tensor cores run, and
-// scales each branch's product once at the end. The column-wise norm_scale is folded into the weights. The up kernel
-// recomputes the normalized streams it needs for the pre-mix from the streams and the stored inv_rms. Compared with
-// the cuBLAS path this removes two intermediates of [rows, 4 * 2048] (134 MB each for 8192 rows).
+// scales each branch's product once at the end. The column-wise norm_scale is folded into the weights: rounded to BF16
+// for the hc8 down weights, and as two BF16 numbers that hold all bits of the product for the inject weights. The raw
+// products must stay in the FP32 range, which the operator checks on its constant weights
+// (HyperConnectionLazyNormWeightsInRange). The up kernel recomputes the normalized streams it needs for the pre-mix
+// from the streams and the stored inv_rms. Compared with the cuBLAS path this removes two intermediates of
+// [rows, 4 * 2048] (134 MB each for 8192 rows).
 //
 //   HcLazyImagesKernel   hc8 weights -> WGMMA operands
 //   HcLazyDownKernel     post-mix, streams_out, squares, down and inject products of one branch
@@ -186,9 +189,18 @@ __global__ void __launch_bounds__(256)
     *reinterpret_cast<uint4*>(chunk + (col >> 6) * 8192 + Swizzle(k % kChunk, (col & 63) * 2)) =
         make_uint4(out[0], out[1], out[2], out[3]);
     if (col == 0) {
+      // The product of two BF16 numbers has 16 significant bits: columns 4 ... 7 hold what rounding columns 0 ... 3 to
+      // BF16 drops, and the combine kernel adds the two halves.
       const uint2 u = *reinterpret_cast<const uint2*>(inject + k * kBranches);
+      const float p[4] = {Lo(u.x) * w, Hi(u.x) * w, Lo(u.y) * w, Hi(u.y) * w};
+      float hi[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        hi[j] = RoundBf16(p[j]);
+      }
       reinterpret_cast<uint4*>(inject_image)[k] =
-          make_uint4(Pack2(Lo(u.x) * w, Hi(u.x) * w), Pack2(Lo(u.y) * w, Hi(u.y) * w), 0, 0);
+          make_uint4(Pack2(hi[0], hi[1]), Pack2(hi[2], hi[3]), Pack2(p[0] - hi[0], p[1] - hi[1]),
+                     Pack2(p[2] - hi[2], p[3] - hi[3]));
     }
   } else {
     const int unit = blockIdx.x - kImageBlocks / 2;
@@ -409,7 +421,8 @@ __global__ void __launch_bounds__(kWarpgroups * 128, 1)
 }
 
 // Block x = a vector of eight columns, y = 256 rows. Adds the branches, then applies ScaledSiLU (the A operand of the
-// up kernel) or, for the last vector, the inject gate, with the rounding of the cuBLAS path.
+// up kernel) or, for the last vector, the inject gate to the sum of its two halves, with the rounding of the cuBLAS
+// path.
 __global__ void __launch_bounds__(256)
     HcLazyCombineKernel(float* __restrict__ partial, uint8_t* __restrict__ down, bf16* __restrict__ post_gate,
                         int64_t rows, float silu_alpha, float gate_div, float gate_mul) {
@@ -430,7 +443,7 @@ __global__ void __launch_bounds__(256)
   if (vec == kPartialVectors - 1) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      x[j] = RoundBf16(Sigmoid(RoundBf16(RoundBf16(x[j]) / gate_div))) * gate_mul;
+      x[j] = RoundBf16(Sigmoid(RoundBf16(RoundBf16(x[j] + x[j + 4]) / gate_div))) * gate_mul;
     }
     *reinterpret_cast<uint2*>(post_gate + r * kBranches) = make_uint2(Pack2(x[0], x[1]), Pack2(x[2], x[3]));
     return;
@@ -447,7 +460,8 @@ __global__ void __launch_bounds__(256)
 
 // CTA (x, y) = features [64 x, 64 x + 64) of all branches for a range of row tiles; the warpgroups take the tiles in
 // turn. The up weights stay in shared memory. The WGMMA's epilogue is
-//   pre_output = reduction_scale * sum over the branches of (stream * inv_rms * norm_scale) * sigmoid(up).
+//   pre_output = reduction_scale * sum over the branches of (stream * inv_rms * norm_scale) * sigmoid(up),
+// evaluated from the inside out as on the cuBLAS path, so that the factors cannot overflow where the result does not.
 __global__ void __launch_bounds__(kWarpgroups * 128, 1)
     HcLazyUpKernel(const uint8_t* __restrict__ down, const uint8_t* __restrict__ up_image,
                    const bf16* __restrict__ streams, const float* __restrict__ inv_rms,
@@ -477,7 +491,7 @@ __global__ void __launch_bounds__(kWarpgroups * 128, 1)
   }
   static_assert(kBranches * kUpFeatures == kWarpgroups * 128);
   weight[tid / kUpFeatures][tid % kUpFeatures] =
-      __bfloat162float(norm_scale[(tid / kUpFeatures) * kHidden + h0 + tid % kUpFeatures]) * reduction_scale * 0.5f;
+      __bfloat162float(norm_scale[(tid / kUpFeatures) * kHidden + h0 + tid % kUpFeatures]) * 0.5f;
   __syncthreads();
   if (tid == 0) {
     MbarArriveExpectTx(&b_full, kUpImageBytes);
@@ -555,8 +569,8 @@ __global__ void __launch_bounds__(kWarpgroups * 128, 1)
           for (int h = 0; h < 2; ++h) {
             const uint32_t v =
                 *reinterpret_cast<const uint32_t*>(staged(row_acc + 8 * h + j * kTileRows, (i * 8 + col) * 2));
-            const float v0 = Lo(v) * w.x * scale[h][branch];
-            const float v1 = Hi(v) * w.y * scale[h][branch];
+            const float v0 = Lo(v) * scale[h][branch] * w.x;
+            const float v1 = Hi(v) * scale[h][branch] * w.y;
             const float s0 = branch == 0 ? v0 : sum[i][h][0] + v0;
             const float s1 = branch == 0 ? v1 : sum[i][h][1] + v1;
             sum[i][h][0] = fmaf(v0, TanhApprox(acc[branch * (kUpFeatures / 8) + i][h][0]), s0);
@@ -571,7 +585,8 @@ __global__ void __launch_bounds__(kWarpgroups * 128, 1)
     for (int i = 0; i < kUpFeatures / 8; ++i) {
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
-        *reinterpret_cast<uint32_t*>(staged(row_acc + 8 * h, (i * 8 + col) * 2)) = Pack2(sum[i][h][0], sum[i][h][1]);
+        *reinterpret_cast<uint32_t*>(staged(row_acc + 8 * h, (i * 8 + col) * 2)) =
+            Pack2(sum[i][h][0] * reduction_scale, sum[i][h][1] * reduction_scale);
       }
     }
     WarpgroupSync(wg);

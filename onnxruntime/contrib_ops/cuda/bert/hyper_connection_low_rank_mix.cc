@@ -2,9 +2,12 @@
 // Licensed under the MIT License.
 
 #include "contrib_ops/cuda/bert/hyper_connection_low_rank_mix.h"
+#include <algorithm>
+#include <cmath>
 #include <limits>
 #include <string>
 #include <type_traits>
+#include <vector>
 
 #include "contrib_ops/cpu/hyper_connection_helper.h"
 #include "contrib_ops/cuda/bert/hyper_connection_lazy_norm_sm90.h"
@@ -30,6 +33,52 @@ REGISTER_HYPER_CONNECTION_LOW_RANK_MIX_CUDA_KERNEL(BFloat16)
 
 #undef REGISTER_HYPER_CONNECTION_LOW_RANK_MIX_CUDA_KERNEL
 
+namespace {
+
+// For a constant BF16 norm_scale (input 1) its largest magnitude, for inject_weight (input 4) the largest sum of the
+// squares of a column of a branch. Left infinite for an unexpected shape or a value that is not finite.
+Status MeasureLazyNormWeight(const Tensor& tensor, int input_idx, int64_t branches, double& range) {
+  range = std::numeric_limits<double>::infinity();
+  const TensorShape& shape = tensor.Shape();
+  const bool expected = input_idx == 1 ? shape.NumDimensions() == 1
+                                       : shape.NumDimensions() == 2 && shape[1] == branches && shape[0] % branches == 0;
+  if (!expected) {
+    return Status::OK();
+  }
+  const size_t size = static_cast<size_t>(shape.Size());
+  const BFloat16* values = tensor.Data<BFloat16>();
+  std::vector<BFloat16> host;
+  if (tensor.Location().device.Type() == OrtDevice::GPU) {
+    host.resize(size);
+    CUDA_RETURN_IF_ERROR(cudaMemcpy(host.data(), values, size * sizeof(BFloat16), cudaMemcpyDeviceToHost));
+    values = host.data();
+  }
+  if (!std::all_of(values, values + size, [](BFloat16 v) { return std::isfinite(v.ToFloat()); })) {
+    return Status::OK();
+  }
+  double result = 0.0;
+  if (input_idx == 1) {
+    for (size_t i = 0; i < size; ++i) {
+      result = std::max(result, std::fabs(static_cast<double>(values[i].ToFloat())));
+    }
+  } else {
+    const int64_t hidden = shape[0] / branches;
+    for (int64_t branch = 0; branch < branches; ++branch) {
+      for (int64_t col = 0; col < branches; ++col) {
+        double squares = 0.0;
+        for (int64_t k = branch * hidden; k < (branch + 1) * hidden; ++k) {
+          const double v = values[k * branches + col].ToFloat();
+          squares += v * v;
+        }
+        result = std::max(result, squares);
+      }
+    }
+  }
+  range = result;
+  return Status::OK();
+}
+
+}  // namespace
 template <typename T>
 HyperConnectionLowRankMix<T>::HyperConnectionLowRankMix(const OpKernelInfo& info)
     : CudaKernel(info),
@@ -96,6 +145,15 @@ Status HyperConnectionLowRankMix<T>::PrePack(const Tensor& tensor, int input_idx
     ORT_UNUSED_PARAMETER(alloc);
     return Status::OK();
   } else {
+    if (input_idx == 1 || input_idx == 4) {
+      if constexpr (std::is_same_v<T, BFloat16>) {
+        if (enable_hc8_ && enable_lazy_norm_) {
+          ORT_RETURN_IF_ERROR(MeasureLazyNormWeight(tensor, input_idx, num_branches_,
+                                                    input_idx == 1 ? norm_scale_amax_ : inject_column_squares_));
+        }
+      }
+      return Status::OK();
+    }
     if (input_idx != 2 && input_idx != 3) {
       return Status::OK();
     }
@@ -322,7 +380,9 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
 #if defined(COMPILE_HOPPER_TMA_GEMMS)
   if constexpr (std::is_same_v<T, BFloat16>) {
     if (enable_lazy_norm_ && aligned && aligned16(tensors.pre_output) && aligned16(tensors.post_gate) &&
-        tensors.down_q8 != nullptr && tensors.up_q8 != nullptr && CanUseHyperConnectionLazyNorm(device_prop, config)) {
+        tensors.down_q8 != nullptr && tensors.up_q8 != nullptr &&
+        HyperConnectionLazyNormWeightsInRange(norm_scale_amax_, inject_column_squares_) &&
+        CanUseHyperConnectionLazyNorm(device_prop, config)) {
       if (has_prologue && tensors.streams_out == nullptr) {
         // The up kernel reads the post-mixed streams back.
         streams_scratch = GetScratchBuffer<T>(rows * static_cast<size_t>(features), GetComputeStream(context));

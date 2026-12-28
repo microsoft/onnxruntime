@@ -44,6 +44,15 @@ cuBLAS path; `pre_output` and `post_gate` differ by rounding, because fewer inte
 use `tanh.approx`, whose absolute error on an H200 gives them at most 4e-6; only gates below about 1e-3 lose relative
 precision to it beyond BF16 rounding.
 
+`norm_scale` is folded into the weights. `norm_scale * down` is rounded to BF16, which changes each hc8 down weight by at
+most 2^-9 of it, less than half the bound of the hc8 rounding itself (1/254 of the largest weight of its group of 32).
+`norm_scale * inject_weight` is kept exactly as the sum of two BF16 numbers. Because the streams are multiplied before
+they are normalized, the raw products must stay in the FP32 range. The path therefore also needs `norm_scale` and
+`inject_weight` as constant initializers, and it falls back to the cuBLAS path unless `max|norm_scale|` times the
+largest 2-norm of a branch's column of the inject weights, and of the hc8 down weights (below 2^28.5 with finite FP16
+scales), is at most 2^62. Any row whose sum of squares is finite in FP32 then keeps every product and partial sum below
+2^127.
+
 H200, one node, random BF16 inputs (error of `pre_output` relative to an FP64 evaluation in parentheses):
 
 | rows  | cuBLAS path        | lazy pre-norm      |
