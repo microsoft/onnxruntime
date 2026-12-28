@@ -19,6 +19,10 @@ import onnxruntime
 _TOP_K = 8
 _FP4_VALUES = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6], dtype=np.float32)
 _BF16 = TensorProto.BFLOAT16
+# The shared expert inputs, and the prepacked MatMulNBits they are compared with, run on the fpA_intB kernels.
+_needs_shared_expert = unittest.skipUnless(
+    "fpa-intb-gemm=" in onnxruntime.get_build_info(), "the build has no fpA_intB kernels for the shared expert"
+)
 
 
 def _bf16_tensor(name, value):
@@ -202,6 +206,7 @@ class TestQMoENvfp4Prefill(unittest.TestCase):
                 error = np.linalg.norm(got - want, axis=1) / np.linalg.norm(want, axis=1)
                 self.assertLess(error.max(), 0.03 if rows < 64 else 0.3)
 
+    @_needs_shared_expert
     def test_shared_expert_matches_separate_nodes(self):
         prompts = {rows: self.shared_model.feeds(rows, shared=True) for rows in (1, 5, 8, 20, 100)}
 
@@ -218,6 +223,7 @@ class TestQMoENvfp4Prefill(unittest.TestCase):
                 # Below SM 9.0 the decode kernel of MatMulNBits sums in 16 bits, which the shared expert inputs do not.
                 np.testing.assert_allclose(fused[rows], want, rtol=0, atol=2.0**-6 * np.abs(want).max())
 
+    @_needs_shared_expert
     def test_shared_expert_with_unaligned_output(self):
         # The decode kernel stores 16 bytes at a time; for another address the shared expert is added by other kernels.
         feeds = self.shared_model.feeds(5, shared=True)
@@ -234,6 +240,7 @@ class TestQMoENvfp4Prefill(unittest.TestCase):
         got = (bits.astype(np.uint32) << 16).view(np.float32)
         np.testing.assert_allclose(got, want, rtol=0, atol=2.0**-7 * np.abs(want).max())
 
+    @_needs_shared_expert
     def test_shared_expert_with_flat_scales(self):
         feeds = self.shared_model.feeds(5, shared=True)
         got = self.shared_model.session("fused", flat_scales=True).run(None, feeds)[0]
@@ -244,6 +251,7 @@ class TestQMoENvfp4Prefill(unittest.TestCase):
         got = self.shared_model.session(empty_slots=True).run(None, feeds)[0]
         np.testing.assert_array_equal(got, self.shared_model.session().run(None, feeds)[0])
 
+    @_needs_shared_expert
     def test_shared_expert_rejects_other_activation_shapes(self):
         feeds = self.shared_model.feeds(6, shared=True)
         fewer_rows = {**feeds, "shared_f32": feeds["shared_f32"][:4]}
