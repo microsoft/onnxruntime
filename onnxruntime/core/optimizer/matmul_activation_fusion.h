@@ -9,6 +9,11 @@ namespace onnxruntime {
 
 class MatMulActivationFusion : public GraphTransformer {
  public:
+  gsl::span<const std::string_view> GetRequiredOpTypes() const override {
+    static constexpr std::array<std::string_view, 1> kOps = {"FusedMatMul"};
+    return kOps;
+  }
+
   MatMulActivationFusion(const InlinedHashSet<std::string_view>& compatible_execution_providers = {}) noexcept
       : GraphTransformer("MatMulActivationFusion", compatible_execution_providers) {}
 

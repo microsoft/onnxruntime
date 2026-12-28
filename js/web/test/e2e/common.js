@@ -15,6 +15,28 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// The same check as isJspiSupported() in js/web/lib/wasm/wasm-factory.ts: whether `ort.webgpu.min.js` selects the JSPI
+// build by default.
+function isJspiSupported() {
+  if (
+    typeof WebAssembly === 'undefined' ||
+    !('Suspending' in WebAssembly) ||
+    typeof WebAssembly.promising !== 'function'
+  ) {
+    return false;
+  }
+  try {
+    // A module that uses the WebAssembly exception handling proposal with exnref.
+    return WebAssembly.validate(
+      new Uint8Array([
+        0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 10, 1, 8, 1, 1, 105, 31, 64, 0, 11, 11,
+      ]),
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function testFunction(ort, options) {
   setupEnvFlags(ort);
 
