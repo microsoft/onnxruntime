@@ -1183,6 +1183,41 @@ TEST(QuantizeLinearOpMLFloat16Test, Opset25_ScaledValueOverflow_Cuda) {
   RunQuantizeLinearOp25CudaOnly(test);
 }
 
+template <typename T>
+static void TestQuantizeLinearNaNCuda() {
+  const T nan{std::numeric_limits<float>::quiet_NaN()};
+  // Exercise each nibble of a packed output next to a finite value.
+  const auto x = {nan, T(1.0f), T(-1.0f), nan};
+  {
+    OpTester test("QuantizeLinear", 25);
+    test.AddInput<T>("x", {4}, x);
+    test.AddInput<T>("y_scale", {}, {T(1.0f)});
+    test.AddInput<uint8_t>("y_zero_point", {}, {135});
+    test.AddOutput<uint8_t>("y", {4}, {135, 136, 134, 135});
+    RunQuantizeLinearOp25CudaOnly(test);
+  }
+  {
+    OpTester test("QuantizeLinear", 25);
+    test.AddInput<T>("x", {4}, x);
+    test.AddInput<T>("y_scale", {}, {T(1.0f)});
+    test.AddInput<Int4x2>("y_zero_point", {}, {Int4x2(-5, 0)});
+    test.AddOutput<Int4x2>("y", {4}, {Int4x2(-5, -4), Int4x2(-6, -5)});
+    RunQuantizeLinearOp25CudaOnly(test);
+  }
+}
+
+TEST(QuantizeLinearOpTest, Opset25_NaNMapsToZeroPoint_Cuda) {
+  TestQuantizeLinearNaNCuda<float>();
+}
+
+TEST(QuantizeLinearOpMLFloat16Test, Opset25_NaNMapsToZeroPoint_Cuda) {
+  constexpr int min_cuda_architecture = 530;
+  if (!HasCudaEnvironment(min_cuda_architecture)) {
+    GTEST_SKIP() << "CUDA compute capability " << min_cuda_architecture << " or higher is required.";
+  }
+  TestQuantizeLinearNaNCuda<MLFloat16>();
+}
+
 TEST(QuantizeLinearOpMLFloat16Test, Opset25_PerAxisInt8_Cuda) {
   constexpr int min_cuda_architecture = 530;
   if (!HasCudaEnvironment(min_cuda_architecture)) {
