@@ -2705,7 +2705,7 @@ TEST(PagedAttention, Cuda_FlashSplitKvSkipsShortReplayRange) {
 #endif
 }
 
-TEST(PagedAttention, Cuda_FlashMultiTokenLongContextDoesNotUseVarlenSplitKv) {
+TEST(PagedAttention, Cuda_FlashMultiTokenLongContextUsesVarlenSplitKvAndGuardsOver64) {
 #if defined(USE_FLASH_ATTENTION)
   ScopedEnvironmentVariables scoped_env_vars{
       EnvVarMap{
@@ -2723,24 +2723,100 @@ TEST(PagedAttention, Cuda_FlashMultiTokenLongContextDoesNotUseVarlenSplitKv) {
     GTEST_SKIP() << "Flash Attention requires compute capability 8.0 or later.";
   }
 
+  // Multi-token block drafting (q_len <= 64) with causal sliding-window uses varlen split-KV and matches CPU ref.
+  {
+    IoBindingCase c;
+    c.batch_size = 2;
+    c.token_count = 28;
+    c.num_heads = 4;
+    c.kv_num_heads = 2;
+    c.head_size = 128;
+    c.num_blocks = 18;
+    c.max_num_blocks_per_seq = 9;
+    c.past_seqlens = {1004, 200};  // The shorter sequence leaves some split tiles empty.
+    c.cumulative_seqlens_q = {0, 12, 28};
+    c.local_window_size = 768;
+    c.is_causal = true;
+    c.irregular_layout = true;
+    c.discriminating_attention = true;
+    c.attention_metadata = {16, 1024, 1016};
+
+    testing::internal::CaptureStdout();
+    RunIoBindingCase(DefaultCudaExecutionProvider(), kCudaExecutionProvider, true, false, c);
+    const std::string debug_output = testing::internal::GetCapturedStdout();
+
+    EXPECT_NE(debug_output.find("SdpaKernel=FLASH_ATTENTION"), std::string::npos) << debug_output;
+    const std::string split_prefix = "NumSplits=";
+    const size_t split_pos = debug_output.find(split_prefix);
+    ASSERT_NE(split_pos, std::string::npos) << debug_output;
+    EXPECT_GT(std::stoi(debug_output.substr(split_pos + split_prefix.size())), 1) << debug_output;
+  }
+
+  // Queries wider than one kBlockM=64 tile keep NumSplits=1.
+  {
+    IoBindingCase c;
+    c.batch_size = 1;
+    c.token_count = 80;
+    c.num_heads = 2;
+    c.kv_num_heads = 1;
+    c.head_size = 128;
+    c.num_blocks = 9;
+    c.max_num_blocks_per_seq = 9;
+    c.past_seqlen = 960;
+    c.cumulative_seqlens_q = {0, 80};
+    c.attention_metadata = {80, 1040, 1040};
+
+    testing::internal::CaptureStdout();
+    RunIoBindingCase(DefaultCudaExecutionProvider(), kCudaExecutionProvider, true, false, c);
+    const std::string debug_output = testing::internal::GetCapturedStdout();
+
+    EXPECT_NE(debug_output.find("SdpaKernel=FLASH_ATTENTION"), std::string::npos) << debug_output;
+    const std::string split_prefix = "NumSplits=";
+    const size_t split_pos = debug_output.find(split_prefix);
+    ASSERT_NE(split_pos, std::string::npos) << debug_output;
+    EXPECT_EQ(std::stoi(debug_output.substr(split_pos + split_prefix.size())), 1) << debug_output;
+  }
+#else
+  GTEST_SKIP() << "Flash Attention is not enabled in this build.";
+#endif
+}
+
+TEST(PagedAttention, Cuda_FlashSplitKvTakesPrecedenceOverInt8Tile64) {
+#if defined(USE_FLASH_ATTENTION)
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{
+          {onnxruntime::contrib::attention::kDisableFlashAttention, "0"},
+          {onnxruntime::contrib::attention::kEnableCudnnFlashAttention, "0"},
+          {"ORT_ENABLE_XQA", "0"},
+          {onnxruntime::contrib::attention::kEnableAttentionKernelDebugInfo, "1"}}};
+
+  if (DefaultCudaExecutionProvider() == nullptr || GetCudaArchitecture() != 900) {
+    GTEST_SKIP() << "This test requires Hopper tile64 prefill and split occupancy.";
+  }
+
   IoBindingCase c;
-  c.batch_size = 2;
-  c.token_count = 8;
-  c.num_heads = 2;
-  c.kv_num_heads = 1;
+  c.token_count = 32;
+  c.num_heads = 48;
+  c.kv_num_heads = 8;
   c.head_size = 128;
-  c.num_blocks = 16;
+  c.num_blocks = 8;
   c.max_num_blocks_per_seq = 8;
-  c.past_seqlen = 1020;
-  c.cumulative_seqlens_q = {0, 4, 8};
-  c.attention_metadata = {4, 1024, 1024};
+  c.past_seqlen = 2016;
+  c.cumulative_seqlens_q = {0, 32};
+  c.attention_metadata = {32, 2048, 2048};
+  c.int8_cache = true;
+  c.per_channel_scales = true;
+  c.irregular_layout = true;
 
   testing::internal::CaptureStdout();
   RunIoBindingCase(DefaultCudaExecutionProvider(), kCudaExecutionProvider, true, false, c);
   const std::string debug_output = testing::internal::GetCapturedStdout();
 
   EXPECT_NE(debug_output.find("SdpaKernel=FLASH_ATTENTION"), std::string::npos) << debug_output;
-  EXPECT_NE(debug_output.find("NumSplits=1"), std::string::npos) << debug_output;
+  const std::string split_prefix = "NumSplits=";
+  const size_t split_pos = debug_output.find(split_prefix);
+  ASSERT_NE(split_pos, std::string::npos) << debug_output;
+  EXPECT_GT(std::stoi(debug_output.substr(split_pos + split_prefix.size())), 1) << debug_output;
 #else
   GTEST_SKIP() << "Flash Attention is not enabled in this build.";
 #endif

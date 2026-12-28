@@ -33,8 +33,7 @@ namespace contrib {
 namespace cuda {
 
 constexpr int kFlashSplitKvMinSequenceLength = 512;
-// The split-KV kernel's row block: a single-sequence step with more query tokens than this would
-// already launch several row blocks per head.
+// Split only when each sequence fits in one query tile.
 constexpr int kFlashSplitKvMaxQueryLength = 64;
 
 #if defined(USE_FP8_KV_CACHE) && !defined(DISABLE_FLOAT8_TYPES)
@@ -1561,30 +1560,31 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
     IAllocatorUniquePtr<void> flash_softmax_lse_accum_buffer;
     IAllocatorUniquePtr<void> flash_out_accum_buffer;
 #if USE_FLASH_ATTENTION
-    // A single sequence's speculative or block-drafting step carries a few query tokens, one row
-    // block per head, which leaves most SMs idle unless the keys are split as well.
-    const bool flash_single_sequence_split_kv =
-        parameters.batch_size == 1 && max_query_len > 1 && max_query_len <= kFlashSplitKvMaxQueryLength;
+    // Windowed INT8 prefill may leave gathered rows outside its own tile extent unwritten.
     const bool use_flash_split_kv =
-        use_flash_attention &&
-        !parameters.use_smooth_softmax &&
-        ((parameters.token_count == parameters.batch_size && max_query_len == 1 &&
-          parameters.local_window_size <= 0) ||
-         flash_single_sequence_split_kv);
+        use_flash_attention && max_query_len > 0 && max_query_len <= kFlashSplitKvMaxQueryLength &&
+        !parameters.use_smooth_softmax && !use_int8_paged_prefill &&
+        onnxruntime::flash::is_split_kv_head_size_supported(parameters.head_size);
     if (use_flash_split_kv) {
       // The combine kernel costs more than it saves for short decode contexts, even when a high
       // query-head count makes the occupancy heuristic select two splits. The upper bound sizes the
       // workspaces, while the replay-wide lower bound proves splitting is worthwhile on every replay.
       // A local window caps the keys the step reads, however long the cached sequence is.
-      const int window_kv_cap = parameters.local_window_size > 0
-                                    ? parameters.local_window_size + max_query_len
-                                    : std::numeric_limits<int>::max();
-      const int split_kv_len = std::min(max_kv_len, window_kv_cap);
-      if (std::min(max_kv_len_lower_bound, window_kv_cap) > kFlashSplitKvMinSequenceLength) {
+      const int64_t window_kv_cap = parameters.local_window_size > 0
+                                        ? static_cast<int64_t>(parameters.local_window_size) + max_query_len
+                                        : std::numeric_limits<int>::max();
+      const auto split_kv_len = std::min<int64_t>(max_kv_len, window_kv_cap);
+      const auto split_kv_len_lower_bound = std::min<int64_t>(max_kv_len_lower_bound, window_kv_cap);
+      if (split_kv_len_lower_bound > kFlashSplitKvMinSequenceLength) {
+        // Hopper can co-schedule two of the smaller split CTAs per SM.
+        const size_t target_cta_slots =
+            (device_prop.major == 9 && parameters.head_size <= 128 && split_kv_len_lower_bound >= 1024)
+                ? static_cast<size_t>(2 * device_prop.multiProcessorCount)
+                : static_cast<size_t>(device_prop.multiProcessorCount);
         const auto [num_splits, softmax_lse_accum_bytes, out_accum_bytes] =
             onnxruntime::flash::get_num_splits_and_buffer_sizes(
-                parameters.batch_size, max_query_len, split_kv_len, parameters.num_heads,
-                parameters.head_size, device_prop.multiProcessorCount);
+                parameters.batch_size, max_query_len, static_cast<size_t>(split_kv_len), parameters.num_heads,
+                parameters.head_size, target_cta_slots);
         flash_num_splits = static_cast<int>(num_splits);
         flash_softmax_lse_accum_buffer =
             GetScratchBuffer<void>(softmax_lse_accum_bytes, GetComputeStream(context));
