@@ -21,4 +21,12 @@ Status LaunchSandwichNorm(cudaStream_t stream, const T* residual, const T* updat
                           const float* post_scale, T* output, T* residual_out, int64_t rows, int hidden,
                           float epsilon, float post_epsilon, bool allow_pdl);
 
+// The same for few rows, which also writes the output as `terms` NVFP4 values per element, see math/nvfp4_terms.h. All scales
+// must be constant and the tensors 16-byte aligned. FP16 and BF16.
+bool CanEncodeSandwichNorm(int64_t rows, int64_t hidden, int terms);
+template <typename T>
+Status LaunchSandwichNormEncode(cudaStream_t stream, const T* residual, const T* update, const float* scale,
+                                const float* post_scale, T* output, T* residual_out, int rows, int hidden, float epsilon,
+                                float post_epsilon, const float* encoding_scale, int terms, uint8_t* encoded);
+
 }  // namespace onnxruntime::contrib::cuda

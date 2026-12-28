@@ -10,6 +10,7 @@
 #include <cfloat>
 #include <cstdint>
 
+#include "contrib_ops/cuda/math/nvfp4_terms.h"
 #include "core/providers/cuda/cu_inc/pdl.cuh"
 #include "core/providers/cuda/cuda_common.h"
 #include "core/providers/cuda/cuda_per_device_flag.h"
@@ -49,10 +50,10 @@ __device__ __forceinline__ int NonEmptySplits(const RequestRange& r, int splits)
 // Merges the splits [0, nz) of query token q, KV head hk, row r (r < group), dimensions [d0, d0 + kDims), and writes
 // the output with the epilogue. Every element is summed over the splits in split order. Every split below nz wrote its
 // partial, so the loops need no per-split test, and loads are issued in rounds of several splits: the merge is a short
-// chain of L2 round trips rather than one or two per split.
+// chain of L2 round trips rather than one or two per split. `result` returns what was written.
 template <int kDims>
 __device__ __forceinline__ void MergeSplits(const PagedGqaDecodeParams& p, int nz, int q, int hk, int r, int d0,
-                                            int group) {
+                                            int group, float (&result)[kDims]) {
   // Splits whose partials are in flight at once: one round trip to L2 merges a window layer or an 8K-key global one.
   constexpr int kRound = 16;
   const int64_t base = (static_cast<int64_t>(q) * p.kv_heads + hk) * p.num_splits;
@@ -122,7 +123,9 @@ __device__ __forceinline__ void MergeSplits(const PagedGqaDecodeParams& p, int n
     if (gate_row != nullptr) {
       o *= __bfloat162float(__float2bfloat16_rn(1.0f / (1.0f + __expf(-gate[j]))));
     }
-    p.output[out_off + j] = __float2bfloat16_rn(o);
+    const __nv_bfloat16 rounded = __float2bfloat16_rn(o);
+    p.output[out_off + j] = rounded;
+    result[j] = __bfloat162float(rounded);
   }
 }
 
@@ -413,6 +416,7 @@ __global__ void __launch_bounds__(kThreads, 2) PagedGqaDecodeKernel(const PagedG
 }
 
 // Grid (kv heads, query tokens, group / 8), 256 threads: row r = 8 z + tid / 32 and dims [4 (tid % 32), +4) of a KV head.
+template <int Terms>
 __global__ void __launch_bounds__(256) PagedGqaDecodeCombineKernel(const PagedGqaDecodeParams p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const int hk = static_cast<int>(blockIdx.x);
@@ -427,7 +431,21 @@ __global__ void __launch_bounds__(256) PagedGqaDecodeCombineKernel(const PagedGq
   // The successor (the o_proj projection) reads our output only after its own wait; letting it launch now overlaps
   // its launch and first weight prefetch with this merge.
   onnxruntime::cuda::PdlLaunchDependents();
-  MergeSplits<4>(p, nz, q, hk, r, d0, group);
+  float mine[4];
+  MergeSplits<4>(p, nz, q, hk, r, d0, group, mine);
+  if constexpr (Terms > 0) {
+    // Two lanes hold the eight values that are encoded together.
+    const bool even = (threadIdx.x & 1) == 0;
+    float values[8];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float other = __shfl_xor_sync(0xffffffffu, mine[j], 1);
+      values[j] = even ? mine[j] : other;
+      values[4 + j] = even ? other : mine[j];
+    }
+    nvfp4_terms::Encode<Terms, 2>(values, *p.encoding_scale, p.encoded_output, q, ((hk * group + r) * kHead + d0) / 8,
+                                  nvfp4_terms::TileRows(p.tokens), even);
+  }
 #endif
 }
 
@@ -485,6 +503,14 @@ size_t PagedGqaDecodePartialMlBytes(int tokens, int kv_heads, int splits) {
   return splits <= 1 ? 0 : static_cast<size_t>(tokens) * kv_heads * splits * kRows * 2 * sizeof(float);
 }
 
+bool PagedGqaDecodeCanEncode(const PagedGqaDecodePlan& plan, int tokens, int num_heads, int terms, int device_sm) {
+  static onnxruntime::cuda::CudaPerDeviceFlag runs;
+  return device_sm == 120 && plan.num_splits > 1 && nvfp4_terms::Bytes(tokens, num_heads * kHead, terms) != 0 &&
+         runs.Get([](int /*device*/) {
+           return onnxruntime::cuda::KernelImagesAtLeast(120, PagedGqaDecodeCombineKernel<3>);
+         });
+}
+
 Status LaunchPagedGqaDecode(const PagedGqaDecodeParams& params, cudaStream_t stream) {
   ORT_RETURN_IF_NOT(PagedGqaDecodeSupported(params.num_heads, params.kv_heads, kHead, params.block_size),
                     "PagedGqaDecode: unsupported shape");
@@ -515,8 +541,13 @@ Status LaunchPagedGqaDecode(const PagedGqaDecodeParams& params, cudaStream_t str
                                                             dim3(kThreads), 0, stream, params));
   }
   if (params.num_splits > 1) {
-    static onnxruntime::cuda::CudaPerDeviceFlag combine_image;
-    CUDA_RETURN_IF_ERROR(onnxruntime::cuda::LaunchKernelPdl(combine_image, PagedGqaDecodeCombineKernel,
+    static onnxruntime::cuda::CudaPerDeviceFlag combine_images[3];
+    const int variant = params.encoded_output == nullptr ? 0 : params.encoding_terms - 1;
+    ORT_RETURN_IF_NOT(variant >= 0 && variant <= 2, "PagedGqaDecode: the output is encoded in 2 or 3 terms");
+    const auto combine = variant == 0   ? PagedGqaDecodeCombineKernel<0>
+                         : variant == 1 ? PagedGqaDecodeCombineKernel<2>
+                                        : PagedGqaDecodeCombineKernel<3>;
+    CUDA_RETURN_IF_ERROR(onnxruntime::cuda::LaunchKernelPdl(combine_images[variant], combine,
                                                             dim3(params.kv_heads, params.tokens,
                                                                  params.num_heads / params.kv_heads / 8),
                                                             dim3(256), 0, stream, params));

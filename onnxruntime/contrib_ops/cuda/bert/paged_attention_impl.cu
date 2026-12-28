@@ -452,6 +452,10 @@ struct QkPrologueExtra {
   // fold_scale / the norm weights are constant initializers: read them before waiting for the query's producer.
   bool fold_scale_constant = false;
   bool norm_weight_constant = false;
+  // The sequence lengths, the block table and the tree are inputs of the operator, not the output of a kernel it launches. No
+  // kernel that lets the next one start early writes such integers, so they are complete when any kernel behind their writer
+  // starts, and positions and cache slots can be looked up before waiting for the query's producer.
+  bool metadata_complete = false;
   // Optional store of the second tensor (K) and of V into the paged cache, replacing ReshapeAndCache (derived slots
   // only). cache_kind: 0 = off, 1 = int8 quantization, 2 = copy into a cache of type T. Heads >= v_split_heads (after
   // the K heads) are V heads: they read value_input and are only stored.
@@ -897,14 +901,20 @@ __global__ void QkNormRotaryTNHVec(T* output, const T* input, const T* cos_cache
       weight_k = *reinterpret_cast<const Raw*>(extra.norm_weight2 + channel);
     }
   }
-  onnxruntime::cuda::PdlWait();
-  onnxruntime::cuda::PdlLaunchDependents();
-  if (fold_enabled && !extra.fold_scale_constant) {
-    fold_norm = QkPrologueWarpFoldNorm(extra);
-  }
-  if (fold_enabled && blockIdx.x == 0 && threadIdx.x == 0) {
-    *extra.fold_norm_out = fold_norm;
-  }
+  // Every block waits before it exits, also one without work.
+  const bool early = kSpec && extra.metadata_complete && (!fold_enabled || extra.fold_scale_constant) &&
+                     (norm_weight == nullptr || extra.norm_weight_constant);
+  const auto wait = [&]() {
+    onnxruntime::cuda::PdlWait();
+    onnxruntime::cuda::PdlLaunchDependents();
+    if (fold_enabled && !extra.fold_scale_constant) {
+      fold_norm = QkPrologueWarpFoldNorm(extra);
+    }
+    if (fold_enabled && blockIdx.x == 0 && threadIdx.x == 0) {
+      *extra.fold_norm_out = fold_norm;
+    }
+  };
+  if (!early) wait();
   // The depth of a node takes as many dependent loads as the node is deep. For a single sequence the warp holds the whole
   // row instead and follows the parents through its registers. Every lane takes part, so this comes before any return.
   const bool walk_in_warp = kSpec && tree_parent_ids != nullptr && batch_size == 1 && token_count <= 32;
@@ -924,6 +934,7 @@ __global__ void QkNormRotaryTNHVec(T* output, const T* input, const T* cos_cache
     }
   }
   if (task >= task_count) {
+    if (early) wait();
     return;
   }
   if (!extra.norm_weight_constant) {
@@ -949,7 +960,8 @@ __global__ void QkNormRotaryTNHVec(T* output, const T* input, const T* cos_cache
   } else {
     src = input + static_cast<int64_t>(t) * in_strides.x + static_cast<int64_t>(n) * in_strides.y;
   }
-  const Vec x = *reinterpret_cast<const Vec*>(src + channel);
+  Vec x;
+  if (!early) x = *reinterpret_cast<const Vec*>(src + channel);
 
   // The owning sequence: the first whose exclusive end exceeds t (cumulative_seqlens_q is non-decreasing).
   int left = 0;
@@ -964,12 +976,17 @@ __global__ void QkNormRotaryTNHVec(T* output, const T* input, const T* cos_cache
   }
   const int b = left;
   if (b >= batch_size) {
+    if (early) wait();
     return;
   }
   const int s = t - cumulative_seqlens_q[b];
 
   if (v_head) {
     const int64_t slot = PrologueCacheSlot(extra, past_seqlens, b, s);
+    if (early) {
+      wait();
+      x = *reinterpret_cast<const Vec*>(src + channel);
+    }
     if (slot >= 0) {
       const int c = n * kHeadSize + channel;
       PrologueStoreCacheVec<T, kElems>(extra.value_cache, extra.cache_kind, slot * extra.kv_hidden_size + c, x.val,
@@ -1036,6 +1053,10 @@ __global__ void QkNormRotaryTNHVec(T* output, const T* input, const T* cos_cache
         sin_val[i] = static_cast<T>(sv);
       }
     }
+  }
+  if (early) {
+    wait();
+    x = *reinterpret_cast<const Vec*>(src + channel);
   }
 
   float value[kElems];
@@ -3972,6 +3993,7 @@ Status PrepareQueryAndCache(cudaStream_t stream, contrib::PagedAttentionParamete
     extra.input2 = key;
     extra.norm_weight2 = data.k_norm_weight;
     extra.norm_weight_constant = data.qk_norm_weights_constant;
+    extra.metadata_complete = data.sequence_validity == nullptr && data.tree_row_invalid == nullptr;
     if (data.prologue_q_out != nullptr) {
       extra.fold_scale = data.k_scale;
       extra.fold_scale_constant = data.k_scale_constant;
@@ -4452,6 +4474,9 @@ Status PagedXqaDecodeAttention(
       // The fused QK prologue (launched for rotary or QK-norm) waits for its predecessor before its dependents launch.
       gp.metadata_ready = parameters.do_rotary || parameters.use_qk_norm;
       gp.tree_parent_ids = data.tree_parent_ids;
+      gp.encoding_terms = data.encoding_terms;
+      gp.encoding_scale = data.encoding_scale;
+      gp.encoded_output = data.encoded_output;
       ORT_RETURN_IF_ERROR(LaunchPagedGqaDecode(gp, stream));
       data.output_gate_applied = data.output_gate != nullptr;
       DUMP_TENSOR_INIT();

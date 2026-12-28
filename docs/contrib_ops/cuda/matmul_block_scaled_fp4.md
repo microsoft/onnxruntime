@@ -10,12 +10,16 @@ E2M1 values with block-wise E4M3 scales. The default semantics are weight-only
 FP4: activations stay FP16/BF16. On SM 12.x, prompts can opt in to activations
 rounded to NVFP4, which run on the FP4 tensor cores (section 6).
 
+**GatedMlpBlockQuantizedFp4Weight** is an MLP of two such products, which it can run as
+a pipeline (section 4.2).
+
 Source files:
 
 - [onnxruntime/contrib_ops/cuda/math/matmul_block_scaled_fp4.cc](../../../onnxruntime/contrib_ops/cuda/math/matmul_block_scaled_fp4.cc) - operator, validation and dispatch.
 - [onnxruntime/contrib_ops/cuda/math/matmul_block_scaled_fp4.h](../../../onnxruntime/contrib_ops/cuda/math/matmul_block_scaled_fp4.h) - kernel class and CUDA launcher declarations.
 - [onnxruntime/contrib_ops/cuda/math/matmul_block_scaled_fp4.cu](../../../onnxruntime/contrib_ops/cuda/math/matmul_block_scaled_fp4.cu) - dequantization, bias add, and decode GEMV kernels.
-- [onnxruntime/contrib_ops/cuda/math/matmul_block_scaled_fp4_sm120.cu](../../../onnxruntime/contrib_ops/cuda/math/matmul_block_scaled_fp4_sm120.cu) - SM 12.x products on the FP4 tensor cores: prompts, and 17 to 64 rows.
+- [onnxruntime/contrib_ops/cuda/math/matmul_block_scaled_fp4_sm120.cu](../../../onnxruntime/contrib_ops/cuda/math/matmul_block_scaled_fp4_sm120.cu) - SM 12.x products on the FP4 tensor cores: prompts, and 2 to 64 rows.
+- [onnxruntime/contrib_ops/cuda/math/nvfp4_terms.h](../../../onnxruntime/contrib_ops/cuda/math/nvfp4_terms.h) - activations as sums of NVFP4 values: layout and encoder, also used by `SandwichNorm` and `PagedAttention`.
 - [onnxruntime/contrib_ops/cuda/llm/common/tma_gemv_sm120.cu](../../../onnxruntime/contrib_ops/cuda/llm/common/tma_gemv_sm120.cu) - SM 12.0 decode kernel for large constant weights, shared with `MatMulNBits`.
 - [onnxruntime/test/python/contrib_ops/profile_matmul_block_scaled.py](../../../onnxruntime/test/python/contrib_ops/profile_matmul_block_scaled.py) - opt-in accuracy and latency harness.
 
@@ -28,6 +32,7 @@ Source files:
 3. [Dispatch Chain](#3-dispatch-chain)
 4. [Decode Path - Fused GEMV](#4-decode-path---fused-gemv)
    - [4.1 Large weights on SM 12.0](#41-large-weights-on-sm-120)
+   - [4.2 Encoded activations and the fused MLP](#42-encoded-activations-and-the-fused-mlp)
 5. [Default Path - Dequantize + cuBLAS](#5-default-path---dequantize--cublas)
    - [5.1 Vectorized dequantization](#51-vectorized-dequantization)
 6. [Prompts on the FP4 Tensor Cores](#6-prompts-on-the-fp4-tensor-cores)
@@ -43,6 +48,7 @@ Source files:
 | `block_size` | Quantization group size along `K`. Current CUDA paths are optimized for `16`; default is `16`. |
 | `activation` | `""` (default) or `"swiglu"`: the rows of `B` alternate blocks of 4 gate and 4 up rows, and `Y = SiLU(gate) * up` has `N / 2` columns. Not combined with `bias`. |
 | `input_terms` | NVFP4 values per activation where prompts round the activations to NVFP4 (section 6): 1 (default) or 2. The second holds what the first leaves. |
+| `terms` | NVFP4 values per activation for products of a few rows (sections 4.1 and 4.2): 2, or 3 (default). |
 
 `N` and `K` are not attributes. They are derived from the weight shape:
 `N = B.shape[0]` and `K = 2 * B.shape[1]`.
@@ -55,6 +61,7 @@ Source files:
 | `weight_scale_2` | 3 | FP32 scalar | Global weight scale. |
 | `input_scale` | 4 | Optional FP32 scalar | Unit of the NVFP4 block scales of the activations: their calibrated largest magnitude over 2688 (448 x 6). Needed wherever activations are encoded in NVFP4 (sections 4.1 and 6); other paths ignore it. |
 | `bias` | 5 | Optional FP16/BF16 | Bias of shape `[N]`, same type as `A`. |
+| `encoded_A` | 6 | Optional UINT8 | `A` in NVFP4 values, from the operator that computed it (section 4.2). |
 
 Output `Y` has the same leading dimensions as `A` and last dimension `N`. Its
 type matches `A`.
@@ -89,7 +96,7 @@ SM 12.x paths additionally require `block_size == 16` and `K % 32 == 0`.
 flowchart TD
   A[ComputeImpl] --> T{SM 12.0, constant weights,<br/>block_size == 16, no bias}
   T -- "M <= 32, no input_scale,<br/>or M <= 16" --> TMA[TMA GEMV, 4.1]
-  T -- "17 <= M <= 64<br/>and constant input_scale" --> V[three NVFP4 terms, 4.1]
+  T -- "17 <= M <= 64, or encoded_A,<br/>and constant input_scale" --> V[2 or 3 NVFP4 terms, 4.1]
   T -- no --> W{SM 12.x, prompt option,<br/>input_scale, M >= 65}
   W -- yes --> P[NVFP4 x NVFP4 product, 6]
   W -- no --> G{small M<br/>block_size == 16<br/>K % 32 == 0}
@@ -231,8 +238,9 @@ have a column tile, two blocks of a cluster share the K range.
   the type of the activations and multiplied on the FP16/BF16 tensor cores.
 - **17 to 64 rows** with a constant `input_scale`: the FP16/BF16 tensor cores of
   an RTX 5090 run at an eighth of the FP4 rate and would limit the product. One
-  kernel encodes every activation as three NVFP4 terms, which together are as
-  exact as BF16, and the FP4 tensor cores multiply the stored weights with them.
+  kernel encodes every activation as `terms` NVFP4 values, and the FP4 tensor cores
+  multiply the stored weights with them. Three are as exact as BF16 (error per value
+  about 0.1%), two as exact as 8-bit activations (0.9%).
 
 RTX 5090, times in us, BF16 (one graph of 16 products; with the encoding):
 
@@ -244,6 +252,35 @@ RTX 5090, times in us, BF16 (one graph of 16 products; with the encoding):
 
 Verifying a draft tree of 32 rows therefore takes 1.06x the step of 16 rows.
 `ORT_TMA_GEMV=0` turns these kernels off.
+
+### 4.2 Encoded activations and the fused MLP
+
+The encoding kernel in front of every product costs about 3 us, much of it launch
+overhead. Two changes to a graph remove it, both for 2 to 64 rows on SM 12.0; other
+devices and row counts take the paths they had.
+
+- `SandwichNorm` (`terms`, `encoding_scale`, `encoded_Y`) and `PagedAttention` (`terms`,
+  `encoding_scale`, `encoded_output`) write their result a second time, in NVFP4 values.
+  `encoded_A` takes it. The scale must be the constant `input_scale` of the product, and
+  `terms` must be the same in both. The tensor is empty where the producer does not
+  write it; the product then encodes `A` itself. With `encoded_A`, products of 2 to 16
+  rows take the FP4 tensor cores as well.
+- `GatedMlpBlockQuantizedFp4Weight` is the gate/up product with SwiGLU and the down
+  product in one operator. Both kernels run side by side: a block of the first writes
+  its columns in NVFP4 values and sets a flag, and a block of the second has its
+  weights in shared memory by the time the flags of its K range are set. Its inputs are
+  `A`, the four weight inputs of each product, and `encoded_A`.
+
+RTX 5090, Muse Glimmer 1.5 30B NVFP4 (52 layers), time of a speculative step with 16
+nodes verified, including the drafter:
+
+| Graph | ms per step |
+|---|---:|
+| separate operators, three terms | 14.62 |
+| fused MLP and encoded activations, three terms | 14.03 |
+| the same with two terms | 13.54 |
+
+The KL divergence from the BF16 model is 0.0492 with three terms and 0.0495 with two.
 
 ---
 
@@ -316,7 +353,7 @@ are calibrated for one term in the projections they carry an `input_scale` for.
 | Session option / variable | Default | Meaning |
 |----------|---------|---------|
 | `ep.cuda.matmul_fp4_w4a4_prefill`, `ORT_MATMUL_FP4_W4A4_PREFILL` | `0` | `1` rounds the activations of prompts to NVFP4 (section 6). The session option overrides the variable. |
-| `ORT_TMA_GEMV` | `1` | `0` turns off the kernels of section 4.1, also for `MatMulNBits`. |
+| `ORT_TMA_GEMV` | `1` | `0` turns off the kernels of sections 4.1 and 4.2, also for `MatMulNBits`. |
 | `ORT_FP4_GEMV_MMA` | `1` | Set to `0` to disable the decode GEMV tensor-core sub-path (`mma.m16n8k16`, SM80+, `K % 128 == 0`) and use the scalar warp-reduction path. |
 | `ORT_FP4_GEMV_ROW_TILING` | `1` | Set to `0` to force `RowsPerBlock == 1` in the scalar decode GEMV. |
 | `ORT_FP4_GEMV_KSPLIT` | `0` | Benchmark override for the tensor-core GEMV K-split value (`1, 2, 4, 8, or 16`). |

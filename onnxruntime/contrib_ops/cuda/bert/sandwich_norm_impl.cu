@@ -10,10 +10,12 @@
 #include <limits>
 #include <type_traits>
 
+#include "contrib_ops/cuda/math/nvfp4_terms.h"
 #include "core/providers/cuda/cu_inc/common.cuh"
 #include "core/providers/cuda/cu_inc/cub.cuh"
 #include "core/providers/cuda/cu_inc/cuda_type_helper.cuh"
 #include "core/providers/cuda/cu_inc/pdl.cuh"
+#include "core/providers/cuda/cu_inc/programmatic_launch.cuh"
 #include "core/providers/cuda/cuda_common.h"
 
 namespace onnxruntime::contrib::cuda {
@@ -23,14 +25,16 @@ namespace {
 // the post-norm statistic of `update`, the rounded residual sum, and the pre-norm of that sum. The rounding points
 // (post-norm output, residual sum, final output) mirror a reference that stores activations in T and normalizes
 // in float.
-template <typename T, int ILP, int VPT, int kThreads>
-__global__ void __launch_bounds__(kThreads) SandwichNormKernel(const T* __restrict__ residual,
-                                                               const T* __restrict__ update,
-                                                               const float* __restrict__ scale,
-                                                               const float* __restrict__ post_scale,
-                                                               T* __restrict__ output,
-                                                               T* __restrict__ residual_out, int hidden,
-                                                               float epsilon, float post_epsilon) {
+// Terms: with 2 or 3, `encoded` also takes the output as that many NVFP4 values per element (nvfp4_terms.h). A thread then
+// has one vector of eight elements.
+template <typename T, int ILP, int VPT, int kThreads, int Terms>
+__device__ __forceinline__ void SandwichNormRow(const T* __restrict__ residual, const T* __restrict__ update,
+                                                const float* __restrict__ scale, const float* __restrict__ post_scale,
+                                                T* __restrict__ output, T* __restrict__ residual_out, int hidden,
+                                                float epsilon, float post_epsilon,
+                                                [[maybe_unused]] const float* __restrict__ encoding_scale,
+                                                [[maybe_unused]] uint8_t* __restrict__ encoded,
+                                                [[maybe_unused]] int tile_rows) {
   using VecT = onnxruntime::cuda::aligned_vector<T, ILP>;
   using BlockReduce = cub::BlockReduce<float, kThreads>;
   __shared__ typename BlockReduce::TempStorage temp_storage;
@@ -76,6 +80,7 @@ __global__ void __launch_bounds__(kThreads) SandwichNormKernel(const T* __restri
       }
     }
   }
+  const float encoding_unit = Terms > 0 ? *encoding_scale : 0.0f;
   onnxruntime::cuda::PdlWait();
 #pragma unroll
   for (int v = 0; v < VPT; ++v) {
@@ -164,8 +169,39 @@ __global__ void __launch_bounds__(kThreads) SandwichNormKernel(const T* __restri
         }
         *reinterpret_cast<VecT*>(residual_out + base + idx * ILP) = rs;
       }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+      if constexpr (Terms > 0) {
+        static_assert(ILP == 8 && VPT == 1);
+        float values[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) values[i] = to_float<T>(y.val[i]);
+        nvfp4_terms::Encode<Terms>(values, encoding_unit, encoded, blockIdx.x, idx, tile_rows);
+      }
+#endif
     }
   }
+}
+
+template <typename T, int ILP, int VPT, int kThreads>
+__global__ void __launch_bounds__(kThreads) SandwichNormKernel(const T* __restrict__ residual,
+                                                               const T* __restrict__ update,
+                                                               const float* __restrict__ scale,
+                                                               const float* __restrict__ post_scale,
+                                                               T* __restrict__ output,
+                                                               T* __restrict__ residual_out, int hidden,
+                                                               float epsilon, float post_epsilon) {
+  SandwichNormRow<T, ILP, VPT, kThreads, 0>(residual, update, scale, post_scale, output, residual_out, hidden, epsilon,
+                                            post_epsilon, nullptr, nullptr, 0);
+}
+
+constexpr int kEncodeThreads = 1024;
+template <typename T, int Terms>
+__global__ void __launch_bounds__(kEncodeThreads) SandwichNormEncodeKernel(
+    const T* __restrict__ residual, const T* __restrict__ update, const float* __restrict__ scale,
+    const float* __restrict__ post_scale, T* __restrict__ output, T* __restrict__ residual_out, int hidden, float epsilon,
+    float post_epsilon, const float* __restrict__ encoding_scale, uint8_t* __restrict__ encoded, int tile_rows) {
+  SandwichNormRow<T, 8, 1, kEncodeThreads, Terms>(residual, update, scale, post_scale, output, residual_out, hidden,
+                                                  epsilon, post_epsilon, encoding_scale, encoded, tile_rows);
 }
 
 // ILP elements as SandwichNormRows holds them. Eight 16-bit elements stay packed in four registers, where element accesses
@@ -497,6 +533,49 @@ Status LaunchSandwichNorm(cudaStream_t stream, const T* residual, const T* updat
   return LaunchWithIlp<T, 1>(stream, residual, update, scale, post_scale, output, residual_out,
                              static_cast<int>(rows), hidden, epsilon, post_epsilon, allow_pdl);
 }
+
+bool CanEncodeSandwichNorm(int64_t rows, int64_t hidden, int terms) {
+  static onnxruntime::cuda::CudaPerDeviceFlag runs;
+  int device = 0;
+  int major = 0;
+  int minor = 0;
+  if (nvfp4_terms::Bytes(rows, hidden, terms) == 0 || hidden > 8 * kEncodeThreads) return false;
+  if (cudaGetDevice(&device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    return false;
+  }
+  return major == 12 && minor == 0 && runs.Get([](int /*device*/) {
+    return onnxruntime::cuda::KernelImagesAtLeast(120, SandwichNormEncodeKernel<half, 3>);
+  });
+}
+
+template <typename T>
+Status LaunchSandwichNormEncode(cudaStream_t stream, const T* residual, const T* update, const float* scale,
+                                const float* post_scale, T* output, T* residual_out, int rows, int hidden, float epsilon,
+                                float post_epsilon, const float* encoding_scale, int terms, uint8_t* encoded) {
+  static onnxruntime::cuda::CudaPerDeviceFlag two_terms, three_terms;
+  // An SM keeps its split of shared memory and L1 while a block runs. With the split of the products behind it, their blocks
+  // can start beside this kernel's.
+  if (terms == 2) {
+    onnxruntime::cuda::PreferSharedMemory<&SandwichNormEncodeKernel<T, 2>>();
+  } else {
+    onnxruntime::cuda::PreferSharedMemory<&SandwichNormEncodeKernel<T, 3>>();
+  }
+  return CUDA_CALL(onnxruntime::cuda::LaunchKernelPdl(
+      terms == 2 ? two_terms : three_terms,
+      terms == 2 ? SandwichNormEncodeKernel<T, 2> : SandwichNormEncodeKernel<T, 3>, dim3(rows), dim3(kEncodeThreads), 0,
+      stream, residual, update, scale, post_scale, output, residual_out, hidden, epsilon, post_epsilon, encoding_scale,
+      encoded, nvfp4_terms::TileRows(rows)));
+}
+
+#define INSTANTIATE_ENCODE(T)                                                                                 \
+  template Status LaunchSandwichNormEncode<T>(cudaStream_t, const T*, const T*, const float*, const float*, T*, \
+                                              T*, int, int, float, float, const float*, int, uint8_t*);
+INSTANTIATE_ENCODE(half)
+INSTANTIATE_ENCODE(__nv_bfloat16)
+#undef INSTANTIATE_ENCODE
 
 #define INSTANTIATE(T)                                                                                \
   template Status LaunchSandwichNorm<T>(cudaStream_t, const T*, const T*, const float*, const float*, \

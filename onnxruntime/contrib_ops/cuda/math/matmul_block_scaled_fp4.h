@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include <mutex>
+#include <vector>
+
 #include "contrib_ops/cuda/math/matmul_block_scaled_fp4_tiling.h"
 #include "core/providers/cuda/cuda_kernel.h"
 
@@ -15,28 +18,85 @@ namespace onnxruntime::contrib::cuda {
 // The weight is dequantized to the activation type (FP16/BF16) and multiplied with the FP16/BF16
 // activation, on any CUDA architecture. SM 12.x also has products on its FP4 tensor cores, see
 // docs/contrib_ops/cuda/matmul_block_scaled_fp4.md.
-class MatMulBlockQuantizedFp4Weight final : public onnxruntime::cuda::CudaKernel {
+class NvFp4Product : public onnxruntime::cuda::CudaKernel {
+ protected:
+  explicit NvFp4Product(const OpKernelInfo& info);
+
+  // The tensors of a product and which of them are initializers. Kernels may read those before the kernel in front ends.
+  struct Operands {
+    const Tensor* b;
+    const Tensor* weight_scale;
+    const Tensor* weight_scale_2;
+    const Tensor* input_scale;  // optional
+    const Tensor* bias;         // optional
+    bool constant_weights;
+    bool constant_input_scale;
+    bool swiglu;
+  };
+  static bool AreConstant(const OpKernelInfo& info, int first);
+  Status CheckOperands(const Operands& operands, int64_t& n, int64_t& k) const;
+
+  // y [m, n] (or [m, n / 2] with swiglu) = a [m, k] * the weights. encoded_a: a in the encoding of nvfp4_terms.h, or null.
+  template <typename T>
+  Status Multiply(OpKernelContext* context, const Operands& operands, const void* a, const Tensor* encoded_a, void* y,
+                  int m, int n, int k) const;
+
+  // Whether A is multiplied as a sum of `terms_` NVFP4 values.
+  bool UsesTerms(const Operands& operands, const void* a, int m, int n, int k) const;
+  // encoded_a when it fits the product. Models may hand over an encoding only for some row counts.
+  const void* EncodedInput(const Tensor* encoded_a, int m, int k) const;
+
+  int64_t block_size_;
+  int64_t input_terms_{1};
+  int terms_{3};
+  bool swiglu_{false};
+  bool w4a4_prefill_{false};
+  int sm_{0};
+
+ private:
+  // Prompt products on the FP4 tensor cores, with activations quantized to NVFP4.
+  template <typename T>
+  Status MultiplyW4A4(OpKernelContext* context, const Operands& operands, const void* a, void* y, int m, int n,
+                      int k) const;
+};
+
+class MatMulBlockQuantizedFp4Weight final : public NvFp4Product {
  public:
   explicit MatMulBlockQuantizedFp4Weight(const OpKernelInfo& info);
-
   Status ComputeInternal(OpKernelContext* context) const override;
 
  private:
   template <typename T>
   Status ComputeImpl(OpKernelContext* context) const;
 
-  // Prompt products on the FP4 tensor cores, with activations quantized to NVFP4.
-  template <typename T>
-  Status ComputeW4A4(OpKernelContext* context, const Tensor& a, const Tensor& b, const Tensor& weight_scale,
-                     const Tensor& weight_scale_2, const Tensor& input_scale, Tensor& y, int m, int n, int k) const;
-
-  int64_t block_size_;
-  int64_t input_terms_{1};
-  bool swiglu_{false};
-  bool w4a4_prefill_{false};
   bool constant_weights_{false};
   bool constant_input_scale_{false};
-  int sm_{0};
+};
+
+// The gate and up projection with SwiGLU and the down projection of an MLP. For few rows on SM 12.0 the second one starts
+// on the parts of the product that are there.
+class GatedMlpBlockQuantizedFp4Weight final : public NvFp4Product {
+ public:
+  explicit GatedMlpBlockQuantizedFp4Weight(const OpKernelInfo& info);
+  Status ComputeInternal(OpKernelContext* context) const override;
+
+ private:
+  template <typename T>
+  Status ComputeImpl(OpKernelContext* context) const;
+  // The words in which the first projection tells the second one what it has written. Each node and stream has its own: the
+  // next user of the same words would clear them while they are read.
+  Status ReadyWords(cudaStream_t stream, int words, uint32_t*& ready) const;
+
+  struct Ready {
+    cudaStream_t stream;
+    int words;
+    IAllocatorUniquePtr<uint32_t> data;
+  };
+  AllocatorPtr allocator_;
+  mutable std::mutex ready_mutex_;
+  mutable std::vector<Ready> ready_;
+  bool constant_weights_{false};
+  bool constant_input_scales_{false};
 };
 
 // Dequantizes NVFP4 (E2M1) weights with per-block E4M3 scales and a global fp32 scale into
@@ -112,11 +172,32 @@ size_t GetNvFp4PromptRowBytes(int m, int k, int terms);
 size_t GetNvFp4PromptScaleBytes(int n, int k);
 Status LaunchNvFp4PromptProduct(const NvFp4PromptParams& params, cudaStream_t stream);
 
-// The same product for 17..64 rows with three NVFP4 terms per activation, which is as exact as BF16 (`terms`, `scales` and
-// the terms of the prompts do not matter). The weights, their scales and `input_scale` must be constant: the kernels read
-// them before the kernel in front has finished. Needs K % 256 == 0; `rows` holds GetNvFp4VerifyRowBytes().
-bool IsNvFp4VerifyProductSupported(int m, int n, int k, const void* a, const void* b, const void* weight_scale);
-size_t GetNvFp4VerifyRowBytes(int m, int k);
-Status LaunchNvFp4VerifyProduct(const NvFp4PromptParams& params, cudaStream_t stream);
+// The product for 2 to 64 rows with activations as sums of 2 or 3 NVFP4 values, see nvfp4_terms.h.
+struct NvFp4TermsParams {
+  const void* a;  // [m, k], FP16 or BF16; not read when `encoded`
+  const void* b;
+  const void* weight_scale;
+  const float* weight_scale_2;
+  const float* input_scale;
+  void* y;
+  void* rows;    // nvfp4_terms::Bytes(m, k, terms): the encoded activations, or room for them
+  bool encoded;  // `rows` holds them
+  int m;
+  int n;
+  int k;
+  int terms;
+  bool is_bf16;
+  bool swiglu;
+};
+// The weights, their scales and `input_scale` must be constant: the kernels read them before the kernel in front has finished.
+bool IsNvFp4TermsProductSupported(int m, int n, int k, int terms, const void* a, const void* b, const void* weight_scale);
+Status LaunchNvFp4TermsProduct(const NvFp4TermsParams& params, cudaStream_t stream);
+
+// Both projections of a gated MLP as one pipeline: gate_up, whose `swiglu` product `down` takes; gate_up.y is not used and
+// down.rows is scratch. `ready` holds down.k / 64 words that no other call uses while this one runs. Both products must be
+// supported on their own.
+bool IsNvFp4GatedMlpSupported(int m, int n, int down_k, int num_sms);
+Status LaunchNvFp4GatedMlp(const NvFp4TermsParams& gate_up, const NvFp4TermsParams& down, uint32_t* ready,
+                           cudaStream_t stream);
 
 }  // namespace onnxruntime::contrib::cuda

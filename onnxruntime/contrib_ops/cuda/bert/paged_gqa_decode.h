@@ -67,6 +67,11 @@ struct PagedGqaDecodeParams {
   // Sequences whose first entry is -2 stay linear (causal).
   const int32_t* tree_parent_ids = nullptr;
   bool wgmma = false;  // PagedGqaDecodePlan::wgmma
+  // Optional second form of the output: `encoding_terms` NVFP4 values per element in units of the constant *encoding_scale,
+  // see math/nvfp4_terms.h. Written by the merge of the splits, see PagedGqaDecodeCanEncode.
+  int encoding_terms = 0;
+  const float* encoding_scale = nullptr;
+  uint8_t* encoded_output = nullptr;
 };
 
 // Query tokens per block and keys per tile of the SM 9.0 verify kernel (paged_gqa_verify_sm90.cu).
@@ -90,6 +95,9 @@ bool PagedGqaDecodeSupported(int num_heads, int kv_heads, int head_size, int blo
 // with at least this capacity use the warpgroup-MMA kernel on SM 9.0; < 0 disables it.
 PagedGqaDecodePlan PlanPagedGqaDecode(int tokens, int num_heads, int kv_heads, int block_size, int max_kv_len,
                                       int local_window, bool int4, int device_sm, int sm_count, int wgmma_min_kv_len);
+
+// Whether the plan's launch can write encoded_output on this device.
+bool PagedGqaDecodeCanEncode(const PagedGqaDecodePlan& plan, int tokens, int num_heads, int terms, int device_sm);
 
 size_t PagedGqaDecodePartialOutBytes(int tokens, int kv_heads, int splits);
 size_t PagedGqaDecodePartialMlBytes(int tokens, int kv_heads, int splits);

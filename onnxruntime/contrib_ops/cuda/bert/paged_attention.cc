@@ -16,6 +16,7 @@
 #include "contrib_ops/cuda/utils/dump_cuda_tensor.h"
 #include "contrib_ops/cuda/bert/paged_attention_impl.h"
 #include "contrib_ops/cuda/bert/paged_attention.h"
+#include "contrib_ops/cuda/math/nvfp4_terms.h"
 #include "contrib_ops/cuda/bert/tree_parent_ids_cuda_helper.h"
 #include "contrib_ops/cpu/bert/paged_attention_helper.h"
 #include "contrib_ops/cuda/bert/flash_attention/flash_api.h"
@@ -34,6 +35,9 @@ namespace onnxruntime {
 namespace contrib {
 namespace cuda {
 
+// Optional input and output of PagedAttention for its output in NVFP4 values.
+constexpr int kEncodingScaleInput = 25;
+constexpr int kEncodedOutput = 5;
 constexpr int kFlashSplitKvMinSequenceLength = 512;
 // cuDNN prefill: the smallest query count it takes (shorter steps stay on FlashAttention) and the smallest key capacity
 // of its graphs (the key capacity does not affect their speed, so one graph covers every context up to 1M keys).
@@ -172,6 +176,13 @@ PagedAttention<T, TK, TV>::PagedAttention(const OpKernelInfo& info)
   {
     const Tensor* constant = nullptr;
     k_scale_constant_ = info.TryGetConstantInput(14, &constant);
+    if (has_output(kEncodedOutput)) {
+      encoding_terms_ = static_cast<int>(info.GetAttrOrDefault<int64_t>("terms", static_cast<int64_t>(0)));
+      ORT_ENFORCE(encoding_terms_ == 2 || encoding_terms_ == 3, "PagedAttention: encoded_output needs terms = 2 or 3.");
+      ORT_ENFORCE(info.TryGetConstantInput(kEncodingScaleInput, &constant),
+                  "PagedAttention: encoded_output needs a constant encoding_scale.");
+      ORT_ENFORCE(!InputExists(info, 17), "PagedAttention: encoded_output is not supported with rel_query.");
+    }
     qk_norm_weights_constant_ = info.TryGetConstantInput(12, &constant) && info.TryGetConstantInput(13, &constant);
   }
   rotary_interleaved_ = info.GetAttrOrDefault<int64_t>("rotary_interleaved", 0) == 1;
@@ -480,6 +491,7 @@ Status PagedAttention<T, TK, TV>::ComputeInternal(OpKernelContext* context) cons
                                  std::is_same_v<TV, MLFloat16> && rel_query_probe == nullptr &&
                                  (!k_format_.IsAuto() || !v_format_.IsAuto());
   if (use_kv_format_path_ || bf16_fp16_non_rel) {
+    ORT_RETURN_IF(encoding_terms_ > 0, "PagedAttention: encoded_output is not supported with KV cache formats.");
     return ComputeKvFormat(context);
   }
   if constexpr (!std::is_same_v<TK, TV>) {
@@ -1020,6 +1032,7 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
     // Empty query input: output is already shaped [0, hidden_size], and the cache outputs
     // alias the input caches (verified above), so no backend kernel or cache update is needed.
     if (parameters.token_count == 0) {
+      if (encoding_terms_ > 0) context->Output(kEncodedOutput, TensorShape({0}));
       return Status::OK();
     }
     if (parameters.num_blocks <= 0) {
@@ -1604,6 +1617,14 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
             device_prop.multiProcessorCount, wgmma_min_kv_len);
       }
     }
+    Tensor* encoded_output = nullptr;
+    if (encoding_terms_ > 0) {
+      const bool encodes = use_gqa_decode && skip_input_sanitizer_ &&
+                           PagedGqaDecodeCanEncode(gqa_decode_plan, parameters.token_count, parameters.num_heads,
+                                                   encoding_terms_, device_prop.major * 10 + device_prop.minor);
+      const size_t bytes = encodes ? nvfp4_terms::Bytes(parameters.token_count, parameters.hidden_size, encoding_terms_) : 0;
+      encoded_output = context->Output(kEncodedOutput, TensorShape({static_cast<int64_t>(bytes)}));
+    }
     if (gqa_only_step && !use_gqa_decode) {
       // No XQA kernel exists for this step: one the GQA kernel cannot take uses the portable paged kernels.
       use_xqa_decode = false;
@@ -2050,6 +2071,11 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
     data.gqa_decode_wgmma = gqa_decode_plan.wgmma;
     data.gqa_partial_o = reinterpret_cast<float*>(gqa_partial_o_buffer.get());
     data.gqa_partial_ml = reinterpret_cast<float*>(gqa_partial_ml_buffer.get());
+    if (encoded_output != nullptr && encoded_output->SizeInBytes() > 0) {
+      data.encoding_terms = encoding_terms_;
+      data.encoding_scale = context->Input<Tensor>(kEncodingScaleInput)->Data<float>();
+      data.encoded_output = encoded_output->MutableData<uint8_t>();
+    }
     data.k_scale_constant = k_scale_constant_;
     data.qk_norm_weights_constant = qk_norm_weights_constant_;
     data.vectorized_qk_prologue = enable_vectorized_qk_prologue_;

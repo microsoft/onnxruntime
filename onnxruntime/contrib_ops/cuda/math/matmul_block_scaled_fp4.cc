@@ -13,6 +13,7 @@
 #include "core/platform/env_var_utils.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "contrib_ops/cuda/llm/common/tma_gemv.h"
+#include "contrib_ops/cuda/math/nvfp4_terms.h"
 #include "contrib_ops/cuda/math/swiglu_impl.h"
 
 namespace onnxruntime::contrib::cuda {
@@ -30,6 +31,17 @@ ONNX_OPERATOR_KERNEL_EX(
         .TypeConstraint("T3", BuildKernelDefConstraints<float>()),
     MatMulBlockQuantizedFp4Weight);
 
+ONNX_OPERATOR_KERNEL_EX(
+    GatedMlpBlockQuantizedFp4Weight,
+    kMSDomain,
+    1,
+    kCudaExecutionProvider,
+    (*KernelDefBuilder::Create())
+        .TypeConstraint("T", BuildKernelDefConstraints<MLFloat16, BFloat16>())
+        .TypeConstraint("T1", BuildKernelDefConstraints<uint8_t>())
+        .TypeConstraint("T2", BuildKernelDefConstraints<float>()),
+    GatedMlpBlockQuantizedFp4Weight);
+
 namespace {
 
 // Rows from which the FP4 tensor cores run a product. Quantizing the activations and repacking the scales has to pay off.
@@ -37,7 +49,7 @@ constexpr int kW4A4MinRows = 65;
 
 }  // namespace
 
-MatMulBlockQuantizedFp4Weight::MatMulBlockQuantizedFp4Weight(const OpKernelInfo& info) : CudaKernel(info) {
+NvFp4Product::NvFp4Product(const OpKernelInfo& info) : CudaKernel(info) {
   block_size_ = info.GetAttrOrDefault<int64_t>("block_size", static_cast<int64_t>(16));
   ORT_ENFORCE(block_size_ > 0, "block_size must be positive, got ", block_size_);
   sm_ = GetDeviceProp().major * 10 + GetDeviceProp().minor;
@@ -46,28 +58,71 @@ MatMulBlockQuantizedFp4Weight::MatMulBlockQuantizedFp4Weight(const OpKernelInfo&
   swiglu_ = activation == "swiglu";
   input_terms_ = info.GetAttrOrDefault<int64_t>("input_terms", static_cast<int64_t>(1));
   ORT_ENFORCE(input_terms_ == 1 || input_terms_ == 2, "input_terms must be 1 or 2, got ", input_terms_);
+  const int64_t terms = info.GetAttrOrDefault<int64_t>("terms", static_cast<int64_t>(3));
+  ORT_ENFORCE(terms == 2 || terms == 3, "terms must be 2 or 3, got ", terms);
+  terms_ = static_cast<int>(terms);
   const std::string w4a4 =
       info.GetConfigOptions()
           .GetConfigEntry(kOrtSessionOptionsCudaMatMulFp4W4A4Prefill)
           .value_or(ParseEnvironmentVariableWithDefault<std::string>("ORT_MATMUL_FP4_W4A4_PREFILL", "0"));
   ORT_ENFORCE(w4a4 == "0" || w4a4 == "1", "Invalid FP4 prefill option '", w4a4, "': expected 0 or 1.");
-  const Tensor* constant = nullptr;
-  constant_weights_ = info.TryGetConstantInput(1, &constant) && info.TryGetConstantInput(2, &constant) &&
-                      info.TryGetConstantInput(3, &constant);
-  constant_input_scale_ = info.TryGetConstantInput(4, &constant);
 #if defined(ORT_ENABLE_BLOCKQUANT_SM120)
   w4a4_prefill_ = w4a4 == "1" && sm_ / 10 == 12 && block_size_ == 16;
 #endif
 }
 
+bool NvFp4Product::AreConstant(const OpKernelInfo& info, int first) {
+  const Tensor* constant = nullptr;
+  return info.TryGetConstantInput(first, &constant) && info.TryGetConstantInput(first + 1, &constant) &&
+         info.TryGetConstantInput(first + 2, &constant);
+}
+
+Status NvFp4Product::CheckOperands(const Operands& o, int64_t& n, int64_t& k) const {
+  // N and K are derived from the packed weight shape [N, K/2] instead of from attributes.
+  const auto& b_shape = o.b->Shape();
+  ORT_ENFORCE(b_shape.NumDimensions() == 2, "B must have shape [N, K/2], got ", b_shape.ToString(), ".");
+  n = b_shape[0];
+  k = b_shape[1] * 2;
+  const int64_t k_blocks = (k + block_size_ - 1) / block_size_;
+  const auto& weight_scale_shape = o.weight_scale->Shape();
+  ORT_ENFORCE(weight_scale_shape.NumDimensions() == 2 && weight_scale_shape[0] == n &&
+                  weight_scale_shape[1] == k_blocks,
+              "weight_scale must have shape [N, ceil(K/block_size)] = [", n, ", ", k_blocks, "], got ",
+              weight_scale_shape.ToString(), ".");
+  ORT_ENFORCE(o.weight_scale_2->Shape().Size() == 1, "weight_scale_2 must be a scalar.");
+  if (o.input_scale != nullptr) {
+    ORT_ENFORCE(o.input_scale->Shape().Size() == 1, "input_scale must be a scalar.");
+    // Used where the activations are encoded in NVFP4: prompts with the W4A4 option, and 2 to 64 rows on SM 12.0.
+  }
+  if (o.bias != nullptr) {
+    ORT_ENFORCE(o.bias->Shape().NumDimensions() == 1 && o.bias->Shape()[0] == n,
+                "bias must have shape [N] = [", n, "], got ", o.bias->Shape().ToString(), ".");
+  }
+  ORT_RETURN_IF_NOT(!o.swiglu || (n % 8 == 0 && o.bias == nullptr), "activation=swiglu needs N % 8 == 0 and no bias.");
+  return Status::OK();
+}
+
+bool NvFp4Product::UsesTerms([[maybe_unused]] const Operands& o, [[maybe_unused]] const void* a, [[maybe_unused]] int m,
+                             [[maybe_unused]] int n, [[maybe_unused]] int k) const {
+#if defined(ORT_ENABLE_BLOCKQUANT_SM120)
+  static const bool enabled = ParseEnvironmentVariableWithDefault<int>("ORT_TMA_GEMV", 1) != 0;
+  return enabled && sm_ == 120 && o.constant_weights && o.constant_input_scale && o.bias == nullptr &&
+         block_size_ == 16 &&
+         IsNvFp4TermsProductSupported(m, n, k, terms_, a, o.b->DataRaw(), o.weight_scale->DataRaw());
+#else
+  return false;
+#endif
+}
+
+const void* NvFp4Product::EncodedInput(const Tensor* encoded_a, int m, int k) const {
+  const size_t bytes = nvfp4_terms::Bytes(m, k, terms_);
+  return encoded_a != nullptr && bytes != 0 && encoded_a->SizeInBytes() == bytes ? encoded_a->DataRaw() : nullptr;
+}
+
 template <typename T>
-Status MatMulBlockQuantizedFp4Weight::ComputeW4A4([[maybe_unused]] OpKernelContext* context,
-                                                  [[maybe_unused]] const Tensor& a, [[maybe_unused]] const Tensor& b,
-                                                  [[maybe_unused]] const Tensor& weight_scale,
-                                                  [[maybe_unused]] const Tensor& weight_scale_2,
-                                                  [[maybe_unused]] const Tensor& input_scale,
-                                                  [[maybe_unused]] Tensor& y, [[maybe_unused]] int m,
-                                                  [[maybe_unused]] int n, [[maybe_unused]] int k) const {
+Status NvFp4Product::MultiplyW4A4([[maybe_unused]] OpKernelContext* context, [[maybe_unused]] const Operands& o,
+                                  [[maybe_unused]] const void* a, [[maybe_unused]] void* y, [[maybe_unused]] int m,
+                                  [[maybe_unused]] int n, [[maybe_unused]] int k) const {
 #if defined(ORT_ENABLE_BLOCKQUANT_SM120)
   const int terms = static_cast<int>(input_terms_);
   auto* stream = GetComputeStream(context);
@@ -75,12 +130,12 @@ Status MatMulBlockQuantizedFp4Weight::ComputeW4A4([[maybe_unused]] OpKernelConte
   auto scales = GetScratchBuffer<uint8_t>(GetNvFp4PromptScaleBytes(n, k), stream);
   auto rows = GetScratchBuffer<uint8_t>(GetNvFp4PromptRowBytes(m, k, terms), stream);
   NvFp4PromptParams params{};
-  params.a = a.DataRaw();
-  params.b = b.DataRaw();
-  params.weight_scale = weight_scale.DataRaw();
-  params.weight_scale_2 = weight_scale_2.Data<float>();
-  params.input_scale = input_scale.Data<float>();
-  params.y = y.MutableDataRaw();
+  params.a = a;
+  params.b = o.b->DataRaw();
+  params.weight_scale = o.weight_scale->DataRaw();
+  params.weight_scale_2 = o.weight_scale_2->Data<float>();
+  params.input_scale = o.input_scale->Data<float>();
+  params.y = y;
   params.rows = rows.get();
   params.scales = scales.get();
   params.m = m;
@@ -88,7 +143,7 @@ Status MatMulBlockQuantizedFp4Weight::ComputeW4A4([[maybe_unused]] OpKernelConte
   params.k = k;
   params.terms = terms;
   params.is_bf16 = std::is_same_v<T, BFloat16>;
-  params.swiglu = swiglu_;
+  params.swiglu = o.swiglu;
   return LaunchNvFp4PromptProduct(params, Stream(context));
 #else
   return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED, "The FP4 tensor core path needs a build for SM 12.x.");
@@ -96,77 +151,19 @@ Status MatMulBlockQuantizedFp4Weight::ComputeW4A4([[maybe_unused]] OpKernelConte
 }
 
 template <typename T>
-Status MatMulBlockQuantizedFp4Weight::ComputeImpl(OpKernelContext* context) const {
+Status NvFp4Product::Multiply(OpKernelContext* context, const Operands& o, const void* a,
+                              [[maybe_unused]] const Tensor* encoded_a, void* y, int m_i, int n_i, int k_i) const {
   typedef typename ToCudaType<T>::MappedType CudaT;
-
-  const Tensor* a = context->Input<Tensor>(0);
-  const Tensor* b = context->Input<Tensor>(1);
-  const Tensor* weight_scale = context->Input<Tensor>(2);
-  const Tensor* weight_scale_2 = context->Input<Tensor>(3);
-  const Tensor* input_scale = context->Input<Tensor>(4);  // optional
-  const Tensor* bias = context->Input<Tensor>(5);         // optional
-
-  const auto& a_shape = a->Shape();
-  ORT_ENFORCE(a_shape.NumDimensions() >= 1, "A must have rank at least 1.");
-
-  // N and K are derived from the packed weight shape [N, K/2] instead of from attributes.
-  const auto& b_shape = b->Shape();
-  ORT_ENFORCE(b_shape.NumDimensions() == 2, "B must have shape [N, K/2], got ", b_shape.ToString(), ".");
-  const int64_t n = b_shape[0];
-  const int64_t k = b_shape[1] * 2;
-  ORT_ENFORCE(a_shape[a_shape.NumDimensions() - 1] == k,
-              "A's last dimension (", a_shape[a_shape.NumDimensions() - 1],
-              ") must equal K (", k, ") derived from B's shape ", b_shape.ToString(), ".");
-
-  const int64_t k_blocks = (k + block_size_ - 1) / block_size_;
-  const auto& weight_scale_shape = weight_scale->Shape();
-  ORT_ENFORCE(weight_scale_shape.NumDimensions() == 2 && weight_scale_shape[0] == n &&
-                  weight_scale_shape[1] == k_blocks,
-              "weight_scale must have shape [N, ceil(K/block_size)] = [", n, ", ", k_blocks, "], got ",
-              weight_scale_shape.ToString(), ".");
-  ORT_ENFORCE(weight_scale_2->Shape().Size() == 1, "weight_scale_2 must be a scalar.");
-  if (input_scale != nullptr) {
-    ORT_ENFORCE(input_scale->Shape().Size() == 1, "input_scale must be a scalar.");
-    // Used where the activations are encoded in NVFP4: prompts with the W4A4 option, and 17 to 64 rows on SM 12.0.
-  }
-  if (bias != nullptr) {
-    ORT_ENFORCE(bias->Shape().NumDimensions() == 1 && bias->Shape()[0] == n,
-                "bias must have shape [N] = [", n, "], got ", bias->Shape().ToString(), ".");
-  }
-
-  if (swiglu_) {
-    ORT_RETURN_IF_NOT(n % 8 == 0 && bias == nullptr, "activation=swiglu needs N % 8 == 0 and no bias.");
-  }
-
-  constexpr bool transa = false;
-  constexpr bool transb = true;
-  MatMulComputeHelper helper;
-  TensorShape b_logical_shape({n, k});
-  ORT_RETURN_IF_ERROR(helper.Compute(a_shape, b_logical_shape, transa, transb));
-
-  TensorShape y_shape = helper.OutputShape();
-  if (swiglu_) y_shape[y_shape.NumDimensions() - 1] = n / 2;
-  Tensor* Y = context->Output(0, y_shape);
-  if (Y->Shape().Size() == 0) {
-    return Status::OK();
-  }
-
-  const int m_i = SafeInt<int>(helper.M());
-  const int n_i = SafeInt<int>(helper.N());
-  const int k_i = SafeInt<int>(helper.K());
+  const Tensor *b = o.b, *weight_scale = o.weight_scale, *weight_scale_2 = o.weight_scale_2, *bias = o.bias;
+  const bool swiglu = o.swiglu;
 
   // Degenerate K == 0 reduces to an empty sum, so Y is zero plus the optional bias. Handle it
   // here so that the specialized paths below can assume K > 0 (K % 32 == 0 is also true for 0).
   if (k_i == 0) {
-    CUDA_RETURN_IF_ERROR(cudaMemsetAsync(Y->MutableDataRaw(), 0, Y->SizeInBytes(), Stream(context)));
+    CUDA_RETURN_IF_ERROR(cudaMemsetAsync(y, 0, sizeof(T) * m_i * (swiglu ? n_i / 2 : n_i), Stream(context)));
     if (bias != nullptr) {
-      ORT_RETURN_IF_ERROR(LaunchAddBiasNvFp4(
-          Y->MutableDataRaw(),
-          bias->DataRaw(),
-          m_i,
-          n_i,
-          std::is_same<T, BFloat16>::value,
-          Stream(context)));
+      ORT_RETURN_IF_ERROR(LaunchAddBiasNvFp4(y, bias->DataRaw(), m_i, n_i, std::is_same<T, BFloat16>::value,
+                                             Stream(context)));
     }
     return Status::OK();
   }
@@ -176,71 +173,60 @@ Status MatMulBlockQuantizedFp4Weight::ComputeImpl(OpKernelContext* context) cons
   // [N, K] dequant scratch buffer and the cuBLAS GEMM (which is underutilized at M == 1). The
   // bound covers a speculative step, which packs several tokens per request into one M.
 #if defined(ORT_ENABLE_BLOCKQUANT_SM120)
-  if (constant_weights_ && bias == nullptr && block_size_ == 16) {
+  if (o.constant_weights && bias == nullptr && block_size_ == 16) {
+    // Up to 16 rows the BF16 product is as fast, unless the activations come encoded.
+    const void* encoded = EncodedInput(encoded_a, m_i, k_i);
+    if ((encoded != nullptr || m_i > 16) && UsesTerms(o, a, m_i, n_i, k_i)) {
+      IAllocatorUniquePtr<uint8_t> rows;
+      if (encoded == nullptr) {
+        rows = GetScratchBuffer<uint8_t>(nvfp4_terms::Bytes(m_i, k_i, terms_), GetComputeStream(context));
+      }
+      NvFp4TermsParams params{a, b->DataRaw(), weight_scale->DataRaw(), weight_scale_2->Data<float>(),
+                              o.input_scale->Data<float>(), y, encoded != nullptr ? const_cast<void*>(encoded) : rows.get(),
+                              encoded != nullptr, m_i, n_i, k_i, terms_, std::is_same_v<T, BFloat16>, swiglu};
+      return LaunchNvFp4TermsProduct(params, Stream(context));
+    }
     namespace tma = onnxruntime::llm::kernels::tma_gemv;
     tma::Params params{};
     params.format = tma::WeightFormat::kNvfp4;
-    params.act = a->DataRaw();
+    params.act = a;
     params.weights = b->DataRaw();
     params.weight_scales = weight_scale->DataRaw();
     params.global_scale = weight_scale_2->Data<float>();
-    params.out = Y->MutableDataRaw();
+    params.out = y;
     params.m = m_i;
     params.n = n_i;
     params.k = k_i;
     params.is_bf16 = std::is_same_v<T, BFloat16>;
-    params.swiglu = swiglu_;
+    params.swiglu = swiglu;
     static const bool enabled = ParseEnvironmentVariableWithDefault<int>("ORT_TMA_GEMV", 1) != 0;
-    if (enabled && constant_input_scale_ && sm_ == 120 &&
-        IsNvFp4VerifyProductSupported(m_i, n_i, k_i, a->DataRaw(), b->DataRaw(), weight_scale->DataRaw())) {
-      auto rows = GetScratchBuffer<uint8_t>(GetNvFp4VerifyRowBytes(m_i, k_i), GetComputeStream(context));
-      NvFp4PromptParams verify{};
-      verify.a = a->DataRaw();
-      verify.b = b->DataRaw();
-      verify.weight_scale = weight_scale->DataRaw();
-      verify.weight_scale_2 = weight_scale_2->Data<float>();
-      verify.input_scale = input_scale->Data<float>();
-      verify.y = Y->MutableDataRaw();
-      verify.rows = rows.get();
-      verify.m = m_i;
-      verify.n = n_i;
-      verify.k = k_i;
-      verify.is_bf16 = std::is_same_v<T, BFloat16>;
-      verify.swiglu = swiglu_;
-      return LaunchNvFp4VerifyProduct(verify, Stream(context));
-    }
     if (enabled && tma::IsSupported(params, sm_) && tma::Launch(params, Stream(context))) return Status::OK();
   }
-#endif
-
-#if defined(ORT_ENABLE_BLOCKQUANT_SM120)
-  if (w4a4_prefill_ && input_scale != nullptr && bias == nullptr && m_i >= kW4A4MinRows &&
-      IsNvFp4PromptProductSupported(n_i, k_i, a->DataRaw(), Y->DataRaw())) {
+  if (w4a4_prefill_ && o.input_scale != nullptr && bias == nullptr && m_i >= kW4A4MinRows &&
+      IsNvFp4PromptProductSupported(n_i, k_i, a, y)) {
     cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
     CUDA_RETURN_IF_ERROR(cudaStreamIsCapturing(Stream(context), &capture));
-    if (capture == cudaStreamCaptureStatusNone) {
-      return ComputeW4A4<T>(context, *a, *b, *weight_scale, *weight_scale_2, *input_scale, *Y, m_i, n_i, k_i);
-    }
+    if (capture == cudaStreamCaptureStatusNone) return MultiplyW4A4<T>(context, o, a, y, m_i, n_i, k_i);
   }
 #endif
 
   // The other paths compute the plain product. SwiGLU then reads it from a staging buffer.
   IAllocatorUniquePtr<T> staging;
-  void* product = Y->MutableDataRaw();
-  if (swiglu_) {
+  void* product = y;
+  if (swiglu) {
     staging = GetScratchBuffer<T>(SafeInt<size_t>(m_i) * n_i, GetComputeStream(context));
     product = staging.get();
   }
   const auto finish = [&]() {
-    return swiglu_ ? LaunchSwiGLUBlock4<T>(Stream(context), m_i, n_i, staging.get(), n_i, Y->MutableData<T>(), n_i / 2)
-                   : Status::OK();
+    return swiglu ? LaunchSwiGLUBlock4<T>(Stream(context), m_i, n_i, staging.get(), n_i, static_cast<T*>(y), n_i / 2)
+                  : Status::OK();
   };
 
   const int gemv_max_m = MatMulBlockQuantizedFp4WeightGemvMaxM(k_i, GetDeviceProp());
   if (m_i > 0 && m_i <= gemv_max_m && block_size_ == 16 && (k_i % 32 == 0)) {
     ORT_RETURN_IF_ERROR(LaunchMatMulBlockQuantizedFp4WeightGemv(
         product,
-        a->DataRaw(),
+        a,
         b->DataRaw(),
         weight_scale->DataRaw(),
         weight_scale_2->Data<float>(),
@@ -256,15 +242,15 @@ Status MatMulBlockQuantizedFp4Weight::ComputeImpl(OpKernelContext* context) cons
   }
 
   // Dequantize the packed NVFP4 weight into a scratch [N, K] buffer of the activation type.
-  IAllocatorUniquePtr<CudaT> b_dequant = GetScratchBuffer<CudaT>(SafeInt<size_t>(n) * SafeInt<size_t>(k),
+  IAllocatorUniquePtr<CudaT> b_dequant = GetScratchBuffer<CudaT>(SafeInt<size_t>(n_i) * k_i,
                                                                  GetComputeStream(context));
   ORT_RETURN_IF_ERROR(LaunchDequantizeNvFp4(
       b_dequant.get(),
       b->DataRaw(),
       weight_scale->DataRaw(),
       weight_scale_2->Data<float>(),
-      SafeInt<int>(n),
-      SafeInt<int>(k),
+      n_i,
+      k_i,
       SafeInt<int>(block_size_),
       std::is_same<T, BFloat16>::value,
       Stream(context)));
@@ -281,18 +267,18 @@ Status MatMulBlockQuantizedFp4Weight::ComputeImpl(OpKernelContext* context) cons
       k_i,
       &alpha,
       b_dequant.get(),
-      helper.Ldb(transb),
-      reinterpret_cast<const CudaT*>(a->DataRaw()),
-      helper.Lda(transa),
+      k_i,
+      reinterpret_cast<const CudaT*>(a),
+      k_i,
       &zero,
       reinterpret_cast<CudaT*>(product),
-      helper.Ldc(),
+      n_i,
       GetDeviceProp(),
       UseTF32()));
 
   if (bias != nullptr) {
     ORT_RETURN_IF_ERROR(LaunchAddBiasNvFp4(
-        Y->MutableDataRaw(),
+        y,
         bias->DataRaw(),
         m_i,
         n_i,
@@ -301,6 +287,35 @@ Status MatMulBlockQuantizedFp4Weight::ComputeImpl(OpKernelContext* context) cons
   }
 
   return finish();
+}
+
+MatMulBlockQuantizedFp4Weight::MatMulBlockQuantizedFp4Weight(const OpKernelInfo& info) : NvFp4Product(info) {
+  const Tensor* constant = nullptr;
+  constant_weights_ = AreConstant(info, 1);
+  constant_input_scale_ = info.TryGetConstantInput(4, &constant);
+}
+
+template <typename T>
+Status MatMulBlockQuantizedFp4Weight::ComputeImpl(OpKernelContext* context) const {
+  const Tensor* a = context->Input<Tensor>(0);
+  const Operands operands{context->Input<Tensor>(1), context->Input<Tensor>(2), context->Input<Tensor>(3),
+                          context->Input<Tensor>(4), context->Input<Tensor>(5), constant_weights_,
+                          constant_input_scale_, swiglu_};
+  const auto& a_shape = a->Shape();
+  ORT_ENFORCE(a_shape.NumDimensions() >= 1, "A must have rank at least 1.");
+  int64_t n = 0, k = 0;
+  ORT_RETURN_IF_ERROR(CheckOperands(operands, n, k));
+  ORT_ENFORCE(a_shape[a_shape.NumDimensions() - 1] == k,
+              "A's last dimension (", a_shape[a_shape.NumDimensions() - 1],
+              ") must equal K (", k, ") derived from B's shape ", operands.b->Shape().ToString(), ".");
+  MatMulComputeHelper helper;
+  ORT_RETURN_IF_ERROR(helper.Compute(a_shape, TensorShape({n, k}), /*transa=*/false, /*transb=*/true));
+  TensorShape y_shape = helper.OutputShape();
+  if (swiglu_) y_shape[y_shape.NumDimensions() - 1] = n / 2;
+  Tensor* y = context->Output(0, y_shape);
+  if (y->Shape().Size() == 0) return Status::OK();
+  return Multiply<T>(context, operands, a->DataRaw(), context->Input<Tensor>(6), y->MutableDataRaw(),
+                     SafeInt<int>(helper.M()), SafeInt<int>(helper.N()), SafeInt<int>(helper.K()));
 }
 
 Status MatMulBlockQuantizedFp4Weight::ComputeInternal(OpKernelContext* context) const {
@@ -313,6 +328,84 @@ Status MatMulBlockQuantizedFp4Weight::ComputeInternal(OpKernelContext* context) 
   }
   return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                          "MatMulBlockQuantizedFp4Weight only supports FP16 or BF16 activations.");
+}
+
+GatedMlpBlockQuantizedFp4Weight::GatedMlpBlockQuantizedFp4Weight(const OpKernelInfo& info)
+    : NvFp4Product(info), allocator_(info.GetAllocator(OrtMemTypeDefault)) {
+  const Tensor* constant = nullptr;
+  constant_weights_ = AreConstant(info, 1) && AreConstant(info, 5);
+  constant_input_scales_ = info.TryGetConstantInput(4, &constant) && info.TryGetConstantInput(8, &constant);
+}
+
+Status GatedMlpBlockQuantizedFp4Weight::ReadyWords(cudaStream_t stream, int words, uint32_t*& ready) const {
+  const std::lock_guard<std::mutex> lock(ready_mutex_);
+  for (const auto& entry : ready_) {
+    if (entry.stream == stream && entry.words >= words) {
+      ready = entry.data.get();
+      return Status::OK();
+    }
+  }
+  ready_.push_back({stream, words, IAllocator::MakeUniquePtr<uint32_t>(allocator_, words, /*use_reserve=*/true)});
+  ready = ready_.back().data.get();
+  ORT_RETURN_IF(ready == nullptr, "GatedMlpBlockQuantizedFp4Weight: out of memory.");
+  return Status::OK();
+}
+
+template <typename T>
+Status GatedMlpBlockQuantizedFp4Weight::ComputeImpl(OpKernelContext* context) const {
+  const Tensor* a = context->Input<Tensor>(0);
+  const Operands gate_up{context->Input<Tensor>(1), context->Input<Tensor>(2), context->Input<Tensor>(3),
+                         context->Input<Tensor>(4), nullptr, constant_weights_, constant_input_scales_, true};
+  const Operands down{context->Input<Tensor>(5), context->Input<Tensor>(6), context->Input<Tensor>(7),
+                      context->Input<Tensor>(8), nullptr, constant_weights_, constant_input_scales_, false};
+  const Tensor* encoded_a = context->Input<Tensor>(9);
+  int64_t gate_up_n = 0, k = 0, n = 0, down_k = 0;
+  ORT_RETURN_IF_ERROR(CheckOperands(gate_up, gate_up_n, k));
+  ORT_RETURN_IF_ERROR(CheckOperands(down, n, down_k));
+  ORT_RETURN_IF_NOT(gate_up_n == 2 * down_k, "The gate and up projection must have twice as many outputs (", gate_up_n,
+                    ") as the down projection has inputs (", down_k, ").");
+  const auto& a_shape = a->Shape();
+  ORT_RETURN_IF_NOT(a_shape.NumDimensions() >= 1 && a_shape[a_shape.NumDimensions() - 1] == k,
+                    "A must have shape [..., ", k, "], got ", a_shape.ToString(), ".");
+  TensorShape y_shape = a_shape;
+  y_shape[y_shape.NumDimensions() - 1] = n;
+  Tensor* y = context->Output(0, y_shape);
+  if (y_shape.Size() == 0) return Status::OK();
+  const int m_i = SafeInt<int>(y_shape.Size() / n), k_i = SafeInt<int>(k), gate_up_n_i = SafeInt<int>(gate_up_n);
+  const int n_i = SafeInt<int>(n), down_k_i = SafeInt<int>(down_k);
+
+#if defined(ORT_ENABLE_BLOCKQUANT_SM120)
+  if (UsesTerms(gate_up, a->DataRaw(), m_i, gate_up_n_i, k_i) &&
+      UsesTerms(down, y->DataRaw(), m_i, n_i, down_k_i) &&
+      IsNvFp4GatedMlpSupported(m_i, gate_up_n_i, down_k_i, GetDeviceProp().multiProcessorCount)) {
+    const void* encoded = EncodedInput(encoded_a, m_i, k_i);
+    IAllocatorUniquePtr<uint8_t> rows;
+    if (encoded == nullptr) {
+      rows = GetScratchBuffer<uint8_t>(nvfp4_terms::Bytes(m_i, k_i, terms_), GetComputeStream(context));
+    }
+    auto product = GetScratchBuffer<uint8_t>(nvfp4_terms::Bytes(m_i, down_k_i, terms_), GetComputeStream(context));
+    uint32_t* ready = nullptr;
+    ORT_RETURN_IF_ERROR(ReadyWords(Stream(context), down_k_i / nvfp4_terms::kStepValues, ready));
+    constexpr bool kIsBf16 = std::is_same_v<T, BFloat16>;
+    const NvFp4TermsParams first{a->DataRaw(), gate_up.b->DataRaw(), gate_up.weight_scale->DataRaw(),
+                                 gate_up.weight_scale_2->Data<float>(), gate_up.input_scale->Data<float>(), nullptr,
+                                 encoded != nullptr ? const_cast<void*>(encoded) : rows.get(), encoded != nullptr,
+                                 m_i, gate_up_n_i, k_i, terms_, kIsBf16, true};
+    const NvFp4TermsParams second{nullptr, down.b->DataRaw(), down.weight_scale->DataRaw(),
+                                  down.weight_scale_2->Data<float>(), down.input_scale->Data<float>(),
+                                  y->MutableDataRaw(), product.get(), true, m_i, n_i, down_k_i, terms_, kIsBf16, false};
+    return LaunchNvFp4GatedMlp(first, second, ready, Stream(context));
+  }
+#endif
+
+  auto product = GetScratchBuffer<T>(SafeInt<size_t>(m_i) * down_k_i, GetComputeStream(context));
+  ORT_RETURN_IF_ERROR(Multiply<T>(context, gate_up, a->DataRaw(), encoded_a, product.get(), m_i, gate_up_n_i, k_i));
+  return Multiply<T>(context, down, product.get(), nullptr, y->MutableDataRaw(), m_i, n_i, down_k_i);
+}
+
+Status GatedMlpBlockQuantizedFp4Weight::ComputeInternal(OpKernelContext* context) const {
+  return context->Input<Tensor>(0)->IsDataType<BFloat16>() ? ComputeImpl<BFloat16>(context)
+                                                           : ComputeImpl<MLFloat16>(context);
 }
 
 }  // namespace onnxruntime::contrib::cuda
