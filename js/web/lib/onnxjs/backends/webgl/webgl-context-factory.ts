@@ -8,19 +8,6 @@ import { WebGLContext } from './webgl-context';
 const cache: { [contextId: string]: WebGLContext } = {};
 
 /**
- * Returns true if any cached WebGL context (WebGL2 or WebGL1) has been lost,
- * without creating a new context.
- */
-export function hasLostCachedWebGLContext(): boolean {
-  for (const ctx of Object.values(cache)) {
-    if (ctx?.gl && typeof ctx.gl.isContextLost === 'function' && ctx.gl.isContextLost()) {
-      return true;
-    }
-  }
-  return false;
-}
-
-/**
  * This factory function creates proper WebGLRenderingContext based on
  * the current browsers capabilities
  * The order is from higher/most recent versions to most basic

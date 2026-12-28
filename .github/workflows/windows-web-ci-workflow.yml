@@ -361,18 +361,6 @@ jobs:
         with:
           node-version: "24.x"
 
-      - name: Setup Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-          architecture: x64
-
-      - name: Restore test resume state
-        uses: ./.github/actions/restore-test-resume-state
-        with:
-          job_key: ${{ inputs.job_name }}_test_onnxruntime_web_webnn
-          state_file: ${{ runner.temp }}/test-resume/test-resume-state.json
-
       - name: Download WebAssembly artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -408,19 +396,12 @@ jobs:
         shell: cmd
         run: |
           mkdir ${{ runner.temp }}\web\test\webnn-jsep
-          python "${{ github.workspace }}\tools\ci_build\test_resume.py" run-step --step-id webnn-jsep --mode web --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" --job-key "${{ inputs.job_name }}_test_onnxruntime_web_webnn" --shell-cmd "npm test -- suite0 -b=webnn --webnn-device-type=cpu -e=chrome --user-data-dir=${{ runner.temp }}\web\test\webnn-jsep --chromium-flags=--enable-logging --chromium-flags=--v=1"
+          npm test -- suite0 -b=webnn --webnn-device-type=cpu -e=chrome --user-data-dir=${{ runner.temp }}\web\test\webnn-jsep --chromium-flags=--enable-logging --chromium-flags=--v=1
         working-directory: ${{ github.workspace }}\js\web
 
       - name: Run ort-web tests - WebNN (WebGPU EP build)
         shell: cmd
         run: |
           mkdir ${{ runner.temp }}\web\test\webnn-webgpu-ep
-          python "${{ github.workspace }}\tools\ci_build\test_resume.py" run-step --step-id webnn-webgpu-ep --mode web --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" --job-key "${{ inputs.job_name }}_test_onnxruntime_web_webnn" --shell-cmd "npm test --webgpu-ep -- suite0 -b=webnn --webnn-device-type=cpu -e=chrome --user-data-dir=${{ runner.temp }}\web\test\webnn-webgpu-ep --chromium-flags=--enable-logging --chromium-flags=--v=1"
+          npm test --webgpu-ep -- suite0 -b=webnn --webnn-device-type=cpu -e=chrome --user-data-dir=${{ runner.temp }}\web\test\webnn-webgpu-ep --chromium-flags=--enable-logging --chromium-flags=--v=1
         working-directory: ${{ github.workspace }}\js\web
-
-      - name: Save test resume state on failure
-        if: failure()
-        uses: ./.github/actions/save-test-resume-state
-        with:
-          job_key: ${{ inputs.job_name }}_test_onnxruntime_web_webnn
-          state_file: ${{ runner.temp }}/test-resume/test-resume-state.json

@@ -1334,6 +1334,28 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
                         self.assertTrue(has_save, f"{job_id} missing save-test-resume-state")
                         self.assertEqual(len(keys), 1, f"{job_id} has mismatched job_keys: {sorted(keys)}")
 
+    def test_non_webgpu_jobs_do_not_enable_test_resume(self):
+        import yaml  # noqa: PLC0415
+
+        # macOS workflow serves CPU/CoreML/XNNPACK/WebGPU: resume steps must stay gated on `inputs.use_webgpu`.
+        mac_doc = yaml.safe_load(
+            (ROOT / ".github/workflows/macos-ci-build-and-test-workflow.yml").read_text(encoding="utf-8")
+        )
+        for step in mac_doc["jobs"]["build-and-test"]["steps"]:
+            uses = step.get("uses", "")
+            if uses in {"./.github/actions/restore-test-resume-state", "./.github/actions/save-test-resume-state"}:
+                self.assertIn("inputs.use_webgpu", step.get("if", ""))
+            run_text = step.get("run", "") or ""
+            if "--test_resume_state_file" in run_text:
+                self.assertIn("inputs.use_webgpu", run_text)
+
+        # Windows Web CI WebNN job must not enable WebGPU test resume.
+        web_doc = yaml.safe_load((ROOT / ".github/workflows/windows-web-ci-workflow.yml").read_text(encoding="utf-8"))
+        webnn_steps = web_doc["jobs"]["test_onnxruntime_web_webnn"]["steps"]
+        for step in webnn_steps:
+            self.assertNotIn("test-resume", step.get("uses", ""))
+            self.assertNotIn("test_resume.py", step.get("run", "") or "")
+
     def test_restore_action_selects_latest_available_prior_attempt(self):
         import yaml  # noqa: PLC0415
 
