@@ -548,20 +548,32 @@ class PosixEnv : public Env {
   common::Status CreateRandomAccessFileFromHandle(
       OrtFileHandle descriptor, std::unique_ptr<RandomAccessFile>& file) const override {
 #if defined(__linux__) || defined(__ANDROID__) || defined(__APPLE__)
-    ScopedFileDescriptor copy{fcntl(descriptor, F_DUPFD_CLOEXEC, 0)};
-    ORT_RETURN_IF(!copy.IsValid(), "Cannot duplicate external initializer descriptor: ", strerror(errno));
-    const int flags = fcntl(copy.Get(), F_GETFL);
-    ORT_RETURN_IF(flags < 0 || (flags & O_ACCMODE) != O_RDONLY,
-                  "External initializer descriptor must be open read-only.");
+    const auto validate_descriptor = [](int fd, struct stat& info) -> common::Status {
+      const int flags = fcntl(fd, F_GETFL);
+      ORT_RETURN_IF(flags < 0, "Cannot query external initializer descriptor: ", strerror(errno));
+      ORT_RETURN_IF((flags & O_ACCMODE) != O_RDONLY,
+                    "External initializer descriptor must be open read-only.");
 #ifdef O_PATH
-    ORT_RETURN_IF((flags & O_PATH) != 0, "External initializer descriptor must not be path-only.");
+      ORT_RETURN_IF((flags & O_PATH) != 0, "External initializer descriptor must not be path-only.");
 #endif
 #ifdef O_DIRECT
-    ORT_RETURN_IF((flags & O_DIRECT) != 0, "External initializer descriptor must not use O_DIRECT.");
+      ORT_RETURN_IF((flags & O_DIRECT) != 0, "External initializer descriptor must not use O_DIRECT.");
 #endif
-    struct stat info{};
-    ORT_RETURN_IF(fstat(copy.Get(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 0,
-                  "External initializer descriptor must identify a regular file.");
+      ORT_RETURN_IF(fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 0,
+                    "External initializer descriptor must identify a regular file.");
+      return Status::OK();
+    };
+
+    // Validate before duplicating so rejecting an invalid descriptor never closes a duplicate fd
+    // and inadvertently releases the caller's POSIX fcntl record locks on that file.
+    struct stat initial_info{};
+    ORT_RETURN_IF_ERROR(validate_descriptor(descriptor, initial_info));
+    ScopedFileDescriptor copy{fcntl(descriptor, F_DUPFD_CLOEXEC, 0)};
+    ORT_RETURN_IF(!copy.IsValid(), "Cannot duplicate external initializer descriptor: ", strerror(errno));
+    struct stat dup_info{};
+    ORT_RETURN_IF_ERROR(validate_descriptor(copy.Get(), dup_info));
+    ORT_RETURN_IF(dup_info.st_dev != initial_info.st_dev || dup_info.st_ino != initial_info.st_ino,
+                  "External initializer descriptor changed during duplication.");
     file = std::make_unique<PosixRandomAccessFile>(std::move(copy), "pre-opened initializer");
     return Status::OK();
 #else

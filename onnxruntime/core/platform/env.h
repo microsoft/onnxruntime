@@ -364,7 +364,9 @@ class Env {
    *   and the caller retains ownership of `handle`.
    * - `handle` must refer to a regular file: on Windows, a readable disk `HANDLE` (duplicated with
    *   read-only access); on supported POSIX platforms, a file descriptor already opened read-only
-   *   (`O_RDONLY`, without `O_PATH` or `O_DIRECT`).
+   *   (`O_RDONLY`, without `O_PATH` or `O_DIRECT`). On POSIX, destroying the returned `RandomAccessFile`
+   *   closes its duplicated descriptor, which per POSIX `close()` semantics releases any process-associated
+   *   `fcntl` record locks on that file.
    * - On failure, any provisional duplicate is closed and `file` is left unchanged.
    */
   virtual common::Status CreateRandomAccessFileFromHandle(
