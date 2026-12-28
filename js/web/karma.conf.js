@@ -8,8 +8,8 @@ const bundleMode = args['bundle-mode'] || 'dev'; // 'dev'|'perf'
 const karmaPlugins = args['karma-plugins'] || undefined;
 const timeoutMocha = args['timeout-mocha'] || 60000;
 const forceLocalHost = !!args['force-localhost'];
-const failedTestsOutput = args['failed-tests-output'] || undefined;
-const testFilterFile = args['test-filter-file'] || undefined;
+const failedTestsOutput = typeof args['failed-tests-output'] === 'string' ? args['failed-tests-output'] : undefined;
+const testFilterFile = typeof args['test-filter-file'] === 'string' ? args['test-filter-file'] : undefined;
 
 // user data directory; will be passed to the Edge/Chrome/ChromeCanary/Firefox launchers
 const userDataDir = args['user-data-dir'];
@@ -89,7 +89,7 @@ function createFailedTestsReporter(outputPath, expectedFilterTitles) {
         return;
       }
       total++;
-      const title = [...(result.suite || []), desc].filter(Boolean).join(' ');
+      const title = [...(result.suite || []), desc].filter(Boolean).join(' ').trim();
       if (title) {
         if (!executedSet.has(title)) {
           executedOrder.push(title);

@@ -78,6 +78,7 @@ runs:
         STATE_FILE: ${{ steps.prev.outputs.state_file }}
         STAGING_DIR: ${{ steps.prev.outputs.staging_dir }}
       run: |
+        import json
         import os
         import re
         import shutil
@@ -88,6 +89,19 @@ runs:
         attempt_raw = os.environ.get("RUN_ATTEMPT", "1").strip()
         run_attempt = int(attempt_raw) if attempt_raw.isdigit() else 1
 
+        def is_prior_attempt_state(path: Path) -> bool:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return False
+            ctx = data.get("context") if isinstance(data, dict) else None
+            stored_attempt = ctx.get("attempt") if isinstance(ctx, dict) else None
+            return (
+                isinstance(stored_attempt, int)
+                and not isinstance(stored_attempt, bool)
+                and 1 <= stored_attempt < run_attempt
+            )
+
         restored = "false"
         if staging_dir.is_dir() and run_attempt > 1:
             safe_key = re.sub(r"[^A-Za-z0-9._-]", "-", os.environ["JOB_KEY"])
@@ -96,14 +110,14 @@ runs:
             # places <file> directly under staging_dir/<file> (no artifact-name subdirectory).
             for attempt in range(run_attempt - 1, 0, -1):
                 candidate = staging_dir / f"test-resume-{safe_key}-attempt-{attempt}" / state_file.name
-                if candidate.is_file():
+                if candidate.is_file() and is_prior_attempt_state(candidate):
                     shutil.copy2(candidate, state_file)
                     restored = "true"
                     print(f"Restored test resume state from attempt {attempt}: {state_file}")
                     break
             if restored != "true":
                 flat_candidate = staging_dir / state_file.name
-                if flat_candidate.is_file():
+                if flat_candidate.is_file() and is_prior_attempt_state(flat_candidate):
                     shutil.copy2(flat_candidate, state_file)
                     restored = "true"
                     print(f"Restored test resume state from single downloaded artifact: {state_file}")

@@ -19,6 +19,7 @@ import contextlib
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -107,12 +108,17 @@ def load_resume_state(
     expected_job_key: str = "",
     expected_run_id: str | None = None,
     expected_sha: str | None = None,
+    allow_same_attempt: bool = False,
 ) -> dict[str, Any] | None:
-    """Load and validate a prior attempt's resume state.
+    """Load and validate a resume state file.
 
     Returns None (fail-closed -> full run) if resume is disabled, the file is
-    missing/unreadable/invalid JSON, the schema version differs, or the
-    persisted `(run_id, sha, job_key)` context does not match the current run.
+    missing/unreadable/invalid JSON, the schema version differs, the persisted
+    `(run_id, sha, job_key)` context does not match the current run, or (when
+    running in GitHub Actions with `GITHUB_RUN_ATTEMPT > 1`) the persisted
+    `context.attempt` fails the attempt-ordering check (`< current_attempt` by
+    default, or `<= current_attempt` when `allow_same_attempt=True` for
+    intra-attempt multi-step updates in the same job).
     """
     if is_resume_disabled() or not state_path:
         return None
@@ -139,6 +145,22 @@ def load_resume_state(
         return None
     if (ctx.get("job_key") or "") != expected_job_key:
         return None
+
+    raw_attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "").strip()
+    try:
+        current_attempt = int(raw_attempt) if raw_attempt else None
+    except ValueError:
+        current_attempt = None
+
+    if current_attempt is not None and current_attempt > 1:
+        stored_attempt = ctx.get("attempt")
+        if not isinstance(stored_attempt, int) or isinstance(stored_attempt, bool) or stored_attempt < 1:
+            return None
+        if allow_same_attempt:
+            if stored_attempt > current_attempt:
+                return None
+        elif stored_attempt >= current_attempt:
+            return None
 
     return data
 
@@ -1046,10 +1068,11 @@ def run_ctest_with_resume(
 
             for name in targets_to_run_full:
                 status = junit_results.get(name)
-                if status == "passed" or (status == "skipped" and proc.returncode == 0):
+                spec = spec_by_name[name]
+                has_dep_prop = any(p in {"DEPENDS", "FIXTURES_REQUIRED"} for p in spec.unsupported_direct_properties)
+                if status == "passed" or (status == "skipped" and (proc.returncode == 0 or not has_dep_prop)):
                     passed_tests.add(name)
                 else:
-                    spec = spec_by_name[name]
                     detail: dict[str, Any] = {"kind": "ctest"}
                     xml_p = spec.gtest_xml_path()
                     if xml_p is not None:
@@ -1245,7 +1268,7 @@ def _merge_path_env(env: dict[str, str], var_name: str, value: str, *, prepend: 
 
 
 def _write_pytest_resume_plugin(plugin_path: Path) -> None:
-    """Write a small pytest plugin that records cwd-relative executed and failed nodeids into a JSON report."""
+    """Write a small pytest plugin that filters and records cwd-relative nodeids via JSON env vars."""
     plugin_path.write_text(
         """import json
 import os
@@ -1259,12 +1282,19 @@ _FAILURE_MESSAGES = {}
 _COLLECTION_ERROR = False
 _ROOTPATH = None
 _INVOCATION_DIR = None
+_FILTER_NODEIDS = None
 
 
 def pytest_configure(config):
-    global _ROOTPATH, _INVOCATION_DIR
+    global _ROOTPATH, _INVOCATION_DIR, _FILTER_NODEIDS
     _ROOTPATH = Path(config.rootpath).resolve()
     _INVOCATION_DIR = Path(config.invocation_params.dir).resolve()
+    filter_file = os.environ.get("ORT_PYTEST_RESUME_FILTER")
+    if filter_file:
+        data = json.loads(Path(filter_file).read_text(encoding="utf-8"))
+        tests = data.get("tests") if isinstance(data, dict) else None
+        if isinstance(tests, list):
+            _FILTER_NODEIDS = {t for t in tests if isinstance(t, str) and t}
 
 
 def _normalize_nodeid(nodeid):
@@ -1282,6 +1312,21 @@ def _normalize_nodeid(nodeid):
     except ValueError:
         rel_posix = abs_path.as_posix()
     return f"{rel_posix}::{rest}" if rest else rel_posix
+
+
+def pytest_collection_modifyitems(session, config, items):
+    if not _FILTER_NODEIDS:
+        return
+    selected = []
+    deselected = []
+    for item in items:
+        if _normalize_nodeid(item.nodeid) in _FILTER_NODEIDS:
+            selected.append(item)
+        else:
+            deselected.append(item)
+    if deselected:
+        config.hook.pytest_deselected(items=deselected)
+        items[:] = selected
 
 
 def _record_executed(nid):
@@ -1321,6 +1366,9 @@ def pytest_runtest_logreport(report):
 
 
 def pytest_sessionfinish(session, exitstatus):
+    if hasattr(session.config, "workerinput"):
+        # Under pytest-xdist, only the controller has full aggregated results; workers must not clobber the report.
+        return
     out = os.environ.get("ORT_PYTEST_RESUME_REPORT")
     if not out:
         return
@@ -1342,51 +1390,12 @@ def pytest_sessionfinish(session, exitstatus):
     )
 
 
-_PYTEST_VALUE_FLAGS = frozenset(
-    {
-        "-c",
-        "-k",
-        "-m",
-        "-n",
-        "-o",
-        "-p",
-        "-W",
-        "--confcutdir",
-        "--durations",
-        "--junitxml",
-        "--maxfail",
-        "--rootdir",
-        "--tb",
-    }
-)
-
-
-def _build_pytest_resume_cmd(base_cmd: list[str], prior_failed_cases: list[str], *, use_filter: bool) -> list[str]:
-    """Insert `-p ort_pytest_resume_plugin` right after pytest and, when filtering, replace positional targets."""
+def _build_pytest_resume_cmd(base_cmd: list[str]) -> list[str]:
+    """Insert `-p ort_pytest_resume_plugin` right after pytest without altering any flags or targets."""
     pytest_idx = next((i for i, tok in enumerate(base_cmd) if Path(tok).stem.lower() == "pytest"), -1)
     if pytest_idx < 0:
-        # Unrecognized invocation; append plugin flag and do not strip targets.
         return [*base_cmd, "-p", "ort_pytest_resume_plugin"]
-
-    prefix = [*base_cmd[: pytest_idx + 1], "-p", "ort_pytest_resume_plugin"]
-    rest = base_cmd[pytest_idx + 1 :]
-    if not use_filter:
-        return [*prefix, *rest]
-
-    kept_flags: list[str] = []
-    idx = 0
-    while idx < len(rest):
-        tok = rest[idx]
-        if tok == "--":
-            # Everything after `--` is positional targets; drop them when substituting exact failed nodeids.
-            break
-        if tok.startswith("-"):
-            kept_flags.append(tok)
-            if tok in _PYTEST_VALUE_FLAGS and idx + 1 < len(rest):
-                idx += 1
-                kept_flags.append(rest[idx])
-        idx += 1
-    return [*prefix, *kept_flags, *prior_failed_cases]
+    return [*base_cmd[: pytest_idx + 1], "-p", "ort_pytest_resume_plugin", *base_cmd[pytest_idx + 1 :]]
 
 
 def _run_pytest_command_with_resume(
@@ -1397,7 +1406,11 @@ def _run_pytest_command_with_resume(
     env: dict[str, str],
     step_label: str,
 ) -> tuple[int, MochaReport | None, bool]:
-    """Run a pytest command with cwd-relative nodeid failure capture and targeted rerun verification.
+    """Run a pytest command with cwd-relative nodeid failure capture and plugin-based targeted filtering.
+
+    Filtering is applied inside `pytest_collection_modifyitems` via a JSON filter file
+    (`ORT_PYTEST_RESUME_FILTER`) so the original CLI flags and positional targets are left
+    untouched and Windows command-line length limits are never hit.
 
     Returns `(returncode, report, used_targeted_filter)`.
     """
@@ -1405,6 +1418,7 @@ def _run_pytest_command_with_resume(
         tmp_dir = Path(tmp_dir_str)
         plugin_path = tmp_dir / "ort_pytest_resume_plugin.py"
         report_path = tmp_dir / "pytest-report.json"
+        filter_path = tmp_dir / "pytest-filter.json"
         _write_pytest_resume_plugin(plugin_path)
 
         run_env = dict(env)
@@ -1412,22 +1426,17 @@ def _run_pytest_command_with_resume(
         run_env["ORT_PYTEST_RESUME_REPORT"] = str(report_path)
 
         use_filter = bool(prior_failed_cases) and not is_resume_disabled()
-        cmd = _build_pytest_resume_cmd(base_cmd, prior_failed_cases, use_filter=use_filter)
-        if use_filter and os.name == "nt" and len(subprocess.list2cmdline(cmd)) > 28000:
-            # Too many failing nodeids for a single Windows CreateProcess command line; fall back to full run.
-            print(
-                f"[test-resume] Targeted pytest command for `{step_label}` exceeds Windows CLI limit; "
-                "falling back to full pytest run.",
-                flush=True,
-            )
-            use_filter = False
-            cmd = _build_pytest_resume_cmd(base_cmd, [], use_filter=False)
-        elif use_filter:
+        if use_filter:
+            filter_path.write_text(json.dumps({"tests": prior_failed_cases}, indent=2), encoding="utf-8")
+            run_env["ORT_PYTEST_RESUME_FILTER"] = str(filter_path)
             print(
                 f"[test-resume] Resuming pytest `{step_label}` with {len(prior_failed_cases)} failed nodeid(s).",
                 flush=True,
             )
+        else:
+            run_env.pop("ORT_PYTEST_RESUME_FILTER", None)
 
+        cmd = _build_pytest_resume_cmd(base_cmd)
         try:
             proc = subprocess.run(cmd, cwd=cwd, env=run_env, check=False)
         except OSError as exc:
@@ -1548,7 +1557,11 @@ def run_resumable_step(
         so already-passed E2E sub-cases (exports/type/node/browser/bundler) are skipped on rerun.
       - `pytest`: same as `step`, plus captures exact failed pytest nodeids and reruns only them.
     """
-    prior = load_resume_state(state_file, expected_job_key=job_key)
+    # Multiple `run-step` / `is-step-passed` / `mark-step` calls share `state_file` within the
+    # same attempt (updating their own `step_id` and persisting `context.attempt = current_attempt`).
+    # `restore-test-resume-state` already enforces `context.attempt < current_attempt` when restoring
+    # cross-attempt artifacts; here we allow same-attempt updates while rejecting future attempts.
+    prior = load_resume_state(state_file, expected_job_key=job_key, allow_same_attempt=True)
     state = prior if prior is not None else make_empty_state(job_key=job_key)
     # Refresh attempt number while preserving prior passed/failed records.
     state["context"] = {**_default_context(), "job_key": job_key}
@@ -1688,13 +1701,11 @@ def run_resumable_step(
         else:
             entry: dict[str, Any] = {"status": "failed"}
             if mode == "e2e" and e2e_state_path is not None and e2e_state_path.is_file():
-                try:
+                with contextlib.suppress(OSError, json.JSONDecodeError):
                     e2e_data = json.loads(e2e_state_path.read_text(encoding="utf-8"))
                     passed_list = e2e_data.get("passed") if isinstance(e2e_data, dict) else None
                     if isinstance(passed_list, list) and all(isinstance(x, str) and x for x in passed_list):
                         entry["passed_cases"] = list(dict.fromkeys(passed_list))
-                except (OSError, json.JSONDecodeError):
-                    pass
             elif report is not None and report.completed and report.failed:
                 # For a targeted rerun, only narrow failed_cases if every previously failed case
                 # was actually executed; otherwise fail closed to a full step rerun on the next attempt.
@@ -1882,9 +1893,15 @@ def run_nodejs_tests_with_resume(
     _write_mocha_resume_preload(preload_path)
 
     try:
-        args = ["npm", "test", "--", "--timeout=90000", "--require", str(preload_path)]
-        if os.name == "nt":
-            args = ["cmd", "/c", *args]
+        # On Windows, run `npm.cmd` directly (falling back to `cmd /c npm`) so paths with spaces
+        # in `%TEMP%` are passed cleanly through CreateProcess argv quoting without cmd.exe re-splitting.
+        npm_exe = shutil.which("npm.cmd") or shutil.which("npm") if os.name == "nt" else "npm"
+        if os.name == "nt" and npm_exe:
+            args = [npm_exe, "test", "--", "--timeout=90000", "--require", str(preload_path)]
+        elif os.name == "nt":
+            args = ["cmd", "/c", "npm", "test", "--", "--timeout=90000", "--require", str(preload_path)]
+        else:
+            args = ["npm", "test", "--", "--timeout=90000", "--require", str(preload_path)]
 
         env = os.environ.copy()
         env["ORT_MOCHA_FAILURE_REPORT"] = str(report_path)
@@ -1896,6 +1913,8 @@ def run_nodejs_tests_with_resume(
                 f"[test-resume] Resuming Node.js tests: rerunning {len(prior_failed)} failed Mocha case(s).",
                 flush=True,
             )
+        else:
+            env.pop("ORT_MOCHA_FILTER_FILE", None)
 
         proc = subprocess.run(args, cwd=nodejs_binding_dir, env=env, check=False)
         report = _read_mocha_report_file(report_path)
@@ -1908,21 +1927,21 @@ def run_nodejs_tests_with_resume(
                     f"(report={report}); falling back to full Node.js test suite.",
                     flush=True,
                 )
-                fallback_args = ["npm", "test", "--", "--timeout=90000"]
-                if os.name == "nt":
-                    fallback_args = ["cmd", "/c", *fallback_args]
+                report_path.unlink(missing_ok=True)
                 fallback_env = os.environ.copy()
                 fallback_env.pop("ORT_MOCHA_FILTER_FILE", None)
-                fallback_env.pop("ORT_MOCHA_FAILURE_REPORT", None)
-                proc = subprocess.run(fallback_args, cwd=nodejs_binding_dir, env=fallback_env, check=False)
-                if proc.returncode != 0:
-                    new_state["nodejs"] = {"status": "failed"}
-                    return False, [f"- Node.js fallback full run failed (exit code {proc.returncode})"]
-
-            new_state["nodejs"] = {"status": "passed"}
-            if use_filter:
-                return True, [f"- Resumed Node.js tests: passed ({len(prior_failed)} failed case(s) retried)"]
-            return True, []
+                fallback_env["ORT_MOCHA_FAILURE_REPORT"] = str(report_path)
+                proc = subprocess.run(args, cwd=nodejs_binding_dir, env=fallback_env, check=False)
+                report = _read_mocha_report_file(report_path)
+                use_filter = False
+                if proc.returncode == 0:
+                    new_state["nodejs"] = {"status": "passed"}
+                    return True, []
+            else:
+                new_state["nodejs"] = {"status": "passed"}
+                if use_filter:
+                    return True, [f"- Resumed Node.js tests: passed ({len(prior_failed)} failed case(s) retried)"]
+                return True, []
 
         entry: dict[str, Any] = {"status": "failed"}
         summary = [f"- Node.js tests failed (exit code {proc.returncode})"]
@@ -2013,7 +2032,7 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if args.subcommand == "is-step-passed":
-        prior = load_resume_state(args.state_file, expected_job_key=args.job_key)
+        prior = load_resume_state(args.state_file, expected_job_key=args.job_key, allow_same_attempt=True)
         if prior and isinstance(prior.get("steps"), dict):
             step = prior["steps"].get(args.step_id)
             if isinstance(step, dict) and step.get("status") == "passed":
@@ -2021,7 +2040,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if args.subcommand == "mark-step":
-        prior = load_resume_state(args.state_file, expected_job_key=args.job_key)
+        prior = load_resume_state(args.state_file, expected_job_key=args.job_key, allow_same_attempt=True)
         state = prior if prior is not None else make_empty_state(job_key=args.job_key)
         state["context"] = {**_default_context(), "job_key": args.job_key}
         state.setdefault("steps", {})[args.step_id] = {"status": args.status}

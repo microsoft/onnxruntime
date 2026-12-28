@@ -14,10 +14,8 @@ import sys
 import tempfile
 import textwrap
 import unittest
+import unittest.mock as mock
 from pathlib import Path
-from unittest import mock
-
-import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "python"))
@@ -72,6 +70,33 @@ class TestResumeStateValidation(unittest.TestCase):
                 clear=False,
             ):
                 self.assertIsNone(test_resume.load_resume_state(state_file, expected_job_key="webgpu_test"))
+
+            # Mismatched attempt (>= current_attempt) fails closed when GITHUB_RUN_ATTEMPT > 1
+            with mock.patch.dict(
+                os.environ,
+                {"GITHUB_RUN_ID": "1001", "GITHUB_SHA": "abc123", "GITHUB_RUN_ATTEMPT": "2"},
+                clear=False,
+            ):
+                same_attempt = test_resume.make_empty_state(job_key="webgpu_test")
+                same_attempt["steps"]["s1"] = {"status": "passed"}
+                same_attempt_file = Path(td) / "same_attempt.json"
+                test_resume.save_resume_state(same_attempt_file, same_attempt)
+                self.assertIsNone(test_resume.load_resume_state(same_attempt_file, expected_job_key="webgpu_test"))
+                # Intra-attempt multi-step calls explicitly opt into `allow_same_attempt=True`.
+                self.assertIsNotNone(
+                    test_resume.load_resume_state(
+                        same_attempt_file, expected_job_key="webgpu_test", allow_same_attempt=True
+                    )
+                )
+                future_attempt = test_resume.make_empty_state(job_key="webgpu_test")
+                future_attempt["context"]["attempt"] = 3
+                future_attempt_file = Path(td) / "future_attempt.json"
+                test_resume.save_resume_state(future_attempt_file, future_attempt)
+                self.assertIsNone(
+                    test_resume.load_resume_state(
+                        future_attempt_file, expected_job_key="webgpu_test", allow_same_attempt=True
+                    )
+                )
 
             # Explicit escape hatch disables resume
             with mock.patch.dict(
@@ -558,6 +583,56 @@ class TestCTestResumeEndToEnd(unittest.TestCase):
             self.assertEqual(env["PATH"], "C:\\override")
             self.assertEqual(env["FOO"], "2")
 
+    def test_skipped_ctest_target_not_misclassified_as_failed_when_other_target_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            specs = [
+                test_resume.CTestSpec(name="ok_target", command=["ok"], working_directory=str(d)),
+                test_resume.CTestSpec(name="skipped_target", command=["skip"], working_directory=str(d)),
+                test_resume.CTestSpec(name="failed_target", command=["fail"], working_directory=str(d)),
+            ]
+
+            def fake_run(cmd, *, cwd, env, check):
+                junit_path = Path(cmd[cmd.index("--output-junit") + 1])
+                junit_path.write_text(
+                    textwrap.dedent(
+                        """\
+                        <?xml version="1.0" encoding="UTF-8"?>
+                        <testsuite name="(empty)" tests="3" failures="1" skipped="1">
+                          <testcase name="ok_target" classname="ok_target" status="run" />
+                          <testcase name="skipped_target" classname="skipped_target" status="notrun">
+                            <skipped message="Skipped" />
+                          </testcase>
+                          <testcase name="failed_target" classname="failed_target" status="fail">
+                            <failure message="Failed" />
+                          </testcase>
+                        </testsuite>
+                        """
+                    ),
+                    encoding="utf-8",
+                )
+                return subprocess.CompletedProcess(cmd, 8)
+
+            new_state = test_resume.make_empty_state(job_key="ctest_skip")
+            with (
+                mock.patch.object(test_resume, "query_ctest_specs", return_value=specs),
+                mock.patch.object(test_resume.subprocess, "run", side_effect=fake_run),
+            ):
+                passed, _ = test_resume.run_ctest_with_resume(
+                    ctest_path="ctest",
+                    config="Release",
+                    cwd=str(d),
+                    timeout="60",
+                    parallel_jobs=1,
+                    dll_path=None,
+                    prior_state=None,
+                    new_state=new_state,
+                )
+            self.assertFalse(passed)
+            cfg = new_state["ctest"]["Release"]
+            self.assertEqual(cfg["passed_tests"], ["ok_target", "skipped_target"])
+            self.assertEqual(list(cfg["failed_tests"].keys()), ["failed_target"])
+
 
 class TestWebStepResume(unittest.TestCase):
     def test_step_skip_web_case_filter_and_undermatch_refusal(self):
@@ -863,7 +938,8 @@ class TestPytestPybindAndE2EResume(unittest.TestCase):
                 )
             self.assertEqual(rc_skip, 1)
 
-            # Restore failed state and verify real pass reruns ONLY test_flaky_b[2] from build/Debug cwd.
+            # Restore failed state and verify real pass reruns ONLY test_flaky_b[2] from build/Debug cwd,
+            # even when arbitrary space-separated pytest flags (e.g. `--basetemp`, `-r`) are present.
             test_resume.save_resume_state(state_file, st1)
             log_file.unlink()
             env2 = {"GITHUB_RUN_ID": "99", "GITHUB_SHA": "sha99", "GITHUB_RUN_ATTEMPT": "2", "FLAKY_MODE": "pass"}
@@ -871,7 +947,17 @@ class TestPytestPybindAndE2EResume(unittest.TestCase):
                 rc2 = test_resume.run_resumable_step(
                     step_id="webgpu-gemv-metal",
                     state_file=state_file,
-                    command=[sys.executable, "-m", "pytest", "-v", "transformers/test_sample.py"],
+                    command=[
+                        sys.executable,
+                        "-m",
+                        "pytest",
+                        "-v",
+                        "-r",
+                        "a",
+                        "--basetemp",
+                        str(repo_root / "ptmp"),
+                        "transformers/test_sample.py",
+                    ],
                     job_key="macos_webgpu",
                     cwd=str(build_dir),
                     mode="pytest",
@@ -1040,6 +1126,8 @@ class TestNodeJsMochaResume(unittest.TestCase):
             }
             res = subprocess.run([NODE, "-e", script], env=env, capture_output=True, text=True, check=False)
             if res.returncode != 0 and "Cannot find module 'mocha'" in res.stderr:
+                if os.environ.get("ORT_REQUIRE_JS_RESUME_TESTS") == "1":
+                    self.fail(f"mocha required when ORT_REQUIRE_JS_RESUME_TESTS=1:\n{res.stderr}")
                 self.skipTest("mocha not installed in NODE_PATH")
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             report = json.loads(report_file.read_text(encoding="utf-8"))
@@ -1054,6 +1142,50 @@ class TestNodeJsMochaResume(unittest.TestCase):
                     "executed": [tricky_title],
                 },
             )
+
+    def test_nodejs_fallback_full_run_preserves_failure_capture(self):
+        """When targeted Mocha rerun misses expected titles, fallback full run still captures failures."""
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            prior_state = test_resume.make_empty_state(job_key="mac_leg")
+            prior_state["nodejs"] = {"status": "failed", "failed_cases": ["Suite OldCase"]}
+            new_state = test_resume.make_empty_state(job_key="mac_leg")
+            calls: list[tuple[list[str], dict[str, str]]] = []
+
+            def fake_run(cmd, *, cwd, env, check):
+                calls.append((list(cmd), dict(env)))
+                report_path = Path(env["ORT_MOCHA_FAILURE_REPORT"])
+                if len(calls) == 1:
+                    # Targeted rerun returns exit 0 but executed 0 cases (under-matched filter).
+                    report_path.write_text(
+                        json.dumps({"completed": True, "total": 0, "failed": [], "executed": []}),
+                        encoding="utf-8",
+                    )
+                    return subprocess.CompletedProcess(cmd, 0)
+                # Fallback full run must drop ORT_MOCHA_FILTER_FILE while keeping ORT_MOCHA_FAILURE_REPORT.
+                self.assertNotIn("ORT_MOCHA_FILTER_FILE", env)
+                self.assertIn("--require", cmd)
+                report_path.write_text(
+                    json.dumps(
+                        {
+                            "completed": True,
+                            "total": 2,
+                            "failed": ["Suite NewFail"],
+                            "executedOrder": ["Suite Pass", "Suite NewFail"],
+                            "failureMessages": {"Suite NewFail": "AssertionError: boom"},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return subprocess.CompletedProcess(cmd, 1)
+
+            with mock.patch.object(test_resume.subprocess, "run", side_effect=fake_run):
+                ok, _ = test_resume.run_nodejs_tests_with_resume(
+                    nodejs_binding_dir=str(d), prior_state=prior_state, new_state=new_state
+                )
+            self.assertFalse(ok)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(new_state["nodejs"]["failed_cases"], ["Suite NewFail"])
 
 
 class TestBuildPyResumeIntegration(unittest.TestCase):
@@ -1085,12 +1217,22 @@ class TestBuildPyResumeIntegration(unittest.TestCase):
     def test_build_main_preserves_prior_sections_and_saves_state_on_ctest_failure(self):
         with tempfile.TemporaryDirectory() as td:
             state_file = Path(td) / "resume.json"
-            prior = test_resume.make_empty_state(job_key="webgpu_leg")
-            prior["nodejs"] = {"status": "passed"}
-            prior["ctest"]["Debug"] = {"all_tests": ["d1"], "passed_tests": ["d1"], "failed_tests": {}}
-            test_resume.save_resume_state(state_file, prior)
+            with mock.patch.dict(
+                os.environ,
+                {"GITHUB_RUN_ID": "2001", "GITHUB_SHA": "sha2001", "GITHUB_RUN_ATTEMPT": "1"},
+                clear=False,
+            ):
+                prior = test_resume.make_empty_state(job_key="webgpu_leg")
+                prior["nodejs"] = {"status": "passed"}
+                prior["ctest"]["Debug"] = {"all_tests": ["d1"], "passed_tests": ["d1"], "failed_tests": {}}
+                test_resume.save_resume_state(state_file, prior)
 
             with (
+                mock.patch.dict(
+                    os.environ,
+                    {"GITHUB_RUN_ID": "2001", "GITHUB_SHA": "sha2001", "GITHUB_RUN_ATTEMPT": "2"},
+                    clear=False,
+                ),
                 mock.patch.object(
                     sys,
                     "argv",
@@ -1114,25 +1256,25 @@ class TestBuildPyResumeIntegration(unittest.TestCase):
             ):
                 args = build_args.parse_arguments()
 
-            def fake_ctest_resume(**kwargs):
-                kwargs["new_state"]["ctest"]["RelWithDebInfo"] = {
-                    "all_tests": ["t1"],
-                    "passed_tests": [],
-                    "failed_tests": {"t1": {"kind": "gtest", "failed_cases": ["S.C"]}},
-                }
-                return False, []
+                def fake_ctest_resume(**kwargs):
+                    kwargs["new_state"]["ctest"]["RelWithDebInfo"] = {
+                        "all_tests": ["t1"],
+                        "passed_tests": [],
+                        "failed_tests": {"t1": {"kind": "gtest", "failed_cases": ["S.C"]}},
+                    }
+                    return False, []
 
-            with (
-                mock.patch.object(build, "parse_arguments", return_value=args),
-                mock.patch.object(build, "is_windows", return_value=True),
-                mock.patch.object(build, "is_linux", return_value=False),
-                mock.patch.object(build, "is_macOS", return_value=False),
-                mock.patch.object(build, "resolve_executable_path", return_value="ctest"),
-                mock.patch.object(build, "run_ctest_with_resume", side_effect=fake_ctest_resume),
-                mock.patch("sys.stdout"),
-                self.assertRaises(build.BuildError),
-            ):
-                build.main()
+                with (
+                    mock.patch.object(build, "parse_arguments", return_value=args),
+                    mock.patch.object(build, "is_windows", return_value=True),
+                    mock.patch.object(build, "is_linux", return_value=False),
+                    mock.patch.object(build, "is_macOS", return_value=False),
+                    mock.patch.object(build, "resolve_executable_path", return_value="ctest"),
+                    mock.patch.object(build, "run_ctest_with_resume", side_effect=fake_ctest_resume),
+                    mock.patch("sys.stdout"),
+                    self.assertRaises(build.BuildError),
+                ):
+                    build.main()
 
             self.assertTrue(state_file.is_file())
             saved = json.loads(state_file.read_text(encoding="utf-8"))
@@ -1147,7 +1289,10 @@ class TestBuildPyResumeIntegration(unittest.TestCase):
 
 class TestWorkflowAndActionWiring(unittest.TestCase):
     def test_workflows_and_actions_parse_as_valid_yaml(self):
+        import yaml  # noqa: PLC0415
+
         files = [
+            ROOT / ".github/actions/linux-web-init-and-check/action.yml",
             ROOT / ".github/actions/restore-test-resume-state/action.yml",
             ROOT / ".github/actions/save-test-resume-state/action.yml",
             ROOT / ".github/workflows/windows_webgpu.yml",
@@ -1160,6 +1305,8 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
                 self.assertIsInstance(doc, dict)
 
     def test_every_resumable_job_uses_consistent_job_key(self):
+        import yaml  # noqa: PLC0415
+
         for wf_path in (
             ROOT / ".github/workflows/windows_webgpu.yml",
             ROOT / ".github/workflows/windows-web-ci-workflow.yml",
@@ -1188,6 +1335,8 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
                         self.assertEqual(len(keys), 1, f"{job_id} has mismatched job_keys: {sorted(keys)}")
 
     def test_restore_action_selects_latest_available_prior_attempt(self):
+        import yaml  # noqa: PLC0415
+
         action = yaml.safe_load(
             (ROOT / ".github/actions/restore-test-resume-state/action.yml").read_text(encoding="utf-8")
         )
@@ -1223,7 +1372,8 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
             staging = Path(out1["staging_dir"])
             attempt1_dir = staging / "test-resume-webgpu_test_x64_RelWithDebInfo_vcpkg-attempt-1"
             attempt1_dir.mkdir(parents=True, exist_ok=True)
-            (attempt1_dir / "test-resume-state.json").write_text('{"from":"attempt1"}', encoding="utf-8")
+            attempt1_payload = json.dumps({"schema_version": 1, "context": {"attempt": 1}, "from": "attempt1"})
+            (attempt1_dir / "test-resume-state.json").write_text(attempt1_payload, encoding="utf-8")
 
             gh_out2 = root / "gh_output2.txt"
             env2 = {
@@ -1244,13 +1394,14 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
             self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
             out2 = dict(line.split("=", 1) for line in gh_out2.read_text(encoding="utf-8").splitlines() if "=" in line)
             self.assertEqual(out2["restored"], "true")
-            self.assertEqual(Path(out1["state_file"]).read_text(encoding="utf-8"), '{"from":"attempt1"}')
+            self.assertEqual(Path(out1["state_file"]).read_text(encoding="utf-8"), attempt1_payload)
 
             # Also verify single-artifact flat layout (actions/download-artifact@v8 places file directly under
             # staging_dir/test-resume-state.json when only 1 artifact matches `pattern`).
             Path(out1["state_file"]).unlink()
             staging.mkdir(parents=True, exist_ok=True)
-            (staging / "test-resume-state.json").write_text('{"from":"single-flat"}', encoding="utf-8")
+            single_flat_payload = json.dumps({"schema_version": 1, "context": {"attempt": 1}, "from": "single-flat"})
+            (staging / "test-resume-state.json").write_text(single_flat_payload, encoding="utf-8")
             gh_out3 = root / "gh_output3.txt"
             env3 = {**env2, "RUN_ATTEMPT": "2", "GITHUB_OUTPUT": gh_out3.as_posix()}
             res3 = subprocess.run(
@@ -1263,7 +1414,26 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
             self.assertEqual(res3.returncode, 0, res3.stdout + res3.stderr)
             out3 = dict(line.split("=", 1) for line in gh_out3.read_text(encoding="utf-8").splitlines() if "=" in line)
             self.assertEqual(out3["restored"], "true")
-            self.assertEqual(Path(out1["state_file"]).read_text(encoding="utf-8"), '{"from":"single-flat"}')
+            self.assertEqual(Path(out1["state_file"]).read_text(encoding="utf-8"), single_flat_payload)
+
+            # Flat-layout fallback must reject a same-attempt (or future-attempt) state file.
+            Path(out1["state_file"]).unlink()
+            staging.mkdir(parents=True, exist_ok=True)
+            stale_payload = json.dumps({"schema_version": 1, "context": {"attempt": 2}, "from": "same-attempt"})
+            (staging / "test-resume-state.json").write_text(stale_payload, encoding="utf-8")
+            gh_out4 = root / "gh_output4.txt"
+            env4 = {**env2, "RUN_ATTEMPT": "2", "GITHUB_OUTPUT": gh_out4.as_posix()}
+            res4 = subprocess.run(
+                [sys.executable, "-c", check_script],
+                env=env4,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res4.returncode, 0, res4.stdout + res4.stderr)
+            out4 = dict(line.split("=", 1) for line in gh_out4.read_text(encoding="utf-8").splitlines() if "=" in line)
+            self.assertEqual(out4["restored"], "false")
+            self.assertFalse(Path(out1["state_file"]).exists())
 
     @unittest.skipUnless(NODE, "node required to validate karma.conf.js")
     def test_karma_conf_reporter_and_filter_loading(self):
@@ -1311,6 +1481,8 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
                 [NODE, "-e", script], cwd=str(ROOT / "js/web"), capture_output=True, text=True, check=False
             )
             if res.returncode != 0 and "Cannot find module 'minimist'" in res.stderr:
+                if os.environ.get("ORT_REQUIRE_JS_RESUME_TESTS") == "1":
+                    self.fail(f"minimist required when ORT_REQUIRE_JS_RESUME_TESTS=1:\n{res.stderr}")
                 self.skipTest("js/web node_modules not installed in this checkout")
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             report = json.loads(out_file.read_text(encoding="utf-8"))
