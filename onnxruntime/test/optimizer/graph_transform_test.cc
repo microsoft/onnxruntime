@@ -1859,6 +1859,50 @@ TEST_F(GraphTransformationTests, ConstantFoldingIfConstantInlining) {
   ASSERT_EQ(op_to_count["If"], 1);
 }
 
+TEST_F(GraphTransformationTests, ConstantFoldingIfConstantInliningInMainGraphKeepsProducer) {
+  // The If node is inlined into the main graph. The only other consumer of 't', a Shape node, is then
+  // constant folded too. The producer of 't' must stay, because the inlined Add node still reads 't'.
+  const char* code = R"(
+  <
+  ir_version: 8,
+  opset_import: [ "" : 16 ]
+  >
+  agraph (float[2, 3] x) => (int64[2] s, float[2, 3] y)
+  <bool cond = {1}, float[3] w = {1.0, 1.0, 1.0}>
+  {
+      t = Relu (x)
+      s = Shape (t)
+      y = If (cond) <then_branch: graph = then_graph () => (float[2, 3] a) {
+         a = Add (t, w)
+      }, else_branch: graph = else_graph () => (float[2, 3] b) {
+         b = Mul (t, w)
+      }>
+  }
+)";
+
+  ONNX_NAMESPACE::OnnxParser parser(code);
+  ONNX_NAMESPACE::ModelProto model_proto;
+  auto parse_status = parser.Parse(model_proto);
+  ASSERT_TRUE(parse_status.IsOK()) << parse_status.ErrorMessage();
+  ASSERT_TRUE(parser.EndOfInput()) << "Extra unparsed input unexpected.";
+
+  std::string serialized_model;
+  ASSERT_TRUE(model_proto.SerializeToString(&serialized_model));
+
+  SessionOptions session_options;
+  InferenceSessionWrapper session_object{session_options, GetEnvironment()};
+  std::stringstream sstr(serialized_model);
+  ASSERT_STATUS_OK(session_object.Load(sstr));
+  ASSERT_STATUS_OK(session_object.Initialize());
+
+  auto& graph = session_object.GetModel().MainGraph();
+  auto op_to_count = CountOpsInGraph(graph);
+  ASSERT_EQ(op_to_count["If"], 0);
+  ASSERT_EQ(op_to_count["Shape"], 0);
+  ASSERT_EQ(op_to_count["Relu"], 1);
+  ASSERT_EQ(op_to_count["Add"], 1);
+}
+
 TEST_F(GraphTransformationTests, ConstantFoldingIfConstantInliningRebuildEdges) {
   constexpr const ORTCHAR_T* model_uri = MODEL_FOLDER "transform_nested_ifs_toplogical_sorted_nodes.onnx";
 

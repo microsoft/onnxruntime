@@ -6469,16 +6469,13 @@ Status Graph::InlineIfSubgraph(bool condition_value, Node& if_node, const loggin
     }
   };
 
-  const bool is_this_main_graph = (parent_graph_ == nullptr);
   // Map the inputs and outputs of the If node to the nodes in the graph to inline.
-  if (!is_this_main_graph) {
-    for (auto& node : Nodes()) {
-      if (node.Index() == if_node.Index()) {
-        continue;
-      }
-      map_defs(node, input_args, true);
-      map_defs(node, output_args, false);
+  for (auto& node : Nodes()) {
+    if (node.Index() == if_node.Index()) {
+      continue;
     }
+    map_defs(node, input_args, true);
+    map_defs(node, output_args, false);
   }
 
   auto* non_existing_arg = &GetOrCreateNodeArg(std::string(), nullptr);
@@ -6565,11 +6562,9 @@ Status Graph::InlineIfSubgraph(bool condition_value, Node& if_node, const loggin
     new_node.SetSinceVersion(node->SinceVersion());
     new_node.op_ = node->op_;
 
-    if (!is_this_main_graph) {
-      map_defs(new_node, input_args, true);
-      map_defs(new_node, output_args, false);
-      new_nodes.push_back(&new_node);
-    }
+    map_defs(new_node, input_args, true);
+    map_defs(new_node, output_args, false);
+    new_nodes.push_back(&new_node);
 
     if (node->ContainsSubgraph()) {
       auto& subgraphs = node->MutableSubgraphs();
@@ -6607,34 +6602,33 @@ Status Graph::InlineIfSubgraph(bool condition_value, Node& if_node, const loggin
   }
 
   // Let's rebuild local connections, so next time a GraphViewer is able to perform topological sort.
-  // We only need to do so if this graph is not the main graph, because the main graph is going to resolve
-  // and it is not possible to inline the same nodes again.
-  if (!is_this_main_graph) {
-    for (auto* node : new_nodes) {
-      int arg_pos = -1;
-      for (auto* input_def : node->InputDefs()) {
-        ++arg_pos;
-        auto hit = output_args.find(input_def->Name());
-        if (hit != output_args.cend()) {
-          // The input to this node is an output from a previous node in this graph.
-          // Create relationship between this node (node), and the node providing the output (output_node).
-          const auto& [producer, src_idx] = hit->second;
-          AddEdge(producer->Index(), node->Index(), src_idx, arg_pos);
-        }
+  // This is needed in the main graph too: the transformer that inlined the If (e.g. constant folding) keeps
+  // working on this graph before it is resolved, and a producer whose only remaining consumers are the
+  // inlined nodes must not look unused, or it may be removed.
+  for (auto* node : new_nodes) {
+    int arg_pos = -1;
+    for (auto* input_def : node->InputDefs()) {
+      ++arg_pos;
+      auto hit = output_args.find(input_def->Name());
+      if (hit != output_args.cend()) {
+        // The input to this node is an output from a previous node in this graph.
+        // Create relationship between this node (node), and the node providing the output (output_node).
+        const auto& [producer, src_idx] = hit->second;
+        AddEdge(producer->Index(), node->Index(), src_idx, arg_pos);
       }
+    }
 
-      // Check if any of the outputs for inlined nodes are inputs to other nodes in the graph.
-      // (outputs of If node)
-      arg_pos = -1;
-      for (auto& output_def : node->OutputDefs()) {
-        ++arg_pos;
-        auto hit = input_args.find(output_def->Name());
-        if (hit != input_args.cend()) {
-          // The output of this node is an input to another node in this graph.
-          // Create relationship between this node (node), and the node using the input (input_node).
-          const auto& [consumer, dst_idx] = hit->second;
-          AddEdge(node->Index(), consumer->Index(), arg_pos, dst_idx);
-        }
+    // Check if any of the outputs for inlined nodes are inputs to other nodes in the graph.
+    // (outputs of If node)
+    arg_pos = -1;
+    for (auto& output_def : node->OutputDefs()) {
+      ++arg_pos;
+      auto hit = input_args.find(output_def->Name());
+      if (hit != input_args.cend()) {
+        // The output of this node is an input to another node in this graph.
+        // Create relationship between this node (node), and the node using the input (input_node).
+        const auto& [consumer, dst_idx] = hit->second;
+        AddEdge(node->Index(), consumer->Index(), arg_pos, dst_idx);
       }
     }
   }
