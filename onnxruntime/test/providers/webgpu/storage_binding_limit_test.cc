@@ -211,6 +211,23 @@ TEST_F(WebGpuStorageBindingTest, EinsumManyInputs) {
   }
 }
 
+TEST_F(WebGpuStorageBindingTest, EinsumPackedCopyTail) {
+  if (!HasFP16()) GTEST_SKIP() << "shader-f16 is unavailable";
+  // Fourteen inputs plus Y require seven savings. Pack eight inputs in
+  // batches of seven and one, with alignment gaps and a nonzero tail offset.
+  OpTester test("Einsum", 12);
+  test.AddInput<MLFloat16>("X0", {3}, {MLFloat16(1.f), MLFloat16(2.f), MLFloat16(3.f)});
+  std::string equation = "i";
+  for (int i = 1; i < 14; ++i) {
+    equation += ",j";
+    test.AddInput<MLFloat16>(("X" + std::to_string(i)).c_str(), {5},
+                             std::vector<MLFloat16>(5, MLFloat16(i == 7 ? 2.f : 1.f)));
+  }
+  test.AddAttribute("equation", equation + "->j");
+  test.AddOutput<MLFloat16>("Y", {5}, std::vector<MLFloat16>(5, MLFloat16(12.f)));
+  Run(test);
+}
+
 TEST_F(WebGpuStorageBindingTest, EinsumOddFP16AndScalarReduction) {
   if (!HasFP16()) GTEST_SKIP() << "shader-f16 is unavailable";
   for (int size : {3, 5}) {

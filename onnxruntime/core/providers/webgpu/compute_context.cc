@@ -5,10 +5,12 @@
 
 #include <algorithm>
 #include <limits>
+#include <string>
 
 #include "core/common/inlined_containers.h"
 #include "core/framework/tensor.h"
 #include "core/providers/webgpu/shader_helper.h"
+#include "core/providers/webgpu/shader_variable.h"
 #include "core/providers/webgpu/webgpu_execution_provider.h"
 #include "core/providers/webgpu/webgpu_utils.h"
 
@@ -25,15 +27,28 @@ class PackInputProgram final : public Program<PackInputProgram> {
  public:
   PackInputProgram() : Program{"PackInput"} {}
   Status GenerateShaderCode(ShaderHelper& shader) const override {
-    const auto& input = shader.AddInput("input", ShaderUsage::None);
-    const auto& output = shader.AddOutput("output", ShaderUsage::None);
-    shader.MainFunctionBody()
-        << shader.GuardAgainstOutOfBoundsWorkgroupSizes("uniforms.size")
-        << output.SetByOffset("global_idx + uniforms.offset", input.GetByOffset("global_idx", true), true) << ";\n";
+    const size_t count = Inputs().size();
+    InlinedVector<const ShaderVariableHelper*> inputs;
+    inputs.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+      inputs.push_back(&shader.AddInput("src" + std::to_string(i), ShaderUsage::None));
+    }
+    const auto& output = shader.AddOutput("packed", ShaderUsage::None);
+    auto& body = shader.MainFunctionBody();
+    body << shader.GuardAgainstOutOfBoundsWorkgroupSizes("uniforms.size")
+         << "let dst = global_idx + " << GetElementAt("uniforms.starts", 0, count) << ";\n";
+    // Check both ends so padding between aligned FP16 views never reads a source.
+    for (size_t i = 0; i < count; ++i) {
+      body << "{ let start = " << GetElementAt("uniforms.starts", i, count) << ";\n"
+           << "  if (dst >= start && dst < " << GetElementAt("uniforms.ends", i, count) << ") {\n"
+           << output.SetByOffset("dst", inputs[i]->GetByOffset("dst - start", true), true)
+           << "\n    return;\n  }\n}\n";
+    }
     return Status::OK();
   }
   WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"size", ProgramUniformVariableDataType::Uint32},
-                                          {"offset", ProgramUniformVariableDataType::Uint32});
+                                          {"starts", ProgramUniformVariableDataType::Uint32},
+                                          {"ends", ProgramUniformVariableDataType::Uint32});
 };
 
 // Use dispatch-local bindings. The operator still supplies the shader generator
@@ -137,6 +152,8 @@ Status ComputeContextBase::RunWithPackedInputs(const ProgramBase& program, uint6
   InlinedVector<PackingGroup> plan;
   ORT_RETURN_IF_ERROR(PlanPacking(program, DeviceLimits(), bindings, plan));
 
+  // Each copy binds a single destination and one binding per source.
+  const size_t max_sources = DeviceLimits().maxStorageBuffersPerShaderStage - 1;
   PackedProgram packed_program{program};
   InlinedVector<Tensor> buffers;
   buffers.reserve(plan.size());  // Views keep pointers to these tensors through the final dispatch.
@@ -146,21 +163,31 @@ Status ComputeContextBase::RunWithPackedInputs(const ProgramBase& program, uint6
     auto& packed = buffers.emplace_back(
         CreateGPUTensor(first.tensor->DataType(), TensorShape{narrow<int64_t>(group.elements * components)}));
     uint64_t offset = 0;
-    for (size_t index : group.indices) {
-      const auto& input = program.Inputs()[index];
-      const auto size = narrow<uint32_t>(StorageElements(input));
-      offset = AlignedOffset(offset, input.var_type);
+    for (size_t begin = 0; begin < group.indices.size();) {
+      const size_t end = std::min(group.indices.size(), begin + max_sources);
       PackInputProgram copy;
-      copy.AddInput({input.tensor, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten, components})
-          .AddOutput({&packed, ProgramTensorMetadataDependency::None, ProgramOutput::Flatten, components})
-          .SetDispatchGroupSize((size - 1) / WORKGROUP_SIZE + 1)
-          .AddUniformVariables({size, narrow<uint32_t>(offset)});
+      InlinedVector<uint32_t> starts, ends;
+      for (size_t j = begin; j < end; ++j) {
+        const size_t index = group.indices[j];
+        const auto& input = program.Inputs()[index];
+        offset = AlignedOffset(offset, input.var_type);
+        starts.push_back(narrow<uint32_t>(offset));
+        offset += StorageElements(input);
+        ends.push_back(narrow<uint32_t>(offset));
+        copy.AddInput({input.tensor, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten, components});
+        packed_program.inputs_[index] = ProgramInput::BufferView(
+            &packed, input.dependency, input.use_override_shape ? input.override_shape : input.tensor->Shape(),
+            starts.back(), components);
+      }
+      const uint32_t size = ends.back() - starts.front();
+      copy.AddOutput({&packed, ProgramTensorMetadataDependency::None, ProgramOutput::Flatten, components})
+          .CacheHint(starts.size())
+          .SetDispatchGroupSize(CeilDiv(size, static_cast<uint32_t>(WORKGROUP_SIZE)))
+          .AddUniformVariables({size, gsl::span<const uint32_t>(starts.data(), starts.size()),
+                                gsl::span<const uint32_t>(ends.data(), ends.size())});
       // Compute copies participate in graph capture, including replay with new inputs.
       ORT_RETURN_IF_ERROR(RunProgram(copy));
-      packed_program.inputs_[index] = ProgramInput::BufferView(
-          &packed, input.dependency, input.use_override_shape ? input.override_shape : input.tensor->Shape(),
-          narrow<uint32_t>(offset), components);
-      offset += size;
+      begin = end;
     }
   }
   // Recompute the actual binding layout before generating the pipeline and cache key.

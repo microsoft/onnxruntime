@@ -42,8 +42,11 @@ program.AddInput(ProgramInput::NoPack({input, ProgramTensorMetadataDependency::T
 return context.RunProgram(program);
 ```
 
-A compute copy writes each selected input into temporary GPU storage. These
-copies participate in graph capture and replay. Dispatch-local views preserve
+Each copy dispatch reserves one binding for the packed destination and uses
+the remaining bindings for sources. On an eight-binding device, 27 compatible
+inputs that fit in one destination take four copy dispatches. Only the copies
+are batched. The operator still runs once. Copies participate in graph capture
+and replay. Dispatch-local views preserve
 logical shapes and supply offsets in storage elements, including vector
 elements. The original program remains unchanged. The runtime recomputes
 segments and the cache key for the new layout.
