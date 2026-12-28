@@ -72,10 +72,10 @@ case-ai.onnx.Mul.opset14.float32_scalar/
 All manifest fields are required. Paths resolve from the case directory, must exist, and must remain inside that
 directory after symlink resolution. Absolute paths and `..` traversal are rejected.
 
-Tensor identity comes from the TensorProto name, not the filename or array position. Input and output names are
-unique within each dataset's respective array. Every dataset must feed every graph input that is not also an
-initializer, and only graph inputs, and must include expected data for every graph output, with no extra outputs. The
-runner requests and compares outputs by name, independently of graph-output order.
+Tensor identity comes from the TensorProto name, not the filename or array position. Input and output names are unique
+within each dataset's respective array and contain no NUL characters. Every dataset must feed every graph input that is
+not also an initializer, and only graph inputs, and must include expected data for every graph output, with no extra
+outputs. The runner requests and compares outputs by name, independently of graph-output order.
 
 ### Models and Tensors
 

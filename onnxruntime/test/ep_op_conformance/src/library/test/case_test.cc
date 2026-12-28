@@ -191,6 +191,13 @@ TEST_F(CaseTest, RejectsFeedsThatDoNotMatchModelInputs) {
   EXPECT_EQ(LoadError("b"), "Input is not a model input: Z");
 }
 
+TEST_F(CaseTest, RejectsTensorNamesWithNul) {
+  WriteCase("a");
+  const std::string name("Y\0aux", 5);
+  EXPECT_TRUE(WriteFile(root_ / "case-a" / "output_0.pb", MakeTensor(name, {1, 2}).SerializeAsString()));
+  EXPECT_EQ(LoadError("a"), "Tensor names cannot contain NUL characters");
+}
+
 TEST_F(CaseTest, LoadsDirectoriesOfCases) {
   WriteCase("b");
   WriteCase("a");

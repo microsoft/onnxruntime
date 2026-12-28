@@ -140,10 +140,14 @@ Result<std::set<std::string>> ValidateModel(const onnx::ModelProto& model) {
   return names;
 }
 
-// Checks that each tensor's values match its shape, and that tensor names are unique.
+// Checks that each tensor's values match its shape, and that tensor names are unique and have no NUL characters.
 Status ValidateTensors(const std::vector<Tensor>& tensors) {
   std::set<std::string> names;
   for (const auto& tensor : tensors) {
+    // Hosts may pass names to ORT as C strings, which would truncate a name at a NUL.
+    if (tensor.name.find('\0') != std::string::npos) {
+      return Status::Error("Tensor names cannot contain NUL characters");
+    }
     auto count = ElementCount(tensor.shape);
     if (!count.IsOK()) {
       return count.GetStatus();
