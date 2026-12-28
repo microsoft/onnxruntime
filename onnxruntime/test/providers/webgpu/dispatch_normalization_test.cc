@@ -213,6 +213,7 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledConfigAndDeviceLimits) {
   EXPECT_EQ(config.tile_width, 32u);
   EXPECT_EQ(config.pixel_threads, 32u);
   EXPECT_EQ(config.thread_count, 64u);
+  EXPECT_TRUE(Conv2dSpatialTiledFitsGeometry(1, 7, 9, 4, 7, 9, 2, 1, 1, false, 4, true));
   // Only 4-wide scalar tiles with at most two output vectors use the 32-wide row.
   for (uint32_t cout = 1; cout <= 16; ++cout) {
     Conv2dSpatialTiledConfig scalar_config;

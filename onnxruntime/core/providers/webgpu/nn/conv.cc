@@ -390,12 +390,10 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
     const auto& adapter_info = context.AdapterInfo();
     const uint32_t subgroup_min_size =
         context.HasFeature(wgpu::FeatureName::Subgroups) ? adapter_info.subgroupMinSize : 0u;
-    const uint32_t base_pixel_block_width =
+    const uint32_t pixel_block_width =
         Conv2dSpatialTiledPixelBlockWidth(subgroup_min_size, adapter_info.architecture);
-    uint32_t pixel_block_width = base_pixel_block_width;
     Conv2dSpatialTiledConfig spatial_config;
-    ORT_RETURN_IF_NOT(GetConv2dSpatialTiledConfig(output_channels_u32, spatial_config, false,
-                                                  base_pixel_block_width),
+    ORT_RETURN_IF_NOT(GetConv2dSpatialTiledConfig(output_channels_u32, spatial_config, false, pixel_block_width),
                       "Spatial tiled eligibility and configuration disagree.");
     const auto fits_geometry = [&](bool narrow, uint32_t pbw, bool wide_tile) {
       return Conv2dSpatialTiledFitsGeometry(batch, input_height, input_width, input_channels_u32,
@@ -410,7 +408,7 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
                                                 limits.maxComputeWorkgroupStorageSize);
     };
     if (storage_buffers <= limits.maxStorageBuffersPerShaderStage &&
-        fits_geometry(/*narrow=*/false, base_pixel_block_width, /*wide_tile=*/false) &&
+        fits_geometry(/*narrow=*/false, pixel_block_width, /*wide_tile=*/false) &&
         fits_device_limits(spatial_config)) {
       // Geometry validation guarantees these dimensions fit in uint32_t and the dispatch
       // product fits in uint32_t.
