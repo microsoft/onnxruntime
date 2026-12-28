@@ -110,10 +110,27 @@ class TestDynamicQuantizationSubgraph(unittest.TestCase):
                             self.assertTrue("shared.weight" not in initializer.name)
 
 
-def _make_model_with_subgraph_reading_quantized_output(producer_op):
-    """An If node whose branches read `t`, the float output of a quantizable node in the main graph."""
+def _make_model_with_subgraph_reading_quantized_output(producer_op, nested=False):
+    """An If node whose branches read `t`, the float output of a quantizable node in the main graph.
+
+    With `nested`, `t` is only read by the branches of another If node inside the then branch.
+    """
 
     def make_branch(op, name):
+        branch_output = onnx.helper.make_tensor_value_info(name, onnx.TensorProto.FLOAT, [2, 3])
+        if nested and op == "Add":
+            inner_if = onnx.helper.make_node(
+                "If",
+                ["cond"],
+                [name],
+                name="inner_if",
+                then_branch=make_inner_branch("Add", f"{name}_then"),
+                else_branch=make_inner_branch("Sub", f"{name}_else"),
+            )
+            return onnx.helper.make_graph([inner_if], name, [], [branch_output])
+        return onnx.helper.make_graph([onnx.helper.make_node(op, ["t", "w"], [name])], name, [], [branch_output])
+
+    def make_inner_branch(op, name):
         branch_output = onnx.helper.make_tensor_value_info(name, onnx.TensorProto.FLOAT, [2, 3])
         return onnx.helper.make_graph([onnx.helper.make_node(op, ["t", "w"], [name])], name, [], [branch_output])
 
@@ -154,8 +171,11 @@ class TestQuantizationOuterScopeValueInSubgraph(unittest.TestCase):
     def _check_quantized_model(self, float_path, quantized_path, feeds_list):
         float_session = onnxruntime.InferenceSession(float_path, providers=["CPUExecutionProvider"])
         quantized_session = onnxruntime.InferenceSession(quantized_path, providers=["CPUExecutionProvider"])
+        quantized_model = onnx.load(quantized_path)
+        # Also checks that the nodes are topologically sorted, i.e. `t` is produced before the If node reads it.
+        onnx.checker.check_model(quantized_model, full_check=True)
         dequantize_outputs = [
-            node.output[0] for node in onnx.load(quantized_path).graph.node if node.op_type == "DequantizeLinear"
+            node.output[0] for node in quantized_model.graph.node if node.op_type == "DequantizeLinear"
         ]
         self.assertIn("t", dequantize_outputs)
         for feeds in feeds_list:
@@ -170,6 +190,14 @@ class TestQuantizationOuterScopeValueInSubgraph(unittest.TestCase):
             float_path = os.path.join(tmpdir, "model.onnx")
             quantized_path = os.path.join(tmpdir, "model.quant.onnx")
             onnx.save(_make_model_with_subgraph_reading_quantized_output("Gather"), float_path)
+            quantize_dynamic(float_path, quantized_path)
+            self._check_quantized_model(float_path, quantized_path, [{"ids": np.array([1, 4], dtype=np.int64)}])
+
+    def test_quantize_dynamic_gather_nested_if(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            float_path = os.path.join(tmpdir, "model.onnx")
+            quantized_path = os.path.join(tmpdir, "model.quant.onnx")
+            onnx.save(_make_model_with_subgraph_reading_quantized_output("Gather", nested=True), float_path)
             quantize_dynamic(float_path, quantized_path)
             self._check_quantized_model(float_path, quantized_path, [{"ids": np.array([1, 4], dtype=np.int64)}])
 
