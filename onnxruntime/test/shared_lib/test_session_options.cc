@@ -1144,6 +1144,22 @@ TEST_F(FileSourcesSessionOptionsTest, FileSourcesInferSubgraphsWithoutWeightPath
     EXPECT_FALSE(TryCreateSessionFromArray(
                      api_, env, invalid_mixed_bytes.data(), invalid_mixed_bytes.size(), options)
                      .IsOK());
+
+    // Conflicting value fields on a GRAPH attribute and duplicate attribute names must also be rejected.
+    auto conflicting_attr_model = MakeNestedFileSourceModel(64, 1, missing_path);
+    conflicting_attr_model.mutable_graph()->mutable_node(0)->mutable_attribute(0)->set_i(1);
+    const auto conflicting_attr_bytes = conflicting_attr_model.SerializeAsString();
+    EXPECT_FALSE(TryCreateSessionFromArray(
+                     api_, env, conflicting_attr_bytes.data(), conflicting_attr_bytes.size(), options)
+                     .IsOK());
+
+    auto dup_attr_model = MakeNestedFileSourceModel(64, 1, missing_path);
+    auto* dup_if = dup_attr_model.mutable_graph()->mutable_node(0);
+    *dup_if->add_attribute() = dup_if->attribute(0);
+    const auto dup_attr_bytes = dup_attr_model.SerializeAsString();
+    EXPECT_FALSE(TryCreateSessionFromArray(
+                     api_, env, dup_attr_bytes.data(), dup_attr_bytes.size(), options)
+                     .IsOK());
   }
 }
 

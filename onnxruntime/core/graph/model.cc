@@ -5,6 +5,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -67,12 +68,16 @@ static Status ValidateFileSourceModel(const ModelProto& model) {
   };
   InlinedVector<GraphVisit> graphs{{&model.graph(), false, false}};
   InlinedVector<AttributeVisit> attributes;
-  const auto add_nodes = [&](const auto& nodes, bool in_function, bool in_graph_list) {
+  const auto add_nodes = [&](const auto& nodes, bool in_function, bool in_graph_list) -> Status {
     for (const auto& node : nodes) {
+      InlinedHashSet<std::string_view> attribute_names;
       for (const auto& attribute : node.attribute()) {
+        ORT_RETURN_IF(!attribute_names.insert(attribute.name()).second,
+                      "Node has duplicate attribute name: ", attribute.name());
         attributes.push_back(AttributeVisit{&attribute, in_function, in_graph_list});
       }
     }
+    return Status::OK();
   };
   const auto has_external_location = [](const TensorProto& tensor) {
     return tensor.data_location() == TensorProto_DataLocation_EXTERNAL;
@@ -81,7 +86,7 @@ static Status ValidateFileSourceModel(const ModelProto& model) {
     return has_external_location(tensor.values()) || has_external_location(tensor.indices());
   };
   for (const auto& function : model.functions()) {
-    add_nodes(function.node(), true, false);
+    ORT_RETURN_IF_ERROR(add_nodes(function.node(), true, false));
     for (const auto& attribute : function.attribute_proto()) {
       attributes.push_back(AttributeVisit{&attribute, true, false});
     }
@@ -150,7 +155,7 @@ static Status ValidateFileSourceModel(const ModelProto& model) {
           }
         }
       }
-      add_nodes(graph->node(), in_function, in_graph_list);
+      ORT_RETURN_IF_ERROR(add_nodes(graph->node(), in_function, in_graph_list));
       continue;
     }
     const auto [attribute, in_function, in_graph_list] = attributes.back();
@@ -167,7 +172,17 @@ static Status ValidateFileSourceModel(const ModelProto& model) {
       ORT_RETURN_IF(has_external_sparse_data(tensor),
                     "File-source loading does not support external sparse tensors.");
     }
-    if (attribute->has_g()) {
+    if (attribute->has_g() || attribute->type() == AttributeProto_AttributeType_GRAPH) {
+      ORT_RETURN_IF(!attribute->has_g() ||
+                        (attribute->type() != AttributeProto_AttributeType_GRAPH &&
+                         attribute->type() != AttributeProto_AttributeType_UNDEFINED) ||
+                        attribute->has_f() || attribute->has_i() || attribute->has_s() ||
+                        attribute->has_t() || attribute->has_tp() || attribute->has_sparse_tensor() ||
+                        attribute->floats_size() > 0 || attribute->ints_size() > 0 ||
+                        attribute->strings_size() > 0 || attribute->tensors_size() > 0 ||
+                        attribute->graphs_size() > 0 || attribute->type_protos_size() > 0 ||
+                        attribute->sparse_tensors_size() > 0,
+                    "Graph attribute has conflicting or missing fields: ", attribute->name());
       graphs.push_back(GraphVisit{&attribute->g(), in_function, in_graph_list});
     }
     for (const auto& graph : attribute->graphs()) {
