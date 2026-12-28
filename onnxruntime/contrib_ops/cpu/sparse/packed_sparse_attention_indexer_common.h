@@ -57,7 +57,8 @@ enum InputIndex : int {
   kMergedIndices = 19,
   kMergedCounts = 20,
   kMergedStatus = 21,
-  kInputCount = 22,
+  kTreeParentIds = 22,  // qsa CUDA only, optional: [total_tokens], int32; allows position_ids for "qsa"
+  kInputCount = 23,
 };
 
 // Fixed output slots. present_gate_buffer is declared (with an empty name) but not produced for

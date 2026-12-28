@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 
 #ifndef SHARED_PROVIDER
+#include <limits>
+
 #include "core/common/common.h"
 #include "core/framework/op_kernel.h"
 #include "core/util/math_cpuonly.h"
@@ -50,7 +52,11 @@ inline bool IsTileMemcpy(const TensorShape& input_shape,
       if (input_shape.SizeToDimension(onnxruntime::narrow<size_t>(i)) == 1) {
         num_of_copies_per_batch = 1;
         for (int64_t j = 0; j <= i; ++j) {
-          num_of_copies_per_batch *= onnxruntime::narrow<size_t>(repeats[onnxruntime::narrow<size_t>(j)]);
+          const size_t repeat = onnxruntime::narrow<size_t>(repeats[onnxruntime::narrow<size_t>(j)]);
+          if (repeat != 0 && num_of_copies_per_batch > std::numeric_limits<size_t>::max() / repeat) {
+            return false;
+          }
+          num_of_copies_per_batch *= repeat;
         }
         is_batched_memcpy = false;
         return true;

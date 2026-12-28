@@ -36,7 +36,12 @@ class TestLinuxPythonPackage(unittest.TestCase):
                 sys.path.insert(0, {str(_CI_BUILD_DIR)!r})
                 from test_merge_python_wheels import write_wheel
 
+                abi_tag = Path(sys.argv[0]).parents[1].name.split("-")[1]
                 if sys.argv[1:3] == ["-m", "pip"]:
+                    requirements = Path(sys.argv[sys.argv.index("-r") + 1]).read_text().splitlines()
+                    has_cast_pin = any(line.startswith("ml_dtypes==") for line in requirements)
+                    if has_cast_pin == abi_tag.endswith("t"):
+                        sys.exit("Install the Cast-test ml_dtypes pin only for regular ABIs")
                     sys.exit(0)
                 if Path(sys.argv[1]).name != "build.py":
                     os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
@@ -44,7 +49,6 @@ class TestLinuxPythonPackage(unittest.TestCase):
                 if "--update" in sys.argv and not {{"--build_wheel", "--enable_pybind"}} & set(sys.argv):
                     sys.exit("onnxruntime_ENABLE_PYTHON=OFF would drop the onnxruntime_pybind11_state target")
 
-                abi_tag = Path(sys.argv[0]).parents[1].name.split("-")[1]
                 build_dir = Path(sys.argv[sys.argv.index("--build_dir") + 1])
                 config = sys.argv[sys.argv.index("--config") + 1]
                 if "--update" in sys.argv:

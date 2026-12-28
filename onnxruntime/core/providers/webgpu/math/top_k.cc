@@ -2,9 +2,13 @@
 // Licensed under the MIT License.
 
 #include "core/providers/webgpu/math/top_k.h"
+
+#include <limits>
+
 #include "core/providers/common.h"
 #include "core/providers/webgpu/shader_helper.h"
 #include "core/providers/webgpu/webgpu_supported_types.h"
+#include "core/providers/webgpu/webgpu_utils.h"
 #include "core/providers/webgpu/tensor/transpose.h"
 #include "core/providers/cpu/tensor/utils.h"
 
@@ -59,7 +63,7 @@ ONNX_OPERATOR_KERNEL_EX(
 
 Status TopKProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const auto& input = shader.AddInput("x", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
-  shader.AddOutput("values", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
+  const auto& values_var = shader.AddOutput("values", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
   const auto& indices_out = shader.AddOutput("indices", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
 
   const std::string max_float = is_fp16_ ? "65504.0h" : "3.4028234663852886e+38f";
@@ -128,7 +132,7 @@ Status TopKProgram::GenerateShaderCode(ShaderHelper& shader) const {
       // Write top-K results (stride-write for K > wg_size case)
       << "for (var idx = local_idx; idx < u32(k); idx += " << wg_ << "u) {\n"
       << "  let out_offset = u32(i32(row) * k + i32(idx));\n"
-      << "  values[out_offset] = shared_vals[idx];\n"
+      << "  " << values_var.SetByOffset("out_offset", "shared_vals[idx]") << "\n"
       << "  " << indices_out.SetByOffset("out_offset", "shared_idxs[idx]") << "\n"
       << "}\n";
 
@@ -137,8 +141,8 @@ Status TopKProgram::GenerateShaderCode(ShaderHelper& shader) const {
 
 Status TopKInitProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const auto& input = shader.AddInput("x", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
-  shader.AddOutput("vals_buf", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
-  shader.AddOutput("idxs_buf", ShaderUsage::UseUniform);
+  const auto& vals_buf_var = shader.AddOutput("vals_buf", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
+  const auto& idxs_buf_var = shader.AddOutput("idxs_buf", ShaderUsage::UseUniform);
 
   const std::string max_float = is_fp16_ ? "65504.0h" : "3.4028234663852886e+38f";
   const std::string pad_value = largest_ ? ("-" + max_float) : max_float;
@@ -150,11 +154,11 @@ Status TopKInitProgram::GenerateShaderCode(ShaderHelper& shader) const {
       << "for (var idx = local_idx; idx < u32(pcols); idx += 256u) {\n"
       << "  let out_idx = u32(i32(row) * pcols + i32(idx));\n"
       << "  if (i32(idx) < cols) {\n"
-      << "    vals_buf[out_idx] = x_element_t(" << input.GetByOffset("u32(i32(row) * cols + i32(idx))") << ");\n"
-      << "    idxs_buf[out_idx] = i32(idx);\n"
+      << vals_buf_var.SetByOffset("out_idx", "x_element_t(" + input.GetByOffset("u32(i32(row) * cols + i32(idx))") + ")") << "\n"
+      << "    " << idxs_buf_var.SetByOffset("out_idx", "i32(idx)") << "\n"
       << "  } else {\n"
-      << "    vals_buf[out_idx] = x_element_t(" << pad_value << ");\n"
-      << "    idxs_buf[out_idx] = -1;\n"
+      << vals_buf_var.SetByOffset("out_idx", "x_element_t(" + pad_value + ")") << "\n"
+      << "    " << idxs_buf_var.SetByOffset("out_idx", "-1") << "\n"
       << "  }\n"
       << "}\n";
 
@@ -162,8 +166,8 @@ Status TopKInitProgram::GenerateShaderCode(ShaderHelper& shader) const {
 }
 
 Status TopKSortStepProgram::GenerateShaderCode(ShaderHelper& shader) const {
-  shader.AddOutput("vals_buf", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
-  shader.AddOutput("idxs_buf", ShaderUsage::UseUniform);
+  const auto& vals_buf_var = shader.AddOutput("vals_buf", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
+  const auto& idxs_buf_var = shader.AddOutput("idxs_buf", ShaderUsage::UseUniform);
 
   // Same composite-key tiebreaker as shared-memory path
   // Use within-row position (i - base) for direction, not global index
@@ -186,25 +190,25 @@ Status TopKSortStepProgram::GenerateShaderCode(ShaderHelper& shader) const {
       << "let i = base + block * 2u * gap + pos;\n"
       << "let j = i + gap;\n"
       << "let asc = " << asc_expr << ";\n"
-      << "let va = vals_buf[i];\n"
-      << "let vb = vals_buf[j];\n"
-      << "let ia = idxs_buf[i];\n"
-      << "let ib = idxs_buf[j];\n"
+      << "let va = " << vals_buf_var.GetByOffset("i") << ";\n"
+      << "let vb = " << vals_buf_var.GetByOffset("j") << ";\n"
+      << "let ia = " << idxs_buf_var.GetByOffset("i") << ";\n"
+      << "let ib = " << idxs_buf_var.GetByOffset("j") << ";\n"
       << "let do_swap = select(" << desc_swap << ", " << asc_swap << ", asc);\n"
       << "if (do_swap) {\n"
-      << "  vals_buf[i] = vb;\n"
-      << "  vals_buf[j] = va;\n"
-      << "  idxs_buf[i] = ib;\n"
-      << "  idxs_buf[j] = ia;\n"
+      << "  " << vals_buf_var.SetByOffset("i", "vb") << "\n"
+      << "  " << vals_buf_var.SetByOffset("j", "va") << "\n"
+      << "  " << idxs_buf_var.SetByOffset("i", "ib") << "\n"
+      << "  " << idxs_buf_var.SetByOffset("j", "ia") << "\n"
       << "}\n";
 
   return Status::OK();
 }
 
 Status TopKOutputProgram::GenerateShaderCode(ShaderHelper& shader) const {
-  shader.AddInput("vals_buf", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
-  shader.AddInput("idxs_buf", ShaderUsage::UseUniform);
-  shader.AddOutput("values", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
+  const auto& vals_buf_var = shader.AddInput("vals_buf", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
+  const auto& idxs_buf_var = shader.AddInput("idxs_buf", ShaderUsage::UseUniform);
+  const auto& values_var = shader.AddOutput("values", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
   const auto& indices_out = shader.AddOutput("indices", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
 
   shader.MainFunctionBody()
@@ -214,9 +218,178 @@ Status TopKOutputProgram::GenerateShaderCode(ShaderHelper& shader) const {
       << "for (var idx = local_idx; idx < u32(k); idx += 256u) {\n"
       << "  let in_idx = u32(i32(row) * pcols + i32(idx));\n"
       << "  let out_idx = u32(i32(row) * k + i32(idx));\n"
-      << "  values[out_idx] = vals_buf[in_idx];\n"
-      << "  " << indices_out.SetByOffset("out_idx", "idxs_buf[in_idx]") << "\n"
+      << "  " << values_var.SetByOffset("out_idx", vals_buf_var.GetByOffset("in_idx")) << "\n"
+      << "  " << indices_out.SetByOffset("out_idx", idxs_buf_var.GetByOffset("in_idx")) << "\n"
       << "}\n";
+
+  return Status::OK();
+}
+
+Status TopKChunkProgram::GenerateShaderCode(ShaderHelper& shader) const {
+  const auto& x = shader.AddInput("x", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
+  const ShaderVariableHelper* xi = first_ ? nullptr : &shader.AddInput("xi", ShaderUsage::UseUniform);
+  const auto& vals = shader.AddOutput("vals", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
+  const auto& idxs = shader.AddOutput("idxs", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
+
+  // Elements are ordered by key (descending for largest, ascending otherwise), then by the lower index. The sentinel
+  // index marks an empty slot that loses to every element, whatever its value. The first level sorts each element's key,
+  // computed once at load, and reloads the winning values by index, which also keeps the sign of zero.
+  // Later levels sort the values of the candidates. The padding key sorts last, and its sentinel index loses ties
+  // even when the key equals the key of a NaN.
+  const char* padding_key = largest_ ? "0u" : "0xffffffffu";
+  const char* sentinel_value = first_ ? padding_key : (is_fp16_ ? "x_element_t(0.0h)" : "x_element_t(0.0)");
+  const char* key_better = largest_ ? "ka > kb" : "ka < kb";
+  shader.AdditionalImplementation()
+      << "const SENT: i32 = 2147483647;\n"
+      << "var<workgroup> sv: array<" << (first_ ? "u32" : "x_element_t") << ", " << kChunk << ">;\n"
+      << "var<workgroup> si: array<i32, " << kChunk << ">;\n"
+      << "fn topk_key(v: x_element_t) -> u32 {\n";
+  // Match CPU TopK by ordering NaNs above all numbers and treating signed zeros as equal.
+  if (is_fp16_) {
+    shader.AdditionalImplementation()
+        << "  let bits = bitcast<u32>(vec2<f16>(v, 0.0h)) & 0xffffu;\n"
+        << "  let mag = bits & 0x7fffu;\n"
+        << "  let key = select(~bits & 0xffffu, bits | 0x8000u, (bits & 0x8000u) == 0u);\n"
+        << "  return select(select(key, 0x8000u, mag == 0u), 0xffffu, mag > 0x7c00u);\n";
+  } else {
+    shader.AdditionalImplementation()
+        << "  let bits = bitcast<u32>(v);\n"
+        << "  let mag = bits & 0x7fffffffu;\n"
+        << "  let key = select(~bits, bits | 0x80000000u, (bits & 0x80000000u) == 0u);\n"
+        << "  return select(select(key, 0x80000000u, mag == 0u), 0xffffffffu, mag > 0x7f800000u);\n";
+  }
+  shader.AdditionalImplementation() << "}\n";
+  if (first_) {
+    shader.AdditionalImplementation() << "fn better(ka: u32, ia: i32, kb: u32, ib: i32) -> bool {\n";
+  } else {
+    shader.AdditionalImplementation()
+        << "fn better(va: x_element_t, ia: i32, vb: x_element_t, ib: i32) -> bool {\n"
+        << "  if (ib == SENT) { return ia != SENT; }\n"
+        << "  if (ia == SENT) { return false; }\n"
+        << "  let ka = topk_key(va);\n"
+        << "  let kb = topk_key(vb);\n";
+  }
+  shader.AdditionalImplementation()
+      << "  return " << key_better << " || (ka == kb && ia < ib);\n"
+      << "}\n"
+      // Orders the pair (i, j), i < j: the better one first if best_first, else the worse one first.
+      << "fn cmpx(i: u32, j: u32, best_first: bool) {\n"
+      << "  let va = sv[i];\n"
+      << "  let vb = sv[j];\n"
+      << "  let ia = si[i];\n"
+      << "  let ib = si[j];\n"
+      << "  let sw = select(better(va, ia, vb, ib), better(vb, ib, va, ia), best_first);\n"
+      << "  if (sw) {\n"
+      << "    sv[i] = vb;\n"
+      << "    sv[j] = va;\n"
+      << "    si[i] = ib;\n"
+      << "    si[j] = ia;\n"
+      << "  }\n"
+      << "}\n";
+
+  auto& body = shader.MainFunctionBody();
+  // A large dispatch spread over more dimensions has workgroups past the last one.
+  body << "if (workgroup_idx >= uniforms.total_workgroups) {\n"
+       << "  return;\n"
+       << "}\n"
+       << "let row = workgroup_idx / uniforms.num_chunks;\n"
+       << "let chunk = workgroup_idx % uniforms.num_chunks;\n"
+       << "let base = chunk * " << kChunk << "u;\n"
+       << "let in_row = row * uniforms.in_len;\n";
+
+  // The first level reads input elements with their positions as indices. Later levels read sorted lists of
+  // kp candidates, odd lists reversed so that each pair of lists forms a bitonic sequence.
+  body << "for (var t = local_idx; t < " << kChunk << "u; t += " << kWorkgroup << "u) {\n"
+       << "  var v = " << sentinel_value << ";\n"
+       << "  var id = SENT;\n";
+  if (first_) {
+    body << "  let p = base + t;\n"
+         << "  if (p < uniforms.in_len) {\n"
+         << "    v = topk_key(" << x.GetByOffset("in_row + p") << ");\n"
+         << "    id = i32(p);\n"
+         << "  }\n";
+  } else {
+    body << "  let r = t / " << kp_ << "u;\n"
+         << "  let o = t % " << kp_ << "u;\n"
+         << "  let p = base + select(t, r * " << kp_ << "u + " << kp_ - 1 << "u - o, (r & 1u) == 1u);\n"
+         << "  if (p < uniforms.in_len) {\n"
+         << "    v = " << x.GetByOffset("in_row + p") << ";\n"
+         << "    id = i32(" << xi->GetByOffset("in_row + p") << ");\n"
+         << "  }\n";
+  }
+  body << "  sv[t] = v;\n"
+       << "  si[t] = id;\n"
+       << "}\n"
+       << "workgroupBarrier();\n";
+
+  // One compare-exchange stage over the first n elements, each block of `dir_bit` alternating direction.
+  auto stage = [&](uint32_t n, uint32_t gap, uint32_t dir_bit) {
+    body << "for (var tid = local_idx; tid < " << n / 2 << "u; tid += " << kWorkgroup << "u) {\n"
+         << "  let i = (tid / " << gap << "u) * " << 2 * gap << "u + tid % " << gap << "u;\n"
+         << "  cmpx(i, i + " << gap << "u, (i & " << dir_bit << "u) == 0u);\n"
+         << "}\n"
+         << "workgroupBarrier();\n";
+  };
+
+  // The first level sorts every run of kp, even runs best first and odd runs worst first.
+  if (first_) {
+    for (uint32_t bs = 2; bs <= kp_; bs <<= 1) {
+      for (uint32_t gap = bs >> 1; gap > 0; gap >>= 1) {
+        stage(kChunk, gap, bs);
+      }
+    }
+  }
+
+  // Each level halves the runs until one is left, keeping the better of element o of run 2p and element o of run
+  // 2p+1 (the best kp of the bitonic pair, itself bitonic) as run p, then sorts each run, alternating direction.
+  for (uint32_t n = kChunk; n > kp_; n >>= 1) {
+    const uint32_t half = n / 2;
+    const uint32_t per_thread = (half + kWorkgroup - 1) / kWorkgroup;
+    // Each level is in its own scope, so the names below can repeat.
+    body << "{\n";
+    for (uint32_t q = 0; q < per_thread; ++q) {
+      body << "let t" << q << " = local_idx + " << q * kWorkgroup << "u;\n"
+           << "var wv" << q << " = " << sentinel_value << ";\n"
+           << "var wi" << q << " = SENT;\n"
+           << "if (t" << q << " < " << half << "u) {\n"
+           << "  let i = (t" << q << " / " << kp_ << "u) * " << 2 * kp_ << "u + t" << q << " % " << kp_ << "u;\n"
+           << "  let j = i + " << kp_ << "u;\n"
+           << "  let a = select(i, j, better(sv[j], si[j], sv[i], si[i]));\n"
+           << "  wv" << q << " = sv[a];\n"
+           << "  wi" << q << " = si[a];\n"
+           << "}\n";
+    }
+    body << "workgroupBarrier();\n";
+    for (uint32_t q = 0; q < per_thread; ++q) {
+      body << "if (t" << q << " < " << half << "u) {\n"
+           << "  sv[t" << q << "] = wv" << q << ";\n"
+           << "  si[t" << q << "] = wi" << q << ";\n"
+           << "}\n";
+    }
+    body << "workgroupBarrier();\n";
+    for (uint32_t gap = kp_ >> 1; gap > 0; gap >>= 1) {
+      stage(half, gap, kp_);
+    }
+    body << "}\n";
+  }
+
+  if (last_) {
+    body << "for (var t = local_idx; t < uniforms.k; t += " << kWorkgroup << "u) {\n"
+         << "  let o_off = row * uniforms.k + t;\n"
+         << "  " << vals.SetByOffset("o_off", "vals_value_t(sv[t])") << "\n"
+         << "  " << idxs.SetByOffset("o_off", "idxs_value_t(si[t])") << "\n"
+         << "}\n";
+  } else {
+    // The first level holds keys, so it reloads each candidate's value by index. Padding reads a safe offset and
+    // keeps its sentinel index.
+    const auto value = first_ ? x.GetByOffset("in_row + select(u32(si[t]), 0u, si[t] == SENT)")
+                              : std::string{"vals_value_t(sv[t])"};
+    body << "for (var t = local_idx; t < " << kp_ << "u; t += " << kWorkgroup << "u) {\n"
+         << "  let o_off = row * uniforms.num_chunks * " << kp_ << "u + chunk * " << kp_ << "u + t;\n"
+         << "  " << vals.SetByOffset("o_off", value) << "\n"
+         << "  " << idxs.SetByOffset("o_off", "idxs_value_t(si[t])") << "\n"
+         << "}\n";
+  }
 
   return Status::OK();
 }
@@ -230,6 +403,43 @@ static uint32_t NextPowerOf2(uint32_t v) {
   v |= v >> 16;
   v++;
   return v;
+}
+
+// The chunked path needs 16 KiB of workgroup storage and workgroups of kWorkgroup threads. Each level binds its inputs
+// and outputs. A tensor larger than maxStorageBufferBindingSize takes one binding per segment so every level must fit
+// its segments in maxStorageBuffersPerShaderStage.
+static bool UseChunkedTopK(ComputeContext& context, int64_t rows, int64_t cols, int64_t k, size_t element_size) {
+  if (k < 1 || k > TopKChunkProgram::kMaxK || cols >= std::numeric_limits<int32_t>::max() ||
+      rows > std::numeric_limits<uint32_t>::max() / cols) {
+    return false;
+  }
+  const auto& limits = context.DeviceLimits();
+  if (limits.maxComputeWorkgroupStorageSize < 2 * TopKChunkProgram::kChunk * sizeof(uint32_t) ||
+      limits.maxComputeWorkgroupSizeX < TopKChunkProgram::kWorkgroup ||
+      limits.maxComputeInvocationsPerWorkgroup < TopKChunkProgram::kWorkgroup) {
+    return false;
+  }
+  const auto segments = [&limits](uint64_t bytes) {
+    return GetStorageBufferSegmentCount(bytes, limits.maxStorageBufferBindingSize);
+  };
+  const uint64_t kp = std::max(2u, NextPowerOf2(static_cast<uint32_t>(k)));
+  uint64_t in_len = static_cast<uint64_t>(cols);
+  for (bool first = true;; first = false) {
+    const uint64_t num_chunks = (in_len + TopKChunkProgram::kChunk - 1) / TopKChunkProgram::kChunk;
+    const bool last = num_chunks == 1;
+    const uint64_t out_len = last ? static_cast<uint64_t>(k) : num_chunks * kp;
+    const uint64_t bindings = segments(rows * in_len * element_size) +
+                              (first ? 0 : segments(rows * in_len * sizeof(int32_t))) +
+                              segments(rows * out_len * element_size) +
+                              segments(rows * out_len * (last ? sizeof(int64_t) : sizeof(int32_t)));
+    if (bindings > limits.maxStorageBuffersPerShaderStage) {
+      return false;
+    }
+    if (last) {
+      return true;
+    }
+    in_len = num_chunks * kp;
+  }
 }
 
 Status TopK::ComputeInternal(ComputeContext& context) const {
@@ -260,8 +470,7 @@ Status TopK::ComputeInternal(ComputeContext& context) const {
   TensorShape output_shape = input_shape;
   output_shape[onnxruntime::narrow<size_t>(axis)] = k;
 
-  // Handle k=0 case
-  if (k == 0) {
+  if (output_shape.Size() == 0) {
     context.Output(0, output_shape);
     context.Output(1, output_shape);
     return Status::OK();
@@ -341,6 +550,62 @@ Status TopK::ComputeInternal(ComputeContext& context) const {
                               {static_cast<int32_t>(k)}});
 
     ORT_RETURN_IF_ERROR(context.RunProgram(program));
+  } else if (UseChunkedTopK(context, rows, cols, k, input_tensor->DataType()->Size())) {
+    // The chunked path takes about log(cols) / log(2048 / kp) dispatches, 2 for cols up to 2048 * 2048 / kp.
+    constexpr uint32_t kChunk = TopKChunkProgram::kChunk;
+    const uint32_t u_rows = static_cast<uint32_t>(rows);
+    const uint32_t u_k = static_cast<uint32_t>(k);
+    // k = 1 uses the kernel of k = 2.
+    const uint32_t kp = std::max(2u, NextPowerOf2(u_k));
+    uint32_t in_len = static_cast<uint32_t>(cols);
+    bool first = true;
+    // Levels write their candidates to two pairs of buffers in turn. Each level is smaller than the one before so the
+    // buffers made for the first two levels hold every later one.
+    Tensor cand_vals[2];
+    Tensor cand_idxs[2];
+    uint32_t level = 0;
+    const Tensor* in_vals = effective_input;
+    const Tensor* in_idxs = nullptr;
+    while (true) {
+      const uint32_t num_chunks = (in_len + kChunk - 1) / kChunk;
+      const bool last = num_chunks == 1;
+      // The first level holds keys, not values, so it cannot write the outputs. It always has at least 2 chunks,
+      // since this path runs only for more than 2048 columns.
+      ORT_RETURN_IF(first && last, "TopK: the first level of the chunked path must have more than one chunk.");
+      Tensor* out_vals = sort_values_out;
+      Tensor* out_idxs = sort_indices_out;
+      if (!last) {
+        const uint32_t slot = level % 2;
+        if (level < 2) {
+          const int64_t n = static_cast<int64_t>(u_rows) * num_chunks * kp;
+          cand_vals[slot] = context.CreateGPUTensor(input_tensor->DataType(), TensorShape{n});
+          cand_idxs[slot] = context.CreateGPUTensor(DataTypeImpl::GetType<int32_t>(), TensorShape{n});
+        }
+        out_vals = &cand_vals[slot];
+        out_idxs = &cand_idxs[slot];
+      }
+      TopKChunkProgram prog{kp, first, last, largest, is_fp16};
+      prog.AddInput({in_vals, ProgramTensorMetadataDependency::TypeAndRank});
+      if (!first) {
+        prog.AddInput({in_idxs, ProgramTensorMetadataDependency::TypeAndRank});
+      }
+      prog.AddOutputs({{out_vals, ProgramTensorMetadataDependency::TypeAndRank},
+                       {out_idxs, ProgramTensorMetadataDependency::TypeAndRank}})
+          .CacheHint(std::to_string(kp), first ? "first" : "merge", last ? "last" : "mid",
+                     largest ? "largest" : "smallest", is_fp16 ? "fp16" : "fp32")
+          .SetWorkgroupSize(TopKChunkProgram::kWorkgroup)
+          .SetDispatchGroupSize(u_rows * num_chunks)
+          .AddUniformVariables({{in_len}, {num_chunks}, {u_k}, {u_rows * num_chunks}});
+      ORT_RETURN_IF_ERROR(context.RunProgram(prog));
+      if (last) {
+        break;
+      }
+      in_vals = out_vals;
+      in_idxs = out_idxs;
+      in_len = num_chunks * kp;
+      first = false;
+      ++level;
+    }
   } else {
     // Large path: multi-dispatch global-memory bitonic sort
     uint32_t u_rows = static_cast<uint32_t>(rows);

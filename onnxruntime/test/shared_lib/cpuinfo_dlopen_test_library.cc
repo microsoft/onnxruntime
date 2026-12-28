@@ -3,38 +3,52 @@
 
 #include <cpuinfo.h>
 
-#include <Windows.h>
-
-#include <cstdlib>
-#include <iostream>
-
 #include "core/common/cpuid_info.h"
 
-namespace {
-const void* allocation = nullptr;
-bool* allocation_freed = nullptr;
-
-void RecordCpuinfoDeinitialization() {
-  *allocation_freed = allocation != nullptr && !HeapValidate(GetProcessHeap(), 0, allocation);
+extern "C" {
+extern bool cpuinfo_is_initialized;
+extern struct cpuinfo_processor* cpuinfo_processors;
+extern uint32_t cpuinfo_processors_count;
 }
+
+namespace {
+
+bool IsProcessorStateReleased() {
+  return !cpuinfo_is_initialized && cpuinfo_processors == nullptr && cpuinfo_processors_count == 0;
+}
+
+struct CpuinfoUnloadObserver {
+  explicit CpuinfoUnloadObserver(int* state) : unload_state{state} {}
+  ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(CpuinfoUnloadObserver);
+
+  int* unload_state;
+  bool retained_reference = false;
+
+  ~CpuinfoUnloadObserver() {
+    *unload_state = IsProcessorStateReleased() ? 0 : 1;
+    if (retained_reference) {
+      cpuinfo_deinitialize();
+      if (!IsProcessorStateReleased()) {
+        *unload_state = 2;
+      }
+    }
+  }
+};
+
 }  // namespace
 
-extern "C" const void* OrtGetCpuinfoAllocationForTesting(bool* freed) {
-  if (freed == nullptr) {
-    std::cerr << "Missing cpuinfo deinitialization result" << std::endl;
-    return nullptr;
-  }
-
-  allocation_freed = freed;
-  *allocation_freed = false;
-  // Register first so this runs after CPUIDInfo destruction, before remaining CRT/loader cleanup
-  // can reuse the freed address and make a later HeapValidate check observe a different allocation.
-  if (std::atexit(RecordCpuinfoDeinitialization) != 0) {
-    std::cerr << "Could not register cpuinfo deinitialization observer" << std::endl;
-    return nullptr;
-  }
-
+extern "C" const void* OrtGetCpuinfoAllocationForTesting(int* unload_state, bool retain_reference) {
+  // Reverse destruction order checks cpuinfo after CPUIDInfo releases its reference, before the DLL is unmapped.
+  static CpuinfoUnloadObserver observer{unload_state};
   static_cast<void>(onnxruntime::CPUIDInfo::GetCPUIDInfo());
-  allocation = cpuinfo_get_processors();
-  return allocation;
+  if (!cpuinfo_is_initialized) {
+    return nullptr;
+  }
+  if (retain_reference) {
+    observer.retained_reference = cpuinfo_initialize();
+    if (!observer.retained_reference) {
+      return nullptr;
+    }
+  }
+  return cpuinfo_get_processors();
 }

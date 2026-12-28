@@ -22,9 +22,6 @@ CHILD = "3" * 40
 DEP = "https://github.com/example/dependency.git"
 SWIFT = "https://swiftshader.googlesource.com/SwiftShader"
 LATEST_TAG = "v20261016.190333"
-DXC_TAG = "v1.8.2502"
-DXC_URL = f"https://github.com/microsoft/DirectXShaderCompiler/releases/download/{DXC_TAG}/dxc.zip"
-DXC_SHA256 = "A" * 64
 
 
 def deps_text(commit):
@@ -419,12 +416,7 @@ class CommandTests(TempTest):
             updater.DEPS_FILE,
             f"other;keep;unchanged\ndawn;https://github.com/google/dawn/archive/{OLD}.zip;{'0' * 40}\n",
         )
-        reviewed = manifest()
-        dxc = registration(updater.validator.DXC_REPOSITORY_URL, OLD, f"runtime; {DXC_URL}; SHA256: {DXC_SHA256}")
-        dxc["component"]["git"]["tag"] = DXC_TAG
-        reviewed["registrations"].append(dxc)
-        self.write(updater.MANIFEST, json.dumps(reviewed, indent=2) + "\n")
-        self.write(updater.DXC_PIPELINE, f'$dxcZipUrl = "{DXC_URL}"\n$expectedHash = "{DXC_SHA256}"\n')
+        self.write(updater.MANIFEST, json.dumps(manifest(), indent=2) + "\n")
         self.write(updater.SWIFTSHADER_DOCKERFILE, f"ARG SWIFTSHADER_COMMIT={OLD}\n")
         self.write(updater.EXTERNAL_CMAKE, "if (FALSE)\n  # inactive\n  find_package(dawn REQUIRED)\nendif()\n")
         self.source = FakeSource(cache=self.root)
@@ -549,15 +541,15 @@ class CommandTests(TempTest):
         report = json.loads((self.root / "build/dawn-upgrade/report.json").read_text())
         self.assertIn("vcpkg integration changed", report["blockers"][0])
 
-    def test_integrated_dxc_validation_failure_rolls_back_the_update(self):
+    def test_final_validation_failure_rolls_back_the_update(self):
         files = [updater.DEPS_FILE, updater.MANIFEST, updater.SWIFTSHADER_DOCKERFILE]
         before = {path: (self.root / path).read_bytes() for path in files}
-        self.write(updater.DXC_PIPELINE, f'$dxcZipUrl = "{DXC_URL}"\n$expectedHash = "{"B" * 64}"\n')
-        self.assertEqual(updater.main(self.args), 2)
+        with patch.object(updater.validator, "validate_manifest", side_effect=ValueError("final validation failed")):
+            self.assertEqual(updater.main(self.args), 2)
         self.assertEqual({path: (self.root / path).read_bytes() for path in files}, before)
         report = json.loads((self.root / "build/dawn-upgrade/report.json").read_text())
         self.assertEqual(report["status"], "failed")
-        self.assertIn("DXC", report["blockers"][0])
+        self.assertIn("final validation failed", report["blockers"][0])
 
     def test_persistent_manifest_write_error_restores_previous_files(self):
         files = [updater.DEPS_FILE, updater.MANIFEST, updater.SWIFTSHADER_DOCKERFILE]

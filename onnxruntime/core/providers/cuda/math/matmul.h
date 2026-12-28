@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <mutex>
 
 #include "core/providers/cuda/cuda_kernel.h"
@@ -16,6 +17,8 @@ namespace cuda {
 // ep.cuda.enable_gemm_auto_tune and ORT_CUDA_GEMM_AUTO_TUNE. The default is cuBLAS.
 GemmDispatchPolicy GetGemmDispatchPolicy(const OpKernelInfo& info);
 bool GetGemmGraphReplayTuning(const OpKernelInfo& info);
+// Whether the small-M cluster GEMV is enabled (kSmallMClusterGemvConfig, else kSmallMClusterGemvEnvVar; default off).
+bool GetSmallMClusterGemvEnabled(const OpKernelInfo& info);
 
 template <typename T>
 class MatMul final : public CudaKernel {
@@ -30,7 +33,8 @@ class MatMul final : public CudaKernel {
         trans_batch_a_{info.GetAttrOrDefault<int64_t>("transBatchA", 0) != 0},
         trans_batch_b_{info.GetAttrOrDefault<int64_t>("transBatchB", 0) != 0},
         gemm_policy_{GetGemmDispatchPolicy(info)},
-        graph_replay_tuning_{GetGemmGraphReplayTuning(info)} {
+        graph_replay_tuning_{GetGemmGraphReplayTuning(info)},
+        small_m_cluster_gemv_{GetSmallMClusterGemvEnabled(info)} {
     const Tensor* constant_b = nullptr;
     b_is_constant_ = info.TryGetConstantInput(1, &constant_b);
   }
@@ -53,6 +57,10 @@ class MatMul final : public CudaKernel {
   const bool trans_batch_b_;
   const GemmDispatchPolicy gemm_policy_;
   const bool graph_replay_tuning_;
+  const bool small_m_cluster_gemv_;
+  // Set when a small-M cluster launch failed (a cluster that cannot be scheduled, for example under MPS); cuBLAS is
+  // used from then on.
+  mutable std::atomic<bool> small_m_cluster_failed_{false};
   bool b_is_constant_{false};
   mutable std::once_flag tinygemm2_init_flag_;
   mutable bool tinygemm2_supported_{false};

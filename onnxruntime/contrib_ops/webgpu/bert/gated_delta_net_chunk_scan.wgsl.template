@@ -5,31 +5,58 @@
 #param head_size
 #param has_cu_seqlens
 #param has_initial_state
+#param lanes
 #param state_alias
 #param output_final_state
 #use .getByOffset .setByOffset
 
+// The value rows of the state are independent. A workgroup owns up to 64 rows of one head and splits each row over
+// `lanes` threads of a subgroup that keep their columns in registers.
 const CHUNK: u32 = chunk_size;
-var<workgroup> tile_w: array<f32, chunk_size * 128>;
-var<workgroup> tile_qg: array<f32, chunk_size * 128>;
+const ROWS: u32 = workgroup_size_x / lanes;
+const ROW_VECS: u32 = head_size / 4;
+const LANE_VECS: u32 = ROW_VECS / lanes;
+var<workgroup> tile_w: array<vec4<f32>, CHUNK * ROW_VECS>;
+var<workgroup> tile_q: array<vec4<f32>, CHUNK * ROW_VECS>;
+var<workgroup> tile_carry: array<vec4<f32>, CHUNK * ROW_VECS>;
+var<workgroup> tile_m: array<f32, CHUNK * CHUNK>;
+
+fn load_prepared(offset: u32) -> vec4<f32> {
+  return vec4<f32>(prepared.getByOffset(offset), prepared.getByOffset(offset + 1u),
+                   prepared.getByOffset(offset + 2u), prepared.getByOffset(offset + 3u));
+}
 
 $MAIN {
-  let value_head = workgroup_idx % uniforms.num_heads_v;
-  let batch = workgroup_idx / uniforms.num_heads_v;
-  let value_index = local_idx;
-  let state_base = ((batch * uniforms.num_heads_v + value_head) * uniforms.head_size_v + value_index) * uniforms.head_size_qk;
-  var state: array<f32, head_size>;
-  if (value_index < uniforms.head_size_v) {
-    for (var dimension = 0u; dimension < uniforms.head_size_qk; dimension++) {
-#if has_initial_state
-#if state_alias
-      state[dimension] = final_state.getByOffset(state_base + dimension);
+  let row_groups = (uniforms.head_size_v + ROWS - 1u) / ROWS;
+  if (workgroup_idx >= uniforms.batch_size * uniforms.num_heads_v * row_groups) {
+    return;
+  }
+  let value_head = (workgroup_idx / row_groups) % uniforms.num_heads_v;
+  let batch = workgroup_idx / (row_groups * uniforms.num_heads_v);
+#if lanes > 1
+  let thread = subgroup_index * sg_size + sg_id;
 #else
-      state[dimension] = initial_state.getByOffset(state_base + dimension);
+  let thread = local_idx;
 #endif
+  let lane = thread % lanes;
+  let value_index = (workgroup_idx % row_groups) * ROWS + thread / lanes;
+  let is_valid_row = value_index < uniforms.head_size_v;
+  let state_base = ((batch * uniforms.num_heads_v + value_head) * uniforms.head_size_v + value_index) * uniforms.head_size_qk;
+  var state = array<vec4<f32>, LANE_VECS>();
+#if has_initial_state
+  if (is_valid_row) {
+    for (var j = 0u; j < LANE_VECS; j++) {
+      let offset = state_base + (j * lanes + lane) * 4u;
+#if state_alias
+      state[j] = vec4<f32>(final_state.getByOffset(offset), final_state.getByOffset(offset + 1u),
+                           final_state.getByOffset(offset + 2u), final_state.getByOffset(offset + 3u));
+#else
+      state[j] = vec4<f32>(initial_state.getByOffset(offset), initial_state.getByOffset(offset + 1u),
+                           initial_state.getByOffset(offset + 2u), initial_state.getByOffset(offset + 3u));
 #endif
     }
   }
+#endif
   var first = batch * (uniforms.total_tokens / uniforms.batch_size);
   var last = first + uniforms.total_tokens / uniforms.batch_size;
   var chunk_offset = batch * (uniforms.total_chunks / uniforms.batch_size);
@@ -43,86 +70,76 @@ $MAIN {
   let query_base = matrix_base + CHUNK * CHUNK;
   let carry_base = query_base + CHUNK * uniforms.head_size_qk;
   let decay_base = carry_base + CHUNK * uniforms.head_size_qk;
-  var deltas: array<f32, chunk_size>;
   var chunk_index = 0u;
   for (var start = first; start < last; start += CHUNK) {
     let length = min(CHUNK, last - start);
     let base = ((chunk_offset + chunk_index) * uniforms.num_heads_v + value_head) * uniforms.chunk_elements;
-    let total_qk_elements = length * uniforms.head_size_qk;
-    for (var i = local_idx; i < total_qk_elements; i += workgroup_size_x) {
-      tile_w[i] = prepared.getByOffset(base + i);
-      tile_qg[i] = prepared.getByOffset(base + query_base + i);
+    // ChunkPrepare does not write the tokens past length so they are zero here and every loop has a fixed size.
+    for (var i = local_idx; i < CHUNK * ROW_VECS; i += workgroup_size_x) {
+      var w = vec4<f32>(0.0);
+      var q = vec4<f32>(0.0);
+      var carry = vec4<f32>(0.0);
+      if (i / ROW_VECS < length) {
+        let offset = base + i * 4u;
+        w = load_prepared(offset);
+        q = load_prepared(offset + query_base);
+        carry = load_prepared(offset + carry_base);
+      }
+      tile_w[i] = w;
+      tile_q[i] = q;
+      tile_carry[i] = carry;
+    }
+    for (var i = local_idx; i < CHUNK * CHUNK; i += workgroup_size_x) {
+      tile_m[i] = prepared.getByOffset(base + matrix_base + i);
     }
     workgroupBarrier();
-    if (value_index < uniforms.head_size_v) {
-      let qk_vec_limit = (uniforms.head_size_qk / 4u) * 4u;
-      for (var row = 0u; row < length; row++) {
-        var retrieved = 0.0;
-        var projected = 0.0;
-        let row_qk_base = row * uniforms.head_size_qk;
-        for (var dimension = 0u; dimension < qk_vec_limit; dimension += 4u) {
-          retrieved += tile_w[row_qk_base + dimension] * state[dimension] +
-                       tile_w[row_qk_base + dimension + 1u] * state[dimension + 1u] +
-                       tile_w[row_qk_base + dimension + 2u] * state[dimension + 2u] +
-                       tile_w[row_qk_base + dimension + 3u] * state[dimension + 3u];
-          projected += tile_qg[row_qk_base + dimension] * state[dimension] +
-                       tile_qg[row_qk_base + dimension + 1u] * state[dimension + 1u] +
-                       tile_qg[row_qk_base + dimension + 2u] * state[dimension + 2u] +
-                       tile_qg[row_qk_base + dimension + 3u] * state[dimension + 3u];
-        }
-        for (var dimension = qk_vec_limit; dimension < uniforms.head_size_qk; dimension++) {
-          let s = state[dimension];
-          retrieved += tile_w[row_qk_base + dimension] * s;
-          projected += tile_qg[row_qk_base + dimension] * s;
-        }
-        deltas[row] = prepared.getByOffset(base + value_base + row * uniforms.head_size_v + value_index) - retrieved;
-        for (var column = 0u; column <= row; column++) {
-          projected += prepared.getByOffset(base + matrix_base + row * CHUNK + column) * deltas[column];
-        }
-        output.setByOffset(((start + row) * uniforms.num_heads_v + value_head) * uniforms.head_size_v + value_index, output_element_t(projected * uniforms.scale));
+    var retrieved = array<f32, CHUNK>();
+    var projected = array<f32, CHUNK>();
+    for (var j = 0u; j < LANE_VECS; j++) {
+      let column = j * lanes + lane;
+      for (var token = 0u; token < CHUNK; token++) {
+        retrieved[token] += dot(tile_w[token * ROW_VECS + column], state[j]);
+        projected[token] += dot(tile_q[token * ROW_VECS + column], state[j]);
       }
     }
-    workgroupBarrier();
-    for (var i = local_idx; i < total_qk_elements; i += workgroup_size_x) {
-      tile_w[i] = prepared.getByOffset(base + carry_base + i);
+    var deltas = array<f32, CHUNK>();
+    for (var token = 0u; token < CHUNK; token++) {
+#if lanes > 1
+      retrieved[token] += subgroupShuffleXor(retrieved[token], 1u);
+      projected[token] += subgroupShuffleXor(projected[token], 1u);
+#endif
+      if (is_valid_row && token < length) {
+        deltas[token] = prepared.getByOffset(base + value_base + token * uniforms.head_size_v + value_index) - retrieved[token];
+      }
     }
-    workgroupBarrier();
-    if (value_index < uniforms.head_size_v) {
-      let decay = prepared.getByOffset(base + decay_base);
-      let qk_vec_limit = (uniforms.head_size_qk / 4u) * 4u;
-      for (var dimension = 0u; dimension < qk_vec_limit; dimension += 4u) {
-        var s0 = decay * state[dimension];
-        var s1 = decay * state[dimension + 1u];
-        var s2 = decay * state[dimension + 2u];
-        var s3 = decay * state[dimension + 3u];
-        for (var row = 0u; row < length; row++) {
-          let d = deltas[row];
-          let r_base = row * uniforms.head_size_qk;
-          s0 += tile_w[r_base + dimension] * d;
-          s1 += tile_w[r_base + dimension + 1u] * d;
-          s2 += tile_w[r_base + dimension + 2u] * d;
-          s3 += tile_w[r_base + dimension + 3u] * d;
+    for (var token = lane; token < length; token += lanes) {
+      if (is_valid_row) {
+        var result = projected[token];
+        for (var column = 0u; column <= token; column++) {
+          result += tile_m[token * CHUNK + column] * deltas[column];
         }
-        state[dimension] = s0;
-        state[dimension + 1u] = s1;
-        state[dimension + 2u] = s2;
-        state[dimension + 3u] = s3;
+        output.setByOffset(((start + token) * uniforms.num_heads_v + value_head) * uniforms.head_size_v + value_index, output_element_t(result * uniforms.scale));
       }
-      for (var dimension = qk_vec_limit; dimension < uniforms.head_size_qk; dimension++) {
-        var next_state = decay * state[dimension];
-        for (var row = 0u; row < length; row++) {
-          next_state += tile_w[row * uniforms.head_size_qk + dimension] * deltas[row];
-        }
-        state[dimension] = next_state;
+    }
+    let decay = prepared.getByOffset(base + decay_base);
+    for (var j = 0u; j < LANE_VECS; j++) {
+      var next_state = decay * state[j];
+      for (var token = 0u; token < CHUNK; token++) {
+        next_state += tile_carry[token * ROW_VECS + j * lanes + lane] * deltas[token];
       }
+      state[j] = next_state;
     }
     workgroupBarrier();
     chunk_index++;
   }
 #if output_final_state
-  if (value_index < uniforms.head_size_v) {
-    for (var dimension = 0u; dimension < uniforms.head_size_qk; dimension++) {
-      final_state.setByOffset(state_base + dimension, state[dimension]);
+  if (is_valid_row) {
+    for (var j = 0u; j < LANE_VECS; j++) {
+      let offset = state_base + (j * lanes + lane) * 4u;
+      final_state.setByOffset(offset, state[j].x);
+      final_state.setByOffset(offset + 1u, state[j].y);
+      final_state.setByOffset(offset + 2u, state[j].z);
+      final_state.setByOffset(offset + 3u, state[j].w);
     }
   }
 #endif

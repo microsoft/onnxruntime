@@ -106,6 +106,8 @@ class GQAAttentionBase {
 
     k_quant_type_ = StringToKVQuantizationType(info.GetAttrOrDefault<std::string>("k_quant_type", "NONE"));
     v_quant_type_ = StringToKVQuantizationType(info.GetAttrOrDefault<std::string>("v_quant_type", "NONE"));
+    ORT_ENFORCE(IsStaticScaleKVQuantizationType(k_quant_type_) && IsStaticScaleKVQuantizationType(v_quant_type_),
+                "GroupQueryAttention (CPU): k_quant_type / v_quant_type must be NONE, PER_TENSOR or PER_CHANNEL.");
     kv_cache_bit_width_ = static_cast<int>(info.GetAttrOrDefault<int64_t>("kv_cache_bit_width", 0));
     kv_quant_enabled_ = (k_quant_type_ != KVQuantizationType::NONE);
 

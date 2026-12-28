@@ -473,6 +473,11 @@ export interface OrtWasmModule
   unmountExternalData(): void;
 
   /**
+   * Indicates whether this WebAssembly module supports on-demand Blob external-data streaming via JSPI.
+   */
+  readonly hasJspiBlobExternalData?: boolean;
+
+  /**
    * This function patches the WebAssembly module to support Asyncify. This function should be called at least once
    * before any ORT API is called.
    */

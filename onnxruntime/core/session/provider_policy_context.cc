@@ -219,7 +219,7 @@ Status ProviderPolicyContext::SelectEpDevices(std::vector<const OrtEpDevice*>& e
 }
 
 Status ProviderPolicyContext::LogTelemetry(InferenceSession& sess,
-                                           const OrtSessionOptions& options,
+                                           const EpSelectionPolicy& policy,
                                            const std::vector<const OrtEpDevice*>& execution_devices,
                                            const std::vector<const OrtEpDevice*>& devices_selected) {
   std::vector<std::string> requested_ep_ids;
@@ -241,10 +241,10 @@ Status ProviderPolicyContext::LogTelemetry(InferenceSession& sess,
   }
 
   std::string policy_type;
-  if (options.value.ep_selection_policy.delegate) {
+  if (policy.delegate) {
     policy_type = "custom_delegate";
   } else {
-    switch (options.value.ep_selection_policy.policy) {
+    switch (policy.policy) {
       case OrtExecutionProviderDevicePolicy_DEFAULT:
         policy_type = "DEFAULT";
         break;
@@ -377,7 +377,7 @@ Status ProviderPolicyContext::SelectEpsForSession(const Environment& env, const 
   ORT_RETURN_IF_ERROR(SelectEpDevices(execution_devices, options, model_metadata, devices_selected));
 
   // Log telemetry for auto EP selection
-  ORT_RETURN_IF_ERROR(LogTelemetry(sess, options, execution_devices, devices_selected));
+  ORT_RETURN_IF_ERROR(LogTelemetry(sess, options.value.ep_selection_policy, execution_devices, devices_selected));
 
   // Configure the session options for the devices. This updates the SessionOptions in the InferenceSession with any
   // EP options that have not been overridden by the user.
@@ -430,11 +430,6 @@ void ProviderPolicyContext::FoldSelectedDevices(std::vector<const OrtEpDevice*> 
 
       if (iter != devices_selected.end()) {
         info.devices.push_back(*iter);
-        // hardware device and metadata come from the OrtEpDevice but we need a collection of just the pointers
-        // to pass through to the CreateEp call. other info in the OrtEpDevice is used on the ORT side like the
-        // allocator and data transfer setup.
-        info.hardware_devices.push_back((*iter)->device);
-        info.ep_metadata.push_back(&(*iter)->ep_metadata);
         devices_selected.erase(iter);
       } else {
         break;
@@ -453,11 +448,9 @@ Status ProviderPolicyContext::CreateExecutionProvider(const Environment& env, Or
   if (internal_factory) {
     // this is a factory we created and registered internally for internal and provider bridge EPs
     ORT_RETURN_IF_ERROR(ToStatusAndRelease(
-        internal_factory->CreateIExecutionProvider(info.hardware_devices.data(), info.ep_metadata.data(),
-                                                   info.hardware_devices.size(), &options, &logger,
-                                                   &ep)));
+        internal_factory->CreateIExecutionProvider(info.devices, &options, &logger, &ep)));
   } else {
-    PluginExecutionProviderFactory factory(*info.ep_factory, info.devices, info.hardware_devices, info.ep_metadata);
+    PluginExecutionProviderFactory factory(*info.ep_factory, info.devices);
     std::unique_ptr<PluginExecutionProvider> plugin_ep;
 
     ORT_RETURN_IF_ERROR(factory.CreatePluginExecutionProvider(options, logger, plugin_ep));

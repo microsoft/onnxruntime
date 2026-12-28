@@ -154,30 +154,30 @@ Status SplitImpl(cudaStream_t stream, const size_t element_size, const int block
   return Status::OK();
 }
 
-template <typename T>
-__global__ void _SplitSmallInnerKernel(TArray<int64_t, kMaxSmallInnerSplitOutputs> split_sizes_in_byte,
+template <typename T, int ElementsPerThread>
+__global__ void _SplitSmallInnerKernel(TArray<int32_t, kMaxSmallInnerSplitOutputs> split_sizes_vec,
                                        const void* input_data,
                                        TArray<void*, kMaxSmallInnerSplitOutputs> output_data,
-                                       const int64_t inner_size_in_byte,
+                                       const fast_divmod inner_size_div,
                                        const CUDA_LONG N) {
-  auto inner_size = inner_size_in_byte / sizeof(T);
   auto input_vec = reinterpret_cast<const T*>(input_data);
 
-  CUDA_LONG id = kNumElementsPerThread * kNumThreadsPerBlock * blockIdx.x + threadIdx.x;
+  CUDA_LONG id = ElementsPerThread * kNumThreadsPerBlock * blockIdx.x + threadIdx.x;
 #pragma unroll
-  for (int i = 0; i < kNumElementsPerThread; ++i) {
+  for (int i = 0; i < ElementsPerThread; ++i) {
     if (id >= N) {
       return;
     }
 
-    const auto outer_index = id / inner_size;
-    const auto inner_index = id % inner_size;
-    int64_t output_start = 0;
-    for (int output_index = 0; output_index < split_sizes_in_byte.Size(); ++output_index) {
-      const int64_t output_size = split_sizes_in_byte[output_index] / sizeof(T);
+    int outer_index = 0;
+    int inner_index = 0;
+    inner_size_div.divmod(id, outer_index, inner_index);
+    int output_start = 0;
+    for (int output_index = 0; output_index < split_sizes_vec.Size(); ++output_index) {
+      const int output_size = split_sizes_vec[output_index];
       if (inner_index < output_start + output_size) {
         auto output_vec = reinterpret_cast<T*>(output_data[output_index]);
-        output_vec[outer_index * output_size + inner_index - output_start] = input_vec[id];
+        output_vec[static_cast<int64_t>(outer_index) * output_size + (inner_index - output_start)] = input_vec[id];
         break;
       }
       output_start += output_size;
@@ -224,12 +224,19 @@ Status SplitSmallInner(cudaStream_t stream, const size_t element_size,
   ORT_RETURN_IF(vectorized_count > std::numeric_limits<CUDA_LONG>::max(),
                 "Split input is too large for the CUDA kernel.");
   const CUDA_LONG N = static_cast<CUDA_LONG>(vectorized_count);
+  const int inner_vec_size = static_cast<int>(inner_size_in_byte / VEC_SIZE);
+  const fast_divmod inner_size_div(inner_vec_size);
+  TArray<int32_t, kMaxSmallInnerSplitOutputs> split_sizes_vec(split_sizes.Size());
+  for (int i = 0; i < split_sizes.Size(); ++i) {
+    split_sizes_vec[i] = static_cast<int32_t>(split_sizes_in_byte[i] / VEC_SIZE);
+  }
   const int blocks_per_grid = CeilDiv(N, kNumElementsPerThread * kNumThreadsPerBlock);
 
   switch (VEC_SIZE) {
-#define CASE_ELEMENT_TYPE(type)                                                      \
-  _SplitSmallInnerKernel<type><<<blocks_per_grid, kNumThreadsPerBlock, 0, stream>>>( \
-      split_sizes_in_byte, input_data, output_data, inner_size_in_byte, N)
+#define CASE_ELEMENT_TYPE(type)                              \
+  _SplitSmallInnerKernel<type, kNumElementsPerThread>        \
+      <<<blocks_per_grid, kNumThreadsPerBlock, 0, stream>>>( \
+          split_sizes_vec, input_data, output_data, inner_size_div, N)
     case 16:
       CASE_ELEMENT_TYPE(int4);
       break;

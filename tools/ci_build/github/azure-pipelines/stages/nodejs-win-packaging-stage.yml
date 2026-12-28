@@ -128,34 +128,6 @@ stages:
           SourceFolder: '$(Build.BinariesDirectory)\$(BuildConfig)\$(BuildConfig)'
           Contents: 'DirectML.dll'
           TargetFolder: '$(Build.SourcesDirectory)\js\node\bin\napi-v6\win32\${{ parameters.sln_platform }}'
-      - powershell: |
-          $dxcZipUrl = "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.8.2502/dxc_2025_02_20.zip"
-          $dxcZipPath = "$(Build.BinariesDirectory)\dxc.zip"
-          $dxcExtractPath = "$(Build.BinariesDirectory)\dxc_extracted"
-          $targetArch = "${{ parameters.sln_platform }}"
-
-          # Download the DXC package
-          Write-Host "Downloading DXC release from $dxcZipUrl"
-          Invoke-WebRequest -Uri $dxcZipUrl -OutFile $dxcZipPath
-
-          # Create extraction directory
-          if (-not (Test-Path $dxcExtractPath)) {
-            New-Item -Path $dxcExtractPath -ItemType Directory -Force
-          }
-
-          # Extract the zip file
-          Write-Host "Extracting DXC package to $dxcExtractPath"
-          Expand-Archive -Path $dxcZipPath -DestinationPath $dxcExtractPath -Force
-
-          # Copy the necessary DLLs to the target directory
-          $sourcePath = Join-Path $dxcExtractPath "bin\$targetArch"
-          $targetPath = "$(Build.SourcesDirectory)\js\node\bin\napi-v6\win32\$targetArch"
-
-          Write-Host "Copying dxcompiler.dll from $sourcePath to $targetPath"
-          Copy-Item -Path "$sourcePath\dxcompiler.dll" -Destination $targetPath -Force
-
-          Write-Host "DXC DLL successfully copied to the target directory"
-        displayName: 'Download and Copy DXC Binaries'
       - template: ../templates/win-esrp-dll.yml
         parameters:
           FolderPath: '$(Build.SourcesDirectory)\js\node\bin\napi-v6\win32\${{ parameters.sln_platform }}'

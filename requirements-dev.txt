@@ -1,5 +1,6 @@
 -r requirements-lintrunner.txt
 cerberus
+cryptography>=44.0.0
 flatbuffers
 jinja2
 markupsafe
@@ -13,6 +14,7 @@ protobuf>=4.25.8
 pydocstyle[toml]
 pytest
 pytest-cov
+PyYAML
 scikit-learn
 scipy
 semver
