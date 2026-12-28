@@ -663,17 +663,17 @@ TEST(MatMulNBitsFpAIntBLayoutTest, Bf16Int8ShortGemmParityAndFallbacks) {
 // epilogues of the scalar (M = 1) and tensor-core (M = 2..16) INT4 GEMVs, and the staging buffer of the CUTLASS GEMM
 // (M = 17, 64) and of the dequantize + cuBLAS route (M = 600). The staged SwiGLU kernel takes a row of 528 blocks in two
 // thread blocks, the second one partly filled.
-TEST(MatMulNBitsFpAIntBLayoutTest, Bf16Int4SwiGluActivationMatchesUnfusedProjection) {
-  if (!HasCudaEnvironment(800)) {
-    GTEST_SKIP() << "BF16 MatMulNBits requires CUDA SM80+.";
-  }
-  constexpr int64_t kSwiGluN = 4224, kSwiGluK = 1024, kBlock = 32, kBlocks = kSwiGluK / kBlock;
+static void ExpectSwiGluMatchesProjection(int64_t kSwiGluK, bool short_scales, std::initializer_list<int64_t> rows) {
+  constexpr int64_t kSwiGluN = 4224, kBlock = 32;
+  const int64_t kBlocks = kSwiGluK / kBlock;
   std::mt19937 rng(20261219u);
   std::vector<uint8_t> b(static_cast<size_t>(kSwiGluN * kBlocks * kBlock / 2));
   for (auto& byte : b) byte = static_cast<uint8_t>(rng() & 0xFFu);
   std::vector<BFloat16> scales(static_cast<size_t>(kSwiGluN * kBlocks));
   for (auto& sc : scales) {
-    sc = BFloat16(((rng() & 1u) ? 1.0f : -1.0f) * (0.002f + 0.001f * static_cast<float>(rng() % 15)));
+    const float magnitude = short_scales ? static_cast<float>(1 + rng() % 15) / 1024.0f
+                                         : 0.002f + 0.001f * static_cast<float>(rng() % 15);
+    sc = BFloat16(((rng() & 1u) ? 1.0f : -1.0f) * magnitude);
   }
 
   const auto run = [&](int64_t m, const std::vector<BFloat16>& a, bool swiglu, std::vector<BFloat16>& y) {
@@ -704,8 +704,8 @@ TEST(MatMulNBitsFpAIntBLayoutTest, Bf16Int4SwiGluActivationMatchesUnfusedProject
     tester.Run(so, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
   };
 
-  for (int64_t m : {1, 2, 8, 16, 17, 64, 600}) {
-    SCOPED_TRACE(MakeString("M=", m));
+  for (int64_t m : rows) {
+    SCOPED_TRACE(MakeString("K=", kSwiGluK, " M=", m));
     std::vector<BFloat16> a(static_cast<size_t>(m * kSwiGluK));
     for (auto& v : a) v = BFloat16(static_cast<float>(static_cast<int>(rng() % 33) - 16) * 0.125f);
     std::vector<BFloat16> projected, fused;
@@ -713,6 +713,22 @@ TEST(MatMulNBitsFpAIntBLayoutTest, Bf16Int4SwiGluActivationMatchesUnfusedProject
     run(m, a, /*swiglu=*/true, fused);
     ASSERT_EQ(projected.size(), static_cast<size_t>(m * kSwiGluN));
     ASSERT_EQ(fused.size(), static_cast<size_t>(m * kSwiGluN / 2));
+    for (int64_t row = 0; row < m; ++row) {
+      for (int64_t col = row % 129; col < kSwiGluN; col += 129) {
+        float want = 0.0f;
+        float magnitude = 0.0f;
+        for (int64_t i = 0; i < kSwiGluK; ++i) {
+          const uint8_t byte = b[static_cast<size_t>((col * kSwiGluK + i) / 2)];
+          const int code = ((i & 1) != 0 ? byte >> 4 : byte & 15) - 8;
+          const float term = a[static_cast<size_t>(row * kSwiGluK + i)].ToFloat() * static_cast<float>(code) *
+                             scales[static_cast<size_t>(col * kBlocks + i / kBlock)].ToFloat();
+          want += term;
+          magnitude += std::abs(term);
+        }
+        ASSERT_NEAR(projected[static_cast<size_t>(row * kSwiGluN + col)].ToFloat(), want, 2e-3f * magnitude)
+            << "row " << row << " column " << col;
+      }
+    }
     for (int64_t row = 0; row < m; ++row) {
       for (int64_t j = 0; j < kSwiGluN / 8; ++j) {
         for (int64_t i = 0; i < 4; ++i) {
@@ -727,6 +743,15 @@ TEST(MatMulNBitsFpAIntBLayoutTest, Bf16Int4SwiGluActivationMatchesUnfusedProject
       }
     }
   }
+}
+
+TEST(MatMulNBitsFpAIntBLayoutTest, Bf16Int4SwiGluActivationMatchesUnfusedProjection) {
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "BF16 MatMulNBits requires CUDA SM80+.";
+  }
+  ExpectSwiGluMatchesProjection(/*kSwiGluK=*/1024, /*short_scales=*/false, {1, 2, 8, 16, 17, 64, 600});
+  // Weights large enough for the TMA kernel of SM 12.0, which needs scales of few bits: 8, 16 and 32 rows of tiles.
+  ExpectSwiGluMatchesProjection(/*kSwiGluK=*/6144, /*short_scales=*/true, {1, 7, 16, 17, 32});
 }
 
 #if USE_FPA_INTB_GEMM
