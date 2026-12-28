@@ -2745,7 +2745,7 @@ static OpSchema QMoESchema() {
                            "shared_expert_weight",
                            "Quantized weight of the shared expert's second projection, in the layout of the "
                            "MatMulNBits input B for K = shared_inter_size and N = hidden_size.",
-                           "T1",
+                           "tensor(uint8)",
                            OpSchema::Optional)
                     .Input(23,
                            "shared_expert_scales",

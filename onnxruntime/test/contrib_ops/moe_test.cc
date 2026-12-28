@@ -2088,6 +2088,44 @@ TEST(MoETest, QMoETest_Mixtral_Int4) {
 }
 
 // CPU-specific QMoE tests
+// Only the CUDA kernel adds a shared expert. The others must not silently return the routed experts alone.
+TEST(MoETest, QMoETest_SharedExpertIsRejectedOutsideCuda) {
+  const auto expect_rejection = [](std::unique_ptr<IExecutionProvider> provider, auto scale_type) {
+    if (provider == nullptr) return;
+    using Scale = decltype(scale_type);
+    constexpr int64_t kHidden = 16;
+    constexpr int64_t kInter = 32;
+    constexpr int64_t kExperts = 2;
+    OpTester test("QMoE", 1, onnxruntime::kMSDomain);
+    test.AddAttribute<int64_t>("k", 1);
+    test.AddAttribute<std::string>("activation_type", "gelu");
+    test.AddAttribute<int64_t>("expert_weight_bits", 4);
+    const auto half = [](int64_t size) { return std::vector<MLFloat16>(static_cast<size_t>(size), MLFloat16(1.0f)); };
+    const auto bytes = [](int64_t size) { return std::vector<uint8_t>(static_cast<size_t>(size), uint8_t{0x99}); };
+    const auto scales = [](int64_t size) { return std::vector<Scale>(static_cast<size_t>(size), Scale(1.0f)); };
+    test.AddInput<MLFloat16>("input", {1, kHidden}, half(kHidden));
+    test.AddInput<MLFloat16>("router_probs", {1, kExperts}, half(kExperts));
+    test.AddInput<uint8_t>("fc1_experts_weights", {kExperts, kInter, kHidden / 2}, bytes(kExperts * kInter * kHidden / 2));
+    test.AddInput<Scale>("fc1_scales", {kExperts, kInter}, scales(kExperts * kInter));
+    test.AddOptionalInputEdge<MLFloat16>();
+    test.AddInput<uint8_t>("fc2_experts_weights", {kExperts, kHidden, kInter / 2}, bytes(kExperts * kHidden * kInter / 2));
+    test.AddInput<Scale>("fc2_scales", {kExperts, kHidden}, scales(kExperts * kHidden));
+    for (int index = 7; index < 21; ++index) test.AddOptionalInputEdge<MLFloat16>();
+    test.AddInput<MLFloat16>("shared_expert_activation", {1, kInter}, half(kInter));
+    test.AddInput<uint8_t>("shared_expert_weight", {kHidden, 1, kInter}, bytes(kHidden * kInter));
+    test.AddInput<MLFloat16>("shared_expert_scales", {kHidden, 1}, half(kHidden));
+    test.AddInput<MLFloat16>("shared_expert_gate_weight", {kHidden, 1}, half(kHidden));
+    test.AddOutput<MLFloat16>("output", {1, kHidden}, half(kHidden));
+    std::vector<std::unique_ptr<IExecutionProvider>> providers;
+    providers.push_back(std::move(provider));
+    test.Run(OpTester::ExpectResult::kExpectFailure, "does not support the shared expert inputs", {}, nullptr, &providers);
+  };
+  expect_rejection(DefaultCpuExecutionProvider(), float{});
+#if defined(USE_WEBGPU)
+  expect_rejection(DefaultWebGpuExecutionProvider(), MLFloat16{});
+#endif
+}
+
 TEST(MoETest, QMoETest_CPU_Int2_MLAS) {
 #ifdef USE_MLAS
   auto cpu_ep = DefaultCpuExecutionProvider();

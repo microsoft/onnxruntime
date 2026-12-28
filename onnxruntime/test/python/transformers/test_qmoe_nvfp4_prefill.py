@@ -8,7 +8,7 @@ expert inputs against the MatMulNBits and GatedAdd they replace. Needs no PyTorc
 import functools
 import os
 import unittest
-from unittest import mock
+import unittest.mock
 
 import numpy as np
 from onnx import TensorProto, helper
@@ -55,8 +55,9 @@ class _Model:
         self.shared_scales = (rng.uniform(0.5, 1.5, (hidden, inter // 32)) * 2e-4).astype(np.float32)
         self.gate_weight = (rng.standard_normal((hidden, 1)) * 0.02).astype(np.float32)
 
-    def session(self, shared=None, bf16_output=False):
-        """shared: None, "fused" (the QMoE inputs) or "separate" (the nodes they replace).
+    def session(self, shared=None, bf16_output=False, leading=("rows",), flat_scales=False, empty_slots=False):
+        """shared: None, "fused" (the QMoE inputs) or "separate" (the nodes they replace). leading: the dimensions of x in
+        front of the hidden size. empty_slots: name the inputs of the shared expert, but leave them out.
 
         The models with a shared expert have prepacked weights, which the decode kernel that adds it needs."""
         inputs = ["x", "router", "fc1", "fc1_scales", "", "fc2", "fc2_scales", *[""] * 8, "fc1_global", "fc2_global"]
@@ -68,6 +69,8 @@ class _Model:
                 "shared_expert_block_size": 32,
                 "shared_expert_weight_prepacked": 1,
             }
+        elif empty_slots:
+            inputs += [""] * 8
         nodes = [
             helper.make_node("Cast", ["x_f32"], ["x"], to=_BF16),
             helper.make_node("Cast", ["router_f32"], ["router"], to=_BF16),
@@ -101,17 +104,20 @@ class _Model:
                 raw = np.ascontiguousarray(value).tobytes()
                 initializers.append(helper.make_tensor(name + suffix, dtype, value.shape, raw, raw=True))
         graph_inputs = [
-            helper.make_tensor_value_info("x_f32", TensorProto.FLOAT, ["rows", self.hidden]),
+            helper.make_tensor_value_info("x_f32", TensorProto.FLOAT, [*leading, self.hidden]),
             helper.make_tensor_value_info("router_f32", TensorProto.FLOAT, ["rows", self.experts]),
         ]
         if shared is not None:
-            graph_inputs.append(helper.make_tensor_value_info("shared_f32", TensorProto.FLOAT, ["rows", self.inter]))
+            shared_leading = [f"shared_{name}" for name in leading]
+            graph_inputs.append(
+                helper.make_tensor_value_info("shared_f32", TensorProto.FLOAT, [*shared_leading, self.inter])
+            )
             nodes.insert(0, helper.make_node("Cast", ["shared_f32"], ["shared"], to=_BF16))
             initializers += [
                 helper.make_tensor(
                     "shared_weight", TensorProto.UINT8, self.shared_weight.shape, self.shared_weight.tobytes(), raw=True
                 ),
-                _bf16_tensor("shared_scales", self.shared_scales),
+                _bf16_tensor("shared_scales", self.shared_scales.reshape(-1) if flat_scales else self.shared_scales),
                 _bf16_tensor("gate_weight", self.gate_weight),
             ]
         if shared == "separate":
@@ -138,7 +144,7 @@ class _Model:
             nodes,
             "qmoe_nvfp4",
             graph_inputs,
-            [helper.make_tensor_value_info(name, elem_type, ["rows", self.hidden])],
+            [helper.make_tensor_value_info(name, elem_type, [*leading, self.hidden])],
             initializers,
         )
         model = helper.make_model(
@@ -171,11 +177,12 @@ class _Model:
 
 
 @unittest.skipUnless(_has_cuda(), "CUDA execution provider is not available")
+@unittest.skipUnless("fp4-qmoe=" in onnxruntime.get_build_info(), "the build has no FP4 kernels for QMoE")
 class TestQMoENvfp4Prefill(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         # As GenAI runs these models: no timing of candidate GEMMs, whose choice would also change the rounding.
-        cls.environment = mock.patch.dict(os.environ, {"ORT_FORCE_DETERMINISTIC_MOE": "1"})
+        cls.environment = unittest.mock.patch.dict(os.environ, {"ORT_FORCE_DETERMINISTIC_MOE": "1"})
         cls.environment.start()
         cls.addClassCleanup(cls.environment.stop)
         # The decode kernel that adds the shared expert follows a routing kernel for 256 experts.
@@ -196,16 +203,20 @@ class TestQMoENvfp4Prefill(unittest.TestCase):
                 self.assertLess(error.max(), 0.03 if rows < 64 else 0.3)
 
     def test_shared_expert_matches_separate_nodes(self):
-        model = self.shared_model
-        fused, separate, experts_only = model.session("fused"), model.session("separate"), model.session()
-        for rows in (1, 5, 8, 20, 100):
+        prompts = {rows: self.shared_model.feeds(rows, shared=True) for rows in (1, 5, 8, 20, 100)}
+
+        def outputs(shared):
+            # One session at a time: each can take more than 1 GB for dequantized weights.
+            session = self.shared_model.session(shared)
+            names = [value.name for value in session.get_inputs()]
+            return {rows: session.run(None, {k: feeds[k] for k in names})[0] for rows, feeds in prompts.items()}
+
+        fused, separate, experts_only = outputs("fused"), outputs("separate"), outputs(None)
+        for rows, want in separate.items():
             with self.subTest(rows=rows):
-                feeds = model.feeds(rows, shared=True)
-                got = fused.run(None, feeds)[0]
-                want = separate.run(None, feeds)[0]
-                routed = experts_only.run(None, {k: feeds[k] for k in ("x_f32", "router_f32")})[0]
-                self.assertGreater(np.linalg.norm(want - routed), 0.05 * np.linalg.norm(want))
-                np.testing.assert_allclose(got, want, rtol=0, atol=2.0**-7 * np.abs(want).max())
+                self.assertGreater(np.linalg.norm(want - experts_only[rows]), 0.05 * np.linalg.norm(want))
+                # Below SM 9.0 the decode kernel of MatMulNBits sums in 16 bits, which the shared expert inputs do not.
+                np.testing.assert_allclose(fused[rows], want, rtol=0, atol=2.0**-6 * np.abs(want).max())
 
     def test_shared_expert_with_unaligned_output(self):
         # The decode kernel stores 16 bytes at a time; for another address the shared expert is added by other kernels.
@@ -223,11 +234,30 @@ class TestQMoENvfp4Prefill(unittest.TestCase):
         got = (bits.astype(np.uint32) << 16).view(np.float32)
         np.testing.assert_allclose(got, want, rtol=0, atol=2.0**-7 * np.abs(want).max())
 
-    def test_shared_expert_rejects_other_activation_shapes(self):
+    def test_shared_expert_with_flat_scales(self):
         feeds = self.shared_model.feeds(5, shared=True)
-        feeds["shared_f32"] = feeds["shared_f32"][:4]
+        got = self.shared_model.session("fused", flat_scales=True).run(None, feeds)[0]
+        np.testing.assert_array_equal(got, self.shared_model.session("fused").run(None, feeds)[0])
+
+    def test_empty_slots_are_no_shared_expert(self):
+        feeds = self.shared_model.feeds(5)
+        got = self.shared_model.session(empty_slots=True).run(None, feeds)[0]
+        np.testing.assert_array_equal(got, self.shared_model.session().run(None, feeds)[0])
+
+    def test_shared_expert_rejects_other_activation_shapes(self):
+        feeds = self.shared_model.feeds(6, shared=True)
+        fewer_rows = {**feeds, "shared_f32": feeds["shared_f32"][:4]}
         with self.assertRaisesRegex(Exception, "shared_expert_activation"):
-            self.shared_model.session("fused").run(None, feeds)
+            self.shared_model.session("fused").run(None, fewer_rows)
+        # The same number of rows in another shape would mix up the tokens.
+        session = self.shared_model.session("fused", leading=("batch", "tokens"))
+        hidden, inter = self.shared_model.hidden, self.shared_model.inter
+        batched = {**feeds, "x_f32": feeds["x_f32"].reshape(2, 3, hidden)}
+        want = self.shared_model.session("fused").run(None, feeds)[0]
+        got = session.run(None, {**batched, "shared_f32": feeds["shared_f32"].reshape(2, 3, inter)})[0]
+        np.testing.assert_array_equal(got.reshape(want.shape), want)
+        with self.assertRaisesRegex(Exception, "shared_expert_activation"):
+            session.run(None, {**batched, "shared_f32": feeds["shared_f32"].reshape(3, 2, inter)})
 
 
 if __name__ == "__main__":

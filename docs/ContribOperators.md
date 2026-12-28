@@ -8036,7 +8036,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>3D optional float8e8m0 MXFP activation block-scale tensor for FC2 FP8 activation modes.</dd>
 <dt><tt>shared_expert_activation</tt> (optional) : T</dt>
 <dd>Activated first projection of a shared expert, shaped like input with last dimension shared_inter_size. Inputs 21 to 24 must be provided together; they add the gated shared expert described above to the output.</dd>
-<dt><tt>shared_expert_weight</tt> (optional) : T1</dt>
+<dt><tt>shared_expert_weight</tt> (optional) : tensor(uint8)</dt>
 <dd>Quantized weight of the shared expert's second projection, in the layout of the MatMulNBits input B for K = shared_inter_size and N = hidden_size.</dd>
 <dt><tt>shared_expert_scales</tt> (optional) : T</dt>
 <dd>Scales of shared_expert_weight, in the layout of the MatMulNBits input scales.</dd>
