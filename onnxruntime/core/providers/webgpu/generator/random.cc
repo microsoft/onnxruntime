@@ -1,0 +1,347 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+#include "core/providers/webgpu/generator/random.h"
+
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+
+#include "core/providers/webgpu/shader_helper.h"
+#include "core/providers/webgpu/webgpu_supported_types.h"
+
+namespace onnxruntime {
+namespace webgpu {
+
+namespace {
+
+uint64_t SeedAttributeToUint64(float seed) noexcept {
+  // 2^64 (18446744073709551616.0f) is exact in IEEE-754 binary32; values strictly below it convert
+  // to uint64_t without undefined behavior and match CUDA EP's integer seed conversion.
+  constexpr float kTwoPow64 = 18446744073709551616.0f;
+  if (std::isfinite(seed) && seed >= 0.0f && seed < kTwoPow64) {
+    return static_cast<uint64_t>(seed);
+  }
+  return static_cast<uint64_t>(std::bit_cast<uint32_t>(seed));
+}
+
+TensorShape ParseShapeAttribute(const OpKernelInfo& info) {
+  TensorShapeVector shape_dims;
+  ORT_THROW_IF_ERROR(info.GetAttrs("shape", shape_dims));
+  for (int64_t dim : shape_dims) {
+    ORT_ENFORCE(dim >= 0, "Invalid negative dimension in shape attribute: ", dim);
+  }
+  return TensorShape(shape_dims);
+}
+
+}  // namespace
+
+ONNX_OPERATOR_VERSIONED_KERNEL_EX(
+    RandomNormal,
+    kOnnxDomain,
+    1, 21,
+    kWebGpuExecutionProvider,
+    (*KernelDefBuilder::Create())
+        .TypeConstraint("T", WebGpuSupportedFloatTypes()),
+    RandomNormal);
+
+ONNX_OPERATOR_KERNEL_EX(
+    RandomNormal,
+    kOnnxDomain,
+    22,
+    kWebGpuExecutionProvider,
+    (*KernelDefBuilder::Create())
+        .TypeConstraint("T", WebGpuSupportedFloatTypes()),
+    RandomNormal);
+
+ONNX_OPERATOR_VERSIONED_KERNEL_EX(
+    RandomNormalLike,
+    kOnnxDomain,
+    1, 21,
+    kWebGpuExecutionProvider,
+    (*KernelDefBuilder::Create())
+        .TypeConstraint("T1", DataTypeImpl::AllFixedSizeTensorTypes())
+        .TypeConstraint("T2", WebGpuSupportedFloatTypes()),
+    RandomNormalLike);
+
+ONNX_OPERATOR_KERNEL_EX(
+    RandomNormalLike,
+    kOnnxDomain,
+    22,
+    kWebGpuExecutionProvider,
+    (*KernelDefBuilder::Create())
+        .TypeConstraint("T1", DataTypeImpl::AllFixedSizeTensorTypes())
+        .TypeConstraint("T2", WebGpuSupportedFloatTypes()),
+    RandomNormalLike);
+
+ONNX_OPERATOR_VERSIONED_KERNEL_EX(
+    RandomUniform,
+    kOnnxDomain,
+    1, 21,
+    kWebGpuExecutionProvider,
+    (*KernelDefBuilder::Create())
+        .TypeConstraint("T", WebGpuSupportedFloatTypes()),
+    RandomUniform);
+
+ONNX_OPERATOR_KERNEL_EX(
+    RandomUniform,
+    kOnnxDomain,
+    22,
+    kWebGpuExecutionProvider,
+    (*KernelDefBuilder::Create())
+        .TypeConstraint("T", WebGpuSupportedFloatTypes()),
+    RandomUniform);
+
+ONNX_OPERATOR_VERSIONED_KERNEL_EX(
+    RandomUniformLike,
+    kOnnxDomain,
+    1, 21,
+    kWebGpuExecutionProvider,
+    (*KernelDefBuilder::Create())
+        .TypeConstraint("T1", DataTypeImpl::AllFixedSizeTensorTypes())
+        .TypeConstraint("T2", WebGpuSupportedFloatTypes()),
+    RandomUniformLike);
+
+ONNX_OPERATOR_KERNEL_EX(
+    RandomUniformLike,
+    kOnnxDomain,
+    22,
+    kWebGpuExecutionProvider,
+    (*KernelDefBuilder::Create())
+        .TypeConstraint("T1", DataTypeImpl::AllFixedSizeTensorTypes())
+        .TypeConstraint("T2", WebGpuSupportedFloatTypes()),
+    RandomUniformLike);
+
+Status RandomProgram::GenerateShaderCode(ShaderHelper& sh) const {
+  const auto& output = sh.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
+  const bool vectorized = NumberOfComponents(Outputs()[0].var_type) == 4;
+
+  // WGSL lacks a 64-bit integer type, so compute the 32x32->64-bit unsigned product for
+  // Philox-4x32-10 using 16-bit halves.
+  sh.AdditionalImplementation() << R"WGSL(
+struct MulHiLo32 {
+  hi: u32,
+  lo: u32,
+};
+
+fn mulhilo32(a: u32, b: u32) -> MulHiLo32 {
+  let a0 = a & 0xFFFFu;
+  let a1 = a >> 16u;
+  let b0 = b & 0xFFFFu;
+  let b1 = b >> 16u;
+  let p0 = a0 * b0;
+  let p1 = a0 * b1;
+  let p2 = a1 * b0;
+  let p3 = a1 * b1;
+  let mid = (p0 >> 16u) + (p1 & 0xFFFFu) + (p2 & 0xFFFFu);
+  let hi = p3 + (p1 >> 16u) + (p2 >> 16u) + (mid >> 16u);
+  let lo = a * b;
+  return MulHiLo32(hi, lo);
+}
+
+fn philox4x32_10(counter: vec4<u32>, key_in: vec2<u32>) -> vec4<u32> {
+  var ctr = counter;
+  var key = key_in;
+  for (var round = 0u; round < 10u; round = round + 1u) {
+    let m0 = mulhilo32(0xD2511F53u, ctr.x);
+    let m1 = mulhilo32(0xCD9E8D57u, ctr.z);
+    ctr = vec4<u32>(m1.hi ^ ctr.y ^ key.x, m1.lo, m0.hi ^ ctr.w ^ key.y, m0.lo);
+    key = vec2<u32>(key.x + 0x9E3779B9u, key.y + 0xBB67AE85u);
+  }
+  return ctr;
+}
+)WGSL";
+
+  auto& body = sh.MainFunctionBody();
+  body << sh.GuardAgainstOutOfBoundsWorkgroupSizes("uniforms.vec_size")
+       << "  let key = vec2<u32>(uniforms.seed_lo, uniforms.seed_hi);\n"
+       << "  let ctr = vec4<u32>(uniforms.offset_lo, uniforms.offset_hi, global_idx, 0u);\n"
+       << "  let r = philox4x32_10(ctr, key);\n";
+
+  if (distribution_ == RandomDistribution::Normal) {
+    // Shift u1/u2 into (0, 1] and clamp -2*log(u) to >= 0 so Box-Muller cannot produce Inf or NaN.
+    body << "  let u1 = (f32(r.x) + 0.5) * 2.3283064365386963e-10;\n"
+         << "  let u2 = (f32(r.z) + 0.5) * 2.3283064365386963e-10;\n"
+         << "  let theta1 = f32(r.y >> 8u) * (6.283185307179586 / 16777216.0);\n"
+         << "  let theta2 = f32(r.w >> 8u) * (6.283185307179586 / 16777216.0);\n"
+         << "  let radius1 = sqrt(max(0.0, -2.0 * log(u1)));\n"
+         << "  let radius2 = sqrt(max(0.0, -2.0 * log(u2)));\n"
+         << "  let z = vec4<f32>(radius1 * cos(theta1),\n"
+         << "                    radius1 * sin(theta1),\n"
+         << "                    radius2 * cos(theta2),\n"
+         << "                    radius2 * sin(theta2));\n"
+         << "  let values = z * uniforms.scale + uniforms.bias;\n";
+  } else {
+    body << "  let u = vec4<f32>(r >> vec4<u32>(8u)) * (1.0 / 16777216.0);\n"
+         << "  let values = u * uniforms.scale + uniforms.bias;\n";
+  }
+
+  if (vectorized) {
+    body << "  " << output.SetByOffset("global_idx", "output_value_t(values)") << "\n";
+  } else {
+    body << "  let base = global_idx * 4u;\n"
+         << "  " << output.SetByOffset("base", "output_value_t(values.x)") << "\n"
+         << "  if (base + 1u < uniforms.output_size) {\n"
+         << "    " << output.SetByOffset("base + 1u", "output_value_t(values.y)") << "\n"
+         << "  }\n"
+         << "  if (base + 2u < uniforms.output_size) {\n"
+         << "    " << output.SetByOffset("base + 2u", "output_value_t(values.z)") << "\n"
+         << "  }\n"
+         << "  if (base + 3u < uniforms.output_size) {\n"
+         << "    " << output.SetByOffset("base + 3u", "output_value_t(values.w)") << "\n"
+         << "  }\n";
+  }
+
+  return Status::OK();
+}
+
+RandomBase::RandomBase(const OpKernelInfo& info) {
+  float seed = 0.0f;
+  if (info.GetAttr<float>("seed", &seed).IsOK()) {
+    generator_.emplace(SeedAttributeToUint64(seed));
+  }
+
+  int64_t dtype = 0;
+  if (info.GetAttr<int64_t>("dtype", &dtype).IsOK()) {
+    ORT_ENFORCE(dtype >= std::numeric_limits<int>::min() &&
+                    dtype <= std::numeric_limits<int>::max() &&
+                    ONNX_NAMESPACE::TensorProto::DataType_IsValid(static_cast<int>(dtype)) &&
+                    dtype != ONNX_NAMESPACE::TensorProto_DataType_UNDEFINED,
+                "Invalid dtype of ", dtype);
+    dtype_ = static_cast<ONNX_NAMESPACE::TensorProto::DataType>(dtype);
+  }
+}
+
+Status RandomBase::ComputeRandom(ComputeContext& context,
+                                 const TensorShape& shape,
+                                 int32_t dtype,
+                                 RandomDistribution distribution,
+                                 float scale,
+                                 float bias) const {
+  ORT_RETURN_IF_NOT(dtype == ONNX_NAMESPACE::TensorProto_DataType_FLOAT ||
+                        dtype == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16,
+                    "WebGPU Random operators only support FLOAT and FLOAT16 output types, got: ", dtype);
+
+  const int64_t size = shape.Size();
+  ORT_RETURN_IF_NOT(size >= 0, "Invalid negative output tensor size: ", size);
+
+  Tensor* output_tensor = context.Output(0, shape);
+  ORT_RETURN_IF(output_tensor == nullptr, "Failed to allocate output tensor.");
+  ORT_RETURN_IF_NOT(output_tensor->GetElementType() == dtype,
+                    "Output tensor element type (", output_tensor->GetElementType(),
+                    ") does not match target dtype (", dtype, ").");
+
+  if (size == 0) {
+    return Status::OK();
+  }
+
+  ORT_RETURN_IF_NOT(size <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max()),
+                    "Random output tensor size exceeds WebGPU supported maximum: ", size);
+
+  const uint32_t output_size = static_cast<uint32_t>(size);
+  const uint32_t vec_size = static_cast<uint32_t>((static_cast<uint64_t>(output_size) + 3u) / 4u);
+
+  const auto [seed, offset] = GetPhiloxGenerator().NextPhiloxSeeds(1);
+  const uint32_t seed_lo = static_cast<uint32_t>(seed);
+  const uint32_t seed_hi = static_cast<uint32_t>(seed >> 32);
+  const uint32_t offset_lo = static_cast<uint32_t>(offset);
+  const uint32_t offset_hi = static_cast<uint32_t>(offset >> 32);
+
+  RandomProgram program{distribution};
+  if (output_size % 4u == 0u) {
+    program.AddOutput({output_tensor,
+                       ProgramTensorMetadataDependency::Type,
+                       TensorShape{static_cast<int64_t>(vec_size)},
+                       4});
+  } else {
+    program.AddOutput({output_tensor, ProgramTensorMetadataDependency::Type});
+  }
+
+  program
+      .SetDispatchGroupSize((vec_size + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE)
+      .AddUniformVariables({{vec_size},
+                            {output_size},
+                            {seed_lo},
+                            {seed_hi},
+                            {offset_lo},
+                            {offset_hi},
+                            {scale},
+                            {bias}});
+
+  return context.RunProgram(program);
+}
+
+RandomNormal::RandomNormal(const OpKernelInfo& info)
+    : WebGpuKernel(info),
+      RandomBase(info),
+      shape_(ParseShapeAttribute(info)),
+      mean_(info.GetAttrOrDefault<float>("mean", 0.0f)),
+      scale_(info.GetAttrOrDefault<float>("scale", 1.0f)) {
+  SetDTypeIfUndefined(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+}
+
+Status RandomNormal::ComputeInternal(ComputeContext& context) const {
+  return ComputeRandom(context, shape_, GetDType(), RandomDistribution::Normal, scale_, mean_);
+}
+
+RandomNormalLike::RandomNormalLike(const OpKernelInfo& info)
+    : WebGpuKernel(info),
+      RandomBase(info),
+      mean_(info.GetAttrOrDefault<float>("mean", 0.0f)),
+      scale_(info.GetAttrOrDefault<float>("scale", 1.0f)) {}
+
+Status RandomNormalLike::ComputeInternal(ComputeContext& context) const {
+  const Tensor* input_tensor = context.Input(0);
+  ORT_RETURN_IF(input_tensor == nullptr, "X input is not available.");
+
+  int32_t dtype = GetDType();
+  if (dtype == ONNX_NAMESPACE::TensorProto_DataType_UNDEFINED) {
+    dtype = input_tensor->GetElementType();
+  }
+
+  return ComputeRandom(context, input_tensor->Shape(), dtype, RandomDistribution::Normal, scale_, mean_);
+}
+
+RandomUniform::RandomUniform(const OpKernelInfo& info)
+    : WebGpuKernel(info),
+      RandomBase(info),
+      shape_(ParseShapeAttribute(info)),
+      scale_(0.0f),
+      from_(0.0f) {
+  SetDTypeIfUndefined(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+  const float low = info.GetAttrOrDefault<float>("low", 0.0f);
+  const float high = info.GetAttrOrDefault<float>("high", 1.0f);
+  from_ = low;
+  scale_ = high - low;
+}
+
+Status RandomUniform::ComputeInternal(ComputeContext& context) const {
+  return ComputeRandom(context, shape_, GetDType(), RandomDistribution::Uniform, scale_, from_);
+}
+
+RandomUniformLike::RandomUniformLike(const OpKernelInfo& info)
+    : WebGpuKernel(info),
+      RandomBase(info),
+      scale_(0.0f),
+      from_(0.0f) {
+  const float low = info.GetAttrOrDefault<float>("low", 0.0f);
+  const float high = info.GetAttrOrDefault<float>("high", 1.0f);
+  from_ = low;
+  scale_ = high - low;
+}
+
+Status RandomUniformLike::ComputeInternal(ComputeContext& context) const {
+  const Tensor* input_tensor = context.Input(0);
+  ORT_RETURN_IF(input_tensor == nullptr, "X input is not available.");
+
+  int32_t dtype = GetDType();
+  if (dtype == ONNX_NAMESPACE::TensorProto_DataType_UNDEFINED) {
+    dtype = input_tensor->GetElementType();
+  }
+
+  return ComputeRandom(context, input_tensor->Shape(), dtype, RandomDistribution::Uniform, scale_, from_);
+}
+
+}  // namespace webgpu
+}  // namespace onnxruntime

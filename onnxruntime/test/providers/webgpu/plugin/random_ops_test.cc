@@ -1,0 +1,384 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+#ifdef USE_WEBGPU
+
+#include <cmath>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "gtest/gtest.h"
+
+#include "core/providers/webgpu/webgpu_provider_options.h"
+#include "core/session/onnxruntime_session_options_config_keys.h"
+#include "test/providers/provider_test_utils.h"
+#include "test/util/include/asserts.h"
+#include "test/util/include/default_providers.h"
+
+namespace onnxruntime::test {
+namespace {
+
+using ONNX_NAMESPACE::TensorProto;
+using ONNX_NAMESPACE::TensorProto_DataType;
+
+enum class LikeInputType {
+  kNone,
+  kFloat,
+  kFloat16,
+  kInt32,
+  kInt64,
+  kBool,
+};
+
+std::unique_ptr<IExecutionProvider> CreateWebGpuProvider(bool enable_int64 = false) {
+  ConfigOptions config;
+  EXPECT_STATUS_OK(config.AddConfigEntry(webgpu::options::kValidationMode, "full"));
+  EXPECT_STATUS_OK(config.AddConfigEntry(webgpu::options::kEnableInt64, enable_int64 ? "1" : "0"));
+  return WebGpuExecutionProviderWithOptions(config);
+}
+
+void RunOnWebGpu(OpTester& test, bool enable_int64 = false) {
+  auto provider = CreateWebGpuProvider(enable_int64);
+  if (!provider) {
+    GTEST_SKIP() << "WebGPU execution provider is not available.";
+  }
+
+  SessionOptions session_options;
+  session_options.graph_optimization_level = TransformerLevel::Default;
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  test.Config(session_options).ConfigEp(std::move(provider)).RunWithConfig();
+}
+
+void AddLikeInput(OpTester& test, LikeInputType input_type, const std::vector<int64_t>& dims) {
+  const size_t size = static_cast<size_t>(TensorShape(dims).Size());
+  switch (input_type) {
+    case LikeInputType::kFloat:
+      test.AddInput<float>("X", dims, std::vector<float>(size, 0.0f));
+      break;
+    case LikeInputType::kFloat16:
+      test.AddInput<MLFloat16>("X", dims, std::vector<MLFloat16>(size, MLFloat16(0.0f)));
+      break;
+    case LikeInputType::kInt32:
+      test.AddInput<int32_t>("X", dims, std::vector<int32_t>(size, 0));
+      break;
+    case LikeInputType::kInt64:
+      test.AddInput<int64_t>("X", dims, std::vector<int64_t>(size, 0));
+      break;
+    case LikeInputType::kBool: {
+      auto values = std::make_unique<bool[]>(size);
+      test.AddInput<bool>("X", dims, values.get(), size);
+      break;
+    }
+    case LikeInputType::kNone:
+      break;
+  }
+}
+
+void AddDummyOutput(OpTester& test, TensorProto_DataType output_dtype, const std::vector<int64_t>& dims) {
+  const size_t size = static_cast<size_t>(TensorShape(dims).Size());
+  if (output_dtype == TensorProto::FLOAT16) {
+    test.AddOutput<MLFloat16>("Y", dims, std::vector<MLFloat16>(size, MLFloat16(0.0f)));
+  } else {
+    test.AddOutput<float>("Y", dims, std::vector<float>(size, 0.0f));
+  }
+}
+
+std::vector<float> ExtractOutputAsFloats(const Tensor& output_tensor, TensorProto_DataType output_dtype) {
+  if (output_dtype == TensorProto::FLOAT16) {
+    const auto span = output_tensor.DataAsSpan<MLFloat16>();
+    std::vector<float> values;
+    values.reserve(span.size());
+    for (const MLFloat16 val : span) {
+      values.push_back(val.ToFloat());
+    }
+    return values;
+  }
+
+  const auto span = output_tensor.DataAsSpan<float>();
+  return std::vector<float>(span.begin(), span.end());
+}
+
+struct NormalCase {
+  const char* name;
+  int opset_version;
+  LikeInputType like_input;
+  std::optional<TensorProto_DataType> dtype_attr;
+  TensorProto_DataType expected_dtype;
+  std::vector<int64_t> dims;
+  float mean;
+  float scale;
+  std::optional<float> seed;
+};
+
+struct UniformCase {
+  const char* name;
+  int opset_version;
+  LikeInputType like_input;
+  std::optional<TensorProto_DataType> dtype_attr;
+  TensorProto_DataType expected_dtype;
+  std::vector<int64_t> dims;
+  float low;
+  float high;
+  std::optional<float> seed;
+};
+
+TEST(WebGpuRandomTest, RandomNormalAndLike) {
+  const std::vector<NormalCase> cases = {
+      {"Normal_FP32_Vectorized_Opset7", 7, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {256, 256}, 1.0f, 10.0f, 123.0f},
+      {"Normal_FP32_Vectorized_Opset22", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {256, 256}, -2.5f, 4.0f, 456.0f},
+      {"Normal_FP16_Vectorized_Opset7", 7, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {256, 256}, 0.0f, 2.0f, 312.0f},
+      {"Normal_FP16_Vectorized_Opset22", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {256, 256}, 1.5f, 3.0f, 789.0f},
+      {"Normal_FP32_UnalignedRem1", 7, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {255, 255}, 1.0f, 10.0f, 123.0f},
+      {"Normal_FP32_UnalignedRem2", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {127, 130}, -1.0f, 5.0f, 321.0f},
+      {"Normal_FP16_UnalignedRem3", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {127, 129}, 0.5f, 1.5f, 654.0f},
+      // The layout transformer requires model opset >= 7; opset 7 exercises the 1-21 kernel registration.
+      {"Normal_DefaultAttrs_Opset7", 7, LikeInputType::kNone, std::nullopt, TensorProto::FLOAT, {128, 128}, 0.0f, 1.0f, std::nullopt},
+      {"Normal_ZeroScale", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {17}, 3.25f, 0.0f, 42.0f},
+      {"Normal_SmallTail1", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {1}, 0.0f, 1.0f, 11.0f},
+      {"Normal_SmallTail2", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {2}, 0.0f, 1.0f, 12.0f},
+      {"Normal_SmallTail3", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {3}, 0.0f, 1.0f, 13.0f},
+      {"Normal_Scalar", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {}, -0.5f, 2.0f, 14.0f},
+      {"Normal_Empty", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {0, 4}, 0.0f, 1.0f, 15.0f},
+      {"NormalLike_InferFP32_Opset7", 7, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {256, 256}, 1.0f, 10.0f, 123.0f},
+      {"NormalLike_InferFP16_Opset22", 22, LikeInputType::kFloat16, std::nullopt, TensorProto::FLOAT16, {255, 255}, -0.5f, 2.0f, 312.0f},
+      {"NormalLike_Int32ToFP32", 22, LikeInputType::kInt32, TensorProto::FLOAT, TensorProto::FLOAT, {128, 129}, 2.0f, 3.0f, 99.0f},
+      {"NormalLike_Int64ToFP32_Int64Disabled", 22, LikeInputType::kInt64, TensorProto::FLOAT, TensorProto::FLOAT, {128, 128}, -1.5f, 2.5f, 101.0f},
+      {"NormalLike_Int64ToFP16_Int64Disabled", 7, LikeInputType::kInt64, TensorProto::FLOAT16, TensorProto::FLOAT16, {63, 65}, 0.25f, 1.25f, 102.0f},
+      {"NormalLike_BoolToFP32", 22, LikeInputType::kBool, TensorProto::FLOAT, TensorProto::FLOAT, {33, 31}, 0.0f, 1.0f, 103.0f},
+      {"NormalLike_Empty", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {3, 0, 2}, 0.0f, 1.0f, 104.0f},
+  };
+
+  for (const auto& tc : cases) {
+    SCOPED_TRACE(tc.name);
+    const bool is_like = tc.like_input != LikeInputType::kNone;
+    OpTester test(is_like ? "RandomNormalLike" : "RandomNormal", tc.opset_version);
+    if (tc.seed.has_value()) {
+      test.AddAttribute("mean", tc.mean);
+      test.AddAttribute("scale", tc.scale);
+      test.AddAttribute("seed", *tc.seed);
+    }
+    if (tc.dtype_attr.has_value()) {
+      test.AddAttribute<int64_t>("dtype", static_cast<int64_t>(*tc.dtype_attr));
+    }
+    if (is_like) {
+      AddLikeInput(test, tc.like_input, tc.dims);
+    } else {
+      test.AddAttribute("shape", tc.dims);
+    }
+    AddDummyOutput(test, tc.expected_dtype, tc.dims);
+
+    const size_t expected_size = static_cast<size_t>(TensorShape(tc.dims).Size());
+    test.SetCustomOutputVerifier([&](const std::vector<OrtValue>& fetches, const std::string& provider_type) {
+      ASSERT_EQ(provider_type, kWebGpuExecutionProvider);
+      ASSERT_EQ(fetches.size(), 1u);
+      const auto& output_tensor = fetches[0].Get<Tensor>();
+      ASSERT_EQ(output_tensor.Shape(), TensorShape(tc.dims));
+
+      const std::vector<float> values = ExtractOutputAsFloats(output_tensor, tc.expected_dtype);
+      ASSERT_EQ(values.size(), expected_size);
+      for (float v : values) {
+        ASSERT_TRUE(std::isfinite(v));
+      }
+
+      if (expected_size == 0) {
+        return;
+      }
+
+      if (tc.scale == 0.0f) {
+        for (float v : values) {
+          EXPECT_FLOAT_EQ(v, tc.mean);
+        }
+        return;
+      }
+
+      if (expected_size >= 1024) {
+        double sum = 0.0;
+        for (float v : values) {
+          sum += static_cast<double>(v);
+        }
+        const double sample_mean = sum / static_cast<double>(expected_size);
+
+        double sq_diff_sum = 0.0;
+        for (float v : values) {
+          const double diff = static_cast<double>(v) - sample_mean;
+          sq_diff_sum += diff * diff;
+        }
+        const double sample_std = std::sqrt(sq_diff_sum / static_cast<double>(expected_size));
+
+        const double mean_tol = 5.0 * static_cast<double>(tc.scale) / std::sqrt(static_cast<double>(expected_size)) +
+                                (tc.expected_dtype == TensorProto::FLOAT16 ? 0.02 : 0.0);
+        const double std_tol = 5.0 * static_cast<double>(tc.scale) /
+                                   std::sqrt(2.0 * static_cast<double>(expected_size)) +
+                               (tc.expected_dtype == TensorProto::FLOAT16 ? 0.03 : 0.0);
+        EXPECT_NEAR(sample_mean, static_cast<double>(tc.mean), mean_tol);
+        EXPECT_NEAR(sample_std, static_cast<double>(tc.scale), std_tol);
+      }
+    });
+
+    RunOnWebGpu(test, /*enable_int64=*/false);
+  }
+}
+
+TEST(WebGpuRandomTest, RandomUniformAndLike) {
+  const std::vector<UniformCase> cases = {
+      {"Uniform_FP32_Vectorized_Opset7", 7, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {256, 256}, 0.0f, 10.0f, 123.0f},
+      {"Uniform_FP32_Vectorized_Opset22", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {256, 256}, -8.0f, 4.0f, 456.0f},
+      {"Uniform_FP16_Vectorized_Opset7", 7, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {256, 256}, -5.0f, 5.0f, 312.0f},
+      {"Uniform_FP16_Vectorized_Opset22", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {256, 256}, 0.0f, 8.0f, 789.0f},
+      {"Uniform_FP32_UnalignedRem1", 7, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {255, 255}, -3.0f, 7.0f, 123.0f},
+      {"Uniform_FP32_UnalignedRem2", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {127, 130}, 10.0f, 22.0f, 321.0f},
+      {"Uniform_FP16_UnalignedRem3", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {127, 129}, -2.0f, 6.0f, 654.0f},
+      {"Uniform_DefaultAttrs_Opset7", 7, LikeInputType::kNone, std::nullopt, TensorProto::FLOAT, {128, 128}, 0.0f, 1.0f, std::nullopt},
+      {"Uniform_SmallTail3", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {3}, -1.0f, 1.0f, 13.0f},
+      {"Uniform_Scalar", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {}, 2.0f, 5.0f, 14.0f},
+      {"Uniform_Empty", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {0, 4}, 0.0f, 1.0f, 15.0f},
+      {"UniformLike_InferFP32_Opset7", 7, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {256, 256}, 0.0f, 10.0f, 123.0f},
+      {"UniformLike_InferFP16_Opset22", 22, LikeInputType::kFloat16, std::nullopt, TensorProto::FLOAT16, {255, 255}, -5.0f, 5.0f, 312.0f},
+      {"UniformLike_Int32ToFP32", 22, LikeInputType::kInt32, TensorProto::FLOAT, TensorProto::FLOAT, {128, 129}, -4.0f, 4.0f, 99.0f},
+      {"UniformLike_Int64ToFP32_Int64Disabled", 22, LikeInputType::kInt64, TensorProto::FLOAT, TensorProto::FLOAT, {128, 128}, -2.0f, 6.0f, 101.0f},
+      {"UniformLike_Int64ToFP16_Int64Disabled", 7, LikeInputType::kInt64, TensorProto::FLOAT16, TensorProto::FLOAT16, {63, 65}, 1.0f, 9.0f, 102.0f},
+      {"UniformLike_BoolToFP32", 22, LikeInputType::kBool, TensorProto::FLOAT, TensorProto::FLOAT, {33, 31}, 0.0f, 1.0f, 103.0f},
+      {"UniformLike_Empty", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {2, 0}, 0.0f, 1.0f, 104.0f},
+  };
+
+  for (const auto& tc : cases) {
+    SCOPED_TRACE(tc.name);
+    const bool is_like = tc.like_input != LikeInputType::kNone;
+    OpTester test(is_like ? "RandomUniformLike" : "RandomUniform", tc.opset_version);
+    if (tc.seed.has_value()) {
+      test.AddAttribute("low", tc.low);
+      test.AddAttribute("high", tc.high);
+      test.AddAttribute("seed", *tc.seed);
+    }
+    if (tc.dtype_attr.has_value()) {
+      test.AddAttribute<int64_t>("dtype", static_cast<int64_t>(*tc.dtype_attr));
+    }
+    if (is_like) {
+      AddLikeInput(test, tc.like_input, tc.dims);
+    } else {
+      test.AddAttribute("shape", tc.dims);
+    }
+    AddDummyOutput(test, tc.expected_dtype, tc.dims);
+
+    const size_t expected_size = static_cast<size_t>(TensorShape(tc.dims).Size());
+    test.SetCustomOutputVerifier([&](const std::vector<OrtValue>& fetches, const std::string& provider_type) {
+      ASSERT_EQ(provider_type, kWebGpuExecutionProvider);
+      ASSERT_EQ(fetches.size(), 1u);
+      const auto& output_tensor = fetches[0].Get<Tensor>();
+      ASSERT_EQ(output_tensor.Shape(), TensorShape(tc.dims));
+
+      const std::vector<float> values = ExtractOutputAsFloats(output_tensor, tc.expected_dtype);
+      ASSERT_EQ(values.size(), expected_size);
+      for (float v : values) {
+        ASSERT_TRUE(std::isfinite(v));
+        ASSERT_GE(v, tc.low);
+        if (tc.expected_dtype == TensorProto::FLOAT) {
+          ASSERT_LT(v, tc.high);
+        } else {
+          ASSERT_LE(v, tc.high);
+        }
+      }
+
+      if (expected_size >= 1024) {
+        double sum = 0.0;
+        for (float v : values) {
+          sum += static_cast<double>(v);
+        }
+        const double sample_mean = sum / static_cast<double>(expected_size);
+
+        double sq_diff_sum = 0.0;
+        for (float v : values) {
+          const double diff = static_cast<double>(v) - sample_mean;
+          sq_diff_sum += diff * diff;
+        }
+        const double sample_std = std::sqrt(sq_diff_sum / static_cast<double>(expected_size));
+
+        const double expected_mean = 0.5 * (static_cast<double>(tc.low) + static_cast<double>(tc.high));
+        const double expected_std = (static_cast<double>(tc.high) - static_cast<double>(tc.low)) / std::sqrt(12.0);
+        const double mean_tol = 5.0 * expected_std / std::sqrt(static_cast<double>(expected_size)) +
+                                (tc.expected_dtype == TensorProto::FLOAT16 ? 0.02 : 0.0);
+        const double std_tol = 5.0 * expected_std / std::sqrt(2.0 * static_cast<double>(expected_size)) +
+                               (tc.expected_dtype == TensorProto::FLOAT16 ? 0.02 : 0.0);
+        EXPECT_NEAR(sample_mean, expected_mean, mean_tol);
+        EXPECT_NEAR(sample_std, expected_std, std_tol);
+      }
+    });
+
+    RunOnWebGpu(test, /*enable_int64=*/false);
+  }
+}
+
+TEST(WebGpuRandomTest, SeedDeterminismVectorScalarEquivalenceAndRunProgression) {
+  auto capture_nth_run = [](const char* op_name, const std::vector<int64_t>& dims, float seed,
+                            int num_run_calls, std::vector<float>& captured) {
+    OpTester test(op_name, 22);
+    test.AddAttribute("seed", seed);
+    test.AddAttribute("shape", dims);
+    test.AddAttribute<int64_t>("dtype", TensorProto::FLOAT);
+    test.AddOutput<float>("Y", dims, std::vector<float>(static_cast<size_t>(TensorShape(dims).Size()), 0.0f));
+    test.SetNumRunCalls(num_run_calls);
+    test.SetCustomOutputVerifier([&captured](const std::vector<OrtValue>& fetches, const std::string& provider_type) {
+      ASSERT_EQ(provider_type, kWebGpuExecutionProvider);
+      ASSERT_EQ(fetches.size(), 1u);
+      const auto span = fetches[0].Get<Tensor>().DataAsSpan<float>();
+      captured.assign(span.begin(), span.end());
+    });
+    RunOnWebGpu(test);
+  };
+
+  for (const char* op_name : {"RandomNormal", "RandomUniform"}) {
+    SCOPED_TRACE(op_name);
+
+    // 1. Two independent sessions with the same seed (including negative seed) must match bit-for-bit.
+    for (float seed : {42.0f, -42.0f}) {
+      std::vector<float> run_a;
+      std::vector<float> run_b;
+      capture_nth_run(op_name, {16}, seed, 1, run_a);
+      if (::testing::Test::IsSkipped()) {
+        return;
+      }
+      capture_nth_run(op_name, {16}, seed, 1, run_b);
+      ASSERT_EQ(run_a.size(), 16u);
+      EXPECT_EQ(run_a, run_b);
+    }
+
+    // 2. Different seeds must produce distinct sequences.
+    std::vector<float> seed_1;
+    std::vector<float> seed_2;
+    capture_nth_run(op_name, {16}, 100.0f, 1, seed_1);
+    capture_nth_run(op_name, {16}, 101.0f, 1, seed_2);
+    EXPECT_NE(seed_1, seed_2);
+
+    // 3. Vectorized path (size=8, components=4) and scalar-tail path (size=7, components=1) must share
+    // the exact same Philox prefix for identical seed.
+    std::vector<float> aligned_8;
+    std::vector<float> unaligned_7;
+    capture_nth_run(op_name, {8}, 777.0f, 1, aligned_8);
+    capture_nth_run(op_name, {7}, 777.0f, 1, unaligned_7);
+    ASSERT_EQ(aligned_8.size(), 8u);
+    ASSERT_EQ(unaligned_7.size(), 7u);
+    for (size_t i = 0; i < 7; ++i) {
+      EXPECT_EQ(aligned_8[i], unaligned_7[i]) << "Mismatch at index " << i;
+    }
+
+    // 4. Consecutive Run() calls on the same session must deterministically advance the Philox counter offset.
+    std::vector<float> first_call;
+    std::vector<float> second_call_a;
+    std::vector<float> second_call_b;
+    capture_nth_run(op_name, {16}, 777.0f, 1, first_call);
+    capture_nth_run(op_name, {16}, 777.0f, 2, second_call_a);
+    capture_nth_run(op_name, {16}, 777.0f, 2, second_call_b);
+    ASSERT_EQ(second_call_a.size(), 16u);
+    EXPECT_NE(first_call, second_call_a);
+    EXPECT_EQ(second_call_a, second_call_b);
+  }
+}
+
+}  // namespace
+}  // namespace onnxruntime::test
+
+#endif  // USE_WEBGPU
