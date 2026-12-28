@@ -10,8 +10,10 @@
 // Elements are compared as 64-bit composite keys `(order_key << 32) | ~index`. The composite makes
 // the comparison total: equal values are broken towards the lower index, which is the tie order
 // RadixTopK's BIGGER/SMALLER produce. The K-th largest of a block's per-thread maxima bounds the
-// block's K-th element from below, so a second look at the block's elements collects only a few
-// more than K candidates in shared memory, which each warp sorts and the block merges once.
+// block's K-th element from below, so a second look at the block's elements usually collects only a
+// few more than K candidates in shared memory, which each warp sorts and the block merges once. If
+// fewer than K threads own most of the large elements, the bound is loose; the candidates so far are
+// then reduced to the K best, which raises it, before the next elements could overflow the buffer.
 // Blocks merge through a small candidate buffer that a second single-warp kernel reduces.
 //
 // HybridTopK is preferred when supported, but this path also covers its gaps: smallest-element
@@ -103,7 +105,12 @@ __global__ void __launch_bounds__(kThreads, 2) PartialTopK(const T* __restrict__
                                                            int64_t dimension, int64_t K, int64_t largest,
                                                            int blocks_per_row) {
   constexpr int kWarps = kThreads / 32;
-  constexpr int kMaxHits = 4 * kThreads;
+  constexpr int kVec = 16 / sizeof(T);  // elements of a 16-byte load
+  constexpr int kChunk = 32;            // elements that a thread visits between two barriers
+  constexpr int kChunkVecs = kChunk / kVec;
+  // The hits of one chunk for K = kMaxK (see below) and those of an ordinary row, which has a few more than K.
+  constexpr int kMaxHits = 5 * kThreads;
+  static_assert((kMaxK - 1) * kChunk + 1 + kMaxK <= kMaxHits);
   __shared__ uint64_t warp_best[kThreads];
   __shared__ uint64_t hits[kMaxHits];
   __shared__ uint64_t block_threshold;
@@ -114,38 +121,57 @@ __global__ void __launch_bounds__(kThreads, 2) PartialTopK(const T* __restrict__
   const int warp = static_cast<int>(threadIdx.x) >> 5;
   const T* row_x = X + static_cast<size_t>(row) * dimension;
 
-  // Threads read 16-byte vectors.
-  constexpr int kVec = 16 / sizeof(T);
+  // Chunk c of a thread is made of the vectors first_vec + threadIdx.x + (c * kChunkVecs + i) * stride.
   const int64_t vectors = (dimension + kVec - 1) / kVec;
   const int64_t stride = static_cast<int64_t>(blocks_per_row) * kThreads;
+  const int64_t first_vec = static_cast<int64_t>(blockIdx.x) * kThreads;
   // Rows start 16-byte aligned only when the dimension is a multiple of the vector size.
   const bool aligned = (reinterpret_cast<uintptr_t>(row_x) & 15) == 0;
-  struct Vec {
-    T v[kVec];
+  struct alignas(16) Chunk {
+    T v[kChunkVecs][kVec];
   };
-  const auto load = [&](int64_t vec, Vec& x) {
-    const int64_t first = vec * kVec;
-    if (first >= dimension) return;
-    if (aligned && first + kVec <= dimension) {
-      const uint4 raw = *reinterpret_cast<const uint4*>(row_x + first);
-      x = *reinterpret_cast<const Vec*>(&raw);
-    } else {
+  const auto load = [&](int64_t vec, Chunk& x) {
 #pragma unroll
-      for (int j = 0; j < kVec; ++j) {
-        if (first + j < dimension) x.v[j] = row_x[first + j];
+    for (int i = 0; i < kChunkVecs; ++i) {
+      const int64_t first = (vec + i * stride) * kVec;
+      if (first >= dimension) continue;
+      if (aligned && first + kVec <= dimension) {
+        *reinterpret_cast<uint4*>(x.v[i]) = *reinterpret_cast<const uint4*>(row_x + first);
+      } else {
+#pragma unroll
+        for (int j = 0; j < kVec; ++j) {
+          if (first + j < dimension) x.v[i][j] = row_x[first + j];
+        }
       }
     }
   };
-  // The thread's first vectors stay in registers, which holds a whole block of kElementsPerBlock 16-bit elements. Their
-  // loads overlap, and so does each later one with the scan of its predecessor.
-  constexpr int kHeld = kElementsPerBlock / kThreads / kVec <= 8 ? kElementsPerBlock / kThreads / kVec : 8;
-  Vec held[kHeld];
-  const int64_t vec = static_cast<int64_t>(blockIdx.x) * kThreads + threadIdx.x;
+  // A thread's first 128 bytes stay in registers. For 16-bit types that is its share of kElementsPerBlock elements.
+  constexpr int kHeld = 128 / sizeof(Chunk);
+  Chunk held[kHeld];
 #pragma unroll
-  for (int h = 0; h < kHeld; ++h) load(vec + h * stride, held[h]);
-  const auto composite = [&](const Vec& x, int64_t at, int j) -> uint64_t {
-    const int64_t index = at * kVec + j;
-    return index < dimension ? Composite<T>(x.v[j], index, largest) : 0;
+  for (int h = 0; h < kHeld; ++h) load(first_vec + threadIdx.x + h * kChunkVecs * stride, held[h]);
+
+  // Calls visit(chunk, its first vector, whether it is chunk 0) for each chunk, equally often in every thread of the
+  // block. The chunks past the held ones are read again on every call.
+  const auto for_each_chunk = [&](const auto& visit) {
+#pragma unroll
+    for (int h = 0; h < kHeld; ++h) visit(held[h], first_vec + threadIdx.x + h * kChunkVecs * stride, h == 0);
+    for (int64_t at = first_vec + kHeld * kChunkVecs * stride; at < vectors; at += kChunkVecs * stride) {
+      Chunk x;
+      load(at + threadIdx.x, x);
+      visit(x, at + threadIdx.x, false);
+    }
+  };
+  // Calls visit(composite) for each element of a chunk, with 0 past the end of the row.
+  const auto for_each_element = [&](const Chunk& x, int64_t vec, const auto& visit) {
+#pragma unroll
+    for (int i = 0; i < kChunkVecs; ++i) {
+#pragma unroll
+      for (int j = 0; j < kVec; ++j) {
+        const int64_t index = (vec + i * stride) * kVec + j;
+        visit(index < dimension ? Composite<T>(x.v[i][j], index, largest) : 0);
+      }
+    }
   };
   // Merges the warps' descending lists into warp 0's; the other warps' results are partial. A warp publishes its list
   // only in the round that merges it, so no round writes a slot that the previous one may still be reading.
@@ -160,63 +186,56 @@ __global__ void __launch_bounds__(kThreads, 2) PartialTopK(const T* __restrict__
     return m;
   };
 
-  // Calls visit(vector, vector index) for every vector of the thread. The later ones are read again on every call.
-  const auto for_each_vector = [&](const auto& visit) {
-#pragma unroll
-    for (int h = 0; h < kHeld; ++h) visit(held[h], vec + h * stride);
-    int64_t at = vec + kHeld * stride;
-    if (at < vectors) {
-      Vec next;
-      load(at, next);
-      for (; at < vectors; at += stride) {
-        const Vec cur = next;
-        load(at + stride, next);
-        visit(cur, at);
-      }
-    }
-  };
-
   // The maxima cover all elements: a bound from the held ones alone would let most of a rising row through.
   uint64_t lane_max = 0;
-  for_each_vector([&](const Vec& x, int64_t at) {
-#pragma unroll
-    for (int j = 0; j < kVec; ++j) {
-      const uint64_t v = composite(x, at, j);
-      lane_max = v > lane_max ? v : lane_max;
-    }
+  for_each_chunk([&](const Chunk& x, int64_t vec, bool) {
+    for_each_element(x, vec, [&](uint64_t v) { lane_max = v > lane_max ? v : lane_max; });
   });
   uint64_t best = merge_block(WarpSortDescending(lane_max));
   // For K = 1 that is the block's maximum already.
-  bool again = K > 1;
-  while (again) {
-    // `best` holds the K largest of distinct elements of the block (zeros past their number).
+  if (K > 1) {
+    // `best` holds the K largest of distinct elements of the block (zeros past their number), so the block's K largest
+    // elements are above this threshold. Besides the K-th entry, only elements of fewer than K threads are, so a chunk
+    // adds at most (K - 1) * kChunk + 1 hits.
+    uint64_t threshold = 0;
+    const auto share_threshold = [&]() {
+      if (threadIdx.x == static_cast<unsigned>(K - 1)) block_threshold = best > 0 ? best - 1 : 0;
+      __syncthreads();
+      threshold = block_threshold;
+    };
+    const auto reduce_hits = [&]() {
+      const int count = hit_count;
+      best = 0;
+      for (int base = 0; base < count; base += kThreads) {
+        const int slot = base + static_cast<int>(threadIdx.x);
+        const uint64_t sorted = WarpSortDescending(slot < count ? hits[slot] : 0);
+        best = base == 0 ? sorted : WarpMergeDescending(best, sorted);
+      }
+      best = merge_block(best);
+    };
+    const int max_count = kMaxHits - (static_cast<int>(K) - 1) * kChunk - 1;  // leaves room for the next chunk's hits
     if (threadIdx.x == 0) hit_count = 0;
-    if (threadIdx.x == static_cast<unsigned>(K - 1)) block_threshold = best > 0 ? best - 1 : 0;
-    __syncthreads();
-    const uint64_t threshold = block_threshold;
-    for_each_vector([&](const Vec& x, int64_t at) {
-#pragma unroll
-      for (int j = 0; j < kVec; ++j) {
-        const uint64_t v = composite(x, at, j);
+    share_threshold();
+    bool crowded = false;
+    for_each_chunk([&](const Chunk& x, int64_t vec, bool first) {
+      if (!first && __syncthreads_or(crowded)) {
+        // Few threads own most of the large elements. Keep the K best hits and raise the threshold to them.
+        reduce_hits();
+        if (threadIdx.x < K) hits[threadIdx.x] = best;
+        if (threadIdx.x == 0) hit_count = static_cast<int>(K);
+        share_threshold();
+        crowded = false;
+      }
+      for_each_element(x, vec, [&](uint64_t v) {
         if (v > threshold) {
           const int slot = atomicAdd(&hit_count, 1);
-          if (slot < kMaxHits) hits[slot] = v;
+          hits[slot] = v;
+          crowded = slot >= max_count;
         }
-      }
+      });
     });
     __syncthreads();
-    // Every element above the threshold was collected, or enough of them to raise it: the K-th largest of more than K
-    // distinct elements above the threshold is above their smallest.
-    again = hit_count > kMaxHits;
-    const int count = again ? kMaxHits : hit_count;
-    best = 0;
-    for (int base = 0; base < count; base += kThreads) {
-      const int slot = base + static_cast<int>(threadIdx.x);
-      const uint64_t sorted = WarpSortDescending(slot < count ? hits[slot] : 0);
-      best = base == 0 ? sorted : WarpMergeDescending(best, sorted);
-    }
-    best = merge_block(best);
-    __syncthreads();
+    reduce_hits();
   }
 
   if (threadIdx.x < K) {
