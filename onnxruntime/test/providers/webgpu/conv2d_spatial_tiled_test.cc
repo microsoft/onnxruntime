@@ -16,6 +16,7 @@
 #include "core/providers/webgpu/nn/fuse_utils.h"
 #include "core/providers/webgpu/webgpu_provider_options.h"
 #if !defined(ORT_USE_EP_API_ADAPTERS)
+#include "core/providers/webgpu/nn/conv2d_spatial_tiled.h"
 #include "core/providers/webgpu/webgpu_context.h"
 #include "core/providers/webgpu/webgpu_provider_factory_creator.h"
 #endif
@@ -504,12 +505,24 @@ TEST(WebGpuConvAlgorithmTest, ForcedIm2ColRejectsFp32) {
 
 #if !defined(ORT_USE_EP_API_ADAPTERS)
 TEST(WebGpuConvAlgorithmTest, SpatialTiledUsesNarrowTileOnLimitedDevice) {
+  uint32_t pixel_block_width;
+  {
+    auto ep = DefaultWebGpuExecutionProvider();
+    if (!ep) {
+      GTEST_SKIP() << "WebGPU execution provider is not available.";
+    }
+    const auto& context = WebGpuContextFactory::GetContext(ep->GetDeviceId());
+    const auto& adapter_info = context.AdapterInfo();
+    const uint32_t subgroup_min_size =
+        context.DeviceHasFeature(wgpu::FeatureName::Subgroups) ? adapter_info.subgroupMinSize : 0u;
+    pixel_block_width = Conv2dSpatialTiledPixelBlockWidth(subgroup_min_size, adapter_info.architecture);
+  }
   WebGpuExecutionProviderTestOptions test_options;
   test_options.forced_conv_algorithm = ConvAlgorithm::SpatialTiled;
-  test_options.max_compute_invocations_per_workgroup = 128;
+  test_options.max_compute_invocations_per_workgroup = 256 / pixel_block_width;
   RunConv2dSpatialTiledEndToEndTest<float>(true, "SAME_UPPER", true, true, "", {},
                                            WebGpuExecutionProviderWithTestOptions(test_options),
-                                           {.program = "Conv2dSpatialTiled", .workgroup = "16,8,1:"});
+                                           {.program = "Conv2dSpatialTiled", .workgroup = pixel_block_width == 4 ? "8,8,1:" : "16,8,1:"});
 }
 #endif
 

@@ -133,6 +133,22 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledConfigAndDeviceLimits) {
   EXPECT_EQ(config.patch_height, 10u);
   EXPECT_EQ(config.pixel_threads, 32u);
   EXPECT_EQ(config.thread_count, 256u);
+  EXPECT_EQ(config.pixel_block_width, 2u);
+  // Adapters that can execute subgroups smaller than 32 threads widen the pixel block;
+  // Turing also uses 4-wide because it measures faster there.
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(8, "gen-12lp"), 4u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(16, "gen-12lp"), 4u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(32, "ampere"), 2u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(64, "ampere"), 2u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(0, "ampere"), 2u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(32, "turing"), 4u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(0, "turing"), 4u);
+  EXPECT_EQ(Conv2dSpatialTiledPixelBlockWidth(32, "blackwell"), 2u);
+  ASSERT_TRUE(GetConv2dSpatialTiledConfig(32, config, false, 4));
+  EXPECT_EQ(config.pixel_block_width, 4u);
+  EXPECT_EQ(config.pixel_threads, 16u);
+  EXPECT_EQ(config.thread_count, 128u);
+  EXPECT_FALSE(GetConv2dSpatialTiledConfig(32, config, false, 3));
   ASSERT_TRUE(GetConv2dSpatialTiledConfig(256, config));
   EXPECT_EQ(config.output_channels_tile, 64u);
   EXPECT_EQ(config.output_vectors_tile, 16u);
@@ -1451,6 +1467,7 @@ struct Conv2dSpatialCase {
   float activation_beta = 0.0f;
   uint32_t dispatch_limit = 0;
   bool prefetch_weights = false;
+  uint32_t pixel_block_width = 2;
 };
 
 template <typename T>
@@ -1499,7 +1516,7 @@ void RunConv2dSpatialTiledCase(WebGpuExecutionProvider& ep, const Conv2dSpatialC
   Tensor output(dtype, {c.batch, out_h, out_w, c.cout}, output_buffer.Get(), memory_info);
 
   Conv2dSpatialTiledConfig config;
-  ASSERT_TRUE(GetConv2dSpatialTiledConfig(c.cout, config));
+  ASSERT_TRUE(GetConv2dSpatialTiledConfig(c.cout, config, false, c.pixel_block_width));
   const uint32_t output_components = config.output_components;
   const uint32_t cout_vec = output_components == 4 ? c.cout / 4 : c.cout;
   const uint32_t dispatch_x = (out_w + config.tile_width - 1) / config.tile_width;
@@ -1526,8 +1543,10 @@ void RunConv2dSpatialTiledCase(WebGpuExecutionProvider& ep, const Conv2dSpatialC
   activation.activation_kind_ = c.activation;
   activation.activation_params_.values_[0] = c.activation_alpha;
   activation.activation_params_.values_[1] = c.activation_beta;
-  Conv2dSpatialTiledProgram program(activation, c.has_bias, output_components, false, false, c.prefetch_weights);
-  program.CacheHint(activation.CacheKey(), std::to_string(c.has_bias), std::to_string(c.prefetch_weights))
+  Conv2dSpatialTiledProgram program(activation, c.has_bias, output_components, false, false, c.prefetch_weights,
+                                    c.pixel_block_width);
+  program.CacheHint(activation.CacheKey(), std::to_string(c.has_bias), std::to_string(c.prefetch_weights),
+                    std::to_string(c.pixel_block_width))
       .AddInput({&input, ProgramTensorMetadataDependency::Type, ReduceShapeByComponents(input.Shape(), 4), 4})
       .AddInput({&weight, ProgramTensorMetadataDependency::Type,
                  ReduceShapeByComponents(weight.Shape(), output_components), static_cast<int>(output_components)});
@@ -1660,12 +1679,26 @@ TEST_F(WebGpuDispatchExecutionTest, Conv2dSpatialTiledMatchesReference) {
   RunConv2dSpatialTiledCase<float>(Ep(), {1, 5, 7, 8, 16, 1, {1, 1, 1, 1}, true, ActivationKind::Gelu});
   // 32-channel tile with two weight-prefetch slots and Cin=16 (4 chunks).
   RunConv2dSpatialTiledCase<float>(Ep(), {1, 9, 7, 16, 96, 1, {1, 1, 1, 1}, true, ActivationKind::None, 0.0f, 0.0f, 0, true});
+  // 4-wide pixel blocks (small-subgroup and Turing adapters), vec4 and scalar output paths.
+  RunConv2dSpatialTiledCase<float>(Ep(), {1, 9, 7, 4, 32, 1, {1, 1, 1, 1}, true, ActivationKind::Relu, 0.0f, 0.0f, 0, false, 4});
+  RunConv2dSpatialTiledCase<float>(Ep(), {1, 7, 9, 4, 2, 1, {1, 1, 1, 1}, true, ActivationKind::None, 0.0f, 0.0f, 0, false, 4});
+  // Scalar Cout=1 is the 16-thread, 12-input-slot, 3-weight-slot extreme.
+  RunConv2dSpatialTiledCase<float>(Ep(), {1, 7, 9, 4, 1, 1, {1, 1, 1, 1}, true, ActivationKind::Relu, 0.0f, 0.0f, 0, false, 4});
+  // 4-wide blocks across input chunks (Cin=16) and the 8x8 tile (Cout=64); weight prefetch
+  // stays 2-wide only.
+  RunConv2dSpatialTiledCase<float>(Ep(), {1, 9, 7, 16, 96, 1, {1, 1, 1, 1}, true, ActivationKind::None, 0.0f, 0.0f, 0, false, 4});
+  RunConv2dSpatialTiledCase<float>(Ep(), {1, 9, 7, 16, 32, 1, {1, 1, 1, 1}, true, ActivationKind::Relu, 0.0f, 0.0f, 0, false, 4});
+  RunConv2dSpatialTiledCase<float>(Ep(), {1, 9, 7, 8, 64, 1, {1, 1, 1, 1}, true, ActivationKind::Relu, 0.0f, 0.0f, 0, false, 4});
   if (supports_f16) {
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 13, 15, 4, 32, 1, {1, 1, 1, 1}, true, ActivationKind::Relu});
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {2, 9, 11, 12, 64, 1, {1, 1, 1, 1}, true, ActivationKind::Gelu});
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 7, 9, 8, 96, 1, {1, 0, 1, 0}, false, ActivationKind::Sigmoid});
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 7, 9, 4, 2, 1, {1, 1, 1, 1}, true, ActivationKind::Relu});
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 9, 7, 16, 96, 1, {1, 1, 1, 1}, true, ActivationKind::None, 0.0f, 0.0f, 0, true});
+    RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 13, 15, 4, 32, 1, {1, 0, 1, 0}, true, ActivationKind::Relu, 0.0f, 0.0f, 0, false, 4});
+    RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 7, 9, 4, 1, 1, {1, 1, 1, 1}, true, ActivationKind::Relu, 0.0f, 0.0f, 0, false, 4});
+    RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 9, 7, 16, 96, 1, {1, 1, 1, 1}, true, ActivationKind::None, 0.0f, 0.0f, 0, false, 4});
+    RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 9, 7, 8, 64, 1, {1, 1, 1, 1}, true, ActivationKind::Relu, 0.0f, 0.0f, 0, false, 4});
   }
 }
 

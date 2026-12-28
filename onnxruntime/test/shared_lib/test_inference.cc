@@ -50,6 +50,8 @@
 
 #ifdef USE_CUDA
 #include "core/providers/cuda/cuda_provider_options.h"
+#endif
+#if defined(USE_CUDA) || defined(USE_TENSORRT)
 #include <cuda_runtime.h>
 #endif
 
@@ -2517,12 +2519,24 @@ TEST(CApiTest, basic_cuda_graph) {
   [[maybe_unused]] const auto& api = Ort::GetApi();
   Ort::SessionOptions session_options;
 
+#if defined(USE_CUDA) || defined(USE_TENSORRT)
+  cudaStream_t test_stream = nullptr;
+  ASSERT_EQ(cudaSuccess, cudaStreamCreateWithFlags(&test_stream, cudaStreamNonBlocking));
+  auto destroy_test_stream = gsl::finally([test_stream]() {
+    if (test_stream != nullptr) {
+      static_cast<void>(cudaStreamSynchronize(test_stream));
+      static_cast<void>(cudaStreamDestroy(test_stream));
+    }
+  });
+#endif
+
 #if defined(USE_TENSORRT)
   // Enable cuda graph in TRT provider option.
   Ort::TensorRTProviderOptions trt_options;
   std::unordered_map<std::string, std::string> trt_options_map = {{"trt_cuda_graph_enable",
                                                                    "1"}};
   trt_options.Update(trt_options_map);
+  trt_options.UpdateWithValue("user_compute_stream", test_stream);
   session_options.AppendExecutionProvider_TensorRT_V2(*trt_options);
 
 #elif defined(USE_CUDA)
@@ -2531,6 +2545,7 @@ TEST(CApiTest, basic_cuda_graph) {
   std::unordered_map<std::string, std::string> options_map = {{"enable_cuda_graph",
                                                                "1"}};
   cuda_options.Update(options_map);
+  cuda_options.UpdateWithValue("user_compute_stream", test_stream);
   session_options.AppendExecutionProvider_CUDA_V2(*cuda_options);
 
 #elif defined(USE_DML)
@@ -2562,7 +2577,10 @@ TEST(CApiTest, basic_cuda_graph) {
   ASSERT_NE(input_data.get(), nullptr);
 
 #if defined(USE_CUDA) || defined(USE_TENSORRT)
-  ASSERT_EQ(cudaSuccess, cudaMemcpy(input_data.get(), x_values.data(), sizeof(float) * x_values.size(), cudaMemcpyHostToDevice));
+  // Order H2D uploads, graph capture/replay, and D2H readbacks on the same non-blocking stream
+  // (instead of mixing the legacy default stream with an internal non-blocking EP stream).
+  ASSERT_EQ(cudaSuccess, cudaMemcpyAsync(input_data.get(), x_values.data(), sizeof(float) * x_values.size(),
+                                         cudaMemcpyHostToDevice, test_stream));
 #elif defined(USE_DML)
   ComPtr<ID3D12Resource> input_resource;
   Ort::ThrowOnError(ort_dml_api->GetD3D12ResourceFromAllocation(allocator, input_data.get(), &input_resource));
@@ -2600,7 +2618,9 @@ TEST(CApiTest, basic_cuda_graph) {
   std::array<float, 3 * 2> y_values;
 
 #if defined(USE_CUDA) || defined(USE_TENSORRT)
-  ASSERT_EQ(cudaSuccess, cudaMemcpy(y_values.data(), output_data.get(), sizeof(float) * y_values.size(), cudaMemcpyDeviceToHost));
+  ASSERT_EQ(cudaSuccess, cudaMemcpyAsync(y_values.data(), output_data.get(), sizeof(float) * y_values.size(),
+                                         cudaMemcpyDeviceToHost, test_stream));
+  ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(test_stream));
 #elif defined(USE_DML)
   ComPtr<ID3D12Resource> output_resource;
   Ort::ThrowOnError(ort_dml_api->GetD3D12ResourceFromAllocation(allocator, output_data.get(), &output_resource));
@@ -2616,7 +2636,9 @@ TEST(CApiTest, basic_cuda_graph) {
   binding.SynchronizeOutputs();
 
 #if defined(USE_CUDA) || defined(USE_TENSORRT)
-  ASSERT_EQ(cudaSuccess, cudaMemcpy(y_values.data(), output_data.get(), sizeof(float) * y_values.size(), cudaMemcpyDeviceToHost));
+  ASSERT_EQ(cudaSuccess, cudaMemcpyAsync(y_values.data(), output_data.get(), sizeof(float) * y_values.size(),
+                                         cudaMemcpyDeviceToHost, test_stream));
+  ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(test_stream));
 #elif defined(USE_DML)
   DownloadDataFromDml(dml_objects, output_resource.Get(), gsl::make_span(output_cpu_bytes, sizeof(float) * y_values.size()));
 #endif
@@ -2627,7 +2649,8 @@ TEST(CApiTest, basic_cuda_graph) {
   x_values = {10.0f, 20.0f, 30.0f, 40.0f, 50.0f, 60.0f};
 
 #if defined(USE_CUDA) || defined(USE_TENSORRT)
-  ASSERT_EQ(cudaSuccess, cudaMemcpy(input_data.get(), x_values.data(), sizeof(float) * x_values.size(), cudaMemcpyHostToDevice));
+  ASSERT_EQ(cudaSuccess, cudaMemcpyAsync(input_data.get(), x_values.data(), sizeof(float) * x_values.size(),
+                                         cudaMemcpyHostToDevice, test_stream));
 #elif defined(USE_DML)
   UploadDataToDml(dml_objects, input_resource.Get(), gsl::make_span(reinterpret_cast<const std::byte*>(x_values.data()), sizeof(float) * x_values.size()));
 #endif
@@ -2639,7 +2662,9 @@ TEST(CApiTest, basic_cuda_graph) {
   binding.SynchronizeOutputs();
 
 #if defined(USE_CUDA) || defined(USE_TENSORRT)
-  ASSERT_EQ(cudaSuccess, cudaMemcpy(y_values.data(), output_data.get(), sizeof(float) * y_values.size(), cudaMemcpyDeviceToHost));
+  ASSERT_EQ(cudaSuccess, cudaMemcpyAsync(y_values.data(), output_data.get(), sizeof(float) * y_values.size(),
+                                         cudaMemcpyDeviceToHost, test_stream));
+  ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(test_stream));
 #elif defined(USE_DML)
   DownloadDataFromDml(dml_objects, output_resource.Get(), gsl::make_span(output_cpu_bytes, sizeof(float) * y_values.size()));
 #endif

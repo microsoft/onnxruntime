@@ -1885,15 +1885,6 @@ WebGpuContext& WebGpuContextFactory::CreateContextImpl(const WebGpuContextConfig
   WGPUInstance instance = config.instance;
   WGPUDevice device = config.device;
 
-  // Allocators retain the configured context without requesting a configuration change.
-  if (retain_existing && contexts_ != nullptr) {
-    auto it = contexts_->find(context_id);
-    if (it != contexts_->end()) {
-      ++it->second.ref_count;
-      return *it->second.context;
-    }
-  }
-
   std::call_once(init_default_flag_, [
 #if !defined(__wasm__)
                                          dawn_proc_table = config.dawn_proc_table
@@ -1946,6 +1937,17 @@ WebGpuContext& WebGpuContextFactory::CreateContextImpl(const WebGpuContextConfig
   }
 
   auto it = contexts_->find(context_id);
+  // Only independent tests using the same defaults can share a healthy idle test device.
+  if (it != contexts_->end() && it->second.test_only_default_device && it->second.ref_count == 0 &&
+      (!config.test_only_default_device || !it->second.context->CheckDeviceStatus().IsOK())) {
+    contexts_->erase(it);
+    it = contexts_->end();
+  }
+  if (retain_existing && it != contexts_->end()) {
+    ++it->second.ref_count;
+    return *it->second.context;
+  }
+
   if (it == contexts_->end()) {
     GSL_SUPPRESS(r.11)
     auto context = std::unique_ptr<WebGpuContext>(new WebGpuContext(instance,
@@ -1959,7 +1961,7 @@ WebGpuContext& WebGpuContextFactory::CreateContextImpl(const WebGpuContextConfig
                                                                     config.test_only_max_compute_workgroups_per_dimension,
                                                                     config.test_only_max_compute_workgroup_size_x,
                                                                     config.test_only_max_compute_invocations_per_workgroup));
-    it = contexts_->emplace(context_id, WebGpuContextFactory::WebGpuContextInfo{std::move(context), 0}).first;
+    it = contexts_->emplace(context_id, WebGpuContextInfo{std::move(context), 0, config.test_only_default_device}).first;
 #if !defined(__wasm__)
     it->second.dawn_cache_interface = config.dawn_cache_interface;
 #endif

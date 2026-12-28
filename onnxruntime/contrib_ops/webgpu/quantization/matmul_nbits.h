@@ -101,8 +101,9 @@ class MatMulNBitsProgram final : public Program<MatMulNBitsProgram> {
   bool qlora_down_subgroups_;
 };
 
-// Two to eight rows of A as in speculative verification. Every workgroup computes all M rows for
-// lane_cols * cols_per_lane columns so each weight block is read and dequantized once for all rows.
+// Small-M and M-tiled MatMulNBits for 4-bit block-32 weights. Every workgroup computes one M-tile
+// of tile_m (2..8) rows for lane_cols * cols_per_lane columns so each weight block is read and
+// dequantized once per M-tile.
 class MatMulNBitsSmallMProgram final : public Program<MatMulNBitsSmallMProgram> {
  public:
   MatMulNBitsSmallMProgram(uint32_t tile_m, uint32_t lane_cols, uint32_t cols_per_lane, bool fast_dequant,
@@ -122,7 +123,9 @@ class MatMulNBitsSmallMProgram final : public Program<MatMulNBitsSmallMProgram> 
       {"M", ProgramUniformVariableDataType::Uint32}, {"N", ProgramUniformVariableDataType::Uint32},
       {"K_of_a", ProgramUniformVariableDataType::Uint32}, {"K_of_b", ProgramUniformVariableDataType::Uint32},
       {"zero_blocks_per_col", ProgramUniformVariableDataType::Uint32},
-      {"num_N_tile", ProgramUniformVariableDataType::Uint32}, {"batch_count", ProgramUniformVariableDataType::Uint32},
+      {"num_N_tile", ProgramUniformVariableDataType::Uint32},
+      {"num_M_tile", ProgramUniformVariableDataType::Uint32},
+      {"batch_count", ProgramUniformVariableDataType::Uint32},
       {"weight_idx", ProgramUniformVariableDataType::Uint32});
 
  private:
@@ -165,6 +168,9 @@ bool CanApplyWideTileMatMulNBits(uint32_t M,
                                  bool has_weight_idx_indirect = false,
                                  uint32_t components_a = 0,
                                  uint32_t components_b = 0);
+
+// Shape heuristic for 4-bit block-32 base projections eligible for both kernels.
+bool ShouldPreferTiledSmallMOverWideTile(uint32_t batch_count, uint32_t M, uint32_t N, bool is_f16);
 
 Status ApplyMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* scales, const Tensor* zero_points,
                         const Tensor* bias, int64_t K_op, int64_t N_op, int64_t block_size_op, int64_t accuracy_level,

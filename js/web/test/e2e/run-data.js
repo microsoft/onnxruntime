@@ -38,6 +38,8 @@ const BROWSER_TEST_CASES = [
 
   // wasm binary override:
   [true, false, './browser-test-wasm-binary-override.js', 'ort.min.js'],
+  // standalone Blob-backed embedded bundle (proxy only, pthreads only, proxy + pthreads):
+  [true, false, './browser-test-wasm-blob-bundle.js', 'ort.wasm.min.js', [], true],
 
   // path override:
   // wasm, path override filenames for both mjs and wasm, same origin
@@ -108,6 +110,22 @@ const BROWSER_TEST_CASES = [
     './browser-test-webgpu-jspi-fallback.js',
     'ort.webgpu.bundle.min.mjs',
     ['jspi=false', 'num_threads=1', 'proxy=1'],
+  ],
+  [
+    true,
+    true,
+    './browser-test-webgpu-jspi-fallback.js',
+    'ort.webgpu.bundle.min.mjs',
+    ['jspi=auto', 'num_threads=2', 'proxy=1'],
+    true,
+  ],
+  [
+    true,
+    true,
+    './browser-test-webgpu-jspi-fallback.js',
+    'ort.webgpu.bundle.min.mjs',
+    ['jspi=false', 'num_threads=2', 'proxy=1'],
+    true,
   ],
   [
     true,

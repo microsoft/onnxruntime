@@ -62,6 +62,7 @@ struct SwitchTestConfig {
   bool skip = false;
   int64_t batch = 1;
   int64_t rows = 1;
+  int64_t width = 8;
   bool defaults = false;
 };
 
@@ -95,7 +96,7 @@ void RunAdapterSwitchTest(bool qkv, SwitchTestConfig config = {}) {
   std::vector<AdapterInputs> adapters;
   std::vector<NodeArg*> projections;
   for (int projection = 0; projection < projection_count; ++projection) {
-    const int64_t n = qkv && projection > 0 ? 4 : 8;
+    const int64_t n = qkv && projection > 0 ? config.width / 2 : config.width;
     NodeArg* base_weights = builder.MakeInitializer<uint8_t>({n, 1, 16}, std::vector<uint8_t>(n * 16, 0x99));
     NodeArg* base_scales = builder.MakeInitializer<T>({n, 1}, T(0.03125f), T(0.03125f));
     NodeArg* down_weights = builder.MakeInput<uint8_t>({32, 1, 32}, std::vector<uint8_t>(1024, 129));
@@ -149,7 +150,7 @@ void RunAdapterSwitchTest(bool qkv, SwitchTestConfig config = {}) {
     projections.push_back(output);
   }
   if (!qkv) {
-    const std::vector<int64_t> output_shape{config.batch, config.rows, 8};
+    const std::vector<int64_t> output_shape{config.batch, config.rows, config.width};
     NodeArg* sigmoid_output = builder.MakeIntermediate<T>(output_shape);
     NodeArg* activated = builder.MakeIntermediate<T>(output_shape);
     NodeArg* y = builder.MakeOutput<T>(output_shape);
@@ -297,6 +298,14 @@ void RunAdapterSwitchTest(bool qkv, SwitchTestConfig config = {}) {
 
 TEST(MatMulNBitsQLoRAFusedAdapterTest, MlpSwitchesInOneSession) { RunAdapterSwitchTest<MLFloat16>(false); }
 TEST(MatMulNBitsQLoRAFusedAdapterTest, QkvSwitchesInOneSession) { RunAdapterSwitchTest<MLFloat16>(true); }
+// Flattening [2, 6, K] gives M = 12. Widths divisible by 16 but not 64 allow
+// batched subgroup down projections without a subgroup matrix base projection.
+TEST(MatMulNBitsQLoRAFusedAdapterTest, MlpTiledSmallM) {
+  RunAdapterSwitchTest<MLFloat16>(false, {.raw = true, .batch = 2, .rows = 6, .width = 32});
+}
+TEST(MatMulNBitsQLoRAFusedAdapterTest, QkvTiledSmallM) {
+  RunAdapterSwitchTest<MLFloat16>(true, {.raw = true, .batch = 2, .rows = 6, .width = 32});
+}
 TEST(MatMulNBitsQLoRAFusedAdapterTest, MlpRawPipelineFp32Batched) {
   RunAdapterSwitchTest<float>(false, {.raw = true, .skip = true, .batch = 2, .rows = 3, .defaults = true});
 }

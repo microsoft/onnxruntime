@@ -115,11 +115,15 @@ const DEFAULT_DEFINE = {
   'BUILD_DEFS.DEPRECATED_JSPI_BUNDLE': 'false',
   'BUILD_DEFS.ENABLE_ASYNCIFY_FULL': JSON.stringify(!!USE_ASYNCIFY_FULL),
   'BUILD_DEFS.ENABLE_BUNDLE_WASM_JS': 'false',
+  'BUILD_DEFS.IS_WORKER_BUNDLE': 'false',
   'BUILD_DEFS.DISABLE_WEBGPU': JSON.stringify(!USE_WEBGPU_EP),
   'BUILD_DEFS.DISABLE_WEBNN': 'false',
 
   'BUILD_DEFS.IS_ESM': 'false',
   'BUILD_DEFS.ESM_IMPORT_META_URL': 'undefined',
+  'BUILD_DEFS.WORKER_FILENAME': 'undefined',
+  'BUILD_DEFS.WORKER_RELATIVE_URL': 'undefined',
+  'BUILD_DEFS.PROXY_WORKER_NAME': 'undefined',
 } as const;
 
 const COPYRIGHT_HEADER = `/*!
@@ -137,6 +141,145 @@ interface OrtBuildOptions {
 }
 
 const terserAlreadyBuilt = new Map();
+
+/**
+ * Replace the single `new Worker(new URL(import.meta.url), <options>)` call in an Emscripten pthread loader.
+ *
+ * Parses balanced parentheses while skipping strings and JS comments so the full options expression (including Debug
+ * `ASSERTIONS=1` multi-line options, comments, quoted `'type': 'module'`, and dynamic worker names) is preserved.
+ */
+function replaceEmscriptenWorkerCreation(
+  contents: string,
+  filepath: string,
+  workerRelativeUrl: string,
+  isWorkerBundle: boolean,
+): string {
+  const prefixPattern = /new Worker\(\s*new URL\(\s*import\.meta\.url\s*\)\s*,/g;
+  const matches = [...contents.matchAll(prefixPattern)];
+  if (matches.length !== 1) {
+    throw new Error(
+      `Unexpected number of matches for "new Worker(new URL(import.meta.url)," in "${filepath}": ${matches.length}.`,
+    );
+  }
+
+  const startIndex = matches[0].index!;
+  const openParenIndex = startIndex + 'new Worker'.length;
+  const optionsStartIndex = startIndex + matches[0][0].length;
+
+  let depth = 0;
+  let quote: string | null = null;
+  let escaped = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+  let closeParenIndex = -1;
+  for (let i = openParenIndex; i < contents.length; i++) {
+    const ch = contents[i];
+    const next = contents[i + 1];
+    if (inLineComment) {
+      if (ch === '\n' || ch === '\r') {
+        inLineComment = false;
+      }
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        i++;
+      }
+      continue;
+    }
+    if (quote) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      inLineComment = true;
+      i++;
+    } else if (ch === '/' && next === '*') {
+      inBlockComment = true;
+      i++;
+    } else if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
+    } else if (ch === '(') {
+      depth++;
+    } else if (ch === ')') {
+      depth--;
+      if (depth === 0) {
+        closeParenIndex = i;
+        break;
+      }
+    }
+  }
+  if (closeParenIndex === -1) {
+    throw new Error(`Failed to locate closing parenthesis for "new Worker(" in "${filepath}".`);
+  }
+
+  if (!/^\.\/ort-wasm-worker-[a-z0-9-]+\.(?:min\.)?mjs$/.test(workerRelativeUrl)) {
+    throw new Error(`Unexpected worker relative URL: "${workerRelativeUrl}".`);
+  }
+  const optionsExpr = contents.slice(optionsStartIndex, closeParenIndex);
+  const staticWorkerExpr = `new Worker(new URL("${workerRelativeUrl}",import.meta.url),${optionsExpr})`;
+  // Inside a dedicated worker bundle, spawn nested pthread workers directly from `self.location.href` instead of a
+  // self-referencing `new URL('./ort-wasm-worker-*.min.mjs', import.meta.url)`. This keeps the bundler worker graph
+  // strictly acyclic (avoiding circular chunk warnings in Webpack and infinite recursion in Turbopack), works
+  // seamlessly when the proxy worker was preloaded as a cross-origin `blob:` URL, and preserves classic vs module
+  // worker type by probing the HTML-spec zero-arg `importScripts()` no-op (which throws TypeError in module workers).
+  //
+  // Inside the main embedded bundle, keep the static `new Worker(new URL('./ort-wasm-worker-*.min.mjs', import.meta.url))`
+  // branch intact for bundler transforms (Vite, Webpack 5, Parcel), while falling back to self-spawning when the bundle
+  // itself is imported directly from a standalone `blob:` URL (where resolving a relative worker filename against a
+  // `blob:` base throws `TypeError: Invalid URL`). Indirection via `u` and `Object.assign` prevents Webpack/Turbopack
+  // from misidentifying the `blob:` fallback branch as a second circular worker entrypoint with a colliding chunk name.
+  let replacement = `(()=>{const u=import.meta.url;return u.startsWith("blob:")?new Worker(u,Object.assign({},(${optionsExpr}))):${staticWorkerExpr}})()`;
+  if (isWorkerBundle) {
+    const typePropPattern = /(?:(['"])type\1|\btype)\s*:\s*(['"])module\2/;
+    if (!typePropPattern.test(optionsExpr)) {
+      throw new Error(`Expected \`type: "module"\` in worker options of "${filepath}": ${optionsExpr}`);
+    }
+    const runtimeWorkerOptions = optionsExpr.replace(
+      typePropPattern,
+      'type:(()=>{try{importScripts();return"classic"}catch{return"module"}})()',
+    );
+    replacement = `new Worker(self.location.href,${runtimeWorkerOptions})`;
+  }
+
+  return contents.slice(0, startIndex) + replacement + contents.slice(closeParenIndex + 1);
+}
+
+/**
+ * Determine the companion dedicated worker bundle filename for an embedded ESM bundle based on its Wasm/EP build
+ * definitions. Bundles sharing the same Wasm/EP configuration (such as `ort.bundle` and `ort.all.bundle`, which differ
+ * only in the main-thread-only WebGL backend) share a single worker bundle.
+ */
+function getWorkerVariant(define: Record<string, string>): string {
+  const disableJsep = define['BUILD_DEFS.DISABLE_JSEP'] === 'true';
+  const disableWebgpu = define['BUILD_DEFS.DISABLE_WEBGPU'] === 'true';
+  const enableJspi = define['BUILD_DEFS.ENABLE_JSPI'] === 'true';
+  const enableJspiFallback = define['BUILD_DEFS.ENABLE_JSPI_FALLBACK'] === 'true';
+  const enableAsyncifyFull = define['BUILD_DEFS.ENABLE_ASYNCIFY_FULL'] === 'true';
+  const disableWebnn = define['BUILD_DEFS.DISABLE_WEBNN'] === 'true';
+
+  if (!disableJsep) {
+    return disableWebnn ? 'jsep-nowebnn' : 'jsep';
+  }
+  if (!disableWebgpu) {
+    if (enableJspi) {
+      return enableJspiFallback ? 'webgpu' : 'jspi';
+    }
+    return enableAsyncifyFull ? 'webgpu-asyncify-full' : 'webgpu-asyncify';
+  }
+  return 'wasm';
+}
+
+function getWorkerFilename(variant: string, isProduction: boolean): string {
+  return `ort-wasm-worker-${variant}${isProduction ? '.min.mjs' : '.mjs'}`;
+}
 
 /**
  * This function is only used to minify the Emscripten generated JS code. The ESBuild minify option is not able to
@@ -165,8 +308,13 @@ const terserAlreadyBuilt = new Map();
  *
  * We assume the minimized code does not contain any dynamic import calls.
  */
-async function minifyWasmModuleJsForBrowser(filepath: string, pthreadWorkerName = 'em-pthread'): Promise<string> {
-  const cacheKey = `${filepath}::${pthreadWorkerName}`;
+async function minifyWasmModuleJsForBrowser(
+  filepath: string,
+  pthreadWorkerName: string,
+  workerFilename: string,
+  isWorkerBundle: boolean,
+): Promise<string> {
+  const cacheKey = `${filepath}::${pthreadWorkerName}::${workerFilename}::${isWorkerBundle ? 'worker' : 'main'}`;
   const code = terserAlreadyBuilt.get(cacheKey);
   if (code) {
     return code;
@@ -178,41 +326,23 @@ async function minifyWasmModuleJsForBrowser(filepath: string, pthreadWorkerName 
 
     let contents = await fs.readFile(filepath, { encoding: 'utf-8' });
 
-    // Replace the following line to create worker:
-    // ```
-    // new Worker(new URL(import.meta.url), ...
-    // ```
-    // with:
-    // ```
-    // new Worker((() => {
-    //                      const URL2 = URL;
-    //                      return import.meta.url > 'file:' && import.meta.url < 'file;'
-    //                        ? new URL2(BUILD_DEFS.BUNDLE_FILENAME, import.meta.url)
-    //                        : new URL(import.meta.url);
-    //                    })(), ...
-    // ```
-    //
-    // NOTE: this is a workaround for some bundlers that does not support runtime import.meta.url.
-    //
-    // Check more details in the comment of `isEsmImportMetaUrlHardcodedAsFileUri()` and `getScriptSrc()` in file `lib/wasm/wasm-utils-import.ts`.
+    // Point Emscripten pthread workers at the dedicated worker bundle instead of `import.meta.url` so bundlers
+    // (Vite, Webpack 5, Parcel) emit an isolated worker chunk without application DOM code or runtime polyfills.
+    contents = replaceEmscriptenWorkerCreation(contents, filepath, `./${workerFilename}`, isWorkerBundle);
 
-    // First, check if there is exactly one occurrence of "new Worker(new URL(import.meta.url)".
-    const matches = [...contents.matchAll(/new Worker\(new URL\(import\.meta\.url\),/g)];
-    if (matches.length !== 1) {
-      throw new Error(
-        `Unexpected number of matches for "new Worker(new URL(import.meta.url)" in "${filepath}": ${matches.length}.`,
-      );
+    // Avoid leaving duplicate static `new URL("ort-wasm-*.wasm", import.meta.url)` asset references inside the
+    // embedded Emscripten loader: the main bundle resolves `.wasm` URLs once via `getBundledWasmUrls()` (and forwards
+    // them via `locateFile` / `rebasedWasmUrls`), while pthread workers receive the compiled `WebAssembly.Module` via
+    // `postMessage`. Removing duplicate static `.wasm` URLs prevents bundlers (especially Vite library mode) from
+    // inlining multi-megabyte `.wasm` assets twice in the main bundle or at all inside the worker bundle.
+    const wasmUrlPattern = /new URL\(\s*(['"])(ort-wasm-[^'"]+\.wasm)\1\s*,\s*import\.meta\.url\s*\)/g;
+    const wasmUrlMatches = [...contents.matchAll(wasmUrlPattern)];
+    if (wasmUrlMatches.length !== 1) {
+      throw new Error(`Unexpected number of static .wasm URL matches in "${filepath}": ${wasmUrlMatches.length}.`);
     }
-
-    // Replace the only occurrence.
     contents = contents.replace(
-      /new Worker\(new URL\(import\.meta\.url\),/,
-      `new Worker((() => {
-                            const URL2 = URL;
-                            return (import.meta.url > 'file:' && import.meta.url < 'file;')
-                              ? new URL2(BUILD_DEFS.BUNDLE_FILENAME, import.meta.url)
-                              : new URL(import.meta.url);
-                         })(),`,
+      wasmUrlPattern,
+      (_match, quote: string, wasmFilename: string) => `new URL(${quote}${wasmFilename}${quote},self.location.href)`,
     );
 
     // When a bundle embeds multiple Emscripten pthread loaders (e.g. JSPI + Asyncify fallback),
@@ -355,26 +485,65 @@ async function buildOrt({
     defineOverride['globalThis.process'] = 'undefined';
   }
 
+  const createEmscriptenMjsPlugin = (
+    workerVariant: string,
+    workerFilename: string,
+    isWorkerBundle: boolean,
+    hasJspiFallback: boolean,
+  ): esbuild.Plugin => ({
+    name: 'emscripten-mjs-handler',
+    setup(build: esbuild.PluginBuild) {
+      build.onLoad({ filter: /dist[\\/]ort-wasm-simd.*\.mjs$/ }, async (args) => {
+        // Namespace pthread worker names per worker variant (and per loader when JSPI + Asyncify fallback are both
+        // embedded) so Webpack emits distinct worker chunks when an app imports multiple ORT entry points (e.g.,
+        // `onnxruntime-web` + `onnxruntime-web/webgpu`) in the same compilation.
+        let pthreadWorkerName = `em-pthread-${workerVariant}`;
+        if (hasJspiFallback) {
+          if (args.path.endsWith('.jspi.mjs')) {
+            pthreadWorkerName = `em-pthread-${workerVariant}-jspi`;
+          } else if (args.path.endsWith('.asyncify.mjs')) {
+            pthreadWorkerName = `em-pthread-${workerVariant}-asyncify`;
+          }
+        }
+        return {
+          contents: await minifyWasmModuleJsForBrowser(args.path, pthreadWorkerName, workerFilename, isWorkerBundle),
+        };
+      });
+    },
+  });
+
   if (define['BUILD_DEFS.ENABLE_BUNDLE_WASM_JS'] === 'true') {
     const hasJspiFallback =
       define['BUILD_DEFS.ENABLE_JSPI'] === 'true' && define['BUILD_DEFS.ENABLE_JSPI_FALLBACK'] === 'true';
-    plugins.push({
-      name: 'emscripten-mjs-handler',
-      setup(build: esbuild.PluginBuild) {
-        build.onLoad({ filter: /dist[\\/]ort-.*wasm.*\.mjs$/ }, async (args) => {
-          let pthreadWorkerName = 'em-pthread';
-          if (hasJspiFallback) {
-            if (args.path.endsWith('.jspi.mjs')) {
-              pthreadWorkerName = 'em-pthread-jspi';
-            } else if (args.path.endsWith('.asyncify.mjs')) {
-              pthreadWorkerName = 'em-pthread-asyncify';
-            }
-          }
-          return {
-            contents: await minifyWasmModuleJsForBrowser(args.path, pthreadWorkerName),
-          };
-        });
-      },
+    const workerVariant = getWorkerVariant(define);
+    const workerFilename = getWorkerFilename(workerVariant, isProduction);
+    const workerRelativeUrl = `./${workerFilename}`;
+    defineOverride['BUILD_DEFS.WORKER_FILENAME'] = JSON.stringify(workerFilename);
+    defineOverride['BUILD_DEFS.WORKER_RELATIVE_URL'] = JSON.stringify(workerRelativeUrl);
+    defineOverride['BUILD_DEFS.PROXY_WORKER_NAME'] = JSON.stringify(`ort-wasm-proxy-worker-${workerVariant}`);
+
+    plugins.push(createEmscriptenMjsPlugin(workerVariant, workerFilename, false, hasJspiFallback));
+
+    // Build the companion dedicated worker bundle (`ort-wasm-worker-*.min.mjs`). Strip main-thread-only WebGL/deprecation
+    // flags so bundles that differ only in WebGL (`ort.bundle` vs `ort.all.bundle`) share one deduplicated worker file.
+    const workerDefine: Record<string, string> = {
+      ...define,
+      ...defineOverride,
+      'BUILD_DEFS.DISABLE_WEBGL': 'true',
+      'BUILD_DEFS.DEPRECATED_JSPI_BUNDLE': 'false',
+      'BUILD_DEFS.IS_WORKER_BUNDLE': 'true',
+      'BUILD_DEFS.BUNDLE_FILENAME': JSON.stringify(workerFilename),
+    };
+    await buildBundle({
+      entryPoints: ['web/lib/wasm/proxy-worker/main.ts'],
+      outfile: `web/dist/${workerFilename}`,
+      platform,
+      format: 'esm',
+      plugins: [createEmscriptenMjsPlugin(workerVariant, workerFilename, true, hasJspiFallback)],
+      external,
+      define: workerDefine,
+      sourcemap: isProduction ? 'linked' : 'inline',
+      minify: isProduction,
     });
   }
 
@@ -467,8 +636,11 @@ async function postProcess() {
 
   const files = await fs.readdir(path.join(SOURCE_ROOT_FOLDER, 'web/dist'));
   for (const file of files) {
-    // only process on "ort.*.min.js" and "ort.*.min.mjs" files.
-    if ((file.endsWith('.min.js') || file.endsWith('.min.mjs')) && file.startsWith('ort.')) {
+    // Process "ort.*.min.js", "ort.*.min.mjs", and "ort-wasm-worker-*.min.mjs" files.
+    if (
+      (file.endsWith('.min.js') || file.endsWith('.min.mjs')) &&
+      (file.startsWith('ort.') || file.startsWith('ort-wasm-worker-'))
+    ) {
       const jsFilePath = path.join(SOURCE_ROOT_FOLDER, 'web/dist', file);
       const sourcemapFilePath = jsFilePath + '.map';
 
@@ -565,9 +737,11 @@ async function postProcess() {
 
 async function validate() {
   const files = await fs.readdir(path.join(SOURCE_ROOT_FOLDER, 'web/dist'));
-  // validate on all "ort.*.min.js" and "ort.*.min.mjs" files.
+  // validate on all "ort.*.js", "ort.*.mjs", and "ort-wasm-worker-*.mjs" files.
   const validateFiles = files.filter(
-    (file) => (file.endsWith('.js') || file.endsWith('.mjs')) && file.startsWith('ort.'),
+    (file) =>
+      (file.endsWith('.js') || file.endsWith('.mjs')) &&
+      (file.startsWith('ort.') || file.startsWith('ort-wasm-worker-')),
   );
 
   for (const file of validateFiles) {

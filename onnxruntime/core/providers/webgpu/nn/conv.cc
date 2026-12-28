@@ -428,7 +428,7 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
       };
       const uint64_t base_workgroups = count_workgroups(spatial_config);
       Conv2dSpatialTiledConfig narrow_config;
-      if (Conv2dSpatialTiledPrefersWeightPrefetch(base_workgroups) &&
+      if (spatial_config.pixel_block_width == 2 && Conv2dSpatialTiledPrefersWeightPrefetch(base_workgroups) &&
           select_config(narrow_config, /*narrow_output_tile=*/true) &&
           Conv2dSpatialTiledPrefersNarrowOutputTile(base_workgroups, count_workgroups(narrow_config))) {
         spatial_config = narrow_config;
@@ -465,13 +465,15 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
     auto reduced_weight_shape = ReduceShapeByComponents(modified_input_output_shapes[1], output_components);
     auto reduced_output_shape =
         ReduceShapeByComponents(modified_input_output_shapes[has_bias ? 3 : 2], output_components);
+    // Four-wide blocks use fewer threads and need more weight slots per thread.
     const bool prefetch_weights =
-        spatial_config.output_vectors_tile <= 8 &&
+        spatial_config.pixel_block_width == 2 && spatial_config.output_vectors_tile <= 8 &&
         Conv2dSpatialTiledPrefersWeightPrefetch(static_cast<uint64_t>(dispatch_x) * dispatch_y * dispatch_z);
     Conv2dSpatialTiledProgram program(activation_, has_bias, output_components, has_residual,
-                                      broadcast_residual, prefetch_weights);
+                                      broadcast_residual, prefetch_weights, spatial_config.pixel_block_width);
     program.CacheHint(activation_.CacheKey(), std::to_string(has_bias), std::to_string(has_residual),
-                      std::to_string(broadcast_residual), std::to_string(prefetch_weights))
+                      std::to_string(broadcast_residual), std::to_string(prefetch_weights),
+                      std::to_string(spatial_config.pixel_block_width))
         .AddInput({input, ProgramTensorMetadataDependency::Type, reduced_input_shape, 4})
         .AddInput({conv_kernel, ProgramTensorMetadataDependency::Type, reduced_weight_shape,
                    static_cast<int>(output_components)});

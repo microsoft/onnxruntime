@@ -18,7 +18,6 @@ namespace {
 constexpr uint32_t kTileHeight = 8;
 constexpr uint32_t kKernel = 3;
 constexpr uint32_t kChunkVectorChannels = 4;
-constexpr uint32_t kPixelBlockWidth = 2;
 constexpr uint32_t kPixelBlockHeight = 2;
 
 // Wider 16x8 spatial tiles when the workgroup has at most 8 output vectors (<=256
@@ -54,15 +53,16 @@ bool ProductFitsUint32(std::initializer_list<int64_t> factors) {
 }
 
 bool GetConfig(uint32_t output_channels, bool narrow_output_tile, bool allow_wide_tile,
-               Conv2dSpatialTiledConfig& config) {
-  if (output_channels == 0 || (output_channels > 16 && output_channels % 32 != 0)) {
+               uint32_t pixel_block_width, Conv2dSpatialTiledConfig& config) {
+  if (output_channels == 0 || (output_channels > 16 && output_channels % 32 != 0) ||
+      (pixel_block_width != 2 && pixel_block_width != 4)) {
     return false;
   }
   const uint32_t output_components = OutputComponentsFor(output_channels);
   const uint32_t output_channels_tile = OutputChannelsTileFor(output_channels, narrow_output_tile);
   const uint32_t output_vectors_tile = output_components == 4 ? output_channels_tile / 4 : output_channels_tile;
   const uint32_t tile_width = allow_wide_tile ? TileWidthFor(output_vectors_tile) : 8u;
-  const uint32_t accumulators_per_thread = kPixelBlockWidth * kPixelBlockHeight;
+  const uint32_t accumulators_per_thread = pixel_block_width * kPixelBlockHeight;
   const uint32_t patch_width = (tile_width - 1) + kKernel;
   const uint32_t patch_height = (kTileHeight - 1) + kKernel;
 
@@ -79,14 +79,19 @@ bool GetConfig(uint32_t output_channels, bool narrow_output_tile, bool allow_wid
   const uint32_t shared_weights_bytes =
       9 * kChunkVectorChannels * output_vectors_tile * (output_components == 4 ? 16u : 4u);
   config.workgroup_storage_bytes = patch_width * patch_height * 16u + shared_weights_bytes;
+  config.pixel_block_width = pixel_block_width;
   return true;
 }
 
 }  // namespace
 
+uint32_t Conv2dSpatialTiledPixelBlockWidth(uint32_t subgroup_min_size, std::string_view architecture) {
+  return ((subgroup_min_size > 0 && subgroup_min_size < 32) || architecture == "turing") ? 4u : 2u;
+}
+
 bool GetConv2dSpatialTiledConfig(uint32_t output_channels, Conv2dSpatialTiledConfig& config,
-                                 bool narrow_output_tile) {
-  return GetConfig(output_channels, narrow_output_tile, /*allow_wide_tile=*/true, config);
+                                 bool narrow_output_tile, uint32_t pixel_block_width) {
+  return GetConfig(output_channels, narrow_output_tile, /*allow_wide_tile=*/true, pixel_block_width, config);
 }
 
 bool CanApplyConv2dSpatialTiled(bool is_channels_last, int64_t group, MLDataType data_type,
@@ -134,7 +139,8 @@ bool Conv2dSpatialTiledFitsGeometry(int64_t batch, int64_t input_height, int64_t
     return false;
   }
   Conv2dSpatialTiledConfig config;
-  if (!GetConfig(output_channels, narrow_output_tile, allow_wide_tile, config)) {
+  // Pixel-block width changes the number of threads, but leaves the tile geometry unchanged.
+  if (!GetConfig(output_channels, narrow_output_tile, allow_wide_tile, /*pixel_block_width=*/2, config)) {
     return false;
   }
   const uint32_t output_channels_tile = config.output_channels_tile;
@@ -188,26 +194,34 @@ bool Conv2dSpatialTiledFitsDeviceLimits(const Conv2dSpatialTiledConfig& config,
 bool SelectConv2dSpatialTiledConfig(const ComputeContextBase& context, uint32_t output_channels,
                                     Conv2dSpatialTiledConfig& config, bool narrow_output_tile) {
   const auto& limits = context.DeviceLimits();
+  const auto& adapter_info = context.AdapterInfo();
+  const uint32_t subgroup_min_size =
+      context.HasFeature(wgpu::FeatureName::Subgroups) ? adapter_info.subgroupMinSize : 0u;
+  const uint32_t pixel_block_width = Conv2dSpatialTiledPixelBlockWidth(subgroup_min_size, adapter_info.architecture);
   const auto fits = [&] {
     return Conv2dSpatialTiledFitsDeviceLimits(config, limits.maxComputeWorkgroupSizeX,
                                               limits.maxComputeWorkgroupSizeY,
                                               limits.maxComputeInvocationsPerWorkgroup,
                                               limits.maxComputeWorkgroupStorageSize);
   };
-  if (!GetConfig(output_channels, narrow_output_tile, /*allow_wide_tile=*/true, config)) {
+  if (!GetConfig(output_channels, narrow_output_tile, /*allow_wide_tile=*/true, pixel_block_width, config)) {
     return false;
   }
   return fits() ||
          (config.tile_width == 16 &&
-          GetConfig(output_channels, narrow_output_tile, /*allow_wide_tile=*/false, config) && fits());
+          GetConfig(output_channels, narrow_output_tile, /*allow_wide_tile=*/false, pixel_block_width, config) && fits());
 }
 
 Status Conv2dSpatialTiledProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const uint32_t output_vectors_tile = WorkgroupSizeY();
   const uint32_t tile_height = kTileHeight;
   const bool vector_output = output_components_ == 4;
-  const uint32_t pixel_block_width = kPixelBlockWidth;
-  const uint32_t accumulators_per_thread = kPixelBlockWidth * kPixelBlockHeight;
+  if (pixel_block_width_ != 2 && pixel_block_width_ != 4) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                           "Conv2dSpatialTiled does not support pixel block width ", pixel_block_width_, ".");
+  }
+  const uint32_t pixel_block_width = pixel_block_width_;
+  const uint32_t accumulators_per_thread = pixel_block_width_ * kPixelBlockHeight;
   const uint32_t tile_width = WorkgroupSizeX() * accumulators_per_thread / tile_height;
   const bool valid_components =
       (vector_output && (output_vectors_tile == 8 || output_vectors_tile == 16)) ||

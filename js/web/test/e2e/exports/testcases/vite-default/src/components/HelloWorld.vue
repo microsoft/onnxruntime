@@ -1,5 +1,6 @@
 <script setup>
 import { ref } from 'vue'
+import { createTestSession, runTestSessionAndValidate } from './onnx-helper'
 
 defineProps({
   msg: String,
@@ -20,8 +21,11 @@ const loadModel = async () => {
   setOrtState(1);
   setOrtLog('Loading model...');
     try {
-      const { createTestSession } = await import('./onnx-helper');
-      await createTestSession(document.getElementById('cb-mt').checked, document.getElementById('cb-px').checked);
+      await createTestSession(
+        document.getElementById('cb-mt').checked,
+        document.getElementById('cb-px').checked,
+        document.getElementById('cb-webgpu').checked,
+      );
       setOrtState(2);
       setOrtLog('Model loaded.');
     } catch (e) {
@@ -35,7 +39,6 @@ const runTest = async () => {
   setOrtState(4);
   setOrtLog('Running model test...');
   try {
-      const { runTestSessionAndValidate } = await import('./onnx-helper');
       const testResult = await runTestSessionAndValidate();
     setOrtState(5);
     setOrtLog(`Test result: ${testResult}`);
@@ -58,6 +61,10 @@ const runTest = async () => {
       <label>
         <input type="checkbox" title="Proxy" id="cb-px" />
         Proxy
+      </label>
+      <label>
+        <input type="checkbox" title="WebGPU" id="cb-webgpu" />
+        WebGPU
       </label>
       <button id="btn-load" @click="loadModel" :disabled="ortState !== 0">
         Load Model

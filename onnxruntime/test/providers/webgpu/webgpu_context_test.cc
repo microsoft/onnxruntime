@@ -3565,6 +3565,39 @@ TEST(WebGpuContextTest, ExternalDeviceValueWarnsAndIsIgnored) {
 #endif
 }
 
+#if defined(_WIN32) && GTEST_HAS_DEATH_TEST && !defined(USE_EXTERNAL_DAWN)
+TEST(WebGpuContextTest, DefaultTestProviderReusesOnlyHealthyTestDevices) {
+  RunWithFreshDefaultContext([]() {
+    using webgpu::WebGpuContextFactory;
+    auto run_default = []() {
+      auto ep = DefaultWebGpuExecutionProvider();
+      return WebGpuContextFactory::GetContext(0).Device();
+    };
+    const auto original = run_default();
+    ASSERT_NE(original.Get(), nullptr);
+    ASSERT_EQ(run_default().Get(), original.Get());
+    original.Destroy();
+
+    const auto fresh = run_default();
+    ASSERT_NE(fresh.Get(), nullptr);
+    ASSERT_NE(fresh.Get(), original.Get());
+    EXPECT_EQ(WebGpuContextFactory::GetContext(0).Instance().WaitAny(fresh.GetLostFuture(), 0),
+              wgpu::WaitStatus::TimedOut);
+
+    // Provider options cannot opt into the default test device, even with the same flag name.
+    ConfigOptions options;
+    ASSERT_STATUS_OK(options.AddConfigEntry(kPreserveDevice, kPreserveDevice_ON));
+    ASSERT_STATUS_OK(options.AddConfigEntry("ep.webgpuexecutionprovider.testOnlyDefaultDevice", "1"));
+    ASSERT_STATUS_OK(options.AddConfigEntry(kMaxStorageBuffersPerShaderStage, "8"));
+    auto custom = WebGpuExecutionProviderWithOptions(options);
+    ASSERT_NE(custom, nullptr);
+    const auto& custom_context = WebGpuContextFactory::GetContext(0);
+    EXPECT_NE(custom_context.Device().Get(), fresh.Get());
+    EXPECT_EQ(custom_context.DeviceLimits().maxStorageBuffersPerShaderStage, 8u);
+  });
+}
+#endif
+
 #if !defined(__wasm__)
 TEST(WebGpuContextTest, CanMapDeviceLocalMemory) {
   using webgpu::detail::CanMapDeviceLocalMemory;

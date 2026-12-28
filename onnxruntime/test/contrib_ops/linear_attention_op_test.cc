@@ -1794,6 +1794,89 @@ TEST(ContribOpLinearAttentionTest, GatedDeltaRule_StateWindow_WiderThanSequenceW
                                     /*dk=*/128, /*dv=*/128, /*W=*/5, /*with_past_state=*/true);
 }
 
+// Regression coverage for scalar per-head decay ([B, T, H_kv]) on the multi-warp CUDA recurrent
+// kernels (LinearAttentionRecurrentKernel and LinearAttentionRecurrentKernelFixedShape), which
+// previously had a shared-memory WAR race on s_scratch[0] in the fused decay + retrieval path.
+static void RunCudaGatedDeltaScalarDecayTest(int B, int H, int T, int dk, int dv) {
+  auto ep = DefaultCudaExecutionProvider();
+  if (!ep) {
+    GTEST_SKIP() << "CUDA execution provider not available";
+    return;
+  }
+
+  const float scale = 1.0f / std::sqrt(static_cast<float>(dk));
+  std::vector<float> query(static_cast<size_t>(B) * H * T * dk);
+  std::vector<float> key(static_cast<size_t>(B) * H * T * dk);
+  std::vector<float> value(static_cast<size_t>(B) * H * T * dv);
+  std::vector<float> decay(static_cast<size_t>(B) * H * T);
+  std::vector<float> beta(static_cast<size_t>(B) * H * T);
+  std::vector<float> initial_state(static_cast<size_t>(B) * H * dk * dv);
+
+  for (size_t i = 0; i < query.size(); ++i) query[i] = 0.25f * std::sin(static_cast<float>(i) * 0.13f);
+  for (size_t i = 0; i < key.size(); ++i) key[i] = 0.25f * std::cos(static_cast<float>(i) * 0.17f);
+  for (size_t i = 0; i < value.size(); ++i) value[i] = 0.25f * std::sin(static_cast<float>(i) * 0.23f + 0.5f);
+  for (size_t i = 0; i < decay.size(); ++i) {
+    decay[i] = -0.1f - 0.05f * std::abs(std::sin(static_cast<float>(i) * 0.3f));
+    beta[i] = 0.5f + 0.3f * std::sin(static_cast<float>(i) * 0.31f);
+  }
+  for (size_t i = 0; i < initial_state.size(); ++i) {
+    initial_state[i] = 0.05f * std::cos(static_cast<float>(i) * 0.07f);
+  }
+
+  std::vector<float> expected_output_4d, expected_state;
+  LinearAttentionReference("gated_delta", B, H, T, dk, dv, scale,
+                           query, key, value, &initial_state, &decay, &beta,
+                           expected_output_4d, expected_state);
+
+  OpTester tester("LinearAttention", 1, onnxruntime::kMSDomain);
+  tester.AddAttribute<std::string>("update_rule", "gated_delta");
+  tester.AddAttribute<float>("scale", scale);
+  tester.AddAttribute<int64_t>("q_num_heads", static_cast<int64_t>(H));
+  tester.AddAttribute<int64_t>("kv_num_heads", static_cast<int64_t>(H));
+
+  tester.AddInput<float>("query", {B, T, H * dk}, PackBHTD_to_BTHD(query, B, H, T, dk));
+  tester.AddInput<float>("key", {B, T, H * dk}, PackBHTD_to_BTHD(key, B, H, T, dk));
+  tester.AddInput<float>("value", {B, T, H * dv}, PackBHTD_to_BTHD(value, B, H, T, dv));
+  tester.AddInput<float>("past_state", {B, H, dk, dv}, initial_state);
+  tester.AddInput<float>("decay", {B, T, H}, TransposeBHT_to_BTH(decay, B, H, T));
+  tester.AddInput<float>("beta", {B, T, H}, TransposeBHT_to_BTH(beta, B, H, T));
+  tester.AddOutput<float>("output", {B, T, H * dv},
+                          PackBHTD_to_BTHD(expected_output_4d, B, H, T, dv),
+                          false, 0.005f, 0.005f);
+  tester.AddOutput<float>("present_state", {B, H, dk, dv}, expected_state,
+                          false, 0.005f, 0.005f);
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(std::move(ep));
+  tester.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
+// d_k = d_v = 48 bypasses the decode fast path and launches LinearAttentionRecurrentKernel with
+// 64 threads (2 warps), exercising inter-warp access to the scalar decay broadcast slot.
+TEST(ContribOpLinearAttentionTest, GatedDeltaRule_CudaRecurrentGeneric_ScalarDecay) {
+  RunCudaGatedDeltaScalarDecayTest(/*B=*/1, /*H=*/2, /*T=*/4, /*dk=*/48, /*dv=*/48);
+}
+
+// T > 16 with B * H >= multiProcessorCount and d_k = d_v = 64 (~17 KB shared memory) launches
+// LinearAttentionRecurrentKernelFixedShape<T, 64, 64> with 64 threads (2 warps) on all CUDA GPUs.
+TEST(ContribOpLinearAttentionTest, GatedDeltaRule_CudaRecurrentFixedShape_ScalarDecay) {
+  auto ep = DefaultCudaExecutionProvider();
+  if (!ep) {
+    GTEST_SKIP() << "CUDA execution provider not available";
+    return;
+  }
+
+  int device = 0;
+  int multiprocessor_count = 0;
+  ASSERT_EQ(cudaSuccess, cudaGetDevice(&device));
+  ASSERT_EQ(cudaSuccess,
+            cudaDeviceGetAttribute(&multiprocessor_count, cudaDevAttrMultiProcessorCount, device));
+  constexpr int num_heads = 2;
+  const int batch_size = (multiprocessor_count + num_heads - 1) / num_heads;
+
+  RunCudaGatedDeltaScalarDecayTest(/*B=*/batch_size, /*H=*/num_heads, /*T=*/17, /*dk=*/64, /*dv=*/64);
+}
+
 // BFloat16 is CUDA-only for this op (CPU/WebGPU only register float/float16).
 TEST(ContribOpLinearAttentionTest, BFloat16_Cuda) {
   auto ep = DefaultCudaExecutionProvider();

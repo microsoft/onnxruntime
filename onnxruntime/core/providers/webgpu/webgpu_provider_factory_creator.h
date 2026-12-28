@@ -28,6 +28,7 @@ struct WebGpuExecutionProviderTestOptions {
   uint32_t max_compute_invocations_per_workgroup{0};
   std::optional<webgpu::MatMulAlgorithm> forced_matmul_algorithm{std::nullopt};
   std::optional<webgpu::ConvAlgorithm> forced_conv_algorithm{std::nullopt};
+  bool reuse_default_device{false};
 };
 
 struct WebGpuProviderFactoryCreator {
