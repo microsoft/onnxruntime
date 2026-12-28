@@ -2003,6 +2003,34 @@ static void TestSumMultipleInputsNoBroadcasting(size_t num_inputs, const TensorS
   test.Run(OpTester::ExpectResult::kExpectSuccess, "", ExcludeTrtOnA100());
 }
 
+#ifdef USE_CUDA
+TEST(MathOpTest, VariadicBroadcastStrides_CUDA) {
+  SessionOptions options;
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  auto check = [&](const char* op, float fill, const std::vector<float>& expected) {
+    SCOPED_TRACE(op);
+    // Exercise both initialization paths, with and without a full-sized input.
+    for (bool with_full_input : {false, true}) {
+      SCOPED_TRACE(with_full_input);
+      OpTester test(op, 13);
+      if (with_full_input) {
+        test.AddInput<float>("X", {2, 2, 2}, std::vector<float>(8, fill));
+      }
+      // A and C broadcast the leading dimension, B broadcasts the trailing one.
+      test.AddInput<float>("A", {2, 2}, std::vector<float>(4, fill));
+      test.AddInput<float>("B", {2, 2, 1}, {1, 2, 3, 4});
+      test.AddInput<float>("C", {2, 2}, {4, 1, 2, 3});
+      test.AddOutput<float>("Y", {2, 2, 2}, expected);
+      test.Config(options).ConfigEp(DefaultCudaExecutionProvider()).RunWithConfig();
+    }
+  };
+
+  check("Sum", 0, {5, 2, 4, 5, 7, 4, 6, 7});
+  check("Max", 0, {4, 1, 2, 3, 4, 3, 4, 4});
+  check("Min", 9, {1, 1, 2, 2, 3, 1, 2, 3});
+}
+#endif
+
 TEST(MathOpTest, SumMultipleInputsNoBroadcasting) {
   const TensorShape shape{3, 3, 3};
   // Special case:
