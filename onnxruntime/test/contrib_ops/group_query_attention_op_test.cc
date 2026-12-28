@@ -1127,12 +1127,13 @@ struct GqaQuerySeqlensCase {
   int total_sequence_length = 32;         // X: input 6, only an upper bound when query_seqlens is given
   std::vector<int32_t> seqlens_k;         // T - 1 per batch entry
   std::vector<int32_t> query_seqlens;     // Q per batch entry
+  bool omit_query_seqlens = false;        // All rows of the query chunk are valid without input 16.
   std::optional<std::vector<int64_t>> query_seqlens_shape;
   std::optional<int> kv_sequence_length;  // length of the new key/value when it differs from S
   bool omit_present_outputs = false;      // leave present_key / present_value unconnected
 };
 
-// Appends one right-padded query chunk to a past/present KV cache through query_seqlens (input 16) and
+// Appends one query chunk to a past/present KV cache, optionally using query_seqlens (input 16), and
 // compares the result with closed-form values. The query is zero, so attention is uniform over the causal
 // window. Cache row k holds k + 1 below the past length P and -100 above it, the valid new rows hold
 // P + r + 1, and the padding rows hold 1000. A valid query row s therefore outputs (P + s + 2) / 2 only if
@@ -1162,7 +1163,7 @@ static void RunGQAQuerySeqlensTest(GqaTargetEp target_ep,
   std::vector<int> valid_length(batch_size, 0);
   if (expect == OpTester::ExpectResult::kExpectSuccess) {
     for (int b = 0; b < batch_size; ++b) {
-      valid_length[b] = test_case.query_seqlens[b];
+      valid_length[b] = test_case.omit_query_seqlens ? sequence_length : test_case.query_seqlens[b];
       past_length[b] = test_case.seqlens_k[b] + 1 - valid_length[b];
     }
   }
@@ -1206,8 +1207,10 @@ static void RunGQAQuerySeqlensTest(GqaTargetEp target_ep,
   tester.AddOptionalInputEdge<float>();    // v_scale
   tester.AddOptionalInputEdge<T>();        // q_norm_weight
   tester.AddOptionalInputEdge<T>();        // k_norm_weight
-  tester.AddInput<int32_t>("query_seqlens", test_case.query_seqlens_shape.value_or(std::vector<int64_t>{batch_size}),
-                           test_case.query_seqlens);
+  if (!test_case.omit_query_seqlens) {
+    tester.AddInput<int32_t>("query_seqlens", test_case.query_seqlens_shape.value_or(std::vector<int64_t>{batch_size}),
+                             test_case.query_seqlens);
+  }
 
   tester.AddOutput<T>("output", {batch_size, sequence_length, hidden_size},
                       std::vector<T>(static_cast<size_t>(batch_size) * sequence_length * hidden_size, T(0.0f)));
@@ -1654,7 +1657,32 @@ TEST(GroupQueryAttentionTest, QuerySeqlensPastLongerThanPastBuffersRejected_CPU)
       "past_key and past_value hold only 4 rows.");
 }
 
+TEST(GroupQueryAttentionTest, BatchedSubsequentPromptRejected_CPU) {
+  RunGQASeqlensKTest(
+      /*seqlens_k_data=*/{4, 4}, /*total_seq_len=*/5, /*batch_size=*/2, /*sequence_length=*/2,
+      OpTester::ExpectResult::kExpectFailure,
+      "batch_size must be 1 when sequence_length > 1 and past context is given.",
+      /*provide_past=*/true, /*past_seq_len=*/3);
+}
+
 #ifdef USE_WEBGPU
+TEST(GroupQueryAttentionTest, BatchedSubsequentPrompt_WebGPU) {
+  // Exercise split reduction and dense prefill with different cached lengths in the same batch.
+  for (const int seq : {2, 32}) {
+    SCOPED_TRACE(seq);
+    GqaQuerySeqlensCase chunk;
+    chunk.batch_size = 2;
+    chunk.sequence_length = seq;
+    chunk.past_buffer_length = 3;
+    chunk.total_sequence_length = seq + 3;
+    chunk.cache_capacity = chunk.total_sequence_length;
+    chunk.seqlens_k = {seq + 2, seq};  // Three cached tokens in the first row, one in the second.
+    chunk.omit_query_seqlens = true;
+    RunGQAQuerySeqlensTest<float>(GqaTargetEp::kWebGpu, chunk);
+    RunGQAQuerySeqlensTest<MLFloat16>(GqaTargetEp::kWebGpu, chunk);
+  }
+}
+
 TEST(GroupQueryAttentionTest, LocalWindowMultiToken_WebGPU) {
   std::vector<float> expected(16, 1.0f);
   std::fill(expected.begin() + 8, expected.end(), 3.0f);

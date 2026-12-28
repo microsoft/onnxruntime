@@ -289,23 +289,30 @@ Status GroupQueryAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext&
     }
   }
 
-  ORT_RETURN_IF_ERROR(group_query_attention_helper::CheckInputs(query,
-                                                                key,
-                                                                value,
-                                                                past_key,
-                                                                past_value,
-                                                                cos_cache,
-                                                                sin_cache,
-                                                                &params,
-                                                                num_heads_,
-                                                                kv_num_heads_,
-                                                                seqlen_k,
-                                                                total_seqlen_tensor,
-                                                                scale_,
-                                                                softcap_,
-                                                                kv_cache_bit_width,
-                                                                onnxruntime::narrow<int>(context.DeviceLimits().maxComputeInvocationsPerWorkgroup),
-                                                                kv_cache_extra_bits));
+  // WebGPU's batched GQA shaders index seqlens_k per batch, while batch_size == 1-only fast paths
+  // (DenseDecodeMatrix, PrefillSubgroupMatrix) gate explicitly on batch_size_ == 1.
+  ORT_RETURN_IF_ERROR(group_query_attention_helper::CheckInputs(
+      query,
+      key,
+      value,
+      past_key,
+      past_value,
+      cos_cache,
+      sin_cache,
+      &params,
+      num_heads_,
+      kv_num_heads_,
+      seqlen_k,
+      total_seqlen_tensor,
+      scale_,
+      softcap_,
+      kv_cache_bit_width,
+      onnxruntime::narrow<int>(context.DeviceLimits().maxComputeInvocationsPerWorkgroup),
+      kv_cache_extra_bits,
+      /*sliding_window_cache=*/false,
+      /*local_window_size=*/-1,
+      /*query_seqlens=*/static_cast<const Tensor*>(nullptr),
+      /*allow_batched_subsequent_prompt=*/true));
   params.use_smooth_softmax = use_smooth_softmax_;
   params.rotary_interleaved = rotary_interleaved_;
 
