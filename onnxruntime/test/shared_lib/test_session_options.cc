@@ -664,6 +664,66 @@ TEST_F(FileSourcesSessionOptionsTest, FileSourcesInferAfterHandleAndOptionsRelea
   for (size_t i = 0; i < actual_info.GetElementCount(); ++i) {
     EXPECT_FLOAT_EQ(actual_data[i], expected_data[i]);
   }
+
+  // Two distinct registered logical files with asymmetric contents must route each tensor to its matching handle.
+  {
+    ScopedInitializerDirectory directory;
+    const auto first_path = directory.path / "first.bin";
+    const auto second_path = directory.path / "second.bin";
+    const std::vector<float> first_vals(64, 2.0f);
+    const std::vector<float> second_vals(64, 7.0f);
+    {
+      std::ofstream out1(first_path, std::ios::binary);
+      out1.write(reinterpret_cast<const char*>(first_vals.data()),
+                 static_cast<std::streamsize>(first_vals.size() * sizeof(float)));
+      ASSERT_TRUE(out1.good());
+      std::ofstream out2(second_path, std::ios::binary);
+      out2.write(reinterpret_cast<const char*>(second_vals.data()),
+                 static_cast<std::streamsize>(second_vals.size() * sizeof(float)));
+      ASSERT_TRUE(out2.good());
+    }
+
+    ONNX_NAMESPACE::ModelProto two_file_model;
+    two_file_model.set_ir_version(8);
+    two_file_model.add_opset_import()->set_version(14);
+    auto* g = two_file_model.mutable_graph();
+    g->set_name("two-file-sub");
+    for (const auto& [t_name, loc_name] :
+         {std::pair{"A", "shard_a/weights.bin"}, std::pair{"B", "shard_b/weights.bin"}}) {
+      auto* init = g->add_initializer();
+      init->set_name(t_name);
+      init->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+      init->add_dims(64);
+      SetExternalFile(*init, loc_name);
+    }
+    auto* out_info = g->add_output();
+    out_info->set_name("Y");
+    auto* out_type = out_info->mutable_type()->mutable_tensor_type();
+    out_type->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+    out_type->mutable_shape()->add_dim()->set_dim_value(64);
+    auto* sub_node = g->add_node();
+    sub_node->set_op_type("Sub");
+    sub_node->add_input("A");
+    sub_node->add_input("B");
+    sub_node->add_output("Y");
+
+    Ort::SessionOptions two_file_opts;
+    {
+      auto f1 = OpenReadOnlyInitializer(first_path);
+      auto f2 = OpenReadOnlyInitializer(second_path);
+      const char* reg_names[]{"shard_a/weights.bin", "shard_b/weights.bin"};
+      const OrtFileHandle reg_handles[]{NativeFileHandle(f1.get()), NativeFileHandle(f2.get())};
+      two_file_opts.SetExternalInitializerFileHandles(reg_names, reg_handles, 2);
+    }
+    const auto two_file_bytes = two_file_model.SerializeAsString();
+    Ort::Session two_file_session{env, two_file_bytes.data(), two_file_bytes.size(), two_file_opts};
+    const char* sub_outputs[]{"Y"};
+    auto sub_out = two_file_session.Run(Ort::RunOptions{}, nullptr, nullptr, 0, sub_outputs, 1);
+    ASSERT_EQ(sub_out.size(), 1u);
+    for (size_t i = 0; i < 64; ++i) {
+      EXPECT_FLOAT_EQ(sub_out[0].GetTensorData<float>()[i], -5.0f);
+    }
+  }
 }
 
 TEST_F(FileSourcesSessionOptionsTest, FileSourcesSupportNormalizedRelativeSubpathLocations) {
@@ -734,6 +794,16 @@ TEST_F(FileSourcesSessionOptionsTest, FileSourcesNeverFallBackToModelPaths) {
   EXPECT_NE(status.GetErrorMessage().find("No registered external initializer file source"),
             std::string::npos);
   EXPECT_NE(status.GetErrorMessage().find("Pads.bin"), std::string::npos);
+
+  OrtSession* path_session = nullptr;
+  Ort::Status path_status{api_->CreateSession(
+      env, ORT_TSTR("testdata/model_with_external_initializers.onnx"), options, &path_session)};
+  if (path_session != nullptr) {
+    api_->ReleaseSession(path_session);
+  }
+  ASSERT_FALSE(path_status.IsOK()) << "Path-based CreateSession must not fall back to sibling weight files on disk";
+  EXPECT_NE(path_status.GetErrorMessage().find("No registered external initializer file source"),
+            std::string::npos);
 }
 
 TEST_F(FileSourcesSessionOptionsTest, FileSourcesRejectExternalSparseDataBeforeGraphConstruction) {
@@ -1672,24 +1742,35 @@ TEST_F(FileSourcesSessionOptionsTest, FileSourcesSupportAddExternalInitializersO
     }
 
     // Overriding an initializer with a malformed original external_data location must still be rejected.
-    SetExternalFile(*x_init, "../escape_weights.bin");
+    ASSERT_GT(x_init->external_data_size(), 0);
+    x_init->mutable_external_data(0)->set_value("../escape_weights.bin");
     const auto bad_override_bytes = reshape_model.SerializeAsString();
-    EXPECT_FALSE(TryCreateSessionFromArray(
-                     api_, env, bad_override_bytes.data(), bad_override_bytes.size(), options)
-                     .IsOK());
+    const auto bad_override_status =
+        TryCreateSessionFromArray(api_, env, bad_override_bytes.data(), bad_override_bytes.size(), options);
+    ASSERT_FALSE(bad_override_status.IsOK());
+    EXPECT_NE(bad_override_status.GetErrorMessage().find("Invalid external initializer location"),
+              std::string::npos)
+        << bad_override_status.GetErrorMessage();
 
-    // Non-CPU AddExternalInitializers overrides must be rejected in both registration orders.
+    // Non-CPU AddExternalInitializers overrides must be rejected atomically in both registration orders.
     auto fake_gpu_memory = Ort::MemoryInfo{"Cuda", OrtDeviceAllocator, 0, OrtMemTypeDefault};
     auto fake_gpu_tensor = Ort::Value::CreateTensor<float>(
         fake_gpu_memory, overridden_data.data(), overridden_data.size(), data_shape, 1);
+    auto valid_cpu_tensor = Ort::Value::CreateTensor<float>(
+        memory, overridden_data.data(), overridden_data.size(), data_shape, 1);
+    const OrtValue* mixed_vals[]{valid_cpu_tensor, fake_gpu_tensor};
+    const char* mixed_names[]{"X", "target_shape"};
     const OrtValue* raw_gpu_val = fake_gpu_tensor;
+    const OrtValue* raw_cpu_val = valid_cpu_tensor;
     const char* override_name = "X";
 
     Ort::SessionOptions handles_first;
     Ort::ThrowOnError(api_->SessionOptionsSetExternalInitializerFileHandles(handles_first, nullptr, nullptr, 0));
-    Ort::Status gpu_after_handles{api_->AddExternalInitializers(handles_first, &override_name, &raw_gpu_val, 1)};
-    ASSERT_FALSE(gpu_after_handles.IsOK());
-    EXPECT_EQ(gpu_after_handles.GetErrorCode(), ORT_INVALID_ARGUMENT);
+    Ort::Status mixed_after_handles{api_->AddExternalInitializers(handles_first, mixed_names, mixed_vals, 2)};
+    ASSERT_FALSE(mixed_after_handles.IsOK());
+    EXPECT_EQ(mixed_after_handles.GetErrorCode(), ORT_INVALID_ARGUMENT);
+    // Failed batch must not leave "X" half-inserted on handles_first.
+    Ort::ThrowOnError(api_->AddExternalInitializers(handles_first, &override_name, &raw_cpu_val, 1));
 
     Ort::SessionOptions gpu_first;
     Ort::ThrowOnError(api_->AddExternalInitializers(gpu_first, &override_name, &raw_gpu_val, 1));

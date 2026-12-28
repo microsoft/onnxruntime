@@ -51,7 +51,8 @@ Status SessionOptions::AddInitializer(_In_z_ const char* name, _In_ const OrtVal
 Status SessionOptions::AddExternalInitializers(gsl::span<const std::string> names, gsl::span<const OrtValue> values) {
   const auto init_num = names.size();
   ORT_ENFORCE(init_num == values.size(), "Expecting same size spans");
-  external_initializers.reserve(external_initializers.size() + init_num);
+  InlinedHashSet<std::string_view> seen_names;
+  seen_names.reserve(init_num);
   for (size_t i = 0; i < init_num; ++i) {
     ORT_RETURN_IF_ERROR(CheckInitializer(names[i].c_str(), &values[i]));
     if (external_initializer_file_sources &&
@@ -61,10 +62,13 @@ Status SessionOptions::AddExternalInitializers(gsl::span<const std::string> name
           "External initializer overrides must reside on CPU when external initializer file handles are used: ",
           names[i]);
     }
-    bool result = external_initializers.emplace(names[i], values[i]).second;
-    if (!result) {
+    if (external_initializers.contains(names[i]) || !seen_names.insert(names[i]).second) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "An OrtValue for this name has already been added: ", names[i]);
     }
+  }
+  external_initializers.reserve(external_initializers.size() + init_num);
+  for (size_t i = 0; i < init_num; ++i) {
+    external_initializers.emplace(names[i], values[i]);
   }
   return Status::OK();
 }
