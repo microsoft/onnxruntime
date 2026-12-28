@@ -634,7 +634,7 @@ TEST(ExternalDataLoaderManagerTest, CreateRandomAccessFileFromHandleDuplicatesRe
 TEST(ExternalDataLoaderManagerTest, FileSourceInitializersTrackEligibleRangesUntilReplacedOrCleaned) {
   PathString data_path = ORT_TSTR("external_file_source_ranges_XXXXXX");
   ScopedFileDeleter data_deleter;
-  std::string payload(512, '\0');
+  std::string payload(768, '\0');
   ASSERT_NO_FATAL_FAILURE(WriteTestFile(payload, data_path, data_deleter));
 
   std::unique_ptr<RandomAccessFile> opened_file;
@@ -672,7 +672,7 @@ TEST(ExternalDataLoaderManagerTest, FileSourceInitializersTrackEligibleRangesUnt
   add_external_tensor("second_aligned", ONNX_NAMESPACE::TensorProto_DataType_FLOAT, 32, 256, 128);
   add_external_tensor("small_embedded", ONNX_NAMESPACE::TensorProto_DataType_FLOAT, 8, 384, 32);
   add_external_tensor("unaligned_float", ONNX_NAMESPACE::TensorProto_DataType_FLOAT, 64, 1, 256);
-  add_external_tensor("bool_tensor", ONNX_NAMESPACE::TensorProto_DataType_BOOL, 16, 416, 16);
+  add_external_tensor("bool_tensor", ONNX_NAMESPACE::TensorProto_DataType_BOOL, 256, 416, 256);
 
   Model model(model_proto, PathString{}, nullptr, DefaultLoggingManager().DefaultLogger(),
               ModelOptions(true, false, {}, files));
@@ -699,10 +699,23 @@ TEST(ExternalDataLoaderManagerTest, FileSourceInitializersTrackEligibleRangesUnt
   EXPECT_FALSE(graph.HasExternalInitializerFileSource("small_embedded"));
   EXPECT_FALSE(graph.HasExternalInitializerFileSource("bool_tensor"));
 
+  auto make_embedded_float = [](const char* name, int64_t dims) {
+    ONNX_NAMESPACE::TensorProto replacement;
+    replacement.set_name(name);
+    replacement.set_data_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+    replacement.add_dims(dims);
+    replacement.set_raw_data(std::string(static_cast<size_t>(dims) * sizeof(float), '\0'));
+    return replacement;
+  };
+
   graph.RemoveInitializedTensor("second_aligned");
+  EXPECT_FALSE(graph.HasExternalInitializerFileSource("second_aligned"));
+  graph.AddInitializedTensor(make_embedded_float("second_aligned", 32));
   EXPECT_FALSE(graph.HasExternalInitializerFileSource("second_aligned"));
 
   graph.CleanAllInitializedTensors();
+  EXPECT_FALSE(graph.HasExternalInitializerFileSource("large_aligned"));
+  graph.AddInitializedTensor(make_embedded_float("large_aligned", 64));
   EXPECT_FALSE(graph.HasExternalInitializerFileSource("large_aligned"));
 }
 

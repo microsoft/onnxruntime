@@ -895,6 +895,8 @@ class Graph {  // NOLINT(clang-analyzer-optin.performance.Padding): preserve exi
 
   /// <summary>
   /// Associates or updates direct external file-source provenance for initializer `name`.
+  /// Provenance may only be recorded or preserved when the file range matches the initializer's
+  /// exact current raw bytes (for example across byte-preserving shape or copy rewrites).
   /// Passing a `source` with `source.file == nullptr` removes any existing provenance entry for `name`.
   /// </summary>
   void SetExternalInitializerFileSource(const std::string& name,
