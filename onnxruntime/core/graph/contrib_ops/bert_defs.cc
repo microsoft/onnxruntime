@@ -5392,7 +5392,7 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
               "0 uses [B,C,state_length], 1 uses [B,state_length,C].",
               AttributeProto::INT, static_cast<int64_t>(-1))
         .Attr("state_update_capacity",
-              "Compact speculative state-update capture capacity (CUDA extended path only, 0..8); "
+              "Compact speculative state-update capture capacity (CUDA extended path only, 0..16); "
               "when > 0, output 2 has shape (batch_size, state_update_capacity, channels) and records "
               "the first min(sequence_length, state_update_capacity) projected input rows and any "
               "remaining rows are zero.",
@@ -5515,7 +5515,7 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
               channel_offset < 0 || channel_offset > std::numeric_limits<int>::max() ||
               history < 0 || history > std::numeric_limits<int>::max() ||
               state_layout < -1 || state_layout > 1 ||
-              state_update_capacity < 0 || state_update_capacity > 8) {
+              state_update_capacity < 0 || state_update_capacity > kMaxStateUpdateCapacity) {
             fail_shape_inference("CausalConvWithState: invalid extended attributes");
           }
           if (input_channels != 0 || channel_offset != 0 || history != 0 || state_layout != -1 ||

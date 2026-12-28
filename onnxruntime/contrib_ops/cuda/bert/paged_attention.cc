@@ -1221,21 +1221,23 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
                               (parameters.block_size % kXqaTokensPerPage) == 0 &&
                               is_supported_quant_type(k_quant_type_) && is_supported_quant_type(v_quant_type_) &&
                               (!is_fp8_cache || device_prop.major >= 9 || (device_prop.major == 8 && device_prop.minor == 9)));
-    // Speculative verification steps (2..8 new tokens per sequence) run on a compiled paged XQA
+    // Speculative verification steps (2..16 new tokens per sequence) run on a compiled paged XQA
     // specialization (H256, plus causal H128 INT8 and BF16/INT4) with a packed mask built by
     // PagedXqaSpecDecMaskKernel. The gate is the
     // metadata query bound, not the aggregate token count: a zero-heavy ragged step can have
     // token_count <= batch_size while still carrying a multi-token sequence. Local windows and
     // attention sinks stay eligible: the kernel's rows are flattened (query token, query head) pairs,
     // so it derives the window from each row's own query position and the sink from its own head.
+    constexpr int kMaxSpecDecQueryLen = 16;
     const bool bf16_int8_spec_xqa_eligible =
         quantized_xqa_eligible && std::is_same<T, BFloat16>::value && kIsInt8Cache &&
         ((parameters.head_size == 256 && (group_size == 6 || group_size == 16)) ||
          (parameters.head_size == 128 && group_size == 6));
     const bool bf16_int4_spec_xqa_eligible =
         int4_xqa_eligible && std::is_same_v<T, BFloat16> && parameters.head_size == 128;
-    const int xqa_spec_dec_max_query_len = (tree_parent_ids != nullptr) ? 32 : 8;
-    const int portable_spec_dec_max_query_len = (tree_parent_ids != nullptr) ? 32 : 16;
+    const int xqa_spec_dec_max_query_len = (tree_parent_ids != nullptr) ? 32 : kMaxSpecDecQueryLen;
+    // Longer linear steps that cannot use XQA retain the FlashAttention prefill optimizations.
+    const int portable_spec_dec_max_query_len = (tree_parent_ids != nullptr) ? 32 : 8;
     const bool tree_spec_dec_window =
         tree_parent_ids != nullptr &&
         (has_metadata_bounds ? (max_query_len_bound > 1 && max_query_len_bound <= 32) : true);
