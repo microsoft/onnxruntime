@@ -556,6 +556,9 @@ class PosixEnv : public Env {
 #ifdef O_PATH
     ORT_RETURN_IF((flags & O_PATH) != 0, "External initializer descriptor must not be path-only.");
 #endif
+#ifdef O_DIRECT
+    ORT_RETURN_IF((flags & O_DIRECT) != 0, "External initializer descriptor must not use O_DIRECT.");
+#endif
     struct stat info{};
     ORT_RETURN_IF(fstat(copy.Get(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 0,
                   "External initializer descriptor must identify a regular file.");

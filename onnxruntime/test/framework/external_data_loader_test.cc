@@ -594,6 +594,14 @@ TEST(ExternalDataLoaderManagerTest, CreateRandomAccessFileFromHandleDuplicatesRe
   EXPECT_FALSE(Env::Default().CreateRandomAccessFileFromHandle(rw_fd, duplicated).IsOK());
   ASSERT_EQ(close(rw_fd), 0);
 
+#ifdef O_DIRECT
+  const int direct_fd = open(data_path.c_str(), O_RDONLY | O_DIRECT);
+  if (direct_fd >= 0) {
+    EXPECT_FALSE(Env::Default().CreateRandomAccessFileFromHandle(direct_fd, duplicated).IsOK());
+    ASSERT_EQ(close(direct_fd), 0);
+  }
+#endif
+
   const int ro_fd = open(data_path.c_str(), O_RDONLY);
   ASSERT_GE(ro_fd, 0);
   ASSERT_STATUS_OK(Env::Default().CreateRandomAccessFileFromHandle(ro_fd, duplicated));
@@ -621,7 +629,11 @@ TEST(ExternalDataLoaderManagerTest, CreateRandomAccessFileFromHandleDuplicatesRe
 TEST(ExternalDataLoaderManagerTest, CreateRandomAccessFileFromHandleReadPreservesCallerCursor) {
   PathString data_path = ORT_TSTR("external_file_source_cursor_XXXXXX");
   ScopedFileDeleter data_deleter;
-  std::string payload = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  constexpr size_t kPayloadBytes = 5 * 1024 * 1024 + 123;
+  std::string payload(kPayloadBytes, '\0');
+  for (size_t i = 0; i < payload.size(); ++i) {
+    payload[i] = static_cast<char>((i * 131 + 17) & 0xFF);
+  }
   ASSERT_NO_FATAL_FAILURE(WriteTestFile(payload, data_path, data_deleter));
 
   const HANDLE raw_handle = CreateFileW(
@@ -641,14 +653,19 @@ TEST(ExternalDataLoaderManagerTest, CreateRandomAccessFileFromHandleReadPreserve
   ASSERT_NE(duplicated, nullptr);
   ASSERT_TRUE(duplicated->GetNativeHandle().has_value());
 
-  std::array<char, 10> buffer{};
-  ASSERT_STATUS_OK(duplicated->Read(16, gsl::make_span(buffer.data(), buffer.size())));
+  // Span both an unaligned >64 KiB allocation-granularity offset and the 4 MiB mapped-read window.
+  constexpr size_t kReadOffset = 70001;
+  constexpr size_t kReadLength = 4 * 1024 * 1024 + 90000;
+  std::vector<char> buffer(kReadLength);
+  ASSERT_STATUS_OK(duplicated->Read(static_cast<FileOffsetType>(kReadOffset),
+                                    gsl::make_span(buffer.data(), buffer.size())));
   EXPECT_EQ(std::string_view(buffer.data(), buffer.size()),
-            std::string_view(payload.data() + 16, buffer.size()));
+            std::string_view(payload.data() + kReadOffset, buffer.size()));
 
   // Reading past EOF must still fail with unexpected end of file.
+  std::array<char, 10> tail_buffer{};
   EXPECT_FALSE(duplicated->Read(static_cast<FileOffsetType>(payload.size() - 4),
-                                gsl::make_span(buffer.data(), buffer.size()))
+                                gsl::make_span(tail_buffer.data(), tail_buffer.size()))
                    .IsOK());
 
   // The caller's synchronous file handle cursor must remain at 7.

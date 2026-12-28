@@ -359,6 +359,28 @@ common::Status WindowsEnv::GetFileLength(int fd, /*out*/ size_t& file_size) cons
 
 namespace {
 
+bool CopyFromMappedViewNoThrow(void* destination, const void* source, size_t bytes,
+                               ULONG_PTR& in_page_status) noexcept {
+  in_page_status = 0;
+#ifdef _MSC_VER
+  __try {
+    std::memcpy(destination, source, bytes);
+    return true;
+  } __except (GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR
+                  ? (in_page_status = (GetExceptionInformation()->ExceptionRecord != nullptr &&
+                                       GetExceptionInformation()->ExceptionRecord->NumberParameters >= 3)
+                                          ? GetExceptionInformation()->ExceptionRecord->ExceptionInformation[2]
+                                          : 0,
+                     EXCEPTION_EXECUTE_HANDLER)
+                  : EXCEPTION_CONTINUE_SEARCH) {
+    return false;
+  }
+#else
+  std::memcpy(destination, source, bytes);
+  return true;
+#endif
+}
+
 class WindowsRandomAccessFile final : public RandomAccessFile {
  public:
   explicit WindowsRandomAccessFile(wil::unique_hfile file_handle, bool use_mapped_read = false)
@@ -470,17 +492,50 @@ class WindowsRandomAccessFile final : public RandomAccessFile {
     }
     if (use_mapped_read_) {
       // Handles created via DuplicateHandle share the caller's underlying FILE_OBJECT cursor when
-      // the caller opened the file synchronously. Satisfy positional Read via a read-only mapped view
-      // so the shared file cursor is never modified.
+      // the caller opened the file synchronously. Satisfy positional Read via bounded read-only mapped
+      // windows so the shared file cursor is never modified, large reads do not require a second
+      // full-buffer virtual address range, and in-page I/O errors convert to normal Status failures.
       uint64_t file_size = 0;
       ORT_RETURN_IF_ERROR(GetLength(file_size));
       const uint64_t requested_end = SafeInt<uint64_t>(offset) + buffer.size();
       if (file_size < requested_end) {
         return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "RandomAccessFile: unexpected end of file");
       }
-      MappedMemoryPtr mapped_memory;
-      ORT_RETURN_IF_ERROR(Map(offset, buffer.size(), mapped_memory));
-      std::memcpy(buffer.data(), mapped_memory.get(), buffer.size());
+
+      wil::unique_handle mapping{CreateFileMappingW(file_handle_.get(), nullptr, PAGE_READONLY, 0, 0, nullptr)};
+      ORT_RETURN_IF(mapping.get() == nullptr, "CreateFileMappingW failed: ", GetLastError());
+
+      SYSTEM_INFO sysinfo{};
+      GetSystemInfo(&sysinfo);
+      constexpr size_t kMappedReadWindowBytes = 4 * 1024 * 1024;
+
+      size_t total_copied = 0;
+      while (total_copied < buffer.size()) {
+        const size_t chunk_bytes = std::min(buffer.size() - total_copied, kMappedReadWindowBytes);
+        const uint64_t current_offset = static_cast<uint64_t>(offset) + total_copied;
+        const uint64_t offset_to_granularity = current_offset % sysinfo.dwAllocationGranularity;
+        const uint64_t mapped_offset = current_offset - offset_to_granularity;
+        const SIZE_T mapped_length = SafeInt<SIZE_T>(offset_to_granularity) + chunk_bytes;
+        void* const mapped_base = MapViewOfFile(mapping.get(), FILE_MAP_READ,
+                                                static_cast<DWORD>(mapped_offset >> 32),
+                                                static_cast<DWORD>(mapped_offset & 0xFFFFFFFF),
+                                                mapped_length);
+        ORT_RETURN_IF(mapped_base == nullptr, "MapViewOfFile failed: ", GetLastError());
+        auto unmap_view = gsl::finally([mapped_base]() noexcept {
+          UnmapViewOfFile(mapped_base);
+        });
+
+        ULONG_PTR in_page_status = 0;
+        if (!CopyFromMappedViewNoThrow(
+                buffer.data() + total_copied,
+                static_cast<const char*>(mapped_base) + offset_to_granularity,
+                chunk_bytes, in_page_status)) {
+          return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
+                                 "RandomAccessFile: in-page I/O error while reading mapped file, status = ",
+                                 in_page_status);
+        }
+        total_copied += chunk_bytes;
+      }
       return Status::OK();
     }
 
