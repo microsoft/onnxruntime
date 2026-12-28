@@ -31,6 +31,10 @@ jobs:
     strategy:
       matrix: &webgpu_matrix
         vcpkg_option: [novcpkg, vcpkg]
+    # Matrix outputs are merged by key. Each leg publishes only its own nonempty ID.
+    outputs:
+      vcpkg: ${{ matrix.vcpkg_option == 'vcpkg' && steps.upload.outputs.artifact-id || '' }}
+      novcpkg: ${{ matrix.vcpkg_option == 'novcpkg' && steps.upload.outputs.artifact-id || '' }}
     env:
       OrtPackageId: Microsoft.ML.OnnxRuntime
       DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
@@ -155,6 +159,7 @@ jobs:
           Remove-Item -Path $outputDir -Include "*.lib" -Recurse
 
       - name: Upload build artifacts
+        id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: webgpu-build-${{ matrix.vcpkg_option }}
@@ -176,6 +181,7 @@ jobs:
     strategy:
       matrix: *webgpu_matrix
     env:
+      ORT_TEST_BUILD_ARTIFACT_ID: ${{ needs.webgpu_compile_x64_RelWithDebInfo.outputs[matrix.vcpkg_option] }}
       OrtPackageId: Microsoft.ML.OnnxRuntime
       DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
       setVcvars: true
@@ -232,7 +238,8 @@ jobs:
       - name: Download build artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: webgpu-build-${{ matrix.vcpkg_option }}
+          artifact-ids: ${{ env.ORT_TEST_BUILD_ARTIFACT_ID }}
+          name: ${{ env.ORT_TEST_BUILD_ARTIFACT_ID == '' && format('webgpu-build-{0}', matrix.vcpkg_option) || '' }}
           path: ${{ github.workspace }}
 
       - name: Verify GPU access
@@ -268,15 +275,10 @@ jobs:
             exit $lastExitCode
           }
 
-          python.exe "${{ github.workspace }}\tools\ci_build\test_resume.py" run-step `
-            --step-id nodejs `
-            --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" `
-            --job-key "webgpu_test_x64_RelWithDebInfo_${{ matrix.vcpkg_option }}" `
-            --cwd "${{ github.workspace }}\js\node" `
-            --shell-cmd "npm test -- --timeout=90000"
-          if ($lastExitCode -ne 0) {
-            exit $lastExitCode
-          }
+      # npm ci rebuilds the TypeScript bindings on each attempt.
+      - name: Run Node.js tests
+        working-directory: ${{ github.workspace }}\js\node
+        run: npm test -- --timeout=90000
 
       - name: Save test resume state on failure
         if: failure()
@@ -317,6 +319,8 @@ jobs:
     name: webgpu_plugin_compile_x64_RelWithDebInfo
     runs-on: [ort-github-win-16-amd-scus-ss]
     timeout-minutes: 300
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
     env:
       setVcvars: true
       ALLOW_RELEASED_ONNX_OPSET_ONLY: "0"
@@ -384,6 +388,7 @@ jobs:
           Remove-Item -Path $outputDir -Include "*.lib" -Recurse
 
       - name: Upload test artifacts
+        id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: webgpu-plugin-test-artifacts
@@ -406,6 +411,7 @@ jobs:
     runs-on: [ort-github-win-6-a10-scus-ss]
     timeout-minutes: 300
     env:
+      ORT_TEST_BUILD_ARTIFACT_ID: ${{ needs.webgpu_plugin_compile_x64_RelWithDebInfo.outputs.artifact_id }}
       setVcvars: true
       ALLOW_RELEASED_ONNX_OPSET_ONLY: "0"
       NVIDIA_TF32_OVERRIDE: "0"
@@ -435,7 +441,8 @@ jobs:
       - name: Download test artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: webgpu-plugin-test-artifacts
+          artifact-ids: ${{ env.ORT_TEST_BUILD_ARTIFACT_ID }}
+          name: ${{ env.ORT_TEST_BUILD_ARTIFACT_ID == '' && 'webgpu-plugin-test-artifacts' || '' }}
           path: ${{ github.workspace }}/RelWithDebInfo
 
       - name: Verify GPU access
@@ -483,6 +490,8 @@ jobs:
   webgpu_static_plugin_compile_x64_RelWithDebInfo:
     runs-on: [ort-github-win-16-amd-scus-ss]
     timeout-minutes: 300
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
     env:
       OnnxRuntimeBuildDirectory: ${{ github.workspace }}
       setVcvars: true
@@ -550,6 +559,7 @@ jobs:
           }
 
       - name: Upload test artifacts
+        id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: webgpu-static-plugin-test-artifacts
@@ -573,6 +583,7 @@ jobs:
     runs-on: [ort-github-win-6-a10-scus-ss]
     timeout-minutes: 300
     env:
+      ORT_TEST_BUILD_ARTIFACT_ID: ${{ needs.webgpu_static_plugin_compile_x64_RelWithDebInfo.outputs.artifact_id }}
       OnnxRuntimeBuildDirectory: ${{ github.workspace }}
       setVcvars: true
       ALLOW_RELEASED_ONNX_OPSET_ONLY: "0"
@@ -605,7 +616,8 @@ jobs:
       - name: Download test artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: webgpu-static-plugin-test-artifacts
+          artifact-ids: ${{ env.ORT_TEST_BUILD_ARTIFACT_ID }}
+          name: ${{ env.ORT_TEST_BUILD_ARTIFACT_ID == '' && 'webgpu-static-plugin-test-artifacts' || '' }}
           path: ${{ github.workspace }}/RelWithDebInfo
 
       - name: Verify GPU access

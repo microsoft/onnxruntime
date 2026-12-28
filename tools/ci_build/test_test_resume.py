@@ -24,269 +24,59 @@ sys.path.insert(0, str(ROOT / "tools" / "ci_build"))
 test_resume = importlib.import_module("test_resume")
 
 CTEST = shutil.which("ctest")
+RESUME_ENV = {"ORT_DISABLE_TEST_RESUME": "", "ORT_TEST_BUILD_ARTIFACT_ID": "12345", "GITHUB_STEP_SUMMARY": ""}
 
 
-@mock.patch.dict(os.environ, {"ORT_DISABLE_TEST_RESUME": ""})
+@mock.patch.dict(os.environ, RESUME_ENV)
 class TestResumeStateValidation(unittest.TestCase):
+    @mock.patch.dict(os.environ, {"GITHUB_RUN_ID": "1001", "GITHUB_SHA": "abc123", "GITHUB_RUN_ATTEMPT": "2"})
     def test_state_binding_and_fail_closed_checks(self):
         with tempfile.TemporaryDirectory() as td:
             state_file = Path(td) / "state.json"
-            with mock.patch.dict(
-                os.environ,
-                {"GITHUB_RUN_ID": "1001", "GITHUB_SHA": "abc123", "GITHUB_RUN_ATTEMPT": "1"},
-                clear=False,
-            ):
+            with mock.patch.dict(os.environ, {"GITHUB_RUN_ATTEMPT": "1"}):
                 state = test_resume.make_empty_state(job_key="webgpu_test")
                 state["passed"] = ["ctest-other", "provider-shard-0"]
                 test_resume.save_resume_state(state_file, state)
 
-            # Matching context loads cleanly on attempt 2
-            with mock.patch.dict(
-                os.environ,
-                {"GITHUB_RUN_ID": "1001", "GITHUB_SHA": "abc123", "GITHUB_RUN_ATTEMPT": "2"},
-                clear=False,
-            ):
-                loaded = test_resume.load_resume_state(state_file, expected_job_key="webgpu_test")
-                self.assertIsNotNone(loaded)
-                self.assertEqual(loaded["passed"], ["ctest-other", "provider-shard-0"])
+            def load():
+                return test_resume.load_resume_state(state_file, expected_job_key="webgpu_test")
 
-                # Mismatched job key (including empty expected_job_key) fails closed
-                self.assertIsNone(test_resume.load_resume_state(state_file, expected_job_key="other_job"))
-                self.assertIsNone(test_resume.load_resume_state(state_file, expected_job_key=""))
+            self.assertEqual(load(), state)
+            self.assertEqual(state["build_artifact_id"], "12345")
+            self.assertIsNone(test_resume.load_resume_state(state_file, expected_job_key="other_job"))
+            for key, values in {
+                "GITHUB_RUN_ID": ("", "9999"),
+                "GITHUB_SHA": ("", "deadbeef"),
+                "GITHUB_RUN_ATTEMPT": ("", "invalid", "1", "3"),
+                "ORT_TEST_BUILD_ARTIFACT_ID": ("", "99999"),
+                "ORT_DISABLE_TEST_RESUME": ("1",),
+            }.items():
+                for value in values:
+                    with self.subTest(key=key, value=value), mock.patch.dict(os.environ, {key: value}):
+                        self.assertIsNone(load())
 
-            # Mismatched run_id or sha fails closed
-            with mock.patch.dict(
-                os.environ,
-                {"GITHUB_RUN_ID": "9999", "GITHUB_SHA": "abc123", "GITHUB_RUN_ATTEMPT": "2"},
-                clear=False,
-            ):
-                self.assertIsNone(test_resume.load_resume_state(state_file, expected_job_key="webgpu_test"))
+            for key, values in {
+                "version": (True, 1, 2.0, "2", 999),
+                "attempt": (True, 1.0, "1", 0, 2, 3),
+                "passed": (None, {}, [1], [""]),
+                "build_artifact_id": (None, 12345, "99999"),
+            }.items():
+                for value in values:
+                    with self.subTest(key=key, value=value):
+                        state_file.write_text(json.dumps({**state, key: value}), encoding="utf-8")
+                        self.assertIsNone(load())
 
-            with mock.patch.dict(
-                os.environ,
-                {"GITHUB_RUN_ID": "1001", "GITHUB_SHA": "deadbeef", "GITHUB_RUN_ATTEMPT": "2"},
-                clear=False,
-            ):
-                self.assertIsNone(test_resume.load_resume_state(state_file, expected_job_key="webgpu_test"))
-
-            # Same or future attempt fails closed unless allow_same_attempt=True (for intra-attempt steps)
-            with mock.patch.dict(
-                os.environ,
-                {"GITHUB_RUN_ID": "1001", "GITHUB_SHA": "abc123", "GITHUB_RUN_ATTEMPT": "2"},
-                clear=False,
-            ):
-                same_attempt = test_resume.make_empty_state(job_key="webgpu_test")
-                same_attempt["passed"] = ["s1"]
-                same_file = Path(td) / "same.json"
-                test_resume.save_resume_state(same_file, same_attempt)
-                self.assertIsNone(test_resume.load_resume_state(same_file, expected_job_key="webgpu_test"))
-                self.assertIsNotNone(
-                    test_resume.load_resume_state(same_file, expected_job_key="webgpu_test", allow_same_attempt=True)
-                )
-
-                future_attempt = test_resume.make_empty_state(job_key="webgpu_test")
-                future_attempt["attempt"] = 3
-                future_file = Path(td) / "future.json"
-                test_resume.save_resume_state(future_file, future_attempt)
-                self.assertIsNone(
-                    test_resume.load_resume_state(future_file, expected_job_key="webgpu_test", allow_same_attempt=True)
-                )
-
-            # Explicit escape hatch disables resume even with valid prior state
-            with mock.patch.dict(
-                os.environ,
-                {
-                    "GITHUB_RUN_ID": "1001",
-                    "GITHUB_SHA": "abc123",
-                    "GITHUB_RUN_ATTEMPT": "2",
-                    "ORT_DISABLE_TEST_RESUME": "1",
-                },
-                clear=False,
-            ):
-                self.assertIsNone(test_resume.load_resume_state(state_file, expected_job_key="webgpu_test"))
-
-            # Corrupt JSON, invalid UTF-8, boolean/float version, and wrong schema version all fail closed
-            env_attempt2 = {"GITHUB_RUN_ID": "1001", "GITHUB_SHA": "abc123", "GITHUB_RUN_ATTEMPT": "2"}
-            with mock.patch.dict(os.environ, env_attempt2, clear=False):
-                state_file.write_text("{not-json", encoding="utf-8")
-                self.assertIsNone(test_resume.load_resume_state(state_file, expected_job_key="webgpu_test"))
-
-                state_file.write_bytes(b"\xff\xfe\xfd")
-                self.assertIsNone(test_resume.load_resume_state(state_file, expected_job_key="webgpu_test"))
-
-                # Large integer string triggers ValueError (int_max_str_digits) and deep nesting triggers RecursionError
-                state_file.write_text('{"version": ' + ("9" * 5000) + "}", encoding="utf-8")
-                self.assertIsNone(test_resume.load_resume_state(state_file, expected_job_key="webgpu_test"))
-
-                state_file.write_text(("[" * 5000) + ("]" * 5000), encoding="utf-8")
-                self.assertIsNone(test_resume.load_resume_state(state_file, expected_job_key="webgpu_test"))
-
-                for bad_version in (True, 1.0, "1", 999):
-                    with self.subTest(bad_version=bad_version):
-                        state_file.write_text(
-                            json.dumps(
-                                {
-                                    "version": bad_version,
-                                    "run_id": "1001",
-                                    "sha": "abc123",
-                                    "job_key": "webgpu_test",
-                                    "attempt": 1,
-                                    "passed": ["s1"],
-                                }
-                            ),
-                            encoding="utf-8",
-                        )
-                        self.assertIsNone(test_resume.load_resume_state(state_file, expected_job_key="webgpu_test"))
-
-                for bad_attempt in (True, 1.0, "1", 0):
-                    with self.subTest(bad_attempt=bad_attempt):
-                        state_file.write_text(
-                            json.dumps(
-                                {
-                                    "version": 1,
-                                    "run_id": "1001",
-                                    "sha": "abc123",
-                                    "job_key": "webgpu_test",
-                                    "attempt": bad_attempt,
-                                    "passed": ["s1"],
-                                }
-                            ),
-                            encoding="utf-8",
-                        )
-                        self.assertIsNone(test_resume.load_resume_state(state_file, expected_job_key="webgpu_test"))
+            for artifact_id in ("", " ", "0", "12345,67890", "unknown"):
+                with (
+                    self.subTest(artifact_id=artifact_id),
+                    mock.patch.dict(os.environ, {"ORT_TEST_BUILD_ARTIFACT_ID": artifact_id}),
+                ):
+                    test_resume.save_resume_state(state_file, {**state, "build_artifact_id": artifact_id})
+                    self.assertIsNone(load())
 
 
-@mock.patch.dict(os.environ, {"ORT_DISABLE_TEST_RESUME": "", "GITHUB_STEP_SUMMARY": ""})
+@mock.patch.dict(os.environ, RESUME_ENV)
 class TestStepAndShardResume(unittest.TestCase):
-    def test_step_skip_mark_and_disable_override(self):
-        with tempfile.TemporaryDirectory() as td:
-            d = Path(td)
-            state_file = d / "state.json"
-            ran_log = d / "ran.txt"
-            runner = d / "step.py"
-            runner.write_text(
-                f"import os, sys\n"
-                f"from pathlib import Path\n"
-                f"Path({str(ran_log)!r}).open('a', encoding='utf-8').write(sys.argv[1] + '\\n')\n"
-                f"sys.exit(int(os.environ.get('FAIL_STEP', '0')))\n",
-                encoding="utf-8",
-            )
-
-            # Attempt 1: step_a passes, webgpu-ep-validated not marked yet (e.g. shader validation failed)
-            with mock.patch.dict(
-                os.environ,
-                {"GITHUB_RUN_ID": "42", "GITHUB_SHA": "sha42", "GITHUB_RUN_ATTEMPT": "1", "FAIL_STEP": "0"},
-                clear=False,
-            ):
-                self.assertEqual(
-                    test_resume.run_resumable_step(
-                        step_id="step_a",
-                        state_file=state_file,
-                        command=[sys.executable, str(runner), "step_a"],
-                        job_key="web_Debug",
-                    ),
-                    0,
-                )
-                self.assertEqual(
-                    test_resume.main(
-                        [
-                            "is-step-passed",
-                            "--step-id",
-                            "webgpu-ep-validated",
-                            "--state-file",
-                            str(state_file),
-                            "--job-key",
-                            "web_Debug",
-                        ]
-                    ),
-                    1,
-                )
-
-            # Attempt 2: step_a skips; mark-step records webgpu-ep-validated
-            ran_log.unlink()
-            with mock.patch.dict(
-                os.environ,
-                {"GITHUB_RUN_ID": "42", "GITHUB_SHA": "sha42", "GITHUB_RUN_ATTEMPT": "2", "FAIL_STEP": "0"},
-                clear=False,
-            ):
-                self.assertEqual(
-                    test_resume.run_resumable_step(
-                        step_id="step_a",
-                        state_file=state_file,
-                        command=[sys.executable, str(runner), "step_a"],
-                        job_key="web_Debug",
-                    ),
-                    0,
-                )
-                self.assertFalse(ran_log.exists())
-                self.assertEqual(
-                    test_resume.main(
-                        [
-                            "mark-step",
-                            "--step-id",
-                            "webgpu-ep-validated",
-                            "--status",
-                            "passed",
-                            "--state-file",
-                            str(state_file),
-                            "--job-key",
-                            "web_Debug",
-                        ]
-                    ),
-                    0,
-                )
-                self.assertEqual(
-                    test_resume.main(
-                        [
-                            "is-step-passed",
-                            "--step-id",
-                            "webgpu-ep-validated",
-                            "--state-file",
-                            str(state_file),
-                            "--job-key",
-                            "web_Debug",
-                        ]
-                    ),
-                    0,
-                )
-
-            # Attempt 3 with ORT_DISABLE_TEST_RESUME=1 executes every unit despite valid prior state
-            with mock.patch.dict(
-                os.environ,
-                {
-                    "GITHUB_RUN_ID": "42",
-                    "GITHUB_SHA": "sha42",
-                    "GITHUB_RUN_ATTEMPT": "3",
-                    "FAIL_STEP": "0",
-                    "ORT_DISABLE_TEST_RESUME": "1",
-                },
-                clear=False,
-            ):
-                self.assertEqual(
-                    test_resume.main(
-                        [
-                            "is-step-passed",
-                            "--step-id",
-                            "webgpu-ep-validated",
-                            "--state-file",
-                            str(state_file),
-                            "--job-key",
-                            "web_Debug",
-                        ]
-                    ),
-                    1,
-                )
-                self.assertEqual(
-                    test_resume.run_resumable_step(
-                        step_id="step_a",
-                        state_file=state_file,
-                        command=[sys.executable, str(runner), "step_a"],
-                        job_key="web_Debug",
-                    ),
-                    0,
-                )
-            self.assertEqual(ran_log.read_text(encoding="utf-8").splitlines(), ["step_a"])
-
     def test_run_ctest_sharded_persists_passing_units_and_reruns_only_failed_shard(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
@@ -298,7 +88,7 @@ class TestStepAndShardResume(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0)
 
             class _FakePopen:
-                def __init__(self, cmd, *, cwd, env, shell, stdout, stderr, text, encoding, errors):
+                def __init__(self, cmd, *, cwd, env, stdout, stderr, text, encoding, errors):
                     self._idx = env.get("GTEST_SHARD_INDEX")
                     calls.append((list(cmd), env.get("GTEST_TOTAL_SHARDS"), self._idx))
                     self.stdout = iter(["[==========] Running 10 tests from 2 test suites.\n"])
@@ -460,6 +250,41 @@ class TestStepAndShardResume(unittest.TestCase):
                 [{"name": "onnxruntime_provider_test", "total": "2", "index": "1", "plugin": "webgpu_plugin"}],
             )
 
+            # A new or unidentified build must rerun even previously passing units.
+            # Keep run, SHA, job, and input state identical for each retry.
+            previous = state_file.read_bytes()
+            for artifact_id, disable in (("67890", ""), ("", ""), ("12345", "1")):
+                with (
+                    self.subTest(artifact_id=artifact_id, disable=disable),
+                    mock.patch.dict(
+                        os.environ,
+                        {
+                            "GITHUB_RUN_ID": "88",
+                            "GITHUB_SHA": "sha88",
+                            "GITHUB_RUN_ATTEMPT": "3",
+                            "ORT_TEST_BUILD_ARTIFACT_ID": artifact_id,
+                            "ORT_DISABLE_TEST_RESUME": disable,
+                            "FAIL_S1": "1",
+                        },
+                    ),
+                ):
+                    log_file.unlink()
+                    state_file.write_bytes(previous)
+                    rc = test_resume.run_ctest_sharded(
+                        state_file=state_file,
+                        job_key="win_webgpu_plugin",
+                        ctest_path=CTEST,
+                        config="Release",
+                        cwd=str(d),
+                        shard_count=2,
+                    )
+                    self.assertNotEqual(rc, 0)
+                    runs = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+                    self.assertEqual(runs, recs1)
+                    saved = json.loads(state_file.read_text(encoding="utf-8"))
+                    self.assertEqual(saved["build_artifact_id"], artifact_id)
+                    self.assertNotIn("ctest-onnxruntime_provider_test-shard-1", saved["passed"])
+
             # Registered target with an empty GoogleTest shard ("0 tests from 0 test suites") must fail
             # and must NOT be recorded as passed.
             empty_state = d / "empty_shard_state.json"
@@ -576,25 +401,35 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
                             f"{job_id} must map vars.ORT_DISABLE_TEST_RESUME into env",
                         )
 
-    def test_non_webgpu_jobs_do_not_enable_test_resume(self):
-        mac_doc = yaml.safe_load(
-            (ROOT / ".github/workflows/macos-ci-build-and-test-workflow.yml").read_text(encoding="utf-8")
-        )
-        for step in mac_doc["jobs"]["build-and-test"]["steps"]:
-            uses = step.get("uses", "")
-            if uses in {"./.github/actions/restore-test-resume-state", "./.github/actions/save-test-resume-state"}:
-                self.assertIn("inputs.use_webgpu", step.get("if", ""))
-            run_text = step.get("run", "") or ""
-            if "test_resume.py" in run_text:
-                self.assertTrue(
-                    "inputs.use_webgpu" in run_text or "inputs.use_webgpu" in step.get("if", ""),
-                    f"macOS step {step.get('name')} enables test_resume without gating on inputs.use_webgpu",
-                )
+    def test_only_split_jobs_downloading_the_same_build_can_resume(self):
+        workflows = ROOT / ".github/workflows"
+        for filename in ("macos-ci-build-and-test-workflow.yml", "windows-web-ci-workflow.yml"):
+            workflow = (workflows / filename).read_text(encoding="utf-8")
+            self.assertNotIn("test-resume", workflow)
+            self.assertNotIn("test_resume.py", workflow)
 
-        web_doc = yaml.safe_load((ROOT / ".github/workflows/windows-web-ci-workflow.yml").read_text(encoding="utf-8"))
-        for step in web_doc["jobs"]["test_onnxruntime_web_webnn"]["steps"]:
-            self.assertNotIn("test-resume", step.get("uses", ""))
-            self.assertNotIn("test_resume.py", step.get("run", "") or "")
+        jobs = yaml.safe_load((workflows / "windows_webgpu.yml").read_text(encoding="utf-8"))["jobs"]
+        for variant in ("", "plugin_", "static_plugin_"):
+            with self.subTest(variant=variant):
+                job = jobs[f"webgpu_{variant}test_x64_RelWithDebInfo"]
+                producer = jobs[job["needs"]]
+                upload = next(step for step in producer["steps"] if step.get("id") == "upload")
+                self.assertIn("actions/upload-artifact@", upload["uses"])
+                download = next(step for step in job["steps"] if "actions/download-artifact@" in step.get("uses", ""))
+                self.assertEqual(download["with"]["artifact-ids"], "${{ env.ORT_TEST_BUILD_ARTIFACT_ID }}")
+                self.assertIn("env.ORT_TEST_BUILD_ARTIFACT_ID == ''", download["with"]["name"])
+                source = job["env"]["ORT_TEST_BUILD_ARTIFACT_ID"]
+                self.assertIn(f"needs.{job['needs']}.outputs", source)
+                if variant:
+                    self.assertIn("outputs.artifact_id", source)
+                    self.assertEqual(producer["outputs"]["artifact_id"], "${{ steps.upload.outputs.artifact-id }}")
+                    self.assertIn(upload["with"]["name"], download["with"]["name"])
+                else:
+                    self.assertIn("outputs[matrix.vcpkg_option]", source)
+                    for option in job["strategy"]["matrix"]["vcpkg_option"]:
+                        self.assertIn(f"matrix.vcpkg_option == '{option}'", producer["outputs"][option])
+                        self.assertIn("steps.upload.outputs.artifact-id", producer["outputs"][option])
+                    self.assertTrue(any(step.get("run") == "npm test -- --timeout=90000" for step in job["steps"]))
 
     def test_restore_action_validates_download_outcome_and_malformed_state(self):
         action = yaml.safe_load(
@@ -610,6 +445,7 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
             state_file_win = str(root / "resume" / "test-resume-state.json").replace("/", "\\")
             env1 = {
                 **os.environ,
+                **RESUME_ENV,
                 "JOB_KEY": job_key,
                 "RUN_ATTEMPT": "3",
                 "STATE_FILE": state_file_win,
@@ -627,6 +463,20 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
             staging = Path(out1["staging_dir"])
             state_path = Path(out1["state_file"])
 
+            # A name-only build download must clear stale state without requesting a retry artifact.
+            state_path.write_text("stale", encoding="utf-8")
+            no_id_output = root / "no_id.txt"
+            no_id = subprocess.run(
+                [sys.executable, "-c", prev_script],
+                env={**env1, "ORT_TEST_BUILD_ARTIFACT_ID": "", "GITHUB_OUTPUT": str(no_id_output)},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(no_id.returncode, 0, no_id.stdout + no_id.stderr)
+            self.assertIn("should_download=false", no_id_output.read_text(encoding="utf-8").splitlines())
+            self.assertFalse(state_path.exists())
+
             def _run_check(
                 *,
                 run_attempt: str,
@@ -638,11 +488,11 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
                 gh_out = root / out_name
                 env = {
                     **os.environ,
+                    **RESUME_ENV,
                     "JOB_KEY": job_key,
                     "RUN_ATTEMPT": run_attempt,
                     "GITHUB_RUN_ID": run_id,
                     "GITHUB_SHA": sha,
-                    "ORT_DISABLE_TEST_RESUME": "",
                     "STATE_FILE": out1["state_file"],
                     "STAGING_DIR": out1["staging_dir"],
                     "DOWNLOAD_OUTCOME": download_outcome,
@@ -658,16 +508,16 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
                 )
 
             # Valid previous-attempt artifact with matching run_id/sha and DOWNLOAD_OUTCOME=success restores cleanly
-            valid_payload = json.dumps(
-                {
-                    "version": 1,
-                    "run_id": "5555",
-                    "sha": "abc5555",
-                    "job_key": job_key,
-                    "attempt": 2,
-                    "passed": ["ctest-other"],
-                }
-            )
+            base_valid = {
+                "version": test_resume.SCHEMA_VERSION,
+                "run_id": "5555",
+                "sha": "abc5555",
+                "job_key": job_key,
+                "build_artifact_id": "12345",
+                "attempt": 2,
+                "passed": ["ctest-other"],
+            }
+            valid_payload = json.dumps(base_valid)
             staging.mkdir(parents=True, exist_ok=True)
             (staging / state_path.name).write_text(valid_payload, encoding="utf-8")
             out_ok = _run_check(run_attempt="3", download_outcome="success", out_name="out_ok.txt")
@@ -686,15 +536,14 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
 
             # Invalid UTF-8, huge int / deep nesting, missing/mismatched run_id/sha, boolean/float version & attempt,
             # and wrong/older attempt all fail closed without crashing.
-            base_valid = {
-                "version": 1,
-                "run_id": "5555",
-                "sha": "abc5555",
-                "job_key": job_key,
-                "attempt": 2,
-                "passed": ["s1"],
-            }
             bad_cases: list[tuple[str, str, bytes]] = [
+                (
+                    "missing_build",
+                    "3",
+                    json.dumps({k: v for k, v in base_valid.items() if k != "build_artifact_id"}).encode(),
+                ),
+                ("rebuilt", "3", json.dumps({**base_valid, "build_artifact_id": "67890"}).encode()),
+                ("invalid_json", "3", b"{not-json"),
                 ("invalid_utf8", "3", b"\xff\xfe\xfd"),
                 ("huge_int", "3", ('{"version": ' + ("9" * 5000) + "}").encode("utf-8")),
                 ("deep_nesting", "3", (("[" * 5000) + ("]" * 5000)).encode("utf-8")),
@@ -706,7 +555,7 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
                 ("mismatched_run_id", "3", json.dumps({**base_valid, "run_id": "9999"}).encode("utf-8")),
                 ("mismatched_sha", "3", json.dumps({**base_valid, "sha": "deadbeef"}).encode("utf-8")),
                 ("bool_version", "3", json.dumps({**base_valid, "version": True}).encode("utf-8")),
-                ("float_version", "3", json.dumps({**base_valid, "version": 1.0}).encode("utf-8")),
+                ("float_version", "3", json.dumps({**base_valid, "version": 2.0}).encode("utf-8")),
                 ("stale_older_attempt", "3", json.dumps({**base_valid, "attempt": 1}).encode("utf-8")),
                 ("same_attempt", "3", json.dumps({**base_valid, "attempt": 3}).encode("utf-8")),
                 ("bool_attempt", "2", json.dumps({**base_valid, "attempt": True}).encode("utf-8")),

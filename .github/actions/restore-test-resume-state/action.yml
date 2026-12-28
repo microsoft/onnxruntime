@@ -2,7 +2,7 @@ name: Restore Test Resume State
 description: >-
   Restore the immediately preceding attempt's test-resume-state.json artifact when rerunning a failed GitHub
   Actions job (github.run_attempt > 1). Always fails closed: if the download fails, the artifact is missing, or
-  the JSON state is malformed, the job proceeds with a full test run.
+  the state does not match ORT_TEST_BUILD_ARTIFACT_ID, the job proceeds with a full test run.
 inputs:
   job_key:
     description: Stable identifier for the test job / matrix leg (used in the artifact name and state validation).
@@ -42,17 +42,16 @@ runs:
         attempt_raw = os.environ.get("RUN_ATTEMPT", "1").strip()
         attempt = int(attempt_raw) if attempt_raw.isdigit() else 1
 
+        should_download = "false"
+        artifact_name = ""
         if disable:
-            should_download = "false"
-            artifact_name = ""
             print("Test resume disabled via ORT_DISABLE_TEST_RESUME.")
+        elif not os.environ.get("ORT_TEST_BUILD_ARTIFACT_ID"):
+            print("Build artifact ID unavailable. Running all test units.")
         elif attempt > 1:
             safe_key = re.sub(r"[^A-Za-z0-9._-]", "-", os.environ["JOB_KEY"])
             should_download = "true"
             artifact_name = f"test-resume-{safe_key}-attempt-{attempt - 1}"
-        else:
-            should_download = "false"
-            artifact_name = ""
 
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
             f.write(f"state_file={state_file.as_posix()}\n")
@@ -105,7 +104,7 @@ runs:
                         candidate,
                         expected_job_key=os.environ["JOB_KEY"],
                     )
-                    if loaded is not None and loaded.get("attempt") == run_attempt - 1:
+                    if loaded is not None:
                         shutil.copy2(candidate, state_file)
                         restored = "true"
                         print(f"Restored test resume state from attempt {run_attempt - 1}: {state_file}")
