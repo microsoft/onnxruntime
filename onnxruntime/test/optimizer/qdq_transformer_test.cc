@@ -6904,6 +6904,44 @@ TEST(QDQTransformerTests, WeightBiasQuantization_Conv_Bias) {
 #endif
 }
 
+TEST(QDQTransformerTests, WeightBiasQuantization_Conv_FloatBiasInt32Range) {
+  auto test_case = [](const std::vector<float>& weight_scales, const std::vector<float>& biases, bool quantize_bias) {
+    auto build_test_case = [&](ModelTestBuilder& builder) {
+      auto* input = builder.MakeInput<uint8_t>({1, 1, 1, 1}, {0});
+      auto* weight = builder.MakeInitializer<uint8_t>({3, 1, 1, 1}, {1, 1, 1});
+      auto* bias = builder.MakeInitializer<float>({3}, biases);
+      auto* input_dq = builder.MakeIntermediate();
+      auto* weight_dq = builder.MakeIntermediate();
+      auto* conv = builder.MakeIntermediate();
+
+      builder.AddDequantizeLinearNode<uint8_t>(input, 0x1p-16f, 0, input_dq);
+      if (weight_scales.size() == 1) {
+        builder.AddDequantizeLinearNode<uint8_t>(weight, weight_scales[0], 0, weight_dq);
+      } else {
+        auto& dq = builder.AddDequantizeLinearNode<uint8_t>(
+            weight, weight_scales, std::vector<uint8_t>(weight_scales.size(), 0), weight_dq);
+        dq.AddAttribute("axis", int64_t{0});
+      }
+
+      builder.AddNode("Conv", {input_dq, weight_dq, bias}, {conv});
+      builder.AddQuantizeLinearNode<uint8_t>(conv, 0x1p-4f, 128, builder.MakeOutput());
+    };
+
+    auto check_graph = [quantize_bias](InferenceSessionWrapper& session) {
+      const auto counts = CountOpsInGraph(session.GetGraph());
+      EXPECT_EQ(counts.at("DequantizeLinear"), quantize_bias ? 3 : 2);
+    };
+
+    TransformerTester(build_test_case, check_graph, TransformerLevel::Default, TransformerLevel::Level1, 19,
+                      0.0, 0.0, std::make_unique<WeightBiasQuantization>());
+  };
+
+  test_case({0x1p-16f}, {1.0f, -0.5f, 0.125f}, false);
+  // Check each channel's scale. +2^31 is out of range, but -2^31 is representable.
+  test_case({0x1p-14f, 0x1p-14f, 0x1p-16f}, {1.0f, -0.5f, 0.5f}, false);
+  test_case({0x1p-14f, 0x1p-15f, 0x1p-16f}, {1.0f, -1.0f, -0.125f}, true);
+}
+
 TEST(QDQTransformerTests, WeightBiasQuantization_Conv_Weight_Bias) {
   auto test_case = [](bool use_contrib_qdq) {
     auto build_test_case = [&](ModelTestBuilder& builder) {
