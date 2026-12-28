@@ -627,9 +627,10 @@ __global__ void __launch_bounds__((kDV / 8 + 1) * 32) GatedDeltaNetReg16ScanKern
     const float values[4] = {v0p.x, v0p.y, v1p.x, v1p.y};
     float r[4];
     bool needs_wide = loses_range && head_decay != 0.0f;
-    // An underflow in the separate prefix multiply loses less than 2^(unpack_exp - 126). That only matters if the sum
-    // the product goes into (the residual, or the output below) is not at least 2^24 times larger. With real decays
-    // the prefixes of fast-decaying heads pass through this range in most chunks, next to values of ordinary size.
+    // An underflow in the separate prefix multiply loses less than 2^(unpack_exp - 126). If the sum that the product
+    // goes into (the residual, or the output below) is at least 2^24 times larger, this is below the rounding error of
+    // that sum in FP32, which the solve and later tokens see in any case. With real decays the prefixes of fast-decaying
+    // heads pass through this range in most chunks, next to values of ordinary size.
     const float underflow_matters_below = unpack_exp > 0 ? ldexpf(1.0f, unpack_exp - 102) : 0.0f;
     bool history_underflows[4];
 #pragma unroll

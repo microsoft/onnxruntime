@@ -2052,7 +2052,8 @@ TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16RestoresOverflowedHistoryAfter
 }
 
 // Fast-decaying heads of real prompts lose 5 to 20 nats per token, so exp(G_i - G_0) underflows within a chunk while the
-// values keep their ordinary size.
+// values keep their ordinary size. With large values and states, the scaling that is undone afterwards is above 1, so the
+// underflow would matter next to small ones.
 TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16FastDecayMatchesReference) {
   if (NeedSkipGatedDeltaNetSplitTest()) return;
   ScopedEnvironmentVariables scoped_env_vars{
@@ -2062,6 +2063,9 @@ TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16FastDecayMatchesReference) {
   Inputs in = MakeInputs(g, 1301);
   for (size_t i = 0; i < in.decay.size(); ++i) {
     in.decay[i] = -5.0f - static_cast<float>(i % 16);
+  }
+  for (std::vector<float>* values : {&in.v, &in.state0}) {
+    for (float& value : *values) value *= 1024.0f;
   }
   RunTypedCase<BFloat16>(g, Options{}, in, 3e-2f, 3e-2f);
 }
@@ -2089,6 +2093,34 @@ TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16RestoresUnderflowedHistoryOfMo
   ASSERT_EQ(fetches.size(), 3u);
   const double expected = std::exp(-82.0) / std::sqrt(static_cast<double>(g.dk));
   EXPECT_NEAR(fetches[0].Get<Tensor>().Data<BFloat16>()[g.dv].ToFloat() / expected, 1.0, 0.01);
+}
+
+// The same for the prediction K S of token 1, whose value is zero: its residual is only the product that underflows. The
+// query of token 2 reads the delta but not the initial state, so that no other product underflows.
+TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16RestoresUnderflowedPrediction) {
+  if (NeedSkipGatedDeltaNetSplitTest()) return;
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+
+  Geometry g{64, 1, 1, 1, kDim, kDim};
+  Inputs in;
+  in.q.assign(g.total_tokens * g.dk, 0.0f);
+  in.q[2 * g.dk + 1] = 1.0f;
+  in.k.assign(g.total_tokens * g.dk, 0.0f);
+  in.k[g.dk] = 0x1p-20f;
+  in.k[g.dk + 1] = 1.0f;
+  in.v.assign(g.total_tokens * g.dv, 0.0f);
+  in.decay.assign(g.total_tokens, 0.0f);
+  in.decay[1] = -82.0f;
+  in.beta.assign(g.total_tokens, 0.0f);
+  in.beta[1] = 1.0f;
+  in.state0.assign(g.dv * g.dk, 0.0f);
+  in.state0[0] = 0x1p20f;
+  std::vector<OrtValue> fetches;
+  RunTypedCase<BFloat16>(g, Options{}, in, 3e-2f, 3e-2f, false, &fetches);
+  ASSERT_EQ(fetches.size(), 3u);
+  const double expected = -std::exp(-82.0) / std::sqrt(static_cast<double>(g.dk));
+  EXPECT_NEAR(fetches[0].Get<Tensor>().Data<BFloat16>()[2 * g.dv].ToFloat() / expected, 1.0, 0.01);
 }
 
 // A large state with no decay on token 0 and a strong decay afterwards: scaling the state by the first-token decay
