@@ -2901,7 +2901,8 @@ This version of the operator has been available since version 1 of the 'com.micr
   not share memory with the state update outputs. When they are given, the CUDA kernel reads them, the past states and
   capture_count while the preceding kernel is still running. They must therefore not be written by a node of the same graph
   run, and a run that is not synchronized with the one that wrote them (disable_synchronize_execution_providers) needs
-  another operation on the stream in between, such as the copy of pending_count.
+  an operation on the stream in between that waits for the kernels before it to complete, such as the copy of
+  pending_count from host memory.
   
   The CUDA implementation computes a sequence of at most 8 tokens with head sizes 128, a 4-tap convolution and 16-bit T
   in one kernel on sm_90 and newer, with the arithmetic of the staged decode kernel of GatedDeltaNet (which GatedDeltaNet

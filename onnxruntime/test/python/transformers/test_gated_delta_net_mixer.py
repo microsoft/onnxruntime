@@ -14,12 +14,13 @@ match within rounding errors and everything else is bit-identical. A float64 Num
 import ctypes
 import os
 import re
+import threading
 import unittest
 from contextlib import contextmanager
 from unittest import mock
 
 import numpy as np
-from onnx import TensorProto, helper
+from onnx import ModelProto, TensorProto, helper
 
 import onnxruntime
 
@@ -172,12 +173,15 @@ def _build_model(
     t_conv_state=False,
     pending_conv_weight=None,
     update_outputs=True,
+    t_io=False,
 ):
-    """t_conv_state makes past_conv_state and present_conv_state a graph input and output of type T. With
-    pending_conv_weight, the fused model gets the deferred state updates and this constant conv_weight. No node may write
-    the states or the pending updates of such a model, so those of type T are graph inputs as well."""
+    """t_conv_state makes past_conv_state and present_conv_state a graph input and output of type T, and t_io all inputs
+    and outputs of type T, so that the model has no Cast nodes. With pending_conv_weight, the fused model gets the deferred
+    state updates and this constant conv_weight. No node may write the states or the pending updates of such a model, so
+    those of type T are graph inputs as well."""
     inputs, outputs = _io(geo, batch, seq_len, capacity, with_bias, combined)
     pending = pending_conv_weight is not None
+    t_inputs = ("past_conv_state", "pending_conv") if t_conv_state or pending else ()
     initializers = []
     if pending:
         inputs["pending_conv"] = outputs["conv_state_update"]
@@ -192,7 +196,7 @@ def _build_model(
     for name, shape in inputs.items():
         if name in ("capture_count", "pending_count"):
             graph_inputs.append(helper.make_tensor_value_info(name, TensorProto.INT32, shape))
-        elif (t_conv_state or pending) and name in ("past_conv_state", "pending_conv"):
+        elif _is_t_input(name, float_gates) and (t_io or name in t_inputs):
             graph_inputs.append(helper.make_tensor_value_info(name, elem_type, shape))
         elif _is_t_input(name, float_gates):
             graph_inputs.append(helper.make_tensor_value_info(name + "_f32", TensorProto.FLOAT, shape))
@@ -201,7 +205,7 @@ def _build_model(
             graph_inputs.append(helper.make_tensor_value_info(name, TensorProto.FLOAT, shape))
     graph_outputs = []
     for name, shape in outputs.items():
-        if t_conv_state and name == "present_conv_state":
+        if name in _T_OUTPUTS and (t_io or (t_conv_state and name == "present_conv_state")):
             graph_outputs.append(helper.make_tensor_value_info(name, elem_type, shape))
         elif name in _T_OUTPUTS:
             graph_outputs.append(helper.make_tensor_value_info(name + "_f32", TensorProto.FLOAT, shape))
@@ -447,6 +451,58 @@ def _cuda_value_to_numpy(value, like):
     host = np.zeros_like(like)
     onnxruntime.copy_tensors([value], [onnxruntime.OrtValue.ortvalue_from_numpy(host)], None)
     return host
+
+
+class _HeldStream:
+    """A CUDA stream of the first device that hold() stops until release(), so that the host can queue work on it that
+    then runs back to back. The constructor raises OSError or RuntimeError where the driver cannot hold a stream."""
+
+    def __init__(self):
+        self._cuda = ctypes.CDLL("nvcuda.dll" if os.name == "nt" else "libcuda.so.1")
+        self._check(self._cuda.cuInit(0))
+        self._device, self._context = ctypes.c_int(), ctypes.c_void_p()
+        self._check(self._cuda.cuDeviceGet(ctypes.byref(self._device), 0))
+        self._check(self._cuda.cuDevicePrimaryCtxRetain(ctypes.byref(self._context), self._device))
+        self._check(self._cuda.cuCtxSetCurrent(self._context))
+        self.handle, self._flag, self._address = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_uint64()
+        self._check(self._cuda.cuStreamCreate(ctypes.byref(self.handle), 1))  # CU_STREAM_NON_BLOCKING
+        self._check(self._cuda.cuMemHostAlloc(ctypes.byref(self._flag), ctypes.c_size_t(4), 2))  # DEVICEMAP
+        self._check(self._cuda.cuMemHostGetDevicePointer_v2(ctypes.byref(self._address), self._flag, 0))
+        self._watchdog = None
+        self.hold()
+        self.release()
+        self._check(self._cuda.cuStreamSynchronize(self.handle))
+
+    @staticmethod
+    def _check(result):
+        if result != 0:
+            raise RuntimeError(f"CUDA driver error {result}")
+
+    def hold(self, timeout=60.0):
+        """A watchdog releases the stream after timeout seconds, so that a wait for it fails pending() rather than hangs."""
+        ctypes.c_uint32.from_address(self._flag.value).value = 0
+        # The stream waits until the flag is at least 1 (CU_STREAM_WAIT_VALUE_GEQ).
+        self._check(self._cuda.cuStreamWaitValue32_v2(self.handle, self._address, ctypes.c_uint32(1), 0))
+        self._watchdog = threading.Timer(timeout, self._set_flag)
+        self._watchdog.start()
+
+    def pending(self):
+        return self._cuda.cuStreamQuery(self.handle) == 600  # CUDA_ERROR_NOT_READY
+
+    def _set_flag(self):
+        ctypes.c_uint32.from_address(self._flag.value).value = 1
+
+    def release(self):
+        if self._watchdog is not None:
+            self._watchdog.cancel()
+        self._set_flag()
+
+    def close(self):
+        self.release()
+        self._check(self._cuda.cuStreamSynchronize(self.handle))
+        self._check(self._cuda.cuStreamDestroy_v2(self.handle))
+        self._check(self._cuda.cuMemFreeHost(self._flag))
+        self._check(self._cuda.cuDevicePrimaryCtxRelease_v2(self._device))
 
 
 def _check_transitions(geo, capacity, count, got, want, delta_tolerance):
@@ -888,6 +944,106 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
                 }
                 third = replay(pending({**windows[2], **states}, second, 3), 0)
                 check(third, want_third, seq_len, after_third)
+
+    def test_deferred_state_updates_across_unsynchronized_runs(self):
+        # Without the synchronization at the end of a run, the mixer kernels of consecutive runs of a model without Cast
+        # nodes follow each other on the stream, and one may start while the one before still runs. It reads the past
+        # states and pending updates, which that kernel writes, before it waits for it; the copy of pending_count from the
+        # host in between is what orders them. The stream is held until all runs are queued, so that they run back to
+        # back, and they must give the bits of synchronized ones.
+        geo, batch, seq_len, capacity, f16 = _Geometry(2, 6), 2, 4, 8, TensorProto.FLOAT16
+        counts = ([0, 0], [4, 1], [2, 3], [0, 4], [3, 2], [1, 0])
+        rng = np.random.default_rng(29)
+        steps = [_make_feeds(geo, batch, seq_len, f16, capacity, False, True, False, rng) for _ in counts]
+        steps = [
+            {name.removesuffix("_f32"): v.astype(np.float16) if name.endswith("_f32") else v for name, v in s.items()}
+            for s in steps
+        ]
+        model = _build_model(
+            geo,
+            batch,
+            seq_len,
+            f16,
+            capacity,
+            True,
+            "sigmoid",
+            False,
+            True,
+            False,
+            fused=True,
+            pending_conv_weight=steps[0]["conv_weight"].astype(np.float32),
+            t_io=True,
+        )
+        self.assertEqual([n.op_type for n in ModelProto.FromString(model).graph.node], ["GatedDeltaNetMixer"])
+        try:
+            stream = _HeldStream()
+        except (OSError, RuntimeError) as error:
+            self.skipTest(f"cannot hold a CUDA stream: {error}")
+        self.addCleanup(stream.close)
+        options = onnxruntime.SessionOptions()
+        options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
+        session = onnxruntime.InferenceSession(
+            model, options, providers=[(_CUDA, {"user_compute_stream": str(stream.handle.value)})]
+        )
+        names = [o.name for o in session.get_outputs()]
+        fixed = {name: steps[0][name] for name in ("a_log", "dt_bias", "norm_weight", "capture_count")}
+        # Run i reads the states and updates that run i - 1 wrote.
+        carried = {
+            "past_conv_state": ("present_conv_state", steps[0]["past_conv_state"]),
+            "past_recurrent_state": ("present_recurrent_state", steps[0]["past_recurrent_state"]),
+            "pending_conv": ("conv_state_update", np.zeros((batch, capacity, geo.conv_channels), np.float16)),
+            "pending_recurrent": (
+                "recurrent_state_update",
+                np.zeros((batch, capacity * (geo.hv + geo.key_width + geo.value_width)), np.float32),
+            ),
+        }
+
+        want = []
+        feeds = {name: value for name, (_, value) in carried.items()}
+        for step, count in zip(steps, counts, strict=True):
+            feeds.update(
+                fixed, projected=step["projected"], gates=step["gates"], pending_count=np.array(count, np.int32)
+            )
+            want.append(dict(zip(names, session.run(names, feeds), strict=True)))
+            feeds.update({name: want[-1][output] for name, (output, _) in carried.items()})
+
+        run_options = onnxruntime.RunOptions()
+        run_options.add_run_config_entry("disable_synchronize_execution_providers", "1")
+        binding = session.io_binding()
+        device = {name: _cuda_value(value) for name, value in fixed.items()}
+        for name, value in device.items():
+            binding.bind_ortvalue_input(name, value)
+        windows = [{name: _cuda_value(step[name]) for name in ("projected", "gates")} for step in steps]
+        buffers = {
+            name: [_cuda_value(value), _cuda_value(np.zeros_like(value))] for name, (_, value) in carried.items()
+        }
+        outputs = [_cuda_value(np.zeros_like(w["output"])) for w in want]
+        pending_counts = [np.array(count, np.int32) for count in counts]
+        stream.hold()
+        for i, window in enumerate(windows):
+            for name, value in window.items():
+                binding.bind_ortvalue_input(name, value)
+            for name, (output, _) in carried.items():
+                binding.bind_ortvalue_input(name, buffers[name][i % 2])
+                binding.bind_ortvalue_output(output, buffers[name][(i + 1) % 2])
+            binding.bind_ortvalue_output("output", outputs[i])
+            binding.bind_cpu_input("pending_count", pending_counts[i])
+            session.run_with_iobinding(binding, run_options)
+        self.assertTrue(stream.pending(), "a run waited for the held stream")
+        stream.release()
+        binding.synchronize_outputs()
+
+        for i, (value, w) in enumerate(zip(outputs, want, strict=True)):
+            np.testing.assert_array_equal(_cuda_value_to_numpy(value, w["output"]), w["output"], err_msg=f"run {i}")
+        for name, (output, _) in carried.items():
+            got = _cuda_value_to_numpy(buffers[name][len(counts) % 2], want[-1][output])
+            if output == "conv_state_update":
+                np.testing.assert_array_equal(got[:, :seq_len], want[-1][output][:, :seq_len], err_msg=output)
+            elif output == "recurrent_state_update":
+                for b in range(batch):
+                    _check_transitions(geo, capacity, seq_len, got[b], want[-1][output][b], 0)
+            else:
+                np.testing.assert_array_equal(got, want[-1][output], err_msg=output)
 
     def test_conv_state_bound_to_one_buffer(self):
         # A caller may bind one buffer to past_conv_state and present_conv_state, as GenAI does for its states.
