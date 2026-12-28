@@ -118,6 +118,7 @@ DEFAULT_OP_BLOCK_LIST = [
     "CastMap",
     "CategoryMapper",
     "DictVectorizer",
+    "DynamicQuantizeLinear",
     "FeatureVectorizer",
     "Imputer",
     "LabelEncoder",
