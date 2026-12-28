@@ -33,9 +33,12 @@ class D3D12FileBufferLoader {
   };
 
   struct BufferSource {
+    // Filesystem path when `file_handle == nullptr`, or an optional diagnostic label when `file_handle` is set.
     std::wstring path;
     uint64_t offset = 0;
     uint64_t length = 0;
+    // Optional borrowed Win32 disk HANDLE overriding `path`; caller must keep it valid until `Load()` returns.
+    HANDLE file_handle = nullptr;
   };
 
   struct CancellationToken {

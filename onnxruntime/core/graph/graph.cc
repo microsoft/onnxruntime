@@ -4402,6 +4402,9 @@ void Graph::RemoveInitializedTensor(const std::string& tensor_name) {
 
     // doesn't matter if it existed or not
     ORT_IGNORE_RETURN_VALUE(ortvalue_initializers_.erase(tensor_name));
+#if !defined(ORT_MINIMAL_BUILD) && !defined(DISABLE_EXTERNAL_INITIALIZERS)
+    ORT_IGNORE_RETURN_VALUE(external_initializer_file_sources_.erase(tensor_name));
+#endif
 
     SetGraphResolveNeeded();
   } else {
@@ -4447,7 +4450,12 @@ Status Graph::ReplaceInitializedTensorImpl(ONNX_NAMESPACE::TensorProto new_initi
 
   // This check ensures that we are replacing the right initializer than the users wants to
   // replace data that is on disk with a reference to data in memory.
-  ORT_RETURN_IF_NOT(!must_replace_external || utils::HasExternalData(old_initializer),
+  const bool was_external = utils::HasExternalData(old_initializer)
+#if !defined(DISABLE_EXTERNAL_INITIALIZERS)
+                            || external_initializer_file_sources_.contains(initializer_name)
+#endif
+      ;
+  ORT_RETURN_IF_NOT(!must_replace_external || was_external,
                     "Trying to replace non-external initializer with external data");
 
   // New initializers data generally are within OrtValues
@@ -4494,6 +4502,9 @@ Status Graph::ReplaceInitializedTensorImpl(ONNX_NAMESPACE::TensorProto new_initi
   } else {
     ORT_IGNORE_RETURN_VALUE(ortvalue_initializers_.erase(initializer_name));
   }
+#if !defined(DISABLE_EXTERNAL_INITIALIZERS)
+  ORT_IGNORE_RETURN_VALUE(external_initializer_file_sources_.erase(initializer_name));
+#endif
 
   *target_initializer = std::move(new_initializer);
   if (is_sparse) {
@@ -4636,6 +4647,9 @@ Status Graph::InjectExternalInitializersFromFileSources(
             OrtMemoryInfo(CPU, OrtAllocatorType::OrtDeviceAllocator));
       }
       auto replacement = utils::TensorToTensorProto(*tensor, name, true);
+      const bool can_load_from_file_source =
+          (proto.data_type() != TensorProto_DataType_BOOL) &&
+          utils::HasExternalDataInMemory(replacement);
       OrtValue value;
       if (utils::HasExternalDataInMemory(replacement)) {
         if (mapping) {
@@ -4649,6 +4663,13 @@ Status Graph::InjectExternalInitializersFromFileSources(
       }
       ORT_RETURN_IF_ERROR(graph.ReplaceInitializedTensorImpl(
           std::move(replacement), std::move(value), /*must_replace_external=*/false, &proto));
+      if (can_load_from_file_source) {
+        graph.external_initializer_file_sources_.insert_or_assign(
+            name, ExternalInitializerFileSource{
+                      source->first,
+                      source->second,
+                      static_cast<int64_t>(info->GetOffset()), bytes});
+      }
       local_injected = true;
     }
     for (auto& node : graph.Nodes()) {
@@ -4860,6 +4881,34 @@ bool Graph::GetExternalInitializerInfo(const std::string& name, std::unique_ptr<
   return false;
 }
 
+bool Graph::GetExternalInitializerFileSource(const std::string& name,
+                                             ExternalInitializerFileSource& source,
+                                             bool check_outer_scope) const {
+#if !defined(ORT_MINIMAL_BUILD) && !defined(DISABLE_EXTERNAL_INITIALIZERS)
+  const ONNX_NAMESPACE::TensorProto* initializer = nullptr;
+  if (GetInitializedTensor(name, initializer)) {
+    const auto it = external_initializer_file_sources_.find(name);
+    if (it == external_initializer_file_sources_.end() || it->second.file == nullptr) {
+      return false;
+    }
+    source = it->second;
+    return true;
+  }
+
+  if (check_outer_scope && IsSubgraph()) {
+    if (IsOuterScopeValue(name)) {
+      return parent_graph_->GetExternalInitializerFileSource(name, source, check_outer_scope);
+    }
+  }
+  return false;
+#else
+  ORT_UNUSED_PARAMETER(name);
+  ORT_UNUSED_PARAMETER(source);
+  ORT_UNUSED_PARAMETER(check_outer_scope);
+  return false;
+#endif
+}
+
 void Graph::CleanAllInitializedTensors() noexcept {
   name_to_initial_tensor_.clear();
 #if !defined(DISABLE_SPARSE_TENSORS)
@@ -4877,6 +4926,9 @@ void Graph::CleanAllInitializedTensors() noexcept {
 #endif
 
   ortvalue_initializers_.clear();
+#if !defined(ORT_MINIMAL_BUILD) && !defined(DISABLE_EXTERNAL_INITIALIZERS)
+  external_initializer_file_sources_.clear();
+#endif
 }
 
 const ONNX_NAMESPACE::TensorProto* Graph::GetConstantInitializer(const std::string& initializer_name,
@@ -6638,11 +6690,24 @@ Status Graph::InlineIfSubgraph(bool condition_value, Node& if_node, const loggin
     // a findable OrtValue" is never broken.
     OrtValue src_ort_value;
     const bool had_ort_value = graph_to_inline.GetOrtValueInitializer(src_name, src_ort_value);
+#if !defined(ORT_MINIMAL_BUILD) && !defined(DISABLE_EXTERNAL_INITIALIZERS)
+    ExternalInitializerFileSource src_file_source;
+    const auto src_file_source_it = graph_to_inline.external_initializer_file_sources_.find(src_name);
+    const bool had_file_source = src_file_source_it != graph_to_inline.external_initializer_file_sources_.end();
+    if (had_file_source) {
+      src_file_source = std::move(src_file_source_it->second);
+    }
+#endif
 
     graph_to_inline.name_to_initial_tensor_.erase(src_name);
     if (had_ort_value) {
       graph_to_inline.ortvalue_initializers_.erase(src_name);
     }
+#if !defined(ORT_MINIMAL_BUILD) && !defined(DISABLE_EXTERNAL_INITIALIZERS)
+    if (had_file_source) {
+      graph_to_inline.external_initializer_file_sources_.erase(src_name);
+    }
+#endif
 
     const gsl::not_null<TensorProto*> tensor{graph_proto_->add_initializer()};
     *tensor = std::move(*initializer);
@@ -6665,6 +6730,11 @@ Status Graph::InlineIfSubgraph(bool condition_value, Node& if_node, const loggin
     if (had_ort_value) {
       ortvalue_initializers_.insert_or_assign(tensor->name(), std::move(src_ort_value));
     }
+#if !defined(ORT_MINIMAL_BUILD) && !defined(DISABLE_EXTERNAL_INITIALIZERS)
+    if (had_file_source) {
+      external_initializer_file_sources_.insert_or_assign(tensor->name(), std::move(src_file_source));
+    }
+#endif
 
     auto insert_result = name_to_initial_tensor_.emplace(tensor->name(), tensor);
     ORT_ENFORCE(insert_result.second, "Initializer name: ", tensor->name(), " from graph: ",

@@ -2,6 +2,9 @@
 // Licensed under the MIT License.
 
 #include "core/optimizer/unsqueeze_elimination.h"
+
+#include <utility>
+
 #include "core/common/logging/logging.h"
 #include "core/framework/ort_value.h"
 #include "core/framework/tensorprotoutils.h"
@@ -86,7 +89,13 @@ Status UnsqueezeElimination::Apply(Graph& graph, Node& node, RewriteRuleEffect& 
     ort_value.GetMutable<Tensor>()->Reshape(new_shape);
   }
 
+  Graph::ExternalInitializerFileSource file_source;
+  const bool has_file_source =
+      graph.GetExternalInitializerFileSource(tensor_proto.name(), file_source);
   auto& new_node_arg = graph_utils::AddInitializerWithOrtValue(graph, new_tensor_proto, ort_value);
+  if (has_file_source && utils::HasExternalDataInMemory(new_tensor_proto)) {
+    graph.SetExternalInitializerFileSource(new_tensor_proto.name(), std::move(file_source));
+  }
   graph_utils::ReplaceNodeWithInitializer(graph, node, new_node_arg);
 
   // Remove the Unsqueeze node and replace it with the initializer.
