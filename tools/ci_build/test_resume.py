@@ -1,6 +1,6 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
-"""Resume passing CTest groups and fixed GoogleTest shards on the same build.
+"""Resume passing test steps, CTest groups and fixed GoogleTest shards on the same build.
 
 A workflow run can rebuild the same commit on any attempt. Only split test
 jobs that download their build by immutable GitHub artifact ID may reuse
@@ -54,10 +54,11 @@ def load_resume_state(
     state_path: str | Path | None,
     *,
     expected_job_key: str,
+    allow_current_attempt: bool = False,
 ) -> dict[str, Any] | None:
-    """Accept only the preceding attempt's passes for the exact downloaded build."""
+    """Validate the previous attempt, or the current attempt while accumulating steps."""
     current = make_empty_state(expected_job_key)
-    if is_resume_disabled() or not state_path or current["attempt"] <= 1:
+    if is_resume_disabled() or not state_path:
         return None
     if not re.fullmatch(r"[1-9][0-9]*", current["build_artifact_id"]):
         return None
@@ -77,7 +78,10 @@ def load_resume_state(
     for key in ("run_id", "sha", "job_key", "build_artifact_id"):
         if not current[key] or data.get(key) != current[key]:
             return None
-    if type(data.get("attempt")) is not int or data["attempt"] != current["attempt"] - 1:
+    allowed_attempts = {current["attempt"] - 1}
+    if allow_current_attempt:
+        allowed_attempts.add(current["attempt"])
+    if type(data.get("attempt")) is not int or data["attempt"] < 1 or data["attempt"] not in allowed_attempts:
         return None
 
     passed = data.get("passed")
@@ -291,6 +295,12 @@ def _build_cli() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="ONNX Runtime minimal unit-level CI test resume helper.")
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
+    step = sub.add_parser("run-step", help="Run one independent test step against a downloaded build.")
+    step.add_argument("--step-id", required=True)
+    step.add_argument("--state-file", type=Path, required=True)
+    step.add_argument("--job-key", required=True)
+    step.add_argument("command", nargs=argparse.REMAINDER)
+
     run_ctest = sub.add_parser(
         "run-ctest-sharded",
         help="Run CTest with independent resume units for non-sharded targets and fixed GoogleTest shards.",
@@ -320,6 +330,22 @@ def _build_cli() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_cli().parse_args(argv)
+    if args.subcommand == "run-step":
+        command = args.command[1:] if args.command[:1] == ["--"] else args.command
+        if not command:
+            raise SystemExit("run-step requires a command after --")
+        state = make_empty_state(args.job_key)
+        prior = load_resume_state(args.state_file, expected_job_key=args.job_key, allow_current_attempt=True)
+        if prior is not None:
+            state["passed"] = prior["passed"]
+        return run_resumable_step(
+            step_id=args.step_id,
+            state_file=args.state_file,
+            state=state,
+            command=command,
+            cwd=os.getcwd(),
+        )
+
     if args.subcommand == "run-ctest-sharded":
         return run_ctest_sharded(
             state_file=args.state_file,

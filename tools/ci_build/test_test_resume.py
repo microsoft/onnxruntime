@@ -77,6 +77,50 @@ class TestResumeStateValidation(unittest.TestCase):
 
 @mock.patch.dict(os.environ, RESUME_ENV)
 class TestStepAndShardResume(unittest.TestCase):
+    @mock.patch.dict(os.environ, {"GITHUB_RUN_ID": "22", "GITHUB_SHA": "abc", "GITHUB_RUN_ATTEMPT": "1"})
+    def test_multiple_steps_resume_only_on_the_same_build(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "state.json"
+
+            def run(unit, code):
+                return test_resume.main(
+                    [
+                        "run-step",
+                        "--job-key",
+                        "web",
+                        "--state-file",
+                        str(path),
+                        "--step-id",
+                        unit,
+                        "--",
+                        sys.executable,
+                        "-c",
+                        f"raise SystemExit({code})",
+                    ]
+                )
+
+            self.assertEqual(run("first", 0), 0)
+            self.assertEqual(run("second", 0), 0)
+            self.assertEqual(run("last", 7), 7)
+            saved = path.read_bytes()
+            self.assertEqual(json.loads(saved)["passed"], ["first", "second"])
+            os.environ["GITHUB_RUN_ATTEMPT"] = "2"
+            self.assertEqual(run("first", 1), 0)
+            self.assertEqual(run("second", 1), 0)
+            self.assertEqual(run("last", 8), 8)
+            self.assertEqual(json.loads(path.read_bytes())["attempt"], 2)
+            for override in (
+                {"GITHUB_SHA": "changed"},
+                {"GITHUB_RUN_ID": "23"},
+                {"ORT_TEST_BUILD_ARTIFACT_ID": "999"},
+                {"ORT_TEST_BUILD_ARTIFACT_ID": ""},
+                {"ORT_DISABLE_TEST_RESUME": "1"},
+            ):
+                with self.subTest(override=override), mock.patch.dict(os.environ, override):
+                    path.write_bytes(saved)
+                    self.assertEqual(run("first", 9), 9)
+                    self.assertEqual(json.loads(path.read_bytes())["passed"], [])
+
     def test_run_ctest_sharded_persists_passing_units_and_reruns_only_failed_shard(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
@@ -250,17 +294,21 @@ class TestStepAndShardResume(unittest.TestCase):
                 [{"name": "onnxruntime_provider_test", "total": "2", "index": "1", "plugin": "webgpu_plugin"}],
             )
 
-            # A new or unidentified build must rerun even previously passing units.
-            # Keep run, SHA, job, and input state identical for each retry.
+            # Change one identity at a time. Even a previously passing shard must run and expose a new failure.
             previous = state_file.read_bytes()
-            for artifact_id, disable in (("67890", ""), ("", ""), ("12345", "1")):
+            for sha, artifact_id, disable in (
+                ("new-commit", "12345", ""),
+                ("sha88", "67890", ""),
+                ("sha88", "", ""),
+                ("sha88", "12345", "1"),
+            ):
                 with (
-                    self.subTest(artifact_id=artifact_id, disable=disable),
+                    self.subTest(sha=sha, artifact_id=artifact_id, disable=disable),
                     mock.patch.dict(
                         os.environ,
                         {
                             "GITHUB_RUN_ID": "88",
-                            "GITHUB_SHA": "sha88",
+                            "GITHUB_SHA": sha,
                             "GITHUB_RUN_ATTEMPT": "3",
                             "ORT_TEST_BUILD_ARTIFACT_ID": artifact_id,
                             "ORT_DISABLE_TEST_RESUME": disable,
@@ -282,6 +330,7 @@ class TestStepAndShardResume(unittest.TestCase):
                     runs = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
                     self.assertEqual(runs, recs1)
                     saved = json.loads(state_file.read_text(encoding="utf-8"))
+                    self.assertEqual(saved["sha"], sha)
                     self.assertEqual(saved["build_artifact_id"], artifact_id)
                     self.assertNotIn("ctest-onnxruntime_provider_test-shard-1", saved["passed"])
 
@@ -403,11 +452,6 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
 
     def test_only_split_jobs_downloading_the_same_build_can_resume(self):
         workflows = ROOT / ".github/workflows"
-        for filename in ("macos-ci-build-and-test-workflow.yml", "windows-web-ci-workflow.yml"):
-            workflow = (workflows / filename).read_text(encoding="utf-8")
-            self.assertNotIn("test-resume", workflow)
-            self.assertNotIn("test_resume.py", workflow)
-
         jobs = yaml.safe_load((workflows / "windows_webgpu.yml").read_text(encoding="utf-8"))["jobs"]
         for variant in ("", "plugin_", "static_plugin_"):
             with self.subTest(variant=variant):
@@ -429,7 +473,96 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
                     for option in job["strategy"]["matrix"]["vcpkg_option"]:
                         self.assertIn(f"matrix.vcpkg_option == '{option}'", producer["outputs"][option])
                         self.assertIn("steps.upload.outputs.artifact-id", producer["outputs"][option])
-                    self.assertTrue(any(step.get("run") == "npm test -- --timeout=90000" for step in job["steps"]))
+                    self.assertIn("js/node-tests.tar", upload["with"]["path"])
+                    self.assertIn("js/node/dist", str(producer["steps"]))
+                    self.assertIn("mocha ./test/test-main --timeout=90000", str(job["steps"]))
+                    self.assertNotIn("npm test", str(job["steps"]))
+
+        for check, gate in (
+            ("webgpu_packaging_tests", "webgpu_build_x64_RelWithDebInfo"),
+            ("webgpu_dawn_package_validation", "webgpu_dawn_package_build_x64_RelWithDebInfo"),
+        ):
+            self.assertIn(check, jobs[gate]["needs"])
+            self.assertIn(f"needs.{check}.result", str(jobs[gate]["steps"]))
+            self.assertNotIn("--build ", str(jobs[check]["steps"]))
+
+    def _check_test_job(self, jobs, job_id):
+        job = jobs[job_id]
+        build = jobs[job["needs"]]
+        upload = next(step for step in build["steps"] if step.get("id") == "upload")
+        self.assertIn("actions/upload-artifact@", upload["uses"])
+        self.assertIn(f"needs.{job['needs']}.outputs", job["env"]["ORT_TEST_BUILD_ARTIFACT_ID"])
+        self.assertIn("steps.upload.outputs.artifact-id", str(build["outputs"]))
+        download = next(step for step in job["steps"] if "actions/download-artifact@" in step.get("uses", ""))
+        self.assertEqual(download["with"]["artifact-ids"], "${{ env.ORT_TEST_BUILD_ARTIFACT_ID }}")
+        self.assertIn("env.ORT_TEST_BUILD_ARTIFACT_ID == ''", download["with"]["name"])
+        self.assertIn(f"needs.{job['needs']}.result != 'success'", job["steps"][0]["if"])
+        self.assertEqual(job["steps"][0]["run"], "exit 1")
+        commands = [step.get("run", "") for step in job["steps"]]
+        self.assertFalse(any("npm test" in cmd or "build.py --build" in cmd for cmd in commands))
+        self.assertIn("npm pkg delete scripts.prepare", str(commands))
+        return upload["with"]["path"]
+
+    def test_macos_webgpu_only_splits_native_tests(self):
+        jobs = yaml.safe_load(
+            (ROOT / ".github/workflows/macos-ci-build-and-test-workflow.yml").read_text(encoding="utf-8")
+        )["jobs"]
+        self._check_test_job(jobs, "webgpu-test")
+        build, test = jobs["build-and-test"], jobs["webgpu-test"]
+        self.assertEqual(build["strategy"], test["strategy"])
+        self.assertIn("inputs.use_webgpu", test["if"])
+        self.assertIn("!inputs.use_webgpu", build["steps"][-1]["if"])
+        self.assertIn(
+            "matrix.machine == matrix.target", next(step for step in build["steps"] if step.get("id") == "upload")["if"]
+        )
+        for step in test["steps"][1:]:
+            self.assertIn("matrix.machine == matrix.target", step["if"])
+        for required in (
+            "update_ctest_path.py",
+            "build.py --test --skip_nodejs_tests",
+            "mocha ./test/test-main",
+            "test_webgpu_matmul.py",
+        ):
+            self.assertIn(required, str(test["steps"]))
+
+    def test_browser_suites_have_matching_build_and_execution_conditions(self):
+        jobs = yaml.safe_load((ROOT / ".github/workflows/windows-web-ci-workflow.yml").read_text(encoding="utf-8"))[
+            "jobs"
+        ]
+        build = jobs["prepare_onnxruntime_web"]
+        prepared = {}
+        for step in build["steps"]:
+            output = step.get("env", {}).get("ORT_WEB_TEST_PREPARE_DIR")
+            if output:
+                self.assertIn("-e=chrome", step["run"])
+                prepared[Path(output).name] = step.get("if")
+        self.assertEqual(len(prepared), 13)
+        self.assertEqual({name for name, condition in prepared.items() if condition}, {"wasm-proxy", "webgpu-ep-proxy"})
+        for job_id in ("build_onnxruntime_web", "test_onnxruntime_web_webnn"):
+            paths = self._check_test_job(jobs, job_id)
+            for required in (
+                "js/web/test-bundles",
+                "js/web/script/run-prebuilt-browser-test.js",
+                "js/web/dist/ort-*.wasm",
+                "js/web/dist/ort-*.mjs",
+                "js/node-tests.tar",
+            ):
+                self.assertIn(required, paths)
+            for step in jobs[job_id]["steps"]:
+                command = step.get("run", "")
+                if "node script/run-prebuilt-browser-test.js " in command:
+                    suite = command.split()[-1]
+                    self.assertEqual(step.get("if"), prepared.pop(suite))
+                    if suite == "webgpu-ep" or suite.startswith("webnn-"):
+                        self.assertNotIn("run-step", command)
+                    else:
+                        self.assertIn(f"--step-id {suite} ", command)
+        self.assertFalse(prepared)
+        steps = jobs["build_onnxruntime_web"]["steps"]
+        shader = next(i for i, step in enumerate(steps) if "validate-shader-key" in step.get("uses", ""))
+        self.assertTrue(steps[shader - 1]["run"].endswith(" webgpu-ep"))
+        self.assertIn("Debug", steps[shader]["if"])
+        self.assertTrue(any("test:e2e" in step.get("run", "") and "Release" in step["if"] for step in steps))
 
     def test_restore_action_validates_download_outcome_and_malformed_state(self):
         action = yaml.safe_load(
