@@ -15,6 +15,7 @@
 #include "core/flatbuffers/flatbuffers_utils.h"
 #include "core/framework/ort_value.h"
 #include "core/framework/tensor.h"
+#include "core/framework/tensor_external_data_info.h"
 #include "core/framework/tensorprotoutils.h"
 #include "core/graph/model.h"
 #include "core/graph/model_editor_api_types.h"
@@ -99,6 +100,41 @@ static Status ValidateFileSourceModel(const ModelProto& model) {
                       "File-source loading does not support external data in model-local functions.");
         ORT_RETURN_IF(in_graph_list && has_external_location(tensor),
                       "File-source loading does not support external data in graph-list attributes.");
+#if !defined(DISABLE_EXTERNAL_INITIALIZERS)
+        if (has_external_location(tensor)) {
+          const auto find_nonempty_embedded_field = [](const TensorProto& proto) -> const char* {
+            if (!proto.float_data().empty()) return "float_data";
+            if (!proto.int32_data().empty()) return "int32_data";
+            if (!proto.string_data().empty()) return "string_data";
+            if (!proto.int64_data().empty()) return "int64_data";
+            if (!proto.raw_data().empty()) return "raw_data";
+            if (!proto.double_data().empty()) return "double_data";
+            if (!proto.uint64_data().empty()) return "uint64_data";
+            return nullptr;
+          };
+          if (const char* value_field = find_nonempty_embedded_field(tensor)) {
+            return ORT_MAKE_STATUS(
+                ONNXRUNTIME, FAIL,
+                "Data of TensorProto ( tensor name: ", tensor.name(),
+                ") is stored externally and should not have data field.", value_field);
+          }
+          ORT_RETURN_IF(utils::HasString(tensor),
+                        "External initializer file sources do not support string tensors.");
+          std::unique_ptr<ExternalDataInfo> info;
+          ORT_RETURN_IF_ERROR(ExternalDataInfo::Create(tensor.external_data(), info));
+          PathString normalized_location;
+          const auto normalize_status =
+              ExternalDataInfo::NormalizeRelativeFileSourceKey(info->GetRelPath(), normalized_location);
+          ORT_RETURN_IF(!normalize_status.IsOK(),
+                        "Invalid external initializer location for tensor ", tensor.name(), ": ",
+                        ORT_TSTR_CONVERT_TO_PRINTABLE_STRING(info->GetRelPath()));
+          size_t bytes = 0;
+          ORT_RETURN_IF_ERROR(utils::GetSizeInBytesFromTensorProto<0>(tensor, &bytes));
+          ORT_RETURN_IF(info->GetOffset() < 0 ||
+                            (info->GetLength() != 0 && info->GetLength() != bytes),
+                        "Invalid registered external initializer range: ", tensor.name());
+        }
+#endif
       }
       for (const auto& tensor : graph->sparse_initializer()) {
         ORT_RETURN_IF(!initializer_names.insert(tensor.values().name()).second,
@@ -144,21 +180,14 @@ static Status ValidateFileSourceModel(const ModelProto& model) {
 #if !defined(DISABLE_EXTERNAL_INITIALIZERS)
 static Status InjectFileSourcesAndCpuOverrides(Graph& graph, const ModelOptions& options) {
   if (options.external_initializers != nullptr && !options.external_initializers->empty()) {
-    InlinedHashMap<std::string, OrtValue> cpu_overrides;
-    cpu_overrides.reserve(options.external_initializers->size());
     for (const auto& [name, value] : *options.external_initializers) {
-      if (value.Get<Tensor>().Location().device.Type() == OrtDevice::CPU) {
-        cpu_overrides.emplace(name, value);
-      }
+      ORT_RETURN_IF(
+          value.Get<Tensor>().Location().device.Type() != OrtDevice::CPU,
+          "External initializer overrides must reside on CPU when external initializer file handles are used: ",
+          name);
     }
-    if (!cpu_overrides.empty()) {
-      ORT_RETURN_IF_ERROR(graph.InjectExternalInitializedTensors(
-          cpu_overrides, options.use_external_initializer_buffers_directly));
-      for (const auto& [name, unused_value] : cpu_overrides) {
-        (void)unused_value;
-        options.external_initializers->erase(name);
-      }
-    }
+    ORT_RETURN_IF_ERROR(graph.InjectExternalInitializedTensors(
+        *options.external_initializers, options.use_external_initializer_buffers_directly));
   }
   return graph.InjectExternalInitializersFromFileSources(*options.external_initializer_file_sources);
 }

@@ -1250,7 +1250,7 @@ common::Status InferenceSession::LoadWithLoader(std::function<common::Status(std
 
 #if !defined(ORT_MINIMAL_BUILD)
 static ModelOptions MakeSessionModelOptions(
-    SessionOptions& session_options,
+    const SessionOptions& session_options,
     bool allow_released_opsets_only,
     bool strict_shape_type_inference,
     CheckLoadCancellationFn check_load_cancellation_fn) {
@@ -3026,23 +3026,28 @@ common::Status InferenceSession::Initialize() {
                                           kOrtSessionOptionsConfigUseExternalInitializerFileBuffersDirectly, "0") ==
                                       "1";
     if (!session_options_.external_initializers.empty()) {
-      for (auto& [name, value] : session_options_.external_initializers) {
-        const auto& tensor = value.Get<Tensor>();
-        if (tensor.Location().device.Type() != OrtDevice::CPU) {
+      if (graph.FileSourceInitializersProcessed()) {
+        // Validated CPU overrides were already injected during Model construction.
+        InlinedHashMap<std::string, OrtValue>{}.swap(session_options_.external_initializers);
+      } else {
+        for (auto& [name, value] : session_options_.external_initializers) {
+          const auto& tensor = value.Get<Tensor>();
+          if (tensor.Location().device.Type() != OrtDevice::CPU) {
 #ifdef ENABLE_STRIDED_TENSORS
-          ORT_RETURN_IF_NOT(tensor.IsContiguous(), "External initializer ", name, " must be contiguous.");
+            ORT_RETURN_IF_NOT(tensor.IsContiguous(), "External initializer ", name, " must be contiguous.");
 #endif
-          ORT_RETURN_IF_NOT(!tensor.IsDataTypeString(),
-                            "External initializer ", name, " cannot be a device string tensor.");
-          // Graph optimizers and shape inference require host-readable initializer data.
-          Tensor cpu_tensor(tensor.DataType(), tensor.Shape(), CPUAllocator::DefaultInstance());
-          ORT_RETURN_IF_ERROR_SESSIONID_(data_transfer_mgr_.CopyTensor(tensor, cpu_tensor));
-          Tensor::InitOrtValue(std::move(cpu_tensor), value);
+            ORT_RETURN_IF_NOT(!tensor.IsDataTypeString(),
+                              "External initializer ", name, " cannot be a device string tensor.");
+            // Graph optimizers and shape inference require host-readable initializer data.
+            Tensor cpu_tensor(tensor.DataType(), tensor.Shape(), CPUAllocator::DefaultInstance());
+            ORT_RETURN_IF_ERROR_SESSIONID_(data_transfer_mgr_.CopyTensor(tensor, cpu_tensor));
+            Tensor::InitOrtValue(std::move(cpu_tensor), value);
+          }
         }
+        ORT_RETURN_IF_ERROR_SESSIONID_(
+            graph.InjectExternalInitializedTensors(session_options_.external_initializers, use_buffers_directly));
+        InlinedHashMap<std::string, OrtValue>{}.swap(session_options_.external_initializers);
       }
-      ORT_RETURN_IF_ERROR_SESSIONID_(
-          graph.InjectExternalInitializedTensors(session_options_.external_initializers, use_buffers_directly));
-      InlinedHashMap<std::string, OrtValue>{}.swap(session_options_.external_initializers);
     }
 
     if (!session_options_.external_initializer_files_mmap.empty()) {

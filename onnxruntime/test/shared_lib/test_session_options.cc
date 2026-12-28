@@ -1670,6 +1670,33 @@ TEST_F(FileSourcesSessionOptionsTest, FileSourcesSupportAddExternalInitializersO
     for (size_t i = 0; i < overridden_data.size(); ++i) {
       EXPECT_FLOAT_EQ(actual[0].GetTensorData<float>()[i], overridden_data[i]);
     }
+
+    // Overriding an initializer with a malformed original external_data location must still be rejected.
+    SetExternalFile(*x_init, "../escape_weights.bin");
+    const auto bad_override_bytes = reshape_model.SerializeAsString();
+    EXPECT_FALSE(TryCreateSessionFromArray(
+                     api_, env, bad_override_bytes.data(), bad_override_bytes.size(), options)
+                     .IsOK());
+
+    // Non-CPU AddExternalInitializers overrides must be rejected in both registration orders.
+    auto fake_gpu_memory = Ort::MemoryInfo{"Cuda", OrtDeviceAllocator, 0, OrtMemTypeDefault};
+    auto fake_gpu_tensor = Ort::Value::CreateTensor<float>(
+        fake_gpu_memory, overridden_data.data(), overridden_data.size(), data_shape, 1);
+    const OrtValue* raw_gpu_val = fake_gpu_tensor;
+    const char* override_name = "X";
+
+    Ort::SessionOptions handles_first;
+    Ort::ThrowOnError(api_->SessionOptionsSetExternalInitializerFileHandles(handles_first, nullptr, nullptr, 0));
+    Ort::Status gpu_after_handles{api_->AddExternalInitializers(handles_first, &override_name, &raw_gpu_val, 1)};
+    ASSERT_FALSE(gpu_after_handles.IsOK());
+    EXPECT_EQ(gpu_after_handles.GetErrorCode(), ORT_INVALID_ARGUMENT);
+
+    Ort::SessionOptions gpu_first;
+    Ort::ThrowOnError(api_->AddExternalInitializers(gpu_first, &override_name, &raw_gpu_val, 1));
+    Ort::Status handles_after_gpu{
+        api_->SessionOptionsSetExternalInitializerFileHandles(gpu_first, nullptr, nullptr, 0)};
+    ASSERT_FALSE(handles_after_gpu.IsOK());
+    EXPECT_EQ(handles_after_gpu.GetErrorCode(), ORT_INVALID_ARGUMENT);
   }
 }
 

@@ -6,6 +6,7 @@
 #include "core/common/logging/logging.h"
 #include "core/common/string_utils.h"
 #include "core/framework/ort_value.h"
+#include "core/framework/tensor.h"
 #include "core/framework/tensor_external_data_info.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 
@@ -53,6 +54,13 @@ Status SessionOptions::AddExternalInitializers(gsl::span<const std::string> name
   external_initializers.reserve(external_initializers.size() + init_num);
   for (size_t i = 0; i < init_num; ++i) {
     ORT_RETURN_IF_ERROR(CheckInitializer(names[i].c_str(), &values[i]));
+    if (external_initializer_file_sources &&
+        values[i].Get<Tensor>().Location().device.Type() != OrtDevice::CPU) {
+      return ORT_MAKE_STATUS(
+          ONNXRUNTIME, INVALID_ARGUMENT,
+          "External initializer overrides must reside on CPU when external initializer file handles are used: ",
+          names[i]);
+    }
     bool result = external_initializers.emplace(names[i], values[i]).second;
     if (!result) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "An OrtValue for this name has already been added: ", names[i]);

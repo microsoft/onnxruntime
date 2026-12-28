@@ -4402,9 +4402,6 @@ void Graph::RemoveInitializedTensor(const std::string& tensor_name) {
 
     // doesn't matter if it existed or not
     ORT_IGNORE_RETURN_VALUE(ortvalue_initializers_.erase(tensor_name));
-#if !defined(ORT_MINIMAL_BUILD) && !defined(DISABLE_EXTERNAL_INITIALIZERS)
-    ORT_IGNORE_RETURN_VALUE(injected_external_initializer_names_.erase(tensor_name));
-#endif
 
     SetGraphResolveNeeded();
   } else {
@@ -4450,12 +4447,7 @@ Status Graph::ReplaceInitializedTensorImpl(ONNX_NAMESPACE::TensorProto new_initi
 
   // This check ensures that we are replacing the right initializer than the users wants to
   // replace data that is on disk with a reference to data in memory.
-  const bool was_external = utils::HasExternalData(old_initializer)
-#if !defined(DISABLE_EXTERNAL_INITIALIZERS)
-                            || injected_external_initializer_names_.contains(initializer_name)
-#endif
-      ;
-  ORT_RETURN_IF_NOT(!must_replace_external || was_external,
+  ORT_RETURN_IF_NOT(!must_replace_external || utils::HasExternalData(old_initializer),
                     "Trying to replace non-external initializer with external data");
 
   // New initializers data generally are within OrtValues
@@ -4502,9 +4494,6 @@ Status Graph::ReplaceInitializedTensorImpl(ONNX_NAMESPACE::TensorProto new_initi
   } else {
     ORT_IGNORE_RETURN_VALUE(ortvalue_initializers_.erase(initializer_name));
   }
-#if !defined(DISABLE_EXTERNAL_INITIALIZERS)
-  ORT_IGNORE_RETURN_VALUE(injected_external_initializer_names_.erase(initializer_name));
-#endif
 
   *target_initializer = std::move(new_initializer);
   if (is_sparse) {
@@ -4660,7 +4649,6 @@ Status Graph::InjectExternalInitializersFromFileSources(
       }
       ORT_RETURN_IF_ERROR(graph.ReplaceInitializedTensorImpl(
           std::move(replacement), std::move(value), /*must_replace_external=*/false, &proto));
-      graph.injected_external_initializer_names_.insert(name);
       local_injected = true;
     }
     for (auto& node : graph.Nodes()) {
@@ -4684,7 +4672,9 @@ Status Graph::InjectExternalInitializersFromFileSources(
     return Status::OK();
   };
   bool root_injected = false;
-  return inject_recursive(inject_recursive, *this, root_injected);
+  ORT_RETURN_IF_ERROR(inject_recursive(inject_recursive, *this, root_injected));
+  file_source_initializers_processed_ = true;
+  return Status::OK();
 }
 
 Status Graph::InjectExternalInitializersFromFilesInMemory(
@@ -4887,9 +4877,6 @@ void Graph::CleanAllInitializedTensors() noexcept {
 #endif
 
   ortvalue_initializers_.clear();
-#if !defined(ORT_MINIMAL_BUILD) && !defined(DISABLE_EXTERNAL_INITIALIZERS)
-  injected_external_initializer_names_.clear();
-#endif
 }
 
 const ONNX_NAMESPACE::TensorProto* Graph::GetConstantInitializer(const std::string& initializer_name,
@@ -6651,10 +6638,6 @@ Status Graph::InlineIfSubgraph(bool condition_value, Node& if_node, const loggin
     // a findable OrtValue" is never broken.
     OrtValue src_ort_value;
     const bool had_ort_value = graph_to_inline.GetOrtValueInitializer(src_name, src_ort_value);
-#if !defined(ORT_MINIMAL_BUILD) && !defined(DISABLE_EXTERNAL_INITIALIZERS)
-    const bool had_injected_external =
-        graph_to_inline.injected_external_initializer_names_.erase(src_name) > 0;
-#endif
 
     graph_to_inline.name_to_initial_tensor_.erase(src_name);
     if (had_ort_value) {
@@ -6682,11 +6665,6 @@ Status Graph::InlineIfSubgraph(bool condition_value, Node& if_node, const loggin
     if (had_ort_value) {
       ortvalue_initializers_.insert_or_assign(tensor->name(), std::move(src_ort_value));
     }
-#if !defined(ORT_MINIMAL_BUILD) && !defined(DISABLE_EXTERNAL_INITIALIZERS)
-    if (had_injected_external) {
-      injected_external_initializer_names_.insert(tensor->name());
-    }
-#endif
 
     auto insert_result = name_to_initial_tensor_.emplace(tensor->name(), tensor);
     ORT_ENFORCE(insert_result.second, "Initializer name: ", tensor->name(), " from graph: ",

@@ -14,6 +14,8 @@
 #include "core/common/inlined_containers.h"
 #include "core/common/path_string.h"
 #include "core/framework/error_code_helper.h"
+#include "core/framework/ort_value.h"
+#include "core/framework/tensor.h"
 #include "core/framework/tensor_external_data_info.h"
 #include "core/graph/onnx_protobuf.h"
 #include "core/session/abi_session_options_impl.h"
@@ -663,6 +665,13 @@ ORT_API_STATUS_IMPL(OrtApis::SessionOptionsSetExternalInitializerFileHandles, _I
                     ORT_INVALID_ARGUMENT, "Invalid external initializer file-source arguments");
   ORT_API_RETURN_IF(!options->value.external_initializer_files_mmap.empty(),
                     ORT_INVALID_ARGUMENT, "Cannot combine external initializer buffers and file sources");
+  for (const auto& [override_name, override_val] : options->value.external_initializers) {
+    ORT_API_RETURN_IF(
+        override_val.Get<onnxruntime::Tensor>().Location().device.Type() != OrtDevice::CPU,
+        ORT_INVALID_ARGUMENT,
+        "External initializer overrides must reside on CPU when external initializer file handles are used: ",
+        override_name);
+  }
   auto sources = std::make_shared<
       onnxruntime::InlinedHashMap<onnxruntime::PathString, std::shared_ptr<onnxruntime::RandomAccessFile>>>();
   for (size_t i = 0; i < count; ++i) {

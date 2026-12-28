@@ -43,7 +43,7 @@ struct ModelOptions {
 #if !defined(ORT_MINIMAL_BUILD)
   std::shared_ptr<const InlinedHashMap<PathString, std::shared_ptr<RandomAccessFile>>>
       external_initializer_file_sources;
-  InlinedHashMap<std::string, OrtValue>* external_initializers = nullptr;
+  const InlinedHashMap<std::string, OrtValue>* external_initializers = nullptr;
   bool use_external_initializer_buffers_directly = false;
 #endif
 
