@@ -2536,7 +2536,13 @@ execution provider)pbdoc");
           } else if (key == "initial_growth_chunk_size_bytes") {
             ort_arena_cfg->initial_growth_chunk_size_bytes = kvp.second.cast<int>();
           } else if (key == "max_power_of_two_extend_bytes") {
-            ort_arena_cfg->max_power_of_two_extend_bytes = kvp.second.cast<int>();
+            ort_arena_cfg->max_power_of_two_extend_bytes = kvp.second.cast<int64_t>();
+          } else if (key == "use_cuda_mempool") {
+            ort_arena_cfg->use_cuda_mempool = kvp.second.cast<int>();
+          } else if (key == "cuda_mempool_release_threshold") {
+            ort_arena_cfg->cuda_mempool_release_threshold = kvp.second.cast<uint64_t>();
+          } else if (key == "cuda_mempool_bytes_to_keep_on_shrink") {
+            ort_arena_cfg->cuda_mempool_bytes_to_keep_on_shrink = kvp.second.cast<size_t>();
           } else {
             ORT_THROW("Invalid OrtArenaCfg option: ", key);
           }
@@ -2548,7 +2554,10 @@ execution provider)pbdoc");
       .def_readwrite("initial_chunk_size_bytes", &OrtArenaCfg::initial_chunk_size_bytes)
       .def_readwrite("max_dead_bytes_per_chunk", &OrtArenaCfg::max_dead_bytes_per_chunk)
       .def_readwrite("initial_growth_chunk_size_bytes", &OrtArenaCfg::initial_growth_chunk_size_bytes)
-      .def_readwrite("max_power_of_two_extend_bytes", &OrtArenaCfg::max_power_of_two_extend_bytes);
+      .def_readwrite("max_power_of_two_extend_bytes", &OrtArenaCfg::max_power_of_two_extend_bytes)
+      .def_readwrite("use_cuda_mempool", &OrtArenaCfg::use_cuda_mempool)
+      .def_readwrite("cuda_mempool_release_threshold", &OrtArenaCfg::cuda_mempool_release_threshold)
+      .def_readwrite("cuda_mempool_bytes_to_keep_on_shrink", &OrtArenaCfg::cuda_mempool_bytes_to_keep_on_shrink);
 
   py::class_<OrtMemoryInfo> ort_memory_info_binding(m, "OrtMemoryInfo");
   ort_memory_info_binding.def(
