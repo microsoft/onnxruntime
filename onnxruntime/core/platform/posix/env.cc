@@ -39,6 +39,7 @@ limitations under the License.
 #include <climits>
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <thread>
 #include <utility>  // for std::forward

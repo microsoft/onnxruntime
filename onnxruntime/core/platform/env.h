@@ -156,6 +156,10 @@ class RandomAccessFile {
 #if !defined(ORT_MINIMAL_BUILD) || defined(ENABLE_D3D12_FILE_LOADING)
   /**
    * Return the underlying native handle for this open file, or `std::nullopt` when unavailable.
+   *
+   * Ownership remains with `*this`: callers must not close the returned handle, it remains valid
+   * only while `*this` is alive, and callers must not modify shared open-file state such as the
+   * file cursor or descriptor status flags (use positional operations or reopen an independent handle).
    */
   virtual std::optional<OrtFileHandle> GetNativeHandle() const noexcept { return std::nullopt; }
 #endif
@@ -360,8 +364,9 @@ class Env {
   /**
    * Create a `RandomAccessFile` backed by a duplicate of `handle`.
    *
-   * - `handle` is borrowed: on success, the returned `RandomAccessFile` owns a duplicated OS handle
-   *   and the caller retains ownership of `handle`.
+   * - `handle` is borrowed: on success, the returned `RandomAccessFile` owns a duplicated OS handle,
+   *   the caller retains ownership of `handle`, and `Read` / `Map` operations on the returned file
+   *   preserve the caller's file cursor.
    * - `handle` must refer to a regular file: on Windows, a readable disk `HANDLE` (duplicated with
    *   read-only access); on supported POSIX platforms, a file descriptor already opened read-only
    *   (`O_RDONLY`, without `O_PATH` or `O_DIRECT`). On POSIX, destroying the returned `RandomAccessFile`

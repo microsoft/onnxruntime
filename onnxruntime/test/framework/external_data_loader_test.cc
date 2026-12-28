@@ -632,7 +632,7 @@ TEST(ExternalDataLoaderManagerTest, CreateRandomAccessFileFromHandleReadPreserve
   constexpr size_t kPayloadBytes = 5 * 1024 * 1024 + 123;
   std::string payload(kPayloadBytes, '\0');
   for (size_t i = 0; i < payload.size(); ++i) {
-    payload[i] = static_cast<char>((i * 131 + 17) & 0xFF);
+    payload[i] = static_cast<char>(((i * 131) ^ (i >> 8) ^ (i >> 16) ^ (i >> 22)) & 0xFF);
   }
   ASSERT_NO_FATAL_FAILURE(WriteTestFile(payload, data_path, data_deleter));
 

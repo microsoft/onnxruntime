@@ -22,6 +22,7 @@ limitations under the License.
 #include "core/common/inlined_containers.h"
 #include <Windows.h>
 #include <filesystem>
+#include <memory>
 
 namespace onnxruntime {
 
