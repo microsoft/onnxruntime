@@ -22,7 +22,7 @@ __global__ void QsaPrepareKeysKernel(const TState* keys, const int32_t* present_
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int warp = static_cast<int>(threadIdx.x) >> 5;
   const int warps = static_cast<int>(blockDim.x) >> 5;
-  float largest = 0.0f;
+  uint32_t largest = 0;  // nonnegative floats, infinity and NaN order like their bits
   for (int key = static_cast<int>(blockIdx.x) * warps + warp; key < count; key += static_cast<int>(gridDim.x) * warps) {
     const float4 v = LoadQsaVector4(keys + static_cast<int64_t>(key) * kQwenHeadSize + lane * 4);
     const half2 rounded[2] = {__floats2half2_rn(v.x, v.y), __floats2half2_rn(v.z, v.w)};
@@ -31,11 +31,12 @@ __global__ void QsaPrepareKeysKernel(const TState* keys, const int32_t* present_
     float square = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) square += __shfl_xor_sync(0xffffffffu, square, offset);
-    // Reversed comparison: a NaN norm is kept and disables the first pass.
-    if (!(square <= largest)) largest = square;
+    largest = max(largest, __float_as_uint(square) & 0x7fffffffu);
   }
-  // Nonnegative floats, infinity and NaN order like their bits.
-  if (lane == 0) atomicMax(reinterpret_cast<uint32_t*>(result), __float_as_uint(sqrtf(largest)) & 0x7fffffffu);
+  // A NaN stays the largest one and disables the first pass.
+  if (lane == 0) {
+    atomicMax(reinterpret_cast<uint32_t*>(result), __float_as_uint(sqrtf(__uint_as_float(largest))) & 0x7fffffffu);
+  }
 }
 
 constexpr int kTwoPassThreads = 256;      // one per histogram bucket
@@ -68,8 +69,8 @@ __global__ void __launch_bounds__(kTwoPassThreads)
   __shared__ float head_squares[kWarps];
   __shared__ int warp_totals[kWarps];
   __shared__ uint32_t prefix;
-  __shared__ uint32_t next_block;
   __shared__ int remaining;
+  __shared__ int sharing;
   __shared__ int count;
   __shared__ int above_floor;
   __shared__ int uncertain_count;
@@ -80,8 +81,12 @@ __global__ void __launch_bounds__(kTwoPassThreads)
   const auto sort_key = [](float score) { return static_cast<uint32_t>(topk::PackStableSortKey(score, 0) >> 32); };
   const auto key_score = [](uint32_t key) { return topk::UnpackStableSortScore(static_cast<uint64_t>(key) << 32); };
   const auto add_to_histogram = [&](uint32_t bucket) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     const unsigned int peers = __match_any_sync(__activemask(), bucket);
     if (lane == __ffs(peers) - 1) atomicAdd(&histogram[bucket], static_cast<uint32_t>(__popc(peers)));
+#else
+    atomicAdd(&histogram[bucket], 1u);
+#endif
   };
   // The sum of v over the threads up to this one. The caller must not depend on warp_totals.
   const auto inclusive_scan = [&](int v) {
@@ -99,7 +104,7 @@ __global__ void __launch_bounds__(kTwoPassThreads)
     return v;
   };
   // The leading `bytes` bytes of the rank-th largest sort key among n scores. Its rank among the keys that share them
-  // is left in `remaining`.
+  // is left in `remaining`, and their number in `sharing`.
   const auto select_key = [&](const float* scores, int n, int rank, int bytes) {
     if (tid == 0) {
       prefix = 0;
@@ -121,6 +126,7 @@ __global__ void __launch_bounds__(kTwoPassThreads)
       if (through >= wanted && through - entries < wanted) {
         prefix = current | (static_cast<uint32_t>(bucket) << shift);
         remaining = wanted - (through - entries);
+        sharing = entries;
       }
       __syncthreads();
     }
@@ -203,7 +209,9 @@ __global__ void __launch_bounds__(kTwoPassThreads)
       for (int head = 0; head < kQwenNumHeads; ++head) query_norm += sqrtf(head_squares[head]);
       const float key_norm = *max_key_norm;
       const float bound = fabsf(params.scale) * query_norm * key_norm;
-      const float width = 1.6f / 1024.0f * bound + 1e-6f * fabsf(params.scale) * (query_norm + key_norm) + 1e-7f;
+      // An FP16 subnormal is off by up to 2^-25: sqrt(128) * 2^-25 < 4e-7 in the norm of a head of q, and in that of k.
+      const float width = 1.6f / 1024.0f * bound +
+                          4e-7f * fabsf(params.scale) * (query_norm + kQwenNumHeads * key_norm) + 1e-7f;
       // Below 65504 no value overflows FP16. The negated form also catches NaN.
       bool usable =
           block_count <= kTwoPassMaxBlocks && query_norm < 65504.0f && key_norm < 65504.0f && bound < 65000.0f;
@@ -354,24 +362,21 @@ __global__ void __launch_bounds__(kTwoPassThreads)
       if (missing > 0) {
         const uint32_t last_key = select_key(uncertain_score, uncertain, missing, 4);
         const int ties = remaining;
+        const bool all_ties = ties == sharing;
         for (int i = tid; i < uncertain; i += kTwoPassThreads) {
+          const uint32_t key = sort_key(uncertain_score[i]);
           const int block = uncertain_block[i];
-          if (sort_key(uncertain_score[i]) > last_key) atomicOr(&bitmap[block >> 5], 1u << (block & 31));
+          if (key > last_key || (key == last_key && all_ties)) atomicOr(&bitmap[block >> 5], 1u << (block & 31));
+          // For the selection below: the lower a tied block, the higher its score.
+          uncertain_score[i] = key == last_key ? -static_cast<float>(block) : -INFINITY;
         }
-        int previous_block = -1;
-        for (int tie = 0; tie < ties; ++tie) {
+        if (!all_ties) {
           __syncthreads();
-          if (tid == 0) next_block = UINT_MAX;
-          __syncthreads();
+          const uint32_t last_tie = select_key(uncertain_score, uncertain, ties, 4);
           for (int i = tid; i < uncertain; i += kTwoPassThreads) {
             const int block = uncertain_block[i];
-            if (block > previous_block && sort_key(uncertain_score[i]) == last_key) {
-              atomicMin(&next_block, static_cast<uint32_t>(block));
-            }
+            if (sort_key(uncertain_score[i]) >= last_tie) atomicOr(&bitmap[block >> 5], 1u << (block & 31));
           }
-          __syncthreads();
-          previous_block = static_cast<int>(next_block);
-          if (tid == 0) atomicOr(&bitmap[previous_block >> 5], 1u << (previous_block & 31));
         }
       }
       __syncthreads();
