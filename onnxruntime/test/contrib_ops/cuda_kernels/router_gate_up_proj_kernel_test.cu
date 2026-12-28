@@ -121,11 +121,17 @@ void CheckTileParity() {
     std::vector<uint16_t> router_wide(kRows * kRouter), router_narrow(kRows * kRouter);
     std::vector<uint16_t> act_wide(kRows * kInter), act_narrow(kRows * kInter);
     run(wide_kernel, kWideBlocks, 0xFF, router_wide, act_wide);
-    run(narrow_kernel, 2 * kWideBlocks, 0xFE, router_narrow, act_narrow);
-    const auto router_mismatch = std::mismatch(router_wide.begin(), router_wide.end(), router_narrow.begin());
-    const auto act_mismatch = std::mismatch(act_wide.begin(), act_wide.end(), act_narrow.begin());
-    EXPECT_EQ(router_mismatch.first, router_wide.end()) << "router element " << router_mismatch.first - router_wide.begin();
-    EXPECT_EQ(act_mismatch.first, act_wide.end()) << "activated element " << act_mismatch.first - act_wide.begin();
+    // With 12 resident clusters, four of the first ones request the Q8 weights of all 16 gated clusters.
+    for (int resident_units : {0, 12}) {
+      SCOPED_TRACE(resident_units);
+      params.resident_units = resident_units;
+      run(narrow_kernel, 2 * kWideBlocks, 0xFE, router_narrow, act_narrow);
+      const auto router_mismatch = std::mismatch(router_wide.begin(), router_wide.end(), router_narrow.begin());
+      const auto act_mismatch = std::mismatch(act_wide.begin(), act_wide.end(), act_narrow.begin());
+      EXPECT_EQ(router_mismatch.first, router_wide.end())
+          << "router element " << router_mismatch.first - router_wide.begin();
+      EXPECT_EQ(act_mismatch.first, act_wide.end()) << "activated element " << act_mismatch.first - act_wide.begin();
+    }
   }
 }
 
