@@ -643,6 +643,9 @@ class MatMulNBits final : public CudaKernel {
 
   Status PrePack_B(const Tensor& tensor, AllocatorPtr alloc, cudaStream_t stream, bool& is_packed);
   Status PrePack_Scale(const Tensor& tensor, AllocatorPtr alloc, cudaStream_t stream);
+  // Clears fp8_prefill_ if a weight column's scale could overflow the FP32 sums: cuBLASLt multiplies them by the column
+  // scales before the row scales, so a finite output may pass through an infinite intermediate.
+  Status CheckFp8PrefillScales(cudaStream_t stream);
   Status PrePack_ZeroPoint(const Tensor& tensor, AllocatorPtr alloc, cudaStream_t stream);
 #endif
 

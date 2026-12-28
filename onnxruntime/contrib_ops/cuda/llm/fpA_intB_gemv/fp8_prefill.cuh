@@ -22,15 +22,15 @@ constexpr int kColumnScaleThreads = 256;
 
 #if defined(__CUDACC__)
 
-// The smallest power of two s with amax / s <= 448 (the largest finite E4M3 value), or 1 for a zero or non-finite
-// amax.
-__device__ __forceinline__ float PowerOfTwoScale(float amax) {
+// The smallest power of two s with amax * 2^shift / s <= 448 (the largest finite E4M3 value), or 1 for a zero or
+// non-finite amax. Works on the exponents, because amax * 2^shift may exceed FP32's range.
+__device__ __forceinline__ float PowerOfTwoScale(float amax, int shift = 0) {
   if (!(amax > 0.f) || !isfinite(amax)) {
     return 1.f;
   }
   int e = 0;
-  frexpf(amax * (1.f / 448.f), &e);  // amax / 448 = f * 2^e with f in [0.5, 1)
-  return ldexpf(1.f, max(e, -126));
+  const float f = frexpf(amax, &e);  // amax = f * 2^e with f in [0.5, 1), and 448 = 0.875 * 2^9
+  return ldexpf(1.f, max(e + shift - 9 + (f > 0.875f ? 1 : 0), -126));
 }
 
 // Four values times `inv` as E4M3 bytes, in order.
@@ -89,8 +89,8 @@ __global__ void __launch_bounds__(kQuantizeThreads)
 }
 
 // Scale of each weight column of a slice for symmetric INT4 weights (q - 8) * s: |q - 8| <= 8, so no dequantized
-// weight of a column exceeds 8 * max_g |s_g| (a power of two times a scale, exact in the activation type, which bounds
-// the rounded products too). `scales` is [groups][scale_stride] from the slice's first column.
+// weight of a column exceeds 8 * max_g |s_g|. That bound may be beyond the activation type's range although the weights
+// are not. `scales` is [groups][scale_stride] from the slice's first column.
 template <typename T>
 __global__ void __launch_bounds__(kColumnScaleThreads)
     Int4ColumnScalesToFp8Kernel(const T* __restrict__ scales, int scale_stride, int n_cols, int groups,
@@ -103,7 +103,7 @@ __global__ void __launch_bounds__(kColumnScaleThreads)
   for (int g = 0; g < groups; ++g) {
     max_scale = fmaxf(max_scale, fabsf(static_cast<float>(scales[static_cast<int64_t>(g) * scale_stride + col])));
   }
-  const float s = PowerOfTwoScale(8.f * max_scale);
+  const float s = PowerOfTwoScale(max_scale, /*shift*/ 3);
   col_scales[col] = s;
   col_inv_scales[col] = 1.f / s;
 }

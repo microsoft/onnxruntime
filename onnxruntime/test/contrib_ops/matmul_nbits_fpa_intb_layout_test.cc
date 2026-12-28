@@ -732,6 +732,50 @@ TEST(MatMulNBitsFpAIntBLayoutTest, Bf16Int4SwiGluActivationMatchesUnfusedProject
 #if USE_FPA_INTB_GEMM
 namespace {
 
+// The output of a [rows, depth] x INT4 [cols, depth] MatMulNBits (block size 32) with ep.cuda.matmul_nbits_fp8_prefill.
+// Expects its large-M route to be the FP8 one if `fp8`, else the dequantize + cuBLAS one from 512 rows on.
+template <typename T>
+std::vector<float> RunWithFp8Prefill(int64_t rows, int64_t cols, int64_t depth, const std::vector<T>& a,
+                                     const std::vector<uint8_t>& b, const std::vector<T>& scales, bool swiglu, bool fp8,
+                                     int declined_launch = -1) {
+  constexpr int64_t kBlock = 32;
+  const int64_t n_out = swiglu ? cols / 2 : cols;
+  OpTester test("MatMulNBits", 1, kMSDomain);
+  test.AddAttribute<int64_t>("K", depth);
+  test.AddAttribute<int64_t>("N", cols);
+  test.AddAttribute<int64_t>("bits", 4);
+  test.AddAttribute<int64_t>("block_size", kBlock);
+  if (swiglu) {
+    test.AddAttribute<std::string>("activation", "swiglu");
+  }
+  test.AddInput<T>("A", {rows, depth}, a);
+  test.AddInput<uint8_t>("B", {cols, depth / kBlock, kBlock / 2}, b, /*is_initializer=*/true);
+  test.AddInput<T>("scales", {cols, depth / kBlock}, scales, /*is_initializer=*/true);
+  test.AddOutput<T>("Y", {rows, n_out}, std::vector<T>(static_cast<size_t>(rows * n_out)));
+  std::vector<float> y;
+  test.SetCustomOutputVerifier([&](const std::vector<OrtValue>& fetches, const std::string&) {
+    const auto& out = fetches[0].Get<Tensor>();
+    ASSERT_EQ(out.Shape(), TensorShape({rows, n_out}));
+    for (const T value : out.DataAsSpan<T>()) y.push_back(value.ToFloat());
+  });
+  std::vector<std::unique_ptr<IExecutionProvider>> eps;
+  eps.push_back(DefaultCudaExecutionProvider());
+  SessionOptions so;
+  ORT_THROW_IF_ERROR(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  ORT_THROW_IF_ERROR(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBGemm, "1"));
+  ORT_THROW_IF_ERROR(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBDequantGemmMinM, "512"));
+  ORT_THROW_IF_ERROR(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaMatMulNBitsFp8Prefill, "1"));
+  ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{
+      {"ORT_FPA_INTB_DEBUG", "1"},
+      {"ORT_TEST_ONLY_MATMUL_NBITS_FP8_PREFILL_DECLINED_LAUNCH", std::to_string(declined_launch)}}};
+  testing::internal::CaptureStdout();
+  test.Run(so, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+  const std::string debug_output = testing::internal::GetCapturedStdout();
+  EXPECT_EQ(debug_output.find("kernel=fp8 cuBLASLt") != std::string::npos, fp8) << debug_output;
+  EXPECT_EQ(debug_output.find("kernel=dequant+cuBLAS") != std::string::npos, !fp8 && rows >= 512) << debug_output;
+  return y;
+}
+
 // MatMulNBits with ep.cuda.matmul_nbits_fp8_prefill on `rows` rows with one nonzero activation each. The activations
 // need more mantissa bits than E4M3 has (relative to their power-of-two row scale), while every weight (q - 8) * s with
 // power-of-two group scales s fits E4M3 exactly. From 512 rows (the large-M route, here two 8192-row activation chunks)
@@ -762,8 +806,8 @@ void ExpectFp8PrefillOneHotRows(int64_t rows, bool swiglu, int declined_launch =
   // power of two that keeps |a| / s <= 448.
   const auto e4m3 = [](float v) {
     int e = 0;
-    std::frexp(std::abs(v) / 448.0f, &e);
-    const float s = std::ldexp(1.0f, e);
+    const float f = std::frexp(std::abs(v), &e);  // 448 = 0.875 * 2^9
+    const float s = std::ldexp(1.0f, e - 9 + (f > 0.875f ? 1 : 0));
     return Float8E4M3FN(v / s).ToFloat() * s;
   };
   std::vector<T> a(static_cast<size_t>(rows * kDepth), T(0.0f));
@@ -801,48 +845,18 @@ void ExpectFp8PrefillOneHotRows(int64_t rows, bool swiglu, int declined_launch =
     }
   }
 
-  OpTester test("MatMulNBits", 1, kMSDomain);
-  test.AddAttribute<int64_t>("K", kDepth);
-  test.AddAttribute<int64_t>("N", kCols);
-  test.AddAttribute<int64_t>("bits", 4);
-  test.AddAttribute<int64_t>("block_size", kBlock);
-  if (swiglu) {
-    test.AddAttribute<std::string>("activation", "swiglu");
-  }
-  test.AddInput<T>("A", {rows, kDepth}, a);
-  test.AddInput<uint8_t>("B", {kCols, kGroups, kBlock / 2}, b, /*is_initializer=*/true);
-  test.AddInput<T>("scales", {kCols, kGroups}, scales, /*is_initializer=*/true);
-  test.AddOutput<T>("Y", {rows, n_out}, std::vector<T>(static_cast<size_t>(rows * n_out)));
-  test.SetCustomOutputVerifier([&](const std::vector<OrtValue>& fetches, const std::string&) {
-    const auto& out = fetches[0].Get<Tensor>();
-    ASSERT_EQ(out.Shape(), TensorShape({rows, n_out}));
-    const T* y = out.Data<T>();
-    int bad = 0;
-    for (int64_t i = 0; i < rows * n_out; ++i) {
-      const float got = y[i].ToFloat();
-      const float want = expected[static_cast<size_t>(i)];
-      const float tolerance = swiglu ? 1e-6f + 8e-3f * std::abs(want) : 0.0f;
-      if (!(std::abs(got - want) <= tolerance) && bad++ < 5) {
-        ADD_FAILURE() << "row " << i / n_out << ", column " << i % n_out << ": got " << got << ", expected " << want;
-      }
+  const std::vector<float> y = RunWithFp8Prefill(rows, kCols, kDepth, a, b, scales, swiglu, fp8, declined_launch);
+  ASSERT_EQ(y.size(), expected.size());
+  int bad = 0;
+  for (int64_t i = 0; i < rows * n_out; ++i) {
+    const float got = y[static_cast<size_t>(i)];
+    const float want = expected[static_cast<size_t>(i)];
+    const float tolerance = swiglu ? 1e-6f + 8e-3f * std::abs(want) : 0.0f;
+    if (!(std::abs(got - want) <= tolerance) && bad++ < 5) {
+      ADD_FAILURE() << "row " << i / n_out << ", column " << i % n_out << ": got " << got << ", expected " << want;
     }
-    ASSERT_EQ(bad, 0);
-  });
-  std::vector<std::unique_ptr<IExecutionProvider>> eps;
-  eps.push_back(DefaultCudaExecutionProvider());
-  SessionOptions so;
-  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
-  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBGemm, "1"));
-  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBDequantGemmMinM, "512"));
-  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaMatMulNBitsFp8Prefill, "1"));
-  ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{
-      {"ORT_FPA_INTB_DEBUG", "1"},
-      {"ORT_TEST_ONLY_MATMUL_NBITS_FP8_PREFILL_DECLINED_LAUNCH", std::to_string(declined_launch)}}};
-  testing::internal::CaptureStdout();
-  test.Run(so, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
-  const std::string debug_output = testing::internal::GetCapturedStdout();
-  EXPECT_EQ(debug_output.find("kernel=fp8 cuBLASLt") != std::string::npos, fp8) << debug_output;
-  EXPECT_EQ(debug_output.find("kernel=dequant+cuBLAS") != std::string::npos, !fp8 && rows >= 512) << debug_output;
+  }
+  ASSERT_EQ(bad, 0);
 }
 
 }  // namespace
@@ -861,6 +875,75 @@ TEST(MatMulNBitsFpAIntBLayoutTest, Fp8PrefillRoundsLargeMProductsToE4M3) {
 }
 
 #if ORT_MATMUL_NBITS_FP8_PREFILL
+// The limits of the power-of-two operand scales; every product below is exact in E4M3 and BF16.
+// - A row with a maximum of exactly 448 has scale 1, and a column with a bound of exactly 448 * 2^-5 has 2^-5. A scale
+//   twice as large would flush the smallest E4M3 value, 2^-9 times the scale, which the row and the column also hold.
+// - A group scale of 2^100 or 2^126 with code 9 is a finite weight, although its column's bound, 8 times the scale, is
+//   beyond FP32 for 2^126. There the FP8 GEMM would overflow before it applies the row scale, so the node declines it.
+TEST(MatMulNBitsFpAIntBLayoutTest, Fp8PrefillScaleLimits) {
+  if (GetCudaArchitecture() != 900) {
+    GTEST_SKIP() << "MatMulNBits FP8 prefill runs on SM 9.0";
+  }
+  constexpr int64_t kRows = 512, kCols = 128, kDepth = 256, kBlock = 32, kGroups = kDepth / kBlock;
+  for (int large_exponent : {100, 126}) {
+    SCOPED_TRACE(MakeString("large_exponent=", large_exponent));
+    std::vector<int> code(static_cast<size_t>(kCols * kDepth), 8);
+    std::vector<float> group_scale(static_cast<size_t>(kCols * kGroups), 1.0f);
+    for (int64_t n = 0; n < kCols; ++n) {
+      int* column = code.data() + n * kDepth;
+      float* column_scale = group_scale.data() + n * kGroups;
+      if (n % 2 == 0) {
+        column_scale[0] = std::ldexp(1.0f, large_exponent);
+        std::fill_n(column, kBlock, 9);
+      } else {
+        column_scale[0] = 1.75f;  // code 0 is -14 = -448 * 2^-5
+        column[0] = 0;
+        column_scale[1] = std::ldexp(1.0f, -14);
+        std::fill_n(column + kBlock, kBlock, 9);
+      }
+    }
+    std::vector<float> activation(static_cast<size_t>(kRows * kDepth), 0.0f);
+    for (int64_t r = 0; r < kRows; ++r) {
+      float* row = activation.data() + r * kDepth;
+      switch (r % 4) {
+        case 0:
+          row[0] = 1.0f;
+          break;
+        case 1:
+          row[0] = std::ldexp(1.0f, -10);
+          break;
+        case 2:
+          row[kBlock] = 1.0f;
+          break;
+        default:
+          row[kBlock] = std::ldexp(1.0f, -9);
+          row[2 * kBlock] = 448.0f;  // every weight is zero there
+          break;
+      }
+    }
+    std::vector<uint8_t> b(static_cast<size_t>(kCols * kDepth / 2), 0);
+    for (size_t i = 0; i < code.size(); ++i) b[i / 2] |= static_cast<uint8_t>(code[i] << (4 * (i % 2)));
+    std::vector<BFloat16> a, scales;
+    for (float v : activation) a.push_back(BFloat16(v));
+    for (float v : group_scale) scales.push_back(BFloat16(v));
+
+    const std::vector<float> y = RunWithFp8Prefill(kRows, kCols, kDepth, a, b, scales, /*swiglu=*/false,
+                                                   /*fp8=*/large_exponent == 100);
+    ASSERT_EQ(y.size(), static_cast<size_t>(kRows * kCols));
+    for (int64_t r = 0; r < kRows; ++r) {
+      for (int64_t n = 0; n < kCols; ++n) {
+        float expected = 0.0f;
+        for (int64_t k = 0; k < 2 * kBlock; k += kBlock) {
+          expected += activation[static_cast<size_t>(r * kDepth + k)] *
+                      static_cast<float>(code[static_cast<size_t>(n * kDepth + k)] - 8) *
+                      group_scale[static_cast<size_t>(n * kGroups + k / kBlock)];
+        }
+        ASSERT_EQ(y[static_cast<size_t>(r * kCols + n)], expected) << "row " << r << ", column " << n;
+      }
+    }
+  }
+}
+
 TEST(MatMulNBitsFpAIntBLayoutTest, Fp8PrefillRecomputesAfterALaterDeclinedLaunch) {
   if (GetCudaArchitecture() != 900) {
     GTEST_SKIP() << "MatMulNBits FP8 prefill runs on SM 9.0";

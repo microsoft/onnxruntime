@@ -298,8 +298,11 @@ int dequantize_int4_slice_columns();
 // dequantize_int4_interleaved, as FP8 E4M3 bytes of weight / col_scales[c], where col_scales[c] (and
 // col_inv_scales[c] = 1 / col_scales[c]) is the power of two that brings the column's largest possible |weight| into
 // the E4M3 range.
+// int4_column_scales_to_fp8 computes only these scales, from scales [k / group_size, scale_stride].
 // quantize_rows_to_fp8 writes each row of a (the activation type of `type`) as E4M3 bytes of value / a_scales[r], with
-// a power-of-two a_scales[r] set by the row's largest |value|. Both return false when the arguments are unsupported.
+// a power-of-two a_scales[r] set by the row's largest |value|. All return false when the arguments are unsupported.
+bool int4_column_scales_to_fp8(KernelType type, const void* scales, float* col_scales, float* col_inv_scales,
+                               int n_cols, int k, int group_size, int scale_stride, cudaStream_t stream);
 bool dequantize_int4_interleaved_to_fp8(KernelType type, const void* weight, const void* scales, uint8_t* out,
                                         float* col_scales, float* col_inv_scales, int n_cols, int k, int group_size,
                                         int scale_stride, cudaStream_t stream);

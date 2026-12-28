@@ -1172,8 +1172,10 @@ capture and deterministic compute.
   from the same dequantization kernel as §6.6 (`dequantize_kernel<..., Fp8Out>`).
 - **GEMM.** cuBLASLt with outer-vector scaling (`CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F`
   for both operands, cuBLAS 12.9+) multiplies the FP32 sums by the row and column scales
-  and writes the activation type directly. Activation rows are quantized 8192 at a time;
-  the column slices and the `activation = "swiglu"` staging are those of §6.6.
+  and writes the activation type directly. It applies the column scales first, so a node
+  with a column scale that could overflow the largest possible sum keeps the BF16 / FP16
+  route (checked once, when the scales are packed). Activation rows are quantized 8192 at
+  a time; the column slices and the `activation = "swiglu"` staging are those of §6.6.
   Heuristic results are cached by shape and pointer alignment. If cuBLASLt has no
   algorithm (or rejects the scale mode) for any launch, including a later one with a
   different last chunk, the BF16 / FP16 route recomputes the whole output.

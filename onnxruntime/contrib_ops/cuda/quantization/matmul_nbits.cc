@@ -1290,7 +1290,35 @@ Status MatMulNBits<T>::PrePack_Scale([[maybe_unused]] const Tensor& tensor,
 
     DUMP_TENSOR_INIT();
     DUMP_TENSOR_D("transposed_scales", transposed_scales, static_cast<int>(k_blocks), static_cast<int>(n));
+
+    if (fp8_prefill_ && dequant_gemm_min_m_ > 0) {
+      ORT_RETURN_IF_ERROR(CheckFp8PrefillScales(stream));
+    }
   }
+  return Status::OK();
+}
+
+template <typename T>
+Status MatMulNBits<T>::CheckFp8PrefillScales([[maybe_unused]] cudaStream_t stream) {
+#if ORT_MATMUL_NBITS_FP8_PREFILL
+  namespace wo = onnxruntime::llm::kernels::fpA_intB_gemv;
+  const size_t n = static_cast<size_t>(N_);
+  auto col_scales = this->template GetTransientScratchBuffer<float>(2 * n);
+  fp8_prefill_ = wo::int4_column_scales_to_fp8(
+      std::is_same_v<T, BFloat16> ? wo::KernelType::BF16Int4Groupwise : wo::KernelType::FP16Int4Groupwise,
+      fpA_intB_scale_buffer_.get(), col_scales.get(), col_scales.get() + n, static_cast<int>(N_),
+      static_cast<int>(K_), static_cast<int>(block_size_), static_cast<int>(N_), stream);
+  if (fp8_prefill_) {
+    std::vector<float> host_scales(n);
+    CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(host_scales.data(), col_scales.get(), n * sizeof(float),
+                                         cudaMemcpyDeviceToHost, stream));
+    CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(stream));
+    constexpr double kE4M3Max = 448.0;
+    const double max_sum = kE4M3Max * kE4M3Max * static_cast<double>(K_);
+    const double max_scale = *std::max_element(host_scales.begin(), host_scales.end());
+    fp8_prefill_ = max_sum * max_scale <= std::numeric_limits<float>::max();
+  }
+#endif
   return Status::OK();
 }
 
