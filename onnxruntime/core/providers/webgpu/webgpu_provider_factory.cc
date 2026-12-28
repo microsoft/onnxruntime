@@ -552,6 +552,7 @@ static std::shared_ptr<IExecutionProviderFactory> CreateWebGpuProviderFactory(
   WebGpuExecutionProviderConfig webgpu_ep_config =
       ParseEpConfig(config_options, weight_load_acceleration_mode);
   webgpu_ep_config.forced_matmul_algorithm = test_options.forced_matmul_algorithm;
+  webgpu_ep_config.forced_conv_algorithm = test_options.forced_conv_algorithm;
 
   // prepare WebGpuContextConfig
   WebGpuContextConfig config =

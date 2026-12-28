@@ -71,7 +71,8 @@ bool CanApplyIm2ColMatMulProgram(ComputeContextBase& context,
                                  const Activation& activation,
                                  const TensorShape kernel_shape,
                                  const uint32_t group,
-                                 const MLDataType data_type);
+                                 MLDataType data_type,
+                                 bool force_algorithm = false);
 
 // Transposes the OIHW weight into the OHWI layout expected by Im2ColMatMulProgram.
 // Called from Conv::PrePackInternal so the transpose runs once at session

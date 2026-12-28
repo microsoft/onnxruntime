@@ -13,32 +13,10 @@
 namespace onnxruntime {
 namespace webgpu {
 namespace {
-
-// Chooses the optimal tile size (M, N) for the im2col operation.
-// This tile size is performance-tuned and varies depending on the target device.
-std::pair<uint32_t, uint32_t> ChooseTileSize(uint32_t im2col_m, uint32_t im2col_n) {
-  // Define a list of preferred (tile_m, tile_n) pairs in descending order of preference.
-  const std::vector<std::pair<uint32_t, uint32_t>> kTileSizes = {
-      std::make_pair(32, 64),
-      std::make_pair(16, 64),
-  };
-
-  for (const auto& tile_pair : kTileSizes) {
-    const uint32_t tile_m = tile_pair.first;
-    const uint32_t tile_n = tile_pair.second;
-
-    const uint32_t dispatch_m = CeilDiv(im2col_m, tile_m);
-    const uint32_t dispatch_n = CeilDiv(im2col_n, tile_n);
-    const uint32_t dispatch = dispatch_m * dispatch_n;
-
-    if (dispatch >= 128) {
-      return tile_pair;
-    }
-  }
-
-  // If none of the tile sizes meet the dispatch >=128 requirement,
-  return kTileSizes.back();
-}
+constexpr uint32_t kWorkgroupSize = 64;
+constexpr uint32_t kSmallTileM = 16;
+constexpr uint32_t kLargeTileM = 32;
+constexpr uint32_t kTileK = 16;
 
 uint32_t GetFixedSubgroupSize(const ComputeContextBase& context) {
   if (!context.HasFeature(wgpu::FeatureName::Subgroups) ||
@@ -57,8 +35,9 @@ uint32_t GetFixedSubgroupSize(const ComputeContextBase& context) {
   return 0;
 }
 
-// Add support for more devices.
-bool IsDeviceSupported(const ComputeContextBase& context) {
+// Adapters with a tuned automatic-dispatch policy. Other adapters can use the
+// portable workgroup-memory shader when Im2ColMatMul is explicitly selected.
+bool HasTunedIm2ColMatMul(const ComputeContextBase& context) {
   const wgpu::AdapterInfo& adapter_info = context.AdapterInfo();
 
   if (adapter_info.vendor == std::string_view("intel")) {
@@ -71,6 +50,20 @@ bool IsDeviceSupported(const ComputeContextBase& context) {
   }
 
   return false;
+}
+
+struct Im2ColMatMulTuning {
+  uint32_t tile_m;
+  uint32_t fixed_subgroup_size;
+};
+
+Im2ColMatMulTuning SelectIm2ColMatMulTuning(const ComputeContextBase& context, uint32_t m, uint32_t n) {
+  const uint64_t large_tile_groups =
+      static_cast<uint64_t>(CeilDiv(m, kLargeTileM)) * CeilDiv(n, kWorkgroupSize);
+  return {
+      large_tile_groups >= 128 ? kLargeTileM : kSmallTileM,
+      HasTunedIm2ColMatMul(context) ? GetFixedSubgroupSize(context) : 0u,
+  };
 }
 
 // Keep this list synchronized with the activation_kind branches in the WGSL template.
@@ -131,8 +124,8 @@ Status Im2ColMatMulProgram::GenerateShaderCode(ShaderHelper& shader) const {
   }
   const auto& output = shader.AddOutput("output", ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
 
-  ORT_ENFORCE(tile_m_ == 16 || tile_m_ == 32, "tile_m must be 16 or 32.");
-  ORT_ENFORCE(tile_n_ == 64, "tile_n must be 64.");
+  ORT_ENFORCE(tile_m_ == kSmallTileM || tile_m_ == kLargeTileM, "tile_m must be 16 or 32.");
+  ORT_ENFORCE(tile_n_ == kWorkgroupSize, "tile_n must be 64.");
   ORT_ENFORCE(vec_size_ == 1 || vec_size_ == 2 || vec_size_ == 4, "vec_size must be 1, 2 or 4.");
 
   return WGSL_TEMPLATE_APPLY(shader, "nn/im2col_matmul.wgsl.template",
@@ -191,14 +184,12 @@ Status ApplyIm2ColMatMulProgram(ComputeContext& context,
   const uint32_t im2col_k = kernel_height * kernel_width * channel_input;
   const uint32_t im2col_n = channel_output;
 
-  const auto [tile_m, tile_n] = ChooseTileSize(im2col_m, im2col_n);
-  const uint32_t workgroup_size = tile_n;
-
-  const uint32_t subgroup_size = GetFixedSubgroupSize(context);
+  const auto [tile_m, subgroup_size] = SelectIm2ColMatMulTuning(context, im2col_m, im2col_n);
+  constexpr uint32_t tile_n = kWorkgroupSize;
   const bool use_subgroup = subgroup_size > 0;
   const uint32_t vec_size = channel_input % 4 == 0 ? 4 : (channel_input % 2 == 0 ? 2 : 1);
   Im2ColMatMulProgram im2col_mm_program{has_bias, tile_m, tile_n, vec_size, use_subgroup, activation};
-  im2col_mm_program.SetWorkgroupSize(workgroup_size);
+  im2col_mm_program.SetWorkgroupSize(kWorkgroupSize);
   if (use_subgroup) {
     im2col_mm_program.SetSubgroupSize(subgroup_size);
   }
@@ -247,14 +238,19 @@ bool CanApplyIm2ColMatMulProgram(ComputeContextBase& context,
                                  const Activation& activation,
                                  const TensorShape weight_shape,
                                  const uint32_t group,
-                                 const MLDataType data_type) {
-  if (!IsDeviceSupported(context)) {
+                                 MLDataType data_type,
+                                 bool force_algorithm) {
+  if ((!force_algorithm && !HasTunedIm2ColMatMul(context)) ||
+      data_type != DataTypeImpl::GetType<MLFloat16>() ||
+      !context.HasFeature(wgpu::FeatureName::ShaderF16) || weight_shape.NumDimensions() != 4) {
     return false;
   }
 
-  // The im2col-matmul kernel is performance-tuned for fp16. Use the default
-  // conv path for fp32.
-  if (data_type != DataTypeImpl::GetType<MLFloat16>()) {
+  const auto& limits = context.DeviceLimits();
+  constexpr auto max_shared_bytes = (kLargeTileM + kWorkgroupSize) * kTileK * sizeof(MLFloat16);
+  if (limits.maxComputeWorkgroupSizeX < kWorkgroupSize ||
+      limits.maxComputeInvocationsPerWorkgroup < kWorkgroupSize ||
+      limits.maxComputeWorkgroupStorageSize < max_shared_bytes) {
     return false;
   }
 
@@ -276,9 +272,9 @@ bool CanApplyIm2ColMatMulProgram(ComputeContextBase& context,
     return false;
   }
 
-  // Skip odd input channels to avoid the slow scalar path (vec_size == 1).
+  // Auto dispatch skips the slow scalar path. The override can benchmark it explicitly.
   const uint32_t channel_input = onnxruntime::narrow<uint32_t>(weight_shape[1]);
-  if (channel_input % 2 != 0) {
+  if (!force_algorithm && channel_input % 2 != 0) {
     return false;
   }
 
