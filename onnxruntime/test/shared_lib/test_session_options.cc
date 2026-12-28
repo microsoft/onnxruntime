@@ -200,7 +200,13 @@ TEST(CApiTest, session_options_provider_interface_fail_qnn) {
 }
 #endif  // defined(USE_QNN_PROVIDER_INTERFACE)
 
-#if (defined(_WIN32) || defined(__linux__) || defined(__ANDROID__) || defined(__APPLE__)) && !defined(ORT_MINIMAL_BUILD) && !defined(DISABLE_EXTERNAL_INITIALIZERS)
+#if (defined(_WIN32) || defined(__linux__) || defined(__ANDROID__) || defined(__APPLE__)) && \
+    !defined(ORT_MINIMAL_BUILD) && !defined(DISABLE_EXTERNAL_INITIALIZERS) &&                \
+    !(defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+#define ORT_FILE_SOURCES_SUPPORTED 1
+#endif
+
+#ifdef ORT_FILE_SOURCES_SUPPORTED
 namespace {
 OrtFileHandle NativeFileHandle(FILE* file) {
 #ifdef _WIN32
@@ -464,7 +470,7 @@ class FileSourcesSessionOptionsTest : public ::testing::Test {
   const OrtApi* api_ = nullptr;
 };
 
-#if (defined(_WIN32) || defined(__linux__) || defined(__ANDROID__) || defined(__APPLE__)) && !defined(ORT_MINIMAL_BUILD) && !defined(DISABLE_EXTERNAL_INITIALIZERS)
+#ifdef ORT_FILE_SOURCES_SUPPORTED
 TEST_F(FileSourcesSessionOptionsTest, LegacyOrtLoopLoadsWithoutFileSources) {
   const auto path = ORT_TSTR("testdata/ort_github_issue_4031.onnx.ort");
   std::ifstream input("testdata/ort_github_issue_4031.onnx.ort", std::ios::binary);
@@ -1765,9 +1771,7 @@ TEST_F(FileSourcesSessionOptionsTest, FileSourcesRejectedInModelPackageOptionsAn
     EXPECT_EQ(rejected_session, nullptr);
   }
 }
-#endif
-
-#if defined(ORT_MINIMAL_BUILD) || (!defined(_WIN32) && !defined(__linux__) && !defined(__ANDROID__) && !defined(__APPLE__)) || defined(DISABLE_EXTERNAL_INITIALIZERS)
+#else
 TEST_F(FileSourcesSessionOptionsTest, FileSourcesRejectUnsupportedBuilds) {
   Ort::SessionOptions options;
   Ort::Status status{api_->SessionOptionsSetExternalInitializerFileHandles(options, nullptr, nullptr, 0)};
@@ -1775,3 +1779,4 @@ TEST_F(FileSourcesSessionOptionsTest, FileSourcesRejectUnsupportedBuilds) {
   EXPECT_EQ(status.GetErrorCode(), ORT_NOT_IMPLEMENTED);
 }
 #endif
+#undef ORT_FILE_SOURCES_SUPPORTED

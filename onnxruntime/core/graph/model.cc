@@ -154,6 +154,10 @@ static Status InjectFileSourcesAndCpuOverrides(Graph& graph, const ModelOptions&
     if (!cpu_overrides.empty()) {
       ORT_RETURN_IF_ERROR(graph.InjectExternalInitializedTensors(
           cpu_overrides, options.use_external_initializer_buffers_directly));
+      for (const auto& [name, unused_value] : cpu_overrides) {
+        (void)unused_value;
+        options.external_initializers->erase(name);
+      }
     }
   }
   return graph.InjectExternalInitializersFromFileSources(*options.external_initializer_file_sources);

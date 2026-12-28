@@ -4573,7 +4573,7 @@ Status Graph::InjectExternalInitializersFromFileSources(
   auto inject_recursive = [&](auto& self, Graph& graph, bool& subtree_injected) -> Status {
     bool local_injected = false;
     for (auto& proto : *graph.graph_proto_->mutable_initializer()) {
-      if (graph.owning_model_.IsLoadCanceled()) {
+      if (graph.owning_model_.IsLoadCancellationFlagSet()) {
         return ORT_MAKE_STATUS(ONNXRUNTIME, MODEL_LOAD_CANCELED,
                                "Graph loading canceled due to user request.");
       }
