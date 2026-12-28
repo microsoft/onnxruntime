@@ -21,6 +21,7 @@
 #include "allocator.h"
 #include "core/framework/compute_capability.h"
 #include "core/framework/data_transfer_manager.h"
+#include "core/framework/data_types.h"
 #include "core/framework/fallback_cpu_capability.h"
 #include "core/framework/kernel_registry.h"
 #include "core/framework/run_options.h"
@@ -840,6 +841,22 @@ std::vector<std::unique_ptr<ComputeCapability>> WebGpuExecutionProvider::GetCapa
       const auto& precision = node.GetAttributes().find("precision");
       if (precision != node.GetAttributes().end() &&
           !webgpu::IsQuantizeLinearPrecisionSupported(precision->second.i())) {
+        continue;
+      }
+    }
+
+    // The opset 24/25 Pad registrations include FP16, but the shared Pad shader requires
+    // ShaderF16. Leave FP16 Pad unassigned so InsertCastTransformer can insert CPU
+    // FP16->FP32/FP32->FP16 casts and execute Pad on CPU when the device lacks ShaderF16.
+    if (node.OpType() == "Pad" && node.Domain() == kOnnxDomain && node.SinceVersion() >= 24 &&
+        !DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
+      const auto& inputs = node.InputDefs();
+      if (!inputs.empty() && inputs[0] != nullptr && inputs[0]->Type() != nullptr &&
+          DataTypeImpl::TypeFromProto(*inputs[0]->TypeAsProto()) ==
+              DataTypeImpl::GetTensorType<MLFloat16>()) {
+        LOGS(*GetLogger(), INFO)
+            << "Fallback Pad with FP16 input to CPU because the WebGPU device lacks ShaderF16. Node: "
+            << node.Name();
         continue;
       }
     }
