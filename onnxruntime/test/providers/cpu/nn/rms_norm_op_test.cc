@@ -10,6 +10,52 @@ namespace onnxruntime {
 namespace test {
 
 #ifdef USE_CUDA
+TEST(RMSNormalizationOpTest, CudaLargeRowCountSharedMemoryReuse) {
+  if (!DefaultCudaExecutionProvider()) GTEST_SKIP() << "CUDA EP unavailable";
+
+  constexpr int rows = 65536;
+  constexpr int width = 129;
+  constexpr float epsilon = 1e-5f;
+  const std::vector<int64_t> shape{rows, width};
+  std::vector<float> input(rows * width);
+  for (int row = 0; row < rows; ++row) {
+    for (int col = 0; col < width; ++col) {
+      input[row * width + col] = (row % 2 ? 4.0f : 0.0f) + (col % 2 ? 2.0f : -2.0f);
+    }
+  }
+
+  for (const bool simplified : {false, true}) {
+    SCOPED_TRACE(simplified ? "RMSNormalization" : "LayerNormalization");
+    std::vector<float> expected(input.size());
+    for (int row = 0; row < rows; ++row) {
+      double sum = 0.0;
+      double sum_squares = 0.0;
+      for (int col = 0; col < width; ++col) {
+        const double value = input[row * width + col];
+        sum += value;
+        sum_squares += value * value;
+      }
+      const double mean = simplified ? 0.0 : sum / width;
+      const double inv_std = 1.0 / std::sqrt(sum_squares / width - mean * mean + epsilon);
+      for (int col = 0; col < width; ++col) {
+        expected[row * width + col] = static_cast<float>((input[row * width + col] - mean) * inv_std);
+      }
+    }
+
+    OpTester tester(simplified ? "RMSNormalization" : "LayerNormalization", simplified ? 23 : 17);
+    tester.AddAttribute<float>("epsilon", epsilon);
+    tester.AddInput<float>("X", shape, input);
+    tester.AddInput<float>("scale", {width}, std::vector<float>(width, 1.0f));
+    tester.AddOutput<float>("Y", shape, expected);
+    tester.SetOutputAbsErr("Y", 1e-5f);
+    SessionOptions options;
+    ORT_THROW_IF_ERROR(options.config_options.AddConfigEntry("session.disable_cpu_ep_fallback", "1"));
+    std::vector<std::unique_ptr<IExecutionProvider>> providers;
+    providers.push_back(DefaultCudaExecutionProvider());
+    tester.Run(options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+  }
+}
+
 template <typename InputType, typename OutputType>
 static void CheckCudaRmsNormTypes() {
   if (!DefaultCudaExecutionProvider()) GTEST_SKIP() << "CUDA EP unavailable";
