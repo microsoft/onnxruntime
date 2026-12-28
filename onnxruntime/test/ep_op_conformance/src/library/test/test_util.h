@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -47,6 +48,9 @@ inline std::string IdentityModel() {
 inline Dataset IdentityDataset(std::vector<float> values = {1, 2}) {
   return {{{"X", {2}, values}}, {{"Y", {2}, values}}};
 }
+
+// A valid case ID for a case of IdentityModel with the given variant.
+inline std::string TestCaseId(std::string_view variant) { return "ai.onnx.Identity.opset14." + std::string(variant); }
 
 // A valid case of IdentityModel. Fails the test if the case is invalid.
 inline Case MakeCase(std::string id, std::vector<Dataset> datasets = {IdentityDataset()},

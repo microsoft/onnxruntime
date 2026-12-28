@@ -56,6 +56,8 @@ Result<Skips> ParseSkips(const Json& value) {
       const auto field = fields.find(name);
       return field == fields.end() ? std::string() : field->second;
     };
+    // A case skip may name any ID, not only a valid case ID, so that a profile used with several kit versions can
+    // skip a case that only a newer kit has, even if that kit extends the case ID format. Such a skip selects no case.
     Skip skip{text("case"), text("domain"), text("operator"), text("reason")};
     if (skip.reason.empty()) {
       return invalid("each skip needs a reason");

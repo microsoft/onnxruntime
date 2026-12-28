@@ -154,7 +154,7 @@ the generator in the same source tree reads them. The
 their rules.
 
 Case IDs name a semantic variant, not a position, and are provider-neutral. They stay stable, because profiles
-maintained outside ORT refer to them. The [case ID convention](../../../../onnxruntime/test/ep_op_conformance/docs/TEST_CONTRACTS.md#case-ids) defines their syntax.
+maintained outside ORT refer to them. The [case ID format](../../../../onnxruntime/test/ep_op_conformance/docs/TEST_CONTRACTS.md#case-ids) defines their syntax.
 
 ### Generated cases
 

@@ -13,6 +13,8 @@ add_library(ep_op_conformance_library STATIC
   include/ort_ep_op_conformance/report.h
   include/ort_ep_op_conformance/status.h
   case.cc
+  case_id.cc
+  case_id.h
   comparison.cc
   comparison.h
   ep_case_runner.cc

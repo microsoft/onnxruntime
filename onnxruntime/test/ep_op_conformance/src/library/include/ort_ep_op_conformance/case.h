@@ -52,7 +52,7 @@ class EpCaseRunner;
 class Case {
  public:
   // Creates a case from its parts, or returns an error if they don't form a valid case.
-  //   id: the case's stable identifier.
+  //   id: the case's stable identifier, a case ID as defined in docs/TEST_CONTRACTS.md.
   //   model: a serialized ONNX ModelProto.
   //   required_nodes: the names of the model's nodes that must be assigned to the EP under test.
   //   datasets: the inputs to run the model with, and the outputs expected for them.

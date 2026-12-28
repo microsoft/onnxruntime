@@ -6,9 +6,9 @@ profiles, and reports use `schema_version: 1`, and unknown versions are rejected
 
 ## Case IDs
 
-A case ID identifies a case in its manifest, in reports, and in profile skips. Generated cases have provider-neutral
-IDs of the form `<domain>.<operator>.opset<version>.<variant>`, for example `ai.onnx.Mul.opset14.float32_scalar`,
-matching the case's node:
+A case ID identifies a case in its manifest, in reports, and in profile skips. Case IDs are provider-neutral and have
+the form `<domain>.<operator>.opset<version>.<variant>`, for example `ai.onnx.Mul.opset14.float32_scalar`, matching the
+case's node. A case with an ID of another form is rejected:
 
 - Domain components contain ASCII letters, digits, `_`, or `-`, separated by dots. The ONNX domain is `ai.onnx`.
 - The operator contains ASCII letters, digits, or `_`, with its capitalization preserved, and is not of the form
@@ -20,10 +20,10 @@ An ID therefore splits unambiguously at `.` from the right: the last part is the
 before it `opset<version>`, and the one before that the operator. The rest is the domain, the only part that may
 contain `.`, for example `ai.onnx.ml` in `ai.onnx.ml.LabelEncoder.opset2.basic`.
 
-Generated IDs are unique without case-only differences, and each case is stored in a directory named `case-<id>`.
-The runner reads the manifest ID, not an ID inferred from the directory name. IDs are kept stable: profiles
-maintained outside the ORT repository, such as plugin EP profiles, refer to cases by ID, so renaming or removing a
-case leaves their skips for it unmatched.
+The generator stores each case in a directory named `case-<id>`, and rejects IDs that differ only in letter case, since
+some file systems ignore it. The runner reads the manifest ID, not an ID inferred from the directory name. IDs are kept
+stable: profiles maintained outside the ORT repository, such as plugin EP profiles, refer to cases by ID, so renaming or
+removing a case leaves their skips for it unmatched.
 
 ## Runnable Case Artifacts
 
@@ -62,7 +62,7 @@ case-ai.onnx.Mul.opset14.float32_scalar/
 | Field | Contract |
 | --- | --- |
 | `schema_version` | Integer `1` |
-| `id` | Nonempty case identity, unique within the selected run |
+| `id` | [Case ID](#case-ids), unique within the selected run |
 | `model` | Relative path to an ONNX ModelProto |
 | `required_nodes` | Nonempty array of unique, nonempty node names present in the model |
 | `datasets` | Nonempty array of objects with `inputs` and `outputs` arrays of relative TensorProto paths |
@@ -173,13 +173,12 @@ using one of these forms:
 | `{"case": <case ID>, "reason": ...}` | That case |
 | `{"domain": <domain>, "operator": <operator>, "reason": ...}` | Every case of that operator |
 
-All fields are nonempty strings, and other fields or combinations are rejected, so new forms can be added later
-without changing what existing entries mean. An operator entry compares its `domain` and `operator` exactly with the
-domain and operator parts of [generated case IDs](#case-ids), so it uses `ai.onnx` for the ONNX domain, and a case
-whose ID has another form can be skipped only by a case entry. Use an operator entry when its reason applies to every
-case of the operator, for example an operator the EP does not implement, and case entries otherwise. A case entry
-takes precedence over an operator entry for the same case. Two entries for the same case, or for the same operator,
-are an error.
+All fields are nonempty strings, and other fields or combinations are rejected, so new forms can be added later without
+changing what existing entries mean. A case entry selects the case whose ID equals its `case` exactly. An operator entry
+compares its `domain` and `operator` exactly with the domain and operator parts of case IDs, so it uses `ai.onnx` for
+the ONNX domain. Use an operator entry when its reason applies to every case of the operator, for example an operator
+the EP does not implement, and case entries otherwise. If a case entry and an operator entry both select a case, the
+case entry's reason is reported. Two entries for the same case, or for the same operator, are an error.
 
 All cases are loaded and validated before exclusions are applied. A skipped case has no session or execution, but its
 artifact validation is not bypassed. How skips that select no case are handled depends on the kind of profile; see

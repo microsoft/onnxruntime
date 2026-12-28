@@ -63,8 +63,9 @@ using SessionOrSkip = std::variant<std::unique_ptr<CaseSession>, SkipCase>;
 // Runs cases on one EP, and reports their results.
 class EpCaseRunner {
  public:
-  // Creates a runner for the EP named ep_name that skips the cases skips selects, each with a nonempty reason. A case
-  // skip takes precedence over an operator skip; skips that match no case are ignored.
+  // Creates a runner for the EP named ep_name that skips the cases skips selects, each with a nonempty reason. If a
+  // case skip and an operator skip both select a case, the case skip's reason is reported. Skips that match no case are
+  // ignored.
   EpCaseRunner(std::string ep_name, Skips skips);
   virtual ~EpCaseRunner() = default;
 

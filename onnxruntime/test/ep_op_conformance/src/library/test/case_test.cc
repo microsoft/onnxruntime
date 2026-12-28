@@ -59,9 +59,11 @@ class CaseTest : public ::testing::Test {
     fs::remove_all(root_, error);
   }
 
-  // Writes a valid Identity case and returns its manifest so tests can modify it.
-  Json WriteCase(const std::string& id) {
-    const auto directory = root_ / ("case-" + id);
+  // Writes a valid Identity case, with the ID test::TestCaseId(name), to the case directory case-<name>, and returns
+  // its manifest so tests can modify it.
+  Json WriteCase(const std::string& name) {
+    const auto id = test::TestCaseId(name);
+    const auto directory = root_ / ("case-" + name);
     fs::create_directories(directory);
     onnx::ModelProto model;
     model.set_ir_version(10);
@@ -88,16 +90,16 @@ class CaseTest : public ::testing::Test {
                   {"datasets", Json::array({dataset})},
                   {"comparison", {{"Y", {{"atol", 0}, {"rtol", 0}, {"nan_equal", true}}}}},
                   {"source", {{"definition", "test.json"}}}};
-    SaveManifest(id, manifest);
+    SaveManifest(name, manifest);
     return manifest;
   }
 
-  void SaveManifest(const std::string& id, const Json& manifest) {
-    EXPECT_TRUE(WriteFile(root_ / ("case-" + id) / "case.json", manifest.dump()));
+  void SaveManifest(const std::string& name, const Json& manifest) {
+    EXPECT_TRUE(WriteFile(root_ / ("case-" + name) / "case.json", manifest.dump()));
   }
 
-  std::string LoadError(const std::string& id) {
-    auto loaded = LoadCase(root_ / ("case-" + id));
+  std::string LoadError(const std::string& name) {
+    auto loaded = LoadCase(root_ / ("case-" + name));
     EXPECT_FALSE(loaded.IsOK());
     return loaded.GetStatus().Message();
   }
@@ -110,7 +112,7 @@ TEST_F(CaseTest, LoadsValidCase) {
   auto loaded = LoadCase(root_ / "case-a");
   ASSERT_TRUE(loaded.IsOK()) << loaded.GetStatus().Message();
   const auto& test_case = loaded.Value();
-  EXPECT_EQ(test_case.Id(), "a");
+  EXPECT_EQ(test_case.Id(), test::TestCaseId("a"));
   EXPECT_FALSE(test_case.Model().empty());
 
   // The case's other parts are internal to the library, so check them by running the case.
@@ -156,6 +158,11 @@ TEST_F(CaseTest, RejectsInvalidManifests) {
   EXPECT_EQ(LoadError("a"), "Case paths must be strings");
 
   manifest["model"] = "model.onnx";
+  manifest["id"] = "a";
+  SaveManifest("a", manifest);
+  EXPECT_EQ(LoadError("a"), "Invalid case ID: a");
+
+  manifest["id"] = test::TestCaseId("a");
   manifest["required_nodes"] = Json::array({"missing"});
   SaveManifest("a", manifest);
   EXPECT_EQ(LoadError("a"), "Required node absent from model: missing");
@@ -204,17 +211,17 @@ TEST_F(CaseTest, LoadsDirectoriesOfCases) {
   auto loaded = LoadCases(root_);
   ASSERT_TRUE(loaded.IsOK()) << loaded.GetStatus().Message();
   ASSERT_EQ(loaded.Value().size(), 2U);
-  EXPECT_EQ(loaded.Value()[0].Id(), "a");
+  EXPECT_EQ(loaded.Value()[0].Id(), test::TestCaseId("a"));
 
   auto single = LoadCases(root_ / "case-b");
   ASSERT_TRUE(single.IsOK());
   EXPECT_EQ(single.Value().size(), 1U);
 
   auto duplicate = WriteCase("c");
-  duplicate["id"] = "a";
+  duplicate["id"] = test::TestCaseId("a");
   SaveManifest("c", duplicate);
   const auto message = LoadCases(root_).GetStatus().Message();
-  EXPECT_NE(message.find("case-c: Duplicate case ID: a"), std::string::npos) << message;
+  EXPECT_NE(message.find("case-c: Duplicate case ID: " + test::TestCaseId("a")), std::string::npos) << message;
 
   fs::create_directories(root_ / "empty");
   EXPECT_EQ(LoadCases(root_ / "empty").GetStatus().Message(), "No cases selected");
@@ -238,20 +245,36 @@ TEST(CaseCreateTest, RejectsInvalidParts) {
     EXPECT_FALSE(created.IsOK());
     return created.GetStatus().Message();
   };
-  EXPECT_EQ(create_error("", {test::IdentityDataset()}), "Case ID cannot be empty");
-  EXPECT_EQ(create_error("a", {}), "Case has no datasets");
-  EXPECT_EQ(create_error("a", {test::IdentityDataset()}, {-1, 0, true}),
+  const auto id = test::TestCaseId("a");
+  EXPECT_EQ(create_error(id, {}), "Case has no datasets");
+  EXPECT_EQ(create_error(id, {test::IdentityDataset()}, {-1, 0, true}),
             "Comparison tolerances must be finite and nonnegative");
-  EXPECT_EQ(create_error("a", {test::IdentityDataset()}, {0, 0, true}, {"missing"}),
+  EXPECT_EQ(create_error(id, {test::IdentityDataset()}, {0, 0, true}, {"missing"}),
             "Required node absent from model: missing");
 
   auto mismatched = test::IdentityDataset();
   mismatched.inputs[0].values = {1};
-  EXPECT_EQ(create_error("a", {mismatched}), "Tensor values don't match its shape: X");
+  EXPECT_EQ(create_error(id, {mismatched}), "Tensor values don't match its shape: X");
 
-  auto created = Case::Create("a", test::IdentityModel(), {"node1"}, {test::IdentityDataset()}, {},
+  auto created = Case::Create(id, test::IdentityModel(), {"node1"}, {test::IdentityDataset()}, {},
                               {{"definition", "test.json"}});
   EXPECT_EQ(created.GetStatus().Message(), "Unexpected comparison entry");
+}
+
+TEST(CaseCreateTest, ValidatesCaseIds) {
+  const auto create = [](std::string id) {
+    return Case::Create(std::move(id), test::IdentityModel(), {"node1"}, {test::IdentityDataset()},
+                        {{"Y", {0, 0, true}}}, {{"definition", "test.json"}});
+  };
+  for (const char* id : {"ai.onnx.Mul.opset14.vector", "ai.onnx.ml.Binarizer.opset1.x", "com.ms-x.Op_1.opset10.v_2"}) {
+    EXPECT_TRUE(create(id).IsOK()) << id;
+  }
+  for (const char* id : {"", "a", "ai.onnx.Mul", "ai.onnx.Mul.opset014.vector", "ai.onnx.Mul.opset0.vector",
+                         "ai.onnx.Mul.opset14.vec-tor", "ai.onnx.Mul.opset14.", ".Mul.opset14.vector",
+                         "ai..onnx.Mul.opset14.vector", "ai.onnx.M-ul.opset14.vector", "ai.onnx.opset1.opset14.vector",
+                         "ai.onnx.Mul.v14.vector"}) {
+    EXPECT_EQ(create(id).GetStatus().Message(), std::string("Invalid case ID: ") + id);
+  }
 }
 
 TEST_F(CaseTest, RejectsCaseDirectoryWithoutManifest) {

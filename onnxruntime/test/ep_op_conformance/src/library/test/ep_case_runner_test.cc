@@ -18,6 +18,7 @@ using test::Behavior;
 using test::FakeEpCaseRunner;
 using test::IdentityDataset;
 using test::MakeCase;
+using test::TestCaseId;
 
 Skip CaseSkip(std::string id, std::string reason) {
   Skip skip;
@@ -36,16 +37,16 @@ Skip OperatorSkip(std::string domain, std::string op_type, std::string reason) {
 
 TEST(EpCaseRunnerTest, Pass) {
   FakeEpCaseRunner runner;
-  const auto result = runner.Run(MakeCase("a"));
+  const auto result = runner.Run(MakeCase(TestCaseId("a")));
   EXPECT_EQ(result.outcome, Outcome::kPass) << result.reason;
   EXPECT_TRUE(result.reason.empty());
 }
 
 TEST(EpCaseRunnerTest, SessionSettings) {
   FakeEpCaseRunner runner;
-  runner.Run(MakeCase("a"));
+  runner.Run(MakeCase(TestCaseId("a")));
   FakeEpCaseRunner cpu_runner({}, "CPUExecutionProvider");
-  cpu_runner.Run(MakeCase("a"));
+  cpu_runner.Run(MakeCase(TestCaseId("a")));
 
   ASSERT_EQ(runner.settings.size(), 1U);
   EXPECT_EQ(runner.settings[0].ep_name, "TestEP");
@@ -61,7 +62,7 @@ TEST(EpCaseRunnerTest, FailuresReportTheirPhase) {
   const auto run = [](Behavior behavior) {
     FakeEpCaseRunner runner;
     runner.behavior = std::move(behavior);
-    return runner.Run(MakeCase("a"));
+    return runner.Run(MakeCase(TestCaseId("a")));
   };
 
   auto result = run({Status::Error("cannot create session")});
@@ -106,7 +107,7 @@ TEST(EpCaseRunnerTest, FailuresReportTheirPhase) {
 TEST(EpCaseRunnerTest, HostSkipsCase) {
   FakeEpCaseRunner runner;
   runner.behavior.skip = SkipCase{"EP is not available"};
-  const std::vector<Case> cases{MakeCase("a")};
+  const std::vector<Case> cases{MakeCase(TestCaseId("a"))};
   const auto report = runner.RunAll(cases);
   ASSERT_EQ(report.results.size(), 1U);
   EXPECT_EQ(report.results[0].outcome, Outcome::kSkip);
@@ -118,44 +119,42 @@ TEST(EpCaseRunnerTest, HostSkipsCase) {
 
 TEST(EpCaseRunnerTest, EveryDatasetRuns) {
   FakeEpCaseRunner runner;
-  EXPECT_EQ(runner.Run(MakeCase("a", {IdentityDataset(), IdentityDataset()})).outcome, Outcome::kPass);
+  EXPECT_EQ(runner.Run(MakeCase(TestCaseId("a"), {IdentityDataset(), IdentityDataset()})).outcome, Outcome::kPass);
   EXPECT_EQ(runner.behavior.inputs.size(), 2U);
 
   auto mismatched = IdentityDataset();
   mismatched.outputs[0].values = {1, 3};
-  const auto result = runner.Run(MakeCase("a", {IdentityDataset(), mismatched}));
+  const auto result = runner.Run(MakeCase(TestCaseId("a"), {IdentityDataset(), mismatched}));
   EXPECT_EQ(result.outcome, Outcome::kFail);
   EXPECT_EQ(result.reason, "Output mismatch at element 1");
 }
 
 TEST(EpCaseRunnerTest, OperatorSkips) {
   const std::vector<Case> cases{MakeCase("ai.onnx.Mul.opset14.scalar"), MakeCase("ai.onnx.Mul.opset13.scalar"),
-                                MakeCase("ai.onnx.ml.Mul.opset1.scalar"), MakeCase("ai.onnx.Add.opset14.scalar"),
-                                MakeCase("ai.onnx.Mul")};
+                                MakeCase("ai.onnx.ml.Mul.opset1.scalar"), MakeCase("ai.onnx.Add.opset14.scalar")};
   FakeEpCaseRunner runner({OperatorSkip("ai.onnx", "Mul", "operator"),
                            CaseSkip("ai.onnx.Mul.opset13.scalar", "case"),
                            OperatorSkip("ai.onnx", "Max", "no cases yet"),
                            CaseSkip("missing", "stale")});
   const auto report = runner.RunAll(cases);
-  ASSERT_EQ(report.results.size(), 5U);
+  ASSERT_EQ(report.results.size(), cases.size());
   EXPECT_EQ(report.results[0].reason, "operator");
-  EXPECT_EQ(report.results[1].reason, "case") << "a case skip takes precedence over an operator skip";
+  EXPECT_EQ(report.results[1].reason, "case") << "a case skip's reason is reported over an operator skip's";
   EXPECT_EQ(report.results[2].outcome, Outcome::kPass) << "the domain is matched exactly";
   EXPECT_EQ(report.results[3].outcome, Outcome::kPass);
-  EXPECT_EQ(report.results[4].outcome, Outcome::kPass) << "an ID of another form has no operator";
   EXPECT_EQ(report.skipped, 2U);
   // Only case skips can be unmatched.
   EXPECT_EQ(report.unmatched_skips, std::vector<std::string>{"missing"});
 }
 
 TEST(EpCaseRunnerTest, SkipsAndReportStatus) {
-  const std::vector<Case> cases{MakeCase("a"), MakeCase("b")};
-  EXPECT_TRUE(FakeEpCaseRunner({CaseSkip("a", "reason")}).UnmatchedSkips(cases).empty());
-  EXPECT_EQ(FakeEpCaseRunner({CaseSkip("z", "reason"), CaseSkip("a", "reason"), CaseSkip("m", "reason")})
-                .UnmatchedSkips(cases),
-            (std::vector<std::string>{"m", "z"}));
+  const std::vector<Case> cases{MakeCase(TestCaseId("a")), MakeCase(TestCaseId("b"))};
+  EXPECT_TRUE(FakeEpCaseRunner({CaseSkip(TestCaseId("a"), "reason")}).UnmatchedSkips(cases).empty());
+  const FakeEpCaseRunner unmatched_runner(
+      {CaseSkip(TestCaseId("z"), "reason"), CaseSkip(TestCaseId("a"), "reason"), CaseSkip(TestCaseId("m"), "reason")});
+  EXPECT_EQ(unmatched_runner.UnmatchedSkips(cases), (std::vector<std::string>{TestCaseId("m"), TestCaseId("z")}));
 
-  FakeEpCaseRunner runner({CaseSkip("a", "not implemented"), CaseSkip("missing", "stale")});
+  FakeEpCaseRunner runner({CaseSkip(TestCaseId("a"), "not implemented"), CaseSkip("missing", "stale")});
   const auto report = runner.RunAll(cases);
   EXPECT_EQ(report.passed, 1U);
   EXPECT_EQ(report.skipped, 1U);
@@ -164,7 +163,8 @@ TEST(EpCaseRunnerTest, SkipsAndReportStatus) {
   EXPECT_EQ(runner.settings.size(), 1U) << "a skipped case creates no session";
 
   // Skipping every case and selecting no cases are valid; hosts decide what such a run means.
-  const auto all_skipped = FakeEpCaseRunner({CaseSkip("a", "x"), CaseSkip("b", "y")}).RunAll(cases);
+  const auto all_skipped =
+      FakeEpCaseRunner({CaseSkip(TestCaseId("a"), "x"), CaseSkip(TestCaseId("b"), "y")}).RunAll(cases);
   EXPECT_EQ(all_skipped.skipped, 2U);
   EXPECT_EQ(all_skipped.passed, 0U);
   EXPECT_TRUE(FakeEpCaseRunner().RunAll({}).results.empty());

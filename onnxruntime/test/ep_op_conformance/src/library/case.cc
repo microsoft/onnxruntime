@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "common/utf8_path.h"
+#include "library/case_id.h"
 #include "library/comparison.h"
 #include "library/json_util.h"
 #include "library/onnx_proto.h"
@@ -233,8 +234,8 @@ Result<Dataset> ReadDataset(const fs::path& directory, const Json& dataset) {
 
 Result<Case> Case::Create(std::string id, std::string model, std::vector<std::string> required_nodes,
                           std::vector<Dataset> datasets, std::map<std::string, Comparison> comparison, Json source) {
-  if (id.empty()) {
-    return Status::Error("Case ID cannot be empty");
+  if (!ParseCaseId(id)) {
+    return Status::Error("Invalid case ID: " + id);
   }
   if (!source.is_object() || source.empty()) {
     return Status::Error("Case must retain source provenance");

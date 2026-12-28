@@ -20,7 +20,7 @@
 namespace ort_ep_op_conformance {
 
 // A reason to skip cases on an EP: one case, selected by its ID, or every case of an operator, selected by the domain
-// and operator parts of generated case IDs.
+// and operator parts of case IDs.
 struct Skip {
   std::string case_id;  // Set for a case skip.
   std::string domain;   // Set, with op_type, for an operator skip.
