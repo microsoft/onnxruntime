@@ -55,7 +55,7 @@ using namespace onnxruntime::cuda;
 
 #if USE_FPA_INTB_GEMM
 bool HasFusedW8A8Kernel([[maybe_unused]] int device_sm) {
-#if defined(ORT_ENABLE_BLOCKQUANT_SM120)
+#if defined(ORT_ENABLE_SM120_KERNELS)
   return device_sm / 10 == 12 && onnxruntime::llm::kernels::w8a8_prefill::IsAvailable();
 #else
   return false;
@@ -64,7 +64,7 @@ bool HasFusedW8A8Kernel([[maybe_unused]] int device_sm) {
 
 bool UseFusedW8A8([[maybe_unused]] int device_sm, [[maybe_unused]] int64_t n, [[maybe_unused]] int64_t k,
                   [[maybe_unused]] int64_t block_size) {
-#if defined(ORT_ENABLE_BLOCKQUANT_SM120)
+#if defined(ORT_ENABLE_SM120_KERNELS)
   return n <= std::numeric_limits<int>::max() && k <= std::numeric_limits<int>::max() &&
          onnxruntime::llm::kernels::w8a8_prefill::IsSupported(static_cast<int>(n), static_cast<int>(k),
                                                               static_cast<int>(block_size)) &&
@@ -76,7 +76,7 @@ bool UseFusedW8A8([[maybe_unused]] int device_sm, [[maybe_unused]] int64_t n, [[
 
 size_t MatMulNBitsW8A8ScratchBytes(int64_t m, int64_t n, int64_t k, [[maybe_unused]] bool fused,
                                    [[maybe_unused]] const cudaDeviceProp& device_prop) {
-#if defined(ORT_ENABLE_BLOCKQUANT_SM120)
+#if defined(ORT_ENABLE_SM120_KERNELS)
   if (fused) {
     return onnxruntime::llm::kernels::w8a8_prefill::GetWorkspaceSize(
         m, static_cast<int>(n), static_cast<int>(k), device_prop.multiProcessorCount, device_prop.integrated != 0);
@@ -1859,7 +1859,7 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
         if (w8a8_min_m_ > 0 && m >= w8a8_min_m_ && w8a8_aligned && !stream_is_capturing &&
             !ctx->GetUseDeterministicCompute()) {
           profile_capture_fallback();
-#if defined(ORT_ENABLE_BLOCKQUANT_SM120)
+#if defined(ORT_ENABLE_SM120_KERNELS)
           if (w8a8_fused_) {
             const cudaDeviceProp& device_prop = this->GetDeviceProp();
             const size_t scratch_bytes = MatMulNBitsW8A8ScratchBytes(m, n, k, /*fused=*/true, device_prop);

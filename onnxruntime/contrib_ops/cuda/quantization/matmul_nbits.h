@@ -158,7 +158,7 @@ inline bool IsValidW8A8PrefillOption(const std::string& option) {
 // On SM 12.x the products and the scaling run as one kernel that keeps the INT32 sums in registers (w8a8_prefill.h),
 // with the result bits of the cuBLAS INT8 GEMM that "0" restores. 4-bit weights have no other W8A8 route.
 constexpr const char* kW8A8FusedEnvVar = "ORT_FPA_INTB_W8A8_FUSED";
-// Not inline: the kernel only exists in builds with ORT_ENABLE_BLOCKQUANT_SM120, which not every target that includes this
+// Not inline: the kernel only exists in builds with ORT_ENABLE_SM120_KERNELS, which not every target that includes this
 // header defines.
 bool HasFusedW8A8Kernel(int device_sm);  // of the current device
 bool UseFusedW8A8(int device_sm, int64_t n, int64_t k, int64_t block_size);

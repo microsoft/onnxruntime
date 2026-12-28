@@ -1237,9 +1237,10 @@ value through memory. The results are the same bits:
   tiles between SMs the same way.
 - NaN and infinite rows or columns are computed from the unquantized operands.
 
-The kernel belongs to the native SM 12.x sources. Builds without native code for the
-device keep the cuBLAS route: for example a build for `120-real` on SM 12.1, or MSVC
-with CUDA 13 and without `onnxruntime_USE_FP4_QMOE`. INT4 weights then keep CUTLASS.
+The kernel belongs to the native SM 12.x sources (`onnxruntime_providers_cuda_sm120`,
+built whenever native SM 12.x code is requested). Builds without native code for the
+device keep the cuBLAS route: for example a build for `120-real` on SM 12.1, or for
+`120-virtual` only. INT4 weights then keep CUTLASS.
 `ORT_FPA_INTB_DEBUG=1` prints which kernel ran.
 
 | RTX 5090, BF16, block 32, `M` x `N` x `K` | cuBLAS route | fused | |
