@@ -539,6 +539,43 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
         ):
             self.assertIn(required, str(test["steps"]))
 
+    def test_wasm_debug_tests_use_prebuilt_programs_and_keep_the_required_check(self):
+        jobs = yaml.safe_load(
+            (ROOT / ".github/workflows/linux-wasm-ci-build-and-test-workflow.yml").read_text(encoding="utf-8")
+        )["jobs"]
+        producer = jobs["compile-wasm"]
+        consumer = jobs["test-wasm"]
+        self.assertEqual(consumer["needs"], "compile-wasm")
+        self.assertEqual(consumer["if"], "inputs.build_config == 'Debug'")
+        self.assertFalse(consumer["strategy"]["fail-fast"])
+        self.assertCountEqual(consumer["strategy"]["matrix"]["runtime"], ["node", "browser"])
+        for step in producer["steps"]:
+            if "build.py" in step.get("run", ""):
+                self.assertIn("--skip_tests", step["run"])
+                self.assertNotIn("--test", step["run"].split())
+        stage = next(step for step in producer["steps"] if "--wasm_run_tests_in_browser" in step.get("run", ""))
+        self.assertNotIn("--build", stage["run"].split())
+        self.assertLess(stage["run"].index("node.cmake"), stage["run"].index("--update"))
+        self.assertGreater(stage["run"].index("browser.cmake"), stage["run"].index("--update"))
+        upload = next(step for step in producer["steps"] if step.get("id") == "upload-tests")
+        self.assertEqual(upload["if"], consumer["if"])
+        self.assertEqual(producer["outputs"]["test_inputs"], "${{ steps.upload-tests.outputs.artifact-id }}")
+        download = next(step for step in consumer["steps"] if "actions/download-artifact@" in step.get("uses", ""))
+        self.assertEqual(download["with"]["artifact-ids"], "${{ needs.compile-wasm.outputs.test_inputs }}")
+        commands = "\n".join(step.get("run", "") for step in consumer["steps"])
+        self.assertNotIn("build.py", commands)
+        self.assertIn("--no-tests=error", commands)
+        self.assertIn("update_ctest_path.py", commands)
+        for target in ("onnxruntime_test_all", "onnxruntime_provider_test"):
+            self.assertIn(target, stage["run"])
+            self.assertIn(target, commands)
+        gate = jobs["build-wasm"]
+        self.assertEqual(gate["if"], "always()")
+        self.assertCountEqual(gate["needs"], ["compile-wasm", "test-wasm"])
+        self.assertIn(
+            "inputs.build_config == 'Debug' && 'success' || 'skipped'", gate["steps"][0]["env"]["EXPECTED_TEST_RESULT"]
+        )
+
     def test_browser_suites_have_matching_build_and_execution_conditions(self):
         jobs = yaml.safe_load((ROOT / ".github/workflows/windows-web-ci-workflow.yml").read_text(encoding="utf-8"))[
             "jobs"
