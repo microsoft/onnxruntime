@@ -4282,6 +4282,15 @@ The output columns `N` and the contraction dimension `K` are derived from the we
 `N = B.shape[0]` and `K = 2 * B.shape[1]`. `K` must therefore be even.)DOC")
         .Attr("block_size", "Number of consecutive K values that share one E4M3 weight scale. Default 16.",
               AttributeProto::INT, static_cast<int64_t>(16))
+        .Attr("activation",
+              "Optional activation of the product: '' (default) or 'swiglu'. With 'swiglu' the N columns alternate "
+              "blocks of 4 gate and 4 up columns, [g0..g3, u0..u3, g4..g7, u4..u7, ...], and Y = SiLU(gate) * up has "
+              "N / 2 columns, as for MatMulNBits. N must be a multiple of 8 and bias is not supported.",
+              AttributeProto::STRING, std::string())
+        .Attr("input_terms",
+              "NVFP4 values per activation where prompts round the activations to NVFP4 (an option on CUDA SM 12.x): 1 "
+              "(default) or 2. The second one holds what the first leaves, for nodes not trained with 4-bit activations.",
+              AttributeProto::INT, static_cast<int64_t>(1))
         .Input(0, "A", "Row-major FP16/BF16 activation of shape [..., K].", "T")
         .Input(1, "B",
                "Packed NVFP4 weight of shape [N, K/2] stored as uint8 (two E2M1 values per byte, low nibble first).",
@@ -4290,8 +4299,9 @@ The output columns `N` and the contraction dimension `K` are derived from the we
                "Per-block E4M3 weight scales of shape [N, ceil(K / block_size)] stored as raw uint8 bytes.", "T2")
         .Input(3, "weight_scale_2", "Global fp32 weight scale (scalar).", "T3")
         .Input(4, "input_scale",
-               "Optional global fp32 activation scale (scalar). Accepted for parity with quantized checkpoints; "
-               "it is a no-op on the weight-only FP16/BF16 path and is reserved for the native NVFP4 path on Blackwell.",
+               "Optional global fp32 activation scale (scalar), amax / 2688 as in quantized checkpoints. Where SM 12.x "
+               "encodes the activations in NVFP4, every 16 values share an E4M3 scale in units of it. It has no effect on "
+               "the FP16/BF16 activation paths.",
                "T3", OpSchema::Optional)
         .Input(5, "bias", "Optional bias of shape [N].", "T", OpSchema::Optional)
         .Output(0, "Y", "Output of shape [..., N] in the activation type.", "T")
@@ -4320,7 +4330,12 @@ The output columns `N` and the contraction dimension `K` are derived from the we
           for (int i = 0; i < a_shape.dim_size() - 1; ++i) {
             *output_shape.add_dim() = a_shape.dim(i);
           }
-          *output_shape.add_dim() = b_shape.dim(0);
+          auto* columns = output_shape.add_dim();
+          if (getAttribute(ctx, "activation", std::string()) != "swiglu") {
+            *columns = b_shape.dim(0);
+          } else if (b_shape.dim(0).has_dim_value()) {
+            columns->set_dim_value(b_shape.dim(0).dim_value() / 2);
+          }
           updateOutputShape(ctx, 0, output_shape);
         }));
 

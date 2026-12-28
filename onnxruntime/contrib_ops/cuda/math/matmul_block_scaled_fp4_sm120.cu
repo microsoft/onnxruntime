@@ -1,385 +1,616 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+// NVFP4 weights times NVFP4 activations on the FP4 tensor cores of SM 12.x, for prompts.
+//
+// A block computes 256 rows x 128 columns and fills an SM. The weights stream in their stored layout through TMA copies; the
+// activations are quantized once, into the order in which the lanes of an MMA read them. With two terms, the second 4-bit
+// value of an activation is multiplied in the same pass over the weights, and both products add up in FP32. SwiGLU is applied
+// to the sums of a tile before anything is written.
+
 #include "contrib_ops/cuda/math/matmul_block_scaled_fp4.h"
 
-#include "core/providers/cuda/cuda_common.h"
-
-#include <cfloat>
+#include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
-#include <cuda_fp4.h>
 #include <cuda_fp8.h>
 
-#include "core/providers/cuda/cu_inc/cuda_type_helper.cuh"
+#include <algorithm>
 
-#include "cutlass/bfloat16.h"
-#include "cutlass/cutlass.h"
-#include "cutlass/epilogue/collective/collective_builder.hpp"
-#include "cutlass/gemm/collective/collective_builder.hpp"
-#include "cutlass/gemm/device/gemm_universal_adapter.h"
-#include "cutlass/gemm/kernel/gemm_universal.hpp"
-#include "cutlass/half.h"
-#include "cutlass/numeric_types.h"
-#include "cutlass/util/packed_stride.hpp"
+#include "core/providers/cuda/cu_inc/programmatic_launch.cuh"
+#include "core/providers/cuda/cuda_common.h"
+#include "core/providers/cuda/cuda_per_device_flag.h"
 
 namespace onnxruntime::contrib::cuda {
 namespace {
 
-using namespace cute;
+constexpr int kTileRows = 256;     // activation rows of a block
+constexpr int kTileColumns = 128;  // output columns of a block
+constexpr int kStepValues = 64;    // K values of an MMA
+constexpr int kStageSteps = 2;     // K steps of a pipeline stage
+constexpr int kThreads = 256;
+constexpr int kWarps = kThreads / 32;
+constexpr int kWarpRows = 64;
+constexpr int kWarpColumns = 64;
+constexpr int kRowStepBytes = 36;  // 64 codes and 4 block scales
+constexpr int kActCodeBytes = kStageSteps * kTileRows * 32;
+constexpr int kActStageBytes = kStageSteps * kTileRows * kRowStepBytes;  // of one term
+constexpr int kWeightCodeBytes = kStageSteps * kTileColumns * 32;
+constexpr int kWeightScaleBytes = kStageSteps * kTileColumns * 4;
+constexpr int kWeightStageBytes = kWeightCodeBytes + kWeightScaleBytes;
 
-// e4m3_to_float / float_to_e4m3 / Vec2Traits come from cuda_type_helper.cuh.
-
-constexpr int kScaleVectorSize = 16;
-constexpr int kAlignment = 32;
-constexpr int kQuantizeThreadsPerBlock = 128;
-
-__device__ __forceinline__ int SwizzledScaleOffset(int row, int k_block, int num_k_tiles) {
-  const int row_tile = row >> 7;
-  const int outer_row = row & 31;
-  const int inner_row = (row >> 5) & 3;
-  const int k_tile = k_block >> 2;
-  const int inner_k = k_block & 3;
-  return ((row_tile * num_k_tiles + k_tile) << 9) | (outer_row << 4) | (inner_row << 2) | inner_k;
+// Copies the weight scales to where the products read them: [column tile][K step][512 bytes], the four scales that row r has
+// for a step at (r % 32) * 16 + r / 32 * 4. A block takes eight steps of a tile, whose scales share the lines it reads.
+__global__ void __launch_bounds__(kThreads) RepackWeightScalesKernel(const uint32_t* __restrict__ scales,
+                                                                     uint4* __restrict__ target, int n, int steps) {
+  const int tile = blockIdx.y;
+  const int step = blockIdx.x * kWarps + (threadIdx.x >> 5);
+  const int row = tile * kTileColumns + (threadIdx.x & 31);
+  if (step >= steps) return;
+  const auto at = [&](int r) { return r < n ? scales[static_cast<int64_t>(r) * steps + step] : 0u; };
+  target[(static_cast<int64_t>(tile) * steps + step) * 32 + (threadIdx.x & 31)] =
+      make_uint4(at(row), at(row + 32), at(row + 64), at(row + 96));
 }
 
-// The activation global scale divides both `alpha` and every per-block scale, so a malformed value
-// would poison the whole GEMM. Fall back to 1 (i.e. "no global scale") when the caller did not
-// supply one or supplied zero, a denormal, a negative number, or a NaN/Inf.
-__device__ __forceinline__ float SafeActivationGlobalScale(const float* input_scale) {
-  if (input_scale == nullptr) {
-    return 1.0f;
-  }
-  const float scale = input_scale[0];
-  // NaN fails both comparisons, +/-Inf fails the upper bound, and zero/denormals/negatives fail
-  // the lower bound, so every malformed value falls back to 1.
-  return (scale >= FLT_MIN && scale <= FLT_MAX) ? scale : 1.0f;
-}
+struct KernelArgs {
+  const uint8_t* rows;           // quantized activations, see QuantizeRowsKernel
+  const uint8_t* weight_scales;  // [column tile][K step][512 bytes]: scales of row r at (r % 32) * 16 + r / 32 * 4
+  const float* weight_scale;     // of the tensor
+  const float* input_scale;
+  void* out;
+  int m, n, k;
+};
 
-// Quantizes the FP16/BF16 activation [m, k] to NVFP4 with one E4M3 scale per 16-element block.
-//
-// One thread owns one 16-element block: it issues two 16-byte loads for its slice, reduces the
-// block maximum in registers, and writes the 8 packed FP4 bytes back with a single 8-byte store.
-// grid = (ceil(k_blocks / kQuantizeThreadsPerBlock), m), so consecutive threads cover consecutive
-// K blocks of the same row and the loads/stores coalesce across the warp.
+__device__ __forceinline__ uint32_t Shared(const void* p) { return static_cast<uint32_t>(__cvta_generic_to_shared(p)); }
+
+// accumulators += (16 x 64 E2M1 weights) * (64 x 8 E2M1 rows) with one E4M3 scale per 16 values on both sides. Lane (g, t) has
+// the codes 8 t .. 8 t + 7 and 32 + 8 t .. 39 + 8 t of weight rows g and g + 8 and of activation row g, the scales of weight
+// row 8 (t % 2) + g and of activation row g, and the sums of weight rows g and g + 8 with activation rows 2 t and 2 t + 1.
+__device__ __forceinline__ void Mma(float (&d)[4], const uint32_t (&w)[4], uint2 x, uint32_t weight_scales, uint32_t row_scales) {
+  const uint16_t zero = 0;
+  asm("mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, {%10}, {%12, %12}, {%11}, {%12, %12};"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(w[0]), "r"(w[1]), "r"(w[2]), "r"(w[3]), "r"(x.x), "r"(x.y), "r"(weight_scales), "r"(row_scales), "h"(zero));
+}
+__device__ __forceinline__ void BarrierInit(uint32_t a, int count) { asm volatile("mbarrier.init.shared.b64 [%0], %1;" ::"r"(a), "r"(count) : "memory"); }
+__device__ __forceinline__ void BarrierExpect(uint32_t a, uint32_t bytes) { asm volatile("mbarrier.arrive.expect_tx.shared.b64 _, [%0], %1;" ::"r"(a), "r"(bytes) : "memory"); }
+__device__ __forceinline__ void BarrierArrive(uint32_t a) { asm volatile("mbarrier.arrive.shared.b64 _, [%0];" ::"r"(a) : "memory"); }
+__device__ __forceinline__ void BarrierWait(uint32_t a, int parity) {
+  uint32_t done;
+  do {
+    asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.shared.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }" : "=r"(done) : "r"(a), "r"(parity) : "memory");
+  } while (done == 0);
+}
+__device__ __forceinline__ void BulkCopy(uint32_t target, const void* source, uint32_t bytes, uint32_t barrier) {
+  asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(target), "l"(source), "r"(bytes), "r"(barrier) : "memory");
+}
+__device__ __forceinline__ void TmaCopy(uint32_t target, const CUtensorMap* map, int x, int y, uint32_t barrier) {
+  asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];" ::"r"(target), "l"(map), "r"(x), "r"(y), "r"(barrier) : "memory");
+}
 template <typename T>
-__global__ void QuantizeActivationNvFp4Kernel(const T* __restrict__ a,
-                                              const float* __restrict__ input_scale,
-                                              uint8_t* __restrict__ a_packed,
-                                              uint8_t* __restrict__ a_scale,
-                                              float* __restrict__ alpha,
-                                              const float* __restrict__ weight_scale_2,
-                                              int m,
-                                              int k,
-                                              int k_blocks,
-                                              int rounded_k_blocks) {
-  const float activation_global_scale = SafeActivationGlobalScale(input_scale);
-  if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) {
-    alpha[0] = weight_scale_2[0] / activation_global_scale;
-  }
+struct Half;
+template <>
+struct Half<__nv_bfloat16> {
+  static __device__ __forceinline__ float2 Unpack(uint32_t v) { return make_float2(__uint_as_float(v << 16), __uint_as_float(v & 0xFFFF0000u)); }
+  static __device__ __forceinline__ uint16_t Bits(float v) { return __bfloat16_as_ushort(__float2bfloat16_rn(v)); }
+  static __device__ __forceinline__ float Round(float v) { return __bfloat162float(__float2bfloat16_rn(v)); }
+};
+template <>
+struct Half<__half> {
+  static __device__ __forceinline__ float2 Unpack(uint32_t v) { return __half22float2(*reinterpret_cast<const __half2*>(&v)); }
+  static __device__ __forceinline__ uint16_t Bits(float v) { return __half_as_ushort(__float2half_rn(v)); }
+  static __device__ __forceinline__ float Round(float v) { return __half2float(__float2half_rn(v)); }
+};
 
-  const int row = static_cast<int>(blockIdx.y);
-  const int k_block = static_cast<int>(blockIdx.x) * kQuantizeThreadsPerBlock + static_cast<int>(threadIdx.x);
-  if (row >= m || k_block >= k_blocks) {
-    return;
-  }
+// Eight FP32 values to eight E2M1 codes, value i in nibble i.
+__device__ __forceinline__ uint32_t ToE2M1(const float (&v)[8]) {
+  uint32_t codes;
+  asm("{\n.reg .b8 b0, b1, b2, b3;\n"
+      "cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\ncvt.rn.satfinite.e2m1x2.f32 b1, %4, %3;\n"
+      "cvt.rn.satfinite.e2m1x2.f32 b2, %6, %5;\ncvt.rn.satfinite.e2m1x2.f32 b3, %8, %7;\nmov.b32 %0, {b0, b1, b2, b3};\n}"
+      : "=r"(codes) : "f"(v[0]), "f"(v[1]), "f"(v[2]), "f"(v[3]), "f"(v[4]), "f"(v[5]), "f"(v[6]), "f"(v[7]));
+  return codes;
+}
 
-  using Traits = Vec2Traits<T>;
-  using T2 = typename Traits::Type2;
-  constexpr int kPairs = kScaleVectorSize / 2;
-
-  // 16 elements of a 2-byte type = 32 bytes = two uint4 loads. The launcher enforces
-  // k % kAlignment == 0 (and kAlignment is a multiple of kScaleVectorSize), so
-  // (row * k + k_block * 16) * sizeof(T) is always a multiple of 16 bytes.
-  const uint4* a_vec = reinterpret_cast<const uint4*>(a + static_cast<size_t>(row) * k + k_block * kScaleVectorSize);
-  uint4 raw_lo = a_vec[0];
-  uint4 raw_hi = a_vec[1];
-  const T2* raw_pairs[2] = {reinterpret_cast<const T2*>(&raw_lo), reinterpret_cast<const T2*>(&raw_hi)};
-
-  float2 values[kPairs];
-  float max_abs = 0.0f;
+// One block per row, eight values per thread. A row tile is [stage][term]{codes [step][row][32 bytes], scales [step][row][4]}:
+// what a stage of the product needs is one contiguous copy. The word with values 8 i .. 8 i + 7 of a step is stored at
+// 2 (i % 4) + i / 4, so that the fragments of a lane are one 8-byte load.
+template <typename T, int Terms>
+__global__ void __launch_bounds__(kThreads) QuantizeRowsKernel(const T* __restrict__ input, const float* __restrict__ input_scale, uint8_t* __restrict__ rows, int m, int k) {
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  const int row = blockIdx.x, tile = row / kTileRows, local = row % kTileRows;
+  const uint4* source = reinterpret_cast<const uint4*>(input + static_cast<size_t>(row) * k);
+  const int64_t stage_bytes = static_cast<int64_t>(kActStageBytes) * Terms;
+  uint8_t* target = rows + static_cast<size_t>(tile) * (k / (kStepValues * kStageSteps)) * stage_bytes;
+  const float unit = *input_scale, inverse_unit = 1.0f / unit;
+  for (int group = threadIdx.x; group < k / 8; group += kThreads) {
+    const uint4 packed = source[group];
+    const float2 p[4] = {Half<T>::Unpack(packed.x), Half<T>::Unpack(packed.y), Half<T>::Unpack(packed.z), Half<T>::Unpack(packed.w)};
+    float v[8];
 #pragma unroll
-  for (int pair = 0; pair < kPairs; ++pair) {
-    const float2 value = Traits::to_float2(raw_pairs[pair >> 2][pair & 3]);
-    values[pair] = value;
-    max_abs = fmaxf(max_abs, fmaxf(fabsf(value.x), fabsf(value.y)));
-  }
-
-  const uint8_t raw_scale = float_to_e4m3(fmaxf(max_abs / 6.0f, 1.0f / 1024.0f) * activation_global_scale);
-  a_scale[SwizzledScaleOffset(row, k_block, rounded_k_blocks / 4)] = raw_scale;
-  const float local_scale = e4m3_to_float(raw_scale) / activation_global_scale;
-
-  uint2 packed;
-  packed.x = 0;
-  packed.y = 0;
+    for (int i = 0; i < 4; ++i) {
+      v[2 * i] = p[i].x;
+      v[2 * i + 1] = p[i].y;
+    }
+    const int step = group >> 3, stage = step / kStageSteps, s = step % kStageSteps, word = group & 7;
 #pragma unroll
-  for (int pair = 0; pair < kPairs; ++pair) {
-    const float2 scaled = make_float2(values[pair].x / local_scale, values[pair].y / local_scale);
-    const uint32_t byte = static_cast<uint32_t>(
-        static_cast<uint8_t>(__nv_cvt_float2_to_fp4x2(scaled, __NV_E2M1, cudaRoundNearest)));
-    if (pair < 4) {
-      packed.x |= byte << (8 * pair);
-    } else {
-      packed.y |= byte << (8 * (pair - 4));
+    for (int term = 0; term < Terms; ++term) {
+      float block_max = 0.0f;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) block_max = fmaxf(block_max, fabsf(v[i]));
+      block_max = fmaxf(block_max, __shfl_xor_sync(0xFFFFFFFFu, block_max, 1));
+      const uint8_t code = static_cast<uint8_t>(__nv_cvt_float_to_fp8(block_max * inverse_unit * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3));
+      const float scale = __half2float(__half(__nv_cvt_fp8_to_halfraw(code, __NV_E4M3))) * unit;
+      const float multiplier = scale > 0.0f ? 1.0f / scale : 0.0f;
+      float q[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) q[i] = v[i] * multiplier;
+      const uint32_t codes = ToE2M1(q);
+      uint8_t* t = target + stage * stage_bytes + term * kActStageBytes;
+      *reinterpret_cast<uint32_t*>(t + (s * kTileRows + local) * 32 + ((word & 3) * 2 + (word >> 2)) * 4) = codes;
+      if ((group & 1) == 0) t[kActCodeBytes + (s * kTileRows + local) * 4 + (word >> 1)] = code;
+      if constexpr (Terms > 1) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const uint32_t c = (codes >> (4 * i)) & 15u, mag = c & 7u;
+          const float value = mag < 4 ? 0.5f * mag : (mag == 4 ? 2.0f : mag == 5 ? 3.0f
+                                                                    : mag == 6   ? 4.0f
+                                                                                 : 6.0f);
+          v[i] -= (c & 8u ? -value : value) * scale;
+        }
+      }
     }
   }
-  // 8 packed bytes per 16-element block; k % kAlignment == 0 keeps this 8-byte aligned.
-  *reinterpret_cast<uint2*>(a_packed + static_cast<size_t>(row) * (k / 2) + k_block * kPairs) = packed;
 }
 
-__global__ void RepackWeightScaleNvFp4Kernel(const uint8_t* __restrict__ weight_scale,
-                                             uint8_t* __restrict__ b_scale,
-                                             int n,
-                                             int k_blocks,
-                                             int rounded_k_blocks) {
-  const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-  const int total = n * rounded_k_blocks;
-  if (index >= total) {
-    return;
+template <typename T, int Terms, bool SwiGlu>
+__global__ void __launch_bounds__(kThreads, 1) MultiplyKernel(const __grid_constant__ CUtensorMap weight_map, const KernelArgs p) {
+  constexpr int kStages = Terms == 1 ? 3 : 2;
+  constexpr int kStageBytes = kWeightStageBytes + Terms * kActStageBytes;
+  __shared__ __align__(128) uint8_t ring[kStages][kStageBytes];
+  __shared__ uint64_t full[kStages], empty[kStages];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
+  // The blocks of consecutive row tiles read the same weights at the same time.
+  const int row_tiles = (p.m + kTileRows - 1) / kTileRows, row_tile = blockIdx.x % row_tiles, column_tile = blockIdx.x / row_tiles;
+  const int stages = p.k / (kStepValues * kStageSteps);
+  const uint8_t* rows = p.rows + static_cast<size_t>(row_tile) * stages * (Terms * kActStageBytes);
+  const uint8_t* scales = p.weight_scales + static_cast<size_t>(column_tile) * stages * kWeightScaleBytes;
+  const auto request = [&](int q) {
+    const uint32_t target = Shared(ring[q % kStages]), barrier = Shared(&full[q % kStages]);
+    BarrierExpect(barrier, kStageBytes);
+    TmaCopy(target, &weight_map, q * (kStageSteps * kStepValues / 2), column_tile * kTileColumns, barrier);
+    BulkCopy(target + kWeightCodeBytes, scales + static_cast<size_t>(q) * kWeightScaleBytes, kWeightScaleBytes, barrier);
+    BulkCopy(target + kWeightStageBytes, rows + static_cast<size_t>(q) * (Terms * kActStageBytes), Terms * kActStageBytes, barrier);
+  };
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < kStages; ++s) {
+      BarrierInit(Shared(&full[s]), 1);
+      BarrierInit(Shared(&empty[s]), kWarps);
+    }
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    for (int s = 0; s < kStages && s < stages; ++s) request(s);
   }
-
-  const int row = index / rounded_k_blocks;
-  const int k_block = index - row * rounded_k_blocks;
-  const uint8_t scale = k_block < k_blocks ? weight_scale[row * k_blocks + k_block] : 0;
-  b_scale[SwizzledScaleOffset(row, k_block, rounded_k_blocks / 4)] = scale;
+  __syncthreads();
+  const int first_row = (warp & 3) * kWarpRows, first_column = (warp >> 2) * kWarpColumns;
+  float acc[4][8][4] = {};
+  for (int q = 0; q < stages; ++q) {
+    const int s = q % kStages, parity = (q / kStages) & 1;
+    BarrierWait(Shared(&full[s]), parity);
+    const uint8_t* stage = ring[s];
+#pragma unroll
+    for (int step = 0; step < kStageSteps; ++step) {
+      uint32_t w[4][4], ws[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int r = first_column + 16 * i + g;
+        const uint8_t* a = stage + r * (32 * kStageSteps) + step * 32 + 4 * t;
+        w[i][0] = *reinterpret_cast<const uint32_t*>(a);
+        w[i][1] = *reinterpret_cast<const uint32_t*>(a + 8 * 32 * kStageSteps);
+        w[i][2] = *reinterpret_cast<const uint32_t*>(a + 16);
+        w[i][3] = *reinterpret_cast<const uint32_t*>(a + 16 + 8 * 32 * kStageSteps);
+        const int sr = r + 8 * (t & 1);
+        ws[i] = *reinterpret_cast<const uint32_t*>(stage + kWeightCodeBytes + step * 512 + (sr & 31) * 16 + (sr >> 5) * 4);
+      }
+#pragma unroll
+      for (int term = 0; term < Terms; ++term) {
+        const uint8_t* x = stage + kWeightStageBytes + term * kActStageBytes;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const int r = step * kTileRows + first_row + 8 * j + g;
+          const uint2 codes = *reinterpret_cast<const uint2*>(x + r * 32 + 8 * t);
+          const uint32_t xs = *reinterpret_cast<const uint32_t*>(x + kActCodeBytes + r * 4);
+#pragma unroll
+          for (int i = 0; i < 4; ++i) Mma(acc[i][j], w[i], codes, ws[i], xs);
+        }
+      }
+    }
+    if (lane == 0) BarrierArrive(Shared(&empty[s]));
+    if (tid == 0 && q + kStages < stages) {
+      BarrierWait(Shared(&empty[s]), parity);
+      request(q + kStages);
+    }
+  }
+  __syncthreads();
+  // The output tile goes through the ring, which nothing reads any more, so that rows are stored 16 bytes at a time.
+  constexpr int kOutColumns = SwiGlu ? kTileColumns / 2 : kTileColumns;
+  uint16_t* tile = reinterpret_cast<uint16_t*>(ring);
+  const float scale = *p.weight_scale * *p.input_scale;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int c = first_column + 16 * i + g;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      uint16_t* o = tile + (first_row + 8 * j + 2 * t) * kOutColumns;
+      float v[4];
+#pragma unroll
+      for (int e = 0; e < 4; ++e) v[e] = acc[i][j][e] * scale;
+      if constexpr (SwiGlu) {
+        // Blocks of 4 gate and 4 up columns: lane g < 4 has the gate values of the up values in lane g + 4.
+        const int oc = (c - g) / 2 + (g & 3);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          v[e] = Half<T>::Round(v[e]);
+          const float up = __shfl_xor_sync(0xFFFFFFFFu, v[e], 16);
+          if (g < 4) o[(e & 1) * kOutColumns + oc + 4 * (e >> 1)] = Half<T>::Bits(v[e] / (1.0f + expf(-v[e])) * up);
+        }
+      } else {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) o[(e & 1) * kOutColumns + c + 8 * (e >> 1)] = Half<T>::Bits(v[e]);
+      }
+    }
+  }
+  __syncthreads();
+  const int width = SwiGlu ? p.n / 2 : p.n, first = column_tile * kOutColumns, columns = min(kOutColumns, width - first);
+#pragma unroll
+  for (int i = tid; i < kTileRows * kOutColumns / 8; i += kThreads) {
+    const int r = i / (kOutColumns / 8), c = i % (kOutColumns / 8) * 8, row = row_tile * kTileRows + r;
+    if (row < p.m && c < columns) *reinterpret_cast<uint4*>(static_cast<uint16_t*>(p.out) + static_cast<size_t>(row) * width + first + c) = *reinterpret_cast<const uint4*>(tile + r * kOutColumns + c);
+  }
 }
 
-struct Fp4GemmSm120M256Config {
-  using KernelSchedule = cutlass::gemm::collective::KernelScheduleAuto;
-  using EpilogueSchedule = cutlass::epilogue::collective::EpilogueScheduleAuto;
-  using TileScheduler = void;
-  using ClusterShape = Shape<_1, _1, _1>;
-  using MmaTileShape = Shape<_128, _128, _128>;
-  using PerSmTileShape = Shape<_128, _128, _128>;
+// ---- 17 to 64 rows, the verification of draft trees ----
+//
+// The tensor cores multiply BF16 at an eighth of the rate of FP4, so from about 24 rows on they, not the memory, would limit a
+// product in BF16. Three FP4 terms hold an activation as well as BF16 does. A block streams the weights of its 128 columns as
+// tma_gemv does, and the activations, which one kernel encodes for all blocks, with one bulk copy per 256 K values.
+
+constexpr int kVerifyChunk = 256;
+constexpr int kVerifySteps = kVerifyChunk / kStepValues;
+constexpr int kVerifyTerms = 3;
+constexpr int kVerifyCodeBytes = kTileColumns * kVerifyChunk / 2;
+constexpr int kVerifyScaleBytes = kTileColumns * kVerifyChunk / 16;
+constexpr int kVerifyStageBytes = kVerifyCodeBytes + kVerifyScaleBytes;
+
+__host__ __device__ constexpr int VerifyActBytes(int rows) { return kVerifySteps * rows * kRowStepBytes * kVerifyTerms; }
+
+struct VerifyArgs {
+  const uint8_t* rows;
+  const float* weight_scale;
+  const float* input_scale;
+  void* out;
+  int m;
+  int n;
+  int k;
+  bool swiglu;
 };
 
-struct Fp4GemmSm120DefaultConfig {
-  using KernelSchedule = cutlass::gemm::collective::KernelScheduleAuto;
-  using EpilogueSchedule = cutlass::epilogue::collective::EpilogueScheduleAuto;
-  using TileScheduler = cutlass::gemm::PersistentScheduler;
-  using ClusterShape = Shape<_1, _1, _1>;
-  using MmaTileShape = Shape<_256, _128, _128>;
-  using PerSmTileShape = Shape<_256, _128, _128>;
-};
-
-template <typename Config, typename OutType>
-struct Fp4GemmSm120 {
-  using ElementA = cutlass::nv_float4_t<cutlass::float_e2m1_t>;
-  using LayoutA = cutlass::layout::RowMajor;
-  using ElementB = cutlass::nv_float4_t<cutlass::float_e2m1_t>;
-  using LayoutB = cutlass::layout::ColumnMajor;
-  using ElementC = OutType;
-  using ElementD = OutType;
-  using LayoutC = cutlass::layout::RowMajor;
-  using LayoutD = cutlass::layout::RowMajor;
-  using ElementAccumulator = float;
-  using ArchTag = cutlass::arch::Sm120;
-  using OperatorClass = cutlass::arch::OpClassBlockScaledTensorOp;
-
-  using CollectiveEpilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
-      ArchTag, OperatorClass, typename Config::PerSmTileShape, typename Config::ClusterShape,
-      cutlass::epilogue::collective::EpilogueTileAuto,
-      ElementAccumulator, ElementAccumulator,
-      ElementC, LayoutC, 128 / cutlass::sizeof_bits<ElementC>::value,
-      ElementD, LayoutD, 128 / cutlass::sizeof_bits<ElementD>::value,
-      typename Config::EpilogueSchedule>::CollectiveOp;
-
-  using CollectiveMainloop = typename cutlass::gemm::collective::CollectiveBuilder<
-      ArchTag, OperatorClass,
-      ElementA, LayoutA, kAlignment,
-      ElementB, LayoutB, kAlignment,
-      ElementAccumulator, typename Config::MmaTileShape, typename Config::ClusterShape,
-      cutlass::gemm::collective::StageCountAutoCarveout<static_cast<int>(
-          sizeof(typename CollectiveEpilogue::SharedStorage))>,
-      typename Config::KernelSchedule>::CollectiveOp;
-
-  using GemmKernel = cutlass::gemm::kernel::GemmUniversal<
-      Shape<int, int, int, int>, CollectiveMainloop, CollectiveEpilogue, typename Config::TileScheduler>;
-  using Gemm = cutlass::gemm::device::GemmUniversalAdapter<GemmKernel>;
-};
-
-template <typename Gemm>
-typename Gemm::Arguments MakeArguments(void* y,
-                                       const void* a_packed,
-                                       const void* b_packed,
-                                       const void* a_scale,
-                                       const void* b_scale,
-                                       const float* alpha,
-                                       int m,
-                                       int n,
-                                       int k) {
-  using ElementA = typename Gemm::GemmKernel::ElementA;
-  using ElementB = typename Gemm::GemmKernel::ElementB;
-  using ElementD = typename Gemm::GemmKernel::ElementD;
-  using ElementSF = cutlass::float_ue4m3_t;
-  using StrideA = typename Gemm::GemmKernel::StrideA;
-  using StrideB = typename Gemm::GemmKernel::StrideB;
-  using StrideD = typename Gemm::GemmKernel::StrideD;
-  using Sm1xxBlkScaledConfig = typename Gemm::GemmKernel::CollectiveMainloop::Sm1xxBlkScaledConfig;
-
-  constexpr int l = 1;
-  StrideA stride_a = cutlass::make_cute_packed_stride(StrideA{}, cute::make_shape(m, k, l));
-  StrideB stride_b = cutlass::make_cute_packed_stride(StrideB{}, cute::make_shape(n, k, l));
-  StrideD stride_d = cutlass::make_cute_packed_stride(StrideD{}, cute::make_shape(m, n, l));
-  auto layout_sfa = Sm1xxBlkScaledConfig::tile_atom_to_shape_SFA(cute::make_shape(m, n, k, l));
-  auto layout_sfb = Sm1xxBlkScaledConfig::tile_atom_to_shape_SFB(cute::make_shape(m, n, k, l));
-
-  typename Gemm::Arguments arguments{
-      cutlass::gemm::GemmUniversalMode::kGemm,
-      {m, n, k, l},
-      {reinterpret_cast<const ElementA*>(a_packed), stride_a,
-       reinterpret_cast<const ElementB*>(b_packed), stride_b,
-       reinterpret_cast<const ElementSF*>(a_scale), layout_sfa,
-       reinterpret_cast<const ElementSF*>(b_scale), layout_sfb},
-      {{}, reinterpret_cast<ElementD*>(y), stride_d, reinterpret_cast<ElementD*>(y), stride_d}};
-  arguments.epilogue.thread.alpha_ptr = alpha;
-  return arguments;
+__device__ __forceinline__ void TmaCopyCluster(uint32_t target, const CUtensorMap* map, int x, int y, uint32_t barrier) {
+  asm volatile(
+      "cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];" ::"r"(target), "l"(map), "r"(x), "r"(y), "r"(barrier) : "memory");
 }
 
-template <typename Gemm>
-size_t WorkspaceSize(int m, int n, int k) {
-  auto arguments = MakeArguments<Gemm>(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, m, n, k);
-  return Gemm::get_workspace_size(arguments);
-}
-
-template <typename Gemm>
-Status RunGemm(void* y,
-               const void* a_packed,
-               const void* b_packed,
-               const void* a_scale,
-               const void* b_scale,
-               const float* alpha,
-               int m,
-               int n,
-               int k,
-               void* workspace,
-               cudaStream_t stream) {
-  auto arguments = MakeArguments<Gemm>(y, a_packed, b_packed, a_scale, b_scale, alpha, m, n, k);
-  Gemm gemm;
-  cutlass::Status status = gemm.can_implement(arguments);
-  ORT_RETURN_IF_NOT(status == cutlass::Status::kSuccess,
-                    "SM120 native FP4 GEMM cannot implement the given problem: ",
-                    cutlassGetStatusString(status));
-  status = gemm.initialize(arguments, workspace, stream);
-  ORT_RETURN_IF_NOT(status == cutlass::Status::kSuccess,
-                    "SM120 native FP4 GEMM initialize failed: ", cutlassGetStatusString(status));
-  status = gemm.run(arguments, workspace, stream);
-  ORT_RETURN_IF_NOT(status == cutlass::Status::kSuccess,
-                    "SM120 native FP4 GEMM run failed: ", cutlassGetStatusString(status));
-  return CUDA_CALL(cudaGetLastError());
-}
-
-bool UseM256Config(int m) {
-  // Smallest power of two >= m, computed portably (no compiler builtins so this
-  // also compiles under MSVC host compilation for CUDA builds on Windows).
-  int next_power_of_two_m = 1;
-  while (next_power_of_two_m < m) {
-    next_power_of_two_m <<= 1;
+// A thread encodes eight values. Chunk layout: [term]{codes [step][row][32 bytes], scales [step][row][4]}; the word with the
+// values 8 i .. 8 i + 7 of a step is stored at 2 (i % 4) + i / 4, so that the fragments of a lane are one 8-byte load.
+template <typename T>
+__global__ void __launch_bounds__(256, 8) EncodeTermsKernel(const T* __restrict__ input, const float* __restrict__ input_scale, uint8_t* __restrict__ rows, int m, int k, int tile_rows) {
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  const float unit = *input_scale, inverse_unit = 1.0f / unit;
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  const int parts = gridDim.x / m, row = blockIdx.x / parts, group = (blockIdx.x % parts) * 256 + threadIdx.x;
+  if (group >= k / 8) return;  // k is a multiple of 256: whole warps
+  const uint4 packed = *reinterpret_cast<const uint4*>(input + static_cast<size_t>(row) * k + 8 * group);
+  const float2 p[4] = {Half<T>::Unpack(packed.x), Half<T>::Unpack(packed.y), Half<T>::Unpack(packed.z), Half<T>::Unpack(packed.w)};
+  float v[8];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    v[2 * i] = p[i].x;
+    v[2 * i + 1] = p[i].y;
   }
-  return std::max(16, next_power_of_two_m) <= 256;
+  const int chunk = group / 32, step = (group >> 3) & 3, word = group & 7;
+  uint8_t* target = rows + static_cast<size_t>(chunk) * (kVerifySteps * kRowStepBytes * kVerifyTerms) * tile_rows;
+#pragma unroll
+  for (int term = 0; term < kVerifyTerms; ++term) {
+    float block_max = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) block_max = fmaxf(block_max, fabsf(v[i]));
+    block_max = fmaxf(block_max, __shfl_xor_sync(0xFFFFFFFFu, block_max, 1));
+    const uint8_t code = static_cast<uint8_t>(__nv_cvt_float_to_fp8(block_max * inverse_unit * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3));
+    const float scale = __half2float(__half(__nv_cvt_fp8_to_halfraw(code, __NV_E4M3))) * unit;
+    const float multiplier = scale > 0.0f ? 1.0f / scale : 0.0f;
+    float q[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) q[i] = v[i] * multiplier;
+    const uint32_t codes = ToE2M1(q);
+    uint8_t* t = target + term * (kVerifySteps * kRowStepBytes) * tile_rows;
+    *reinterpret_cast<uint32_t*>(t + (step * tile_rows + row) * 32 + ((word & 3) * 2 + (word >> 2)) * 4) = codes;
+    if ((group & 1) == 0) t[kVerifySteps * tile_rows * 32 + (step * tile_rows + row) * 4 + (word >> 1)] = code;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const uint32_t c = (codes >> (4 * i)) & 15u, mag = c & 7u;
+      const float value = mag < 4 ? 0.5f * mag : (mag == 4 ? 2.0f : mag == 5 ? 3.0f
+                                                                : mag == 6   ? 4.0f
+                                                                             : 6.0f);
+      v[i] -= (c & 8u ? -value : value) * scale;
+    }
+  }
 }
 
-template <typename OutType>
-size_t DispatchWorkspaceSize(int m, int n, int k) {
-  if (UseM256Config(m)) {
-    return WorkspaceSize<typename Fp4GemmSm120<Fp4GemmSm120M256Config, OutType>::Gemm>(m, n, k);
+template <typename T, int RowTiles, int Splits>
+__global__ void __launch_bounds__(kThreads, 1) __cluster_dims__(Splits)
+    VerifyKernel(const __grid_constant__ CUtensorMap weight_map, const __grid_constant__ CUtensorMap scale_map, const VerifyArgs p) {
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  constexpr int kStages = 2, kRows = 8 * RowTiles, kActs = VerifyActBytes(kRows), kTermBytes = kActs / kVerifyTerms;
+  __shared__ __align__(128) uint8_t ring[kStages][kVerifyStageBytes];
+  __shared__ __align__(128) uint8_t acts[kStages][kActs];
+  __shared__ __align__(16) float4 partial[Splits > 1 ? RowTiles : 1][kWarps][32];
+  __shared__ uint64_t barrier[kStages], act_barrier[kStages];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
+  const int split = Splits > 1 ? static_cast<int>(blockIdx.x) % Splits : 0, cluster = blockIdx.x / Splits, clusters = gridDim.x / Splits;
+  const int all_chunks = p.k / kVerifyChunk, tiles = (p.n + kTileColumns - 1) / kTileColumns;
+  const int first_chunk = split * all_chunks / Splits, chunks = (split + 1) * all_chunks / Splits - first_chunk;
+  const int items = (tiles - cluster + clusters - 1) / clusters, total = items * chunks;
+  const auto expect = [&](uint64_t* b, uint32_t bytes) { asm volatile("mbarrier.arrive.expect_tx.shared::cluster.b64 _, [%0], %1;" ::"r"(Shared(b)), "r"(bytes) : "memory"); };
+  const auto request = [&](int q) {
+    const int tile = cluster + (q / chunks) * clusters, chunk = first_chunk + q % chunks, s = q % kStages;
+    expect(&barrier[s], kVerifyStageBytes);
+    TmaCopyCluster(Shared(ring[s]), &weight_map, chunk * (kVerifyChunk / 2), tile * kTileColumns, Shared(&barrier[s]));
+    TmaCopyCluster(Shared(ring[s] + kVerifyCodeBytes), &scale_map, chunk * (kVerifyChunk / 16), tile * kTileColumns, Shared(&barrier[s]));
+  };
+  const auto request_acts = [&](int q) {
+    const int chunk = first_chunk + q % chunks, s = q % kStages;
+    expect(&act_barrier[s], kActs);
+    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(Shared(acts[s])), "l"(p.rows + static_cast<size_t>(chunk) * kActs), "r"(kActs), "r"(Shared(&act_barrier[s])) : "memory");
+  };
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < kStages; ++s) {
+      asm volatile("mbarrier.init.shared.b64 [%0], 1;" ::"r"(Shared(&barrier[s])) : "memory");
+      asm volatile("mbarrier.init.shared.b64 [%0], 1;" ::"r"(Shared(&act_barrier[s])) : "memory");
+    }
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    for (int s = 0; s < kStages && s < total; ++s) request(s);
   }
-  return WorkspaceSize<typename Fp4GemmSm120<Fp4GemmSm120DefaultConfig, OutType>::Gemm>(m, n, k);
+  __syncthreads();
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  if (tid == 0)
+    for (int s = 0; s < kStages && s < total; ++s) request_acts(s);
+  float acc[RowTiles][4] = {};
+  const int r0 = warp * 16 + g;
+  T* out = static_cast<T*>(p.out);
+  for (int q = 0; q < total; ++q) {
+    const int s = q % kStages, parity = (q / kStages) & 1;
+    BarrierWait(Shared(&act_barrier[s]), parity);
+    BarrierWait(Shared(&barrier[s]), parity);
+    const uint8_t *w = ring[s], *sc = ring[s] + kVerifyCodeBytes;
+#pragma unroll
+    for (int step = 0; step < kVerifySteps; ++step) {
+      uint32_t c[4];
+      // The 128-byte swizzle of the copy: piece j of a row is stored at j ^ (row % 8).
+      const uint8_t* a = w + r0 * 128 + 16 * ((2 * step) ^ g) + 4 * t;
+      const uint8_t* b = w + r0 * 128 + 16 * ((2 * step + 1) ^ g) + 4 * t;
+      c[0] = *reinterpret_cast<const uint32_t*>(a);
+      c[1] = *reinterpret_cast<const uint32_t*>(a + 8 * 128);
+      c[2] = *reinterpret_cast<const uint32_t*>(b);
+      c[3] = *reinterpret_cast<const uint32_t*>(b + 8 * 128);
+      const uint32_t ws = *reinterpret_cast<const uint32_t*>(sc + (r0 + 8 * (t & 1)) * 16 + 4 * step);
+#pragma unroll
+      for (int term = 0; term < kVerifyTerms; ++term) {
+        const uint8_t* x = acts[s] + term * kTermBytes;
+#pragma unroll
+        for (int r = 0; r < RowTiles; ++r) {
+          const int row = step * kRows + 8 * r + g;
+          Mma(acc[r], c, *reinterpret_cast<const uint2*>(x + row * 32 + 8 * t), ws, *reinterpret_cast<const uint32_t*>(x + kVerifySteps * kRows * 32 + row * 4));
+        }
+      }
+    }
+    __syncthreads();
+    if (tid == 0 && q + kStages < total) {
+      request(q + kStages);
+      request_acts(q + kStages);
+    }
+    if (q % chunks != chunks - 1) continue;
+    const int tile = cluster + (q / chunks) * clusters, column = tile * kTileColumns + r0;
+    if constexpr (Splits > 1) {
+#pragma unroll
+      for (int r = 0; r < RowTiles; ++r) partial[r][warp][lane] = make_float4(acc[r][0], acc[r][1], acc[r][2], acc[r][3]);
+      asm volatile("barrier.cluster.arrive.release.aligned;\n\tbarrier.cluster.wait.acquire.aligned;" ::: "memory");
+      if (split == 0) {
+#pragma unroll
+        for (int b = 1; b < Splits; ++b) {
+#pragma unroll
+          for (int r = 0; r < RowTiles; ++r) {
+            uint32_t address;
+            float4 v;
+            asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(address) : "r"(Shared(&partial[r][warp][lane])), "r"(b));
+            asm volatile("ld.shared::cluster.v4.f32 {%0, %1, %2, %3}, [%4];" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "r"(address));
+            acc[r][0] += v.x;
+            acc[r][1] += v.y;
+            acc[r][2] += v.z;
+            acc[r][3] += v.w;
+          }
+        }
+      }
+    }
+    if (split == 0) {
+      const float scale = *p.weight_scale * *p.input_scale;
+#pragma unroll
+      for (int r = 0; r < RowTiles; ++r) {
+        const float v[4] = {acc[r][0] * scale, acc[r][1] * scale, acc[r][2] * scale, acc[r][3] * scale};
+        const int row = 8 * r + 2 * t;
+        if (p.swiglu) {
+          float up[4];
+#pragma unroll
+          for (int i = 0; i < 4; ++i) up[i] = Half<T>::Round(__shfl_xor_sync(0xffffffffu, v[i], 16));
+          if (g < 4) {
+            const int col = (column - g) / 2 + g;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+              const float gate = Half<T>::Round(v[i]);
+              if (row + (i & 1) < p.m && column + 8 * (i >> 1) < p.n)
+                reinterpret_cast<uint16_t*>(out)[static_cast<int64_t>(row + (i & 1)) * (p.n / 2) + col + 4 * (i >> 1)] = Half<T>::Bits(gate / (1.f + expf(-gate)) * up[i]);
+            }
+          }
+        } else {
+#pragma unroll
+          for (int i = 0; i < 4; ++i)
+            if (row + (i & 1) < p.m && column + 8 * (i >> 1) < p.n)
+              reinterpret_cast<uint16_t*>(out)[static_cast<int64_t>(row + (i & 1)) * p.n + column + 8 * (i >> 1)] = Half<T>::Bits(v[i]);
+        }
+      }
+    }
+    if constexpr (Splits > 1) asm volatile("barrier.cluster.arrive.release.aligned;\n\tbarrier.cluster.wait.acquire.aligned;" ::: "memory");
+#pragma unroll
+    for (int r = 0; r < RowTiles; ++r) acc[r][0] = acc[r][1] = acc[r][2] = acc[r][3] = 0.f;
+  }
 }
 
-template <typename OutType>
-Status DispatchRunGemm(void* y,
-                       const void* a_packed,
-                       const void* b_packed,
-                       const void* a_scale,
-                       const void* b_scale,
-                       const float* alpha,
-                       int m,
-                       int n,
-                       int k,
-                       void* workspace,
-                       cudaStream_t stream) {
-  if (UseM256Config(m)) {
-    return RunGemm<typename Fp4GemmSm120<Fp4GemmSm120M256Config, OutType>::Gemm>(
-        y, a_packed, b_packed, a_scale, b_scale, alpha, m, n, k, workspace, stream);
+int StageCount(int k) { return k / (kStepValues * kStageSteps); }
+
+template <typename... KernelArgsT, typename... Args>
+Status LaunchBlocks(void (*kernel)(KernelArgsT...), int blocks, cudaStream_t stream, const Args&... args) {
+  cudaLaunchConfig_t config{};
+  config.gridDim = dim3(blocks);
+  config.blockDim = dim3(kThreads);
+  config.stream = stream;
+  return CUDA_CALL(cudaLaunchKernelEx(&config, kernel, static_cast<KernelArgsT>(args)...));
+}
+
+template <typename T, int Terms>
+Status LaunchTyped(const NvFp4PromptParams& p, const CUtensorMap& weight_map, const KernelArgs& args,
+                   cudaStream_t stream) {
+  ORT_RETURN_IF_ERROR(LaunchBlocks(QuantizeRowsKernel<T, Terms>, p.m, stream, static_cast<const T*>(p.a), p.input_scale,
+                                   static_cast<uint8_t*>(p.rows), p.m, p.k));
+  const int blocks = ((p.m + kTileRows - 1) / kTileRows) * ((p.n + kTileColumns - 1) / kTileColumns);
+  return p.swiglu ? LaunchBlocks(MultiplyKernel<T, Terms, true>, blocks, stream, weight_map, args)
+                  : LaunchBlocks(MultiplyKernel<T, Terms, false>, blocks, stream, weight_map, args);
+}
+
+bool EncodeWeightMap(CUtensorMap& map, const void* base, uint64_t width, int rows, uint32_t box_width, bool swizzle) {
+  const cuuint64_t dims[2] = {static_cast<cuuint64_t>(width), static_cast<cuuint64_t>(rows)};
+  const cuuint64_t strides[1] = {static_cast<cuuint64_t>(width)};
+  const cuuint32_t box[2] = {box_width, kTileColumns};
+  const cuuint32_t element_strides[2] = {1, 1};
+  return cuTensorMapEncodeTiled(&map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(base), dims, strides, box,
+                                element_strides, CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                swizzle ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_NONE,
+                                CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+}
+
+int VerifyRowTiles(int m) { return m <= 32 ? 4 : (m <= 48 ? 6 : 8); }
+
+template <typename T, int RowTiles, int Splits>
+Status LaunchVerify(const NvFp4PromptParams& p, const CUtensorMap& weight_map, const CUtensorMap& scale_map, int num_sms,
+                    cudaStream_t stream) {
+  const int parts = (p.k / 8 + 255) / 256;
+  CUDA_RETURN_IF_ERROR(onnxruntime::cuda::LaunchKernel(
+      &EncodeTermsKernel<T>, dim3(p.m * parts), dim3(256), stream, true, static_cast<const T*>(p.a), p.input_scale,
+      static_cast<uint8_t*>(p.rows), p.m, p.k, 8 * RowTiles));
+  constexpr auto kKernel = &VerifyKernel<T, RowTiles, Splits>;
+  onnxruntime::cuda::PreferSharedMemory<kKernel>();
+  const int tiles = (p.n + kTileColumns - 1) / kTileColumns;
+  const int max_clusters = num_sms / Splits;
+  const int items = (tiles + max_clusters - 1) / max_clusters;
+  const int clusters = (tiles + items - 1) / items;
+  const VerifyArgs args{static_cast<const uint8_t*>(p.rows), p.weight_scale_2, p.input_scale, p.y, p.m, p.n, p.k, p.swiglu};
+  return CUDA_CALL(onnxruntime::cuda::LaunchKernel(kKernel, dim3(clusters * Splits), dim3(kThreads), stream, true,
+                                                   weight_map, scale_map, args));
+}
+
+template <typename T>
+Status LaunchVerifyTyped(const NvFp4PromptParams& p, const CUtensorMap& weight_map, const CUtensorMap& scale_map,
+                         int num_sms, cudaStream_t stream) {
+  switch (VerifyRowTiles(p.m)) {
+    case 4:
+      return (p.n + kTileColumns - 1) / kTileColumns * 2 <= num_sms
+                 ? LaunchVerify<T, 4, 2>(p, weight_map, scale_map, num_sms, stream)
+                 : LaunchVerify<T, 4, 1>(p, weight_map, scale_map, num_sms, stream);
+    case 6:
+      return LaunchVerify<T, 6, 1>(p, weight_map, scale_map, num_sms, stream);
+    default:
+      return LaunchVerify<T, 8, 1>(p, weight_map, scale_map, num_sms, stream);
   }
-  return RunGemm<typename Fp4GemmSm120<Fp4GemmSm120DefaultConfig, OutType>::Gemm>(
-      y, a_packed, b_packed, a_scale, b_scale, alpha, m, n, k, workspace, stream);
 }
 
 }  // namespace
 
-size_t GetMatMulBlockQuantizedFp4WeightNativeSm120WorkspaceSize(int m, int n, int k, bool is_bf16) {
-  return is_bf16 ? DispatchWorkspaceSize<cutlass::bfloat16_t>(m, n, k)
-                 : DispatchWorkspaceSize<cutlass::half_t>(m, n, k);
+bool IsNvFp4VerifyProductSupported(int m, int n, int k, const void* a, const void* b, const void* weight_scale) {
+  const auto aligned = [](const void* ptr) { return reinterpret_cast<uintptr_t>(ptr) % 16 == 0; };
+  return m > 16 && m <= 64 && k % kVerifyChunk == 0 && aligned(b) && aligned(weight_scale) &&
+         IsNvFp4PromptProductSupported(n, k, a, a);
 }
 
-Status LaunchRepackWeightScaleNvFp4ForNativeSm120(void* b_scale,
-                                                  const void* weight_scale,
-                                                  int n,
-                                                  int k,
-                                                  int block_size,
-                                                  cudaStream_t stream) {
-  ORT_RETURN_IF_NOT(block_size == kScaleVectorSize,
-                    "SM120 native FP4 GEMM only supports block_size == ", kScaleVectorSize);
-  ORT_RETURN_IF_NOT(k % kAlignment == 0, "SM120 native FP4 GEMM requires K divisible by ", kAlignment);
-  ORT_RETURN_IF_NOT(n % kAlignment == 0, "SM120 native FP4 GEMM requires N divisible by ", kAlignment);
-
-  const int k_blocks = k / kScaleVectorSize;
-  const int rounded_k_blocks = ((k_blocks + 3) / 4) * 4;
-  constexpr int kThreads = 256;
-  const int repack_total = n * rounded_k_blocks;
-  const int repack_blocks = (repack_total + kThreads - 1) / kThreads;
-  RepackWeightScaleNvFp4Kernel<<<repack_blocks, kThreads, 0, stream>>>(
-      reinterpret_cast<const uint8_t*>(weight_scale), reinterpret_cast<uint8_t*>(b_scale), n, k_blocks,
-      rounded_k_blocks);
-  return CUDA_CALL(cudaGetLastError());
+size_t GetNvFp4VerifyRowBytes(int m, int k) {
+  return static_cast<size_t>(k / kVerifyChunk) * VerifyActBytes(8 * VerifyRowTiles(m));
 }
 
-Status LaunchMatMulBlockQuantizedFp4WeightNativeSm120(void* y,
-                                                      const void* a,
-                                                      const void* b_packed,
-                                                      const float* weight_scale_2,
-                                                      const float* input_scale,
-                                                      void* a_packed,
-                                                      void* a_scale,
-                                                      const void* b_scale,
-                                                      float* alpha,
-                                                      int m,
-                                                      int n,
-                                                      int k,
-                                                      int block_size,
-                                                      bool is_bf16,
-                                                      void* workspace,
-                                                      size_t workspace_size,
-                                                      cudaStream_t stream) {
-  ORT_UNUSED_PARAMETER(workspace_size);
-  ORT_RETURN_IF_NOT(block_size == kScaleVectorSize,
-                    "SM120 native FP4 GEMM only supports block_size == ", kScaleVectorSize);
-  ORT_RETURN_IF_NOT(k % kAlignment == 0, "SM120 native FP4 GEMM requires K divisible by ", kAlignment);
-  ORT_RETURN_IF_NOT(n % kAlignment == 0, "SM120 native FP4 GEMM requires N divisible by ", kAlignment);
+Status LaunchNvFp4VerifyProduct(const NvFp4PromptParams& p, cudaStream_t stream) {
+  int device = 0;
+  int num_sms = 0;
+  CUDA_RETURN_IF_ERROR(cudaGetDevice(&device));
+  CUDA_RETURN_IF_ERROR(cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, device));
+  CUtensorMap weight_map, scale_map;
+  ORT_RETURN_IF_NOT(EncodeWeightMap(weight_map, p.b, p.k / 2, p.n, kVerifyChunk / 2, true) &&
+                        EncodeWeightMap(scale_map, p.weight_scale, p.k / 16, p.n, kVerifyChunk / 16, false),
+                    "cuTensorMapEncodeTiled rejected the NVFP4 weights");
+  return p.is_bf16 ? LaunchVerifyTyped<nv_bfloat16>(p, weight_map, scale_map, num_sms, stream)
+                   : LaunchVerifyTyped<half>(p, weight_map, scale_map, num_sms, stream);
+}
 
-  const int k_blocks = k / kScaleVectorSize;
-  const int rounded_k_blocks = ((k_blocks + 3) / 4) * 4;
-  const dim3 quant_grid{static_cast<unsigned int>((k_blocks + kQuantizeThreadsPerBlock - 1) / kQuantizeThreadsPerBlock),
-                        static_cast<unsigned int>(m)};
-  if (is_bf16) {
-    QuantizeActivationNvFp4Kernel<nv_bfloat16><<<quant_grid, kQuantizeThreadsPerBlock, 0, stream>>>(
-        reinterpret_cast<const nv_bfloat16*>(a), input_scale, reinterpret_cast<uint8_t*>(a_packed),
-        reinterpret_cast<uint8_t*>(a_scale), alpha, weight_scale_2, m, k, k_blocks, rounded_k_blocks);
-  } else {
-    QuantizeActivationNvFp4Kernel<half><<<quant_grid, kQuantizeThreadsPerBlock, 0, stream>>>(
-        reinterpret_cast<const half*>(a), input_scale, reinterpret_cast<uint8_t*>(a_packed),
-        reinterpret_cast<uint8_t*>(a_scale), alpha, weight_scale_2, m, k, k_blocks, rounded_k_blocks);
-  }
+bool IsNvFp4PromptProductSupported(int n, int k, const void* a, const void* y) {
+  static onnxruntime::cuda::CudaPerDeviceFlag available;
+  return k % (kStepValues * kStageSteps) == 0 && n % 64 == 0 && reinterpret_cast<uintptr_t>(a) % 16 == 0 &&
+         reinterpret_cast<uintptr_t>(y) % 16 == 0 && available.Get([](int /*device*/) {
+           return onnxruntime::cuda::KernelImagesAtLeast(120, MultiplyKernel<nv_bfloat16, 1, false>);
+         });
+}
+
+size_t GetNvFp4PromptRowBytes(int m, int k, int terms) {
+  const size_t tiles = (static_cast<size_t>(m) + kTileRows - 1) / kTileRows;
+  return tiles * StageCount(k) * kActStageBytes * terms;
+}
+
+size_t GetNvFp4PromptScaleBytes(int n, int k) {
+  const size_t tiles = (static_cast<size_t>(n) + kTileColumns - 1) / kTileColumns;
+  return tiles * StageCount(k) * kWeightScaleBytes;
+}
+
+Status LaunchNvFp4PromptProduct(const NvFp4PromptParams& p, cudaStream_t stream) {
+  const int steps = p.k / kStepValues;
+  RepackWeightScalesKernel<<<dim3((steps + kWarps - 1) / kWarps, (p.n + kTileColumns - 1) / kTileColumns), kThreads, 0, stream>>>(
+      static_cast<const uint32_t*>(p.weight_scale), static_cast<uint4*>(p.scales), p.n, steps);
   ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
 
-  if (is_bf16) {
-    return DispatchRunGemm<cutlass::bfloat16_t>(
-        y, a_packed, b_packed, a_scale, b_scale, alpha, m, n, k, workspace, stream);
+  CUtensorMap weight_map;
+  const cuuint64_t dims[2] = {static_cast<cuuint64_t>(p.k / 2), static_cast<cuuint64_t>(p.n)};
+  const cuuint64_t strides[1] = {static_cast<cuuint64_t>(p.k / 2)};
+  const cuuint32_t box[2] = {kStageSteps * kStepValues / 2, kTileColumns};
+  const cuuint32_t element_strides[2] = {1, 1};
+  ORT_RETURN_IF_NOT(cuTensorMapEncodeTiled(&weight_map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(p.b), dims,
+                                           strides, box, element_strides, CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                           CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_NONE,
+                                           CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS,
+                    "cuTensorMapEncodeTiled rejected the NVFP4 weights");
+  const KernelArgs args{static_cast<const uint8_t*>(p.rows), static_cast<const uint8_t*>(p.scales), p.weight_scale_2,
+                        p.input_scale, p.y, p.m, p.n, p.k};
+  if (p.is_bf16) {
+    return p.terms == 2 ? LaunchTyped<nv_bfloat16, 2>(p, weight_map, args, stream)
+                        : LaunchTyped<nv_bfloat16, 1>(p, weight_map, args, stream);
   }
-  return DispatchRunGemm<cutlass::half_t>(
-      y, a_packed, b_packed, a_scale, b_scale, alpha, m, n, k, workspace, stream);
+  return p.terms == 2 ? LaunchTyped<half, 2>(p, weight_map, args, stream)
+                      : LaunchTyped<half, 1>(p, weight_map, args, stream);
 }
 
 }  // namespace onnxruntime::contrib::cuda

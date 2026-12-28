@@ -186,7 +186,13 @@ def _quantize_fp4(weight: torch.Tensor, block_size: int) -> tuple[torch.Tensor, 
     return packed, scale.view(torch.uint8).contiguous(), dequantized
 
 
-def _make_fp4_model(case: Case, b_packed: torch.Tensor, weight_scale: torch.Tensor, bias: torch.Tensor | None) -> bytes:
+def _make_fp4_model(
+    case: Case,
+    b_packed: torch.Tensor,
+    weight_scale: torch.Tensor,
+    bias: torch.Tensor | None,
+    input_scale: float | None = None,
+) -> bytes:
     activation_onnx_type = _onnx_dtype(case.activation_dtype)
     block_size = case.block_size or 16
     inputs = ["A", "B", "weight_scale", "weight_scale_2"]
@@ -201,8 +207,11 @@ def _make_fp4_model(case: Case, b_packed: torch.Tensor, weight_scale: torch.Tens
         ),
         helper.make_tensor("weight_scale_2", TensorProto.FLOAT, [1], [1.0], raw=False),
     ]
+    if input_scale is not None:
+        inputs.append("input_scale")
+        initializers.append(helper.make_tensor("input_scale", TensorProto.FLOAT, [1], [input_scale]))
     if bias is not None:
-        inputs.extend(["", "bias"])
+        inputs.extend([""] * (5 - len(inputs)) + ["bias"])
         initializers.append(_make_float_initializer("bias", bias, activation_onnx_type))
 
     node = helper.make_node(
@@ -224,23 +233,20 @@ def _fp4_reference(a: torch.Tensor, b_dequantized: torch.Tensor, bias: torch.Ten
     return result.to(a.dtype).float()
 
 
-def _fp4_native_sm120_enabled() -> bool:
-    return os.environ.get("ORT_MATMUL_BLOCK_SCALED_FP4_NATIVE_SM120", "").lower() in {"1", "true", "yes", "on"}
-
-
 def _env_enabled(name: str, default: bool) -> bool:
     value = os.environ.get(name)
     return default if value is None else value.lower() in {"1", "true", "yes", "on"}
 
 
-def _fp4_native_sm120_supported(case: Case) -> bool:
-    block_size = case.block_size or 16
+def _fp4_quantizes_prompts(case: Case) -> bool:
     return (
-        _fp4_native_sm120_enabled()
-        and case.m > 8
-        and block_size == 16
-        and case.k % 32 == 0
-        and case.n % 32 == 0
+        os.environ.get("ORT_MATMUL_FP4_W4A4_PREFILL") == "1"
+        and torch.cuda.get_device_capability()[0] == 12
+        and case.m >= 65
+        and (case.block_size or 16) == 16
+        and case.k % 128 == 0
+        and case.n % 64 == 0
+        and not case.bias
         and case.activation_dtype in {"fp16", "bf16"}
     )
 
@@ -252,8 +258,8 @@ def _fp4_expected_path(case: Case) -> str:
         gemv_max_m = int(os.environ.get("ORT_FP4_GEMV_MAX_M", "32"))
     if case.m > 0 and case.m <= gemv_max_m and block_size == 16 and case.k % 32 == 0:
         return "fp4_gemv"
-    if _fp4_native_sm120_supported(case):
-        return "sm120_native_fp4_gemm"
+    if _fp4_quantizes_prompts(case):
+        return "fp4_quantized_activations"
     return "fp4_dequant_cublas"
 
 
@@ -392,8 +398,10 @@ def _make_inputs(case: Case) -> tuple[bytes, torch.Tensor, torch.Tensor, str]:
     bias = None
     if case.bias:
         bias = (torch.randn((case.n,), generator=generator, device="cuda") * 0.25).to(activation_dtype).contiguous()
-    model = _make_fp4_model(case, b_packed, weight_scale, bias)
-    if _fp4_native_sm120_supported(case):
+    quantizes = _fp4_quantizes_prompts(case)
+    input_scale = float(a.float().abs().max()) / (448 * 6) if quantizes else None
+    model = _make_fp4_model(case, b_packed, weight_scale, bias, input_scale)
+    if quantizes:
         _, _, a_dequantized = _quantize_fp4(a.float(), block_size)
         reference = _fp4_reference(a_dequantized.to(activation_dtype), b_dequantized, bias)
     else:

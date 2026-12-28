@@ -4,6 +4,11 @@ This document records CUDA experiments for
 **MatMulBlockQuantizedFp4Weight** (`com.microsoft::MatMulBlockQuantizedFp4Weight`) that are useful
 for future performance work but are not part of the final dispatch chain.
 
+Sections 1, 2 and 4 measured a prompt path on CUTLASS (`ORT_MATMUL_BLOCK_SCALED_FP4_NATIVE_SM120`, prepacked weight
+scales). The kernels described in section 6 of [matmul_block_scaled_fp4.md](matmul_block_scaled_fp4.md) have replaced it:
+they fuse SwiGLU, support a second NVFP4 term, keep no second copy of the scales and run in Windows builds, where
+CUTLASS's kernels fault on misaligned tensor maps.
+
 Related documentation:
 
 - [matmul_block_scaled_fp4.md](matmul_block_scaled_fp4.md) - operator behavior and current dispatch chain.

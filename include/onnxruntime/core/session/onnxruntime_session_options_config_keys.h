@@ -683,6 +683,12 @@ static const char* const kOrtSessionOptionsCudaFpAIntBDequantGemmMinM = "ep.cuda
 /// uses the CUTLASS route instead.
 static const char* const kOrtSessionOptionsCudaMatMulNBitsW8A8Prefill = "ep.cuda.matmul_nbits_w8a8_prefill";
 
+/// "1" lets MatMulBlockQuantizedFp4Weight nodes with an input_scale run products of many rows (prompts) on the FP4 tensor
+/// cores of SM 12.x with activations rounded to NVFP4 (attribute input_terms). Products of up to 64 rows (decoding and the
+/// verification of drafts) keep the precision of FP16/BF16 activations. Default "0". Overrides ORT_MATMUL_FP4_W4A4_PREFILL.
+/// CUDA graph capture keeps the default path.
+static const char* const kOrtSessionOptionsCudaMatMulFp4W4A4Prefill = "ep.cuda.matmul_fp4_w4a4_prefill";
+
 /// "1" lets 4-bit MatMulNBits nodes (BF16 or FP16 activations, SM80 weight layout, no zero points, no bias) on SM 9.0
 /// run their large-M products (the rows that take the dequantize + cuBLAS route, see
 /// kOrtSessionOptionsCudaFpAIntBDequantGemmMinM) as FP8 E4M3 GEMMs: activation rows and weight columns are rounded to

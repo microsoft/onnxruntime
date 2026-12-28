@@ -4853,8 +4853,12 @@ This version of the operator has been available since version 1 of the 'com.micr
 #### Attributes
 
 <dl>
+<dt><tt>activation</tt> : string</dt>
+<dd>Optional activation of the product: '' (default) or 'swiglu'. With 'swiglu' the N columns alternate blocks of 4 gate and 4 up columns, [g0..g3, u0..u3, g4..g7, u4..u7, ...], and Y = SiLU(gate) * up has N / 2 columns, as for MatMulNBits. N must be a multiple of 8 and bias is not supported.</dd>
 <dt><tt>block_size</tt> : int</dt>
 <dd>Number of consecutive K values that share one E4M3 weight scale. Default 16.</dd>
+<dt><tt>input_terms</tt> : int</dt>
+<dd>NVFP4 values per activation where prompts round the activations to NVFP4 (an option on CUDA SM 12.x): 1 (default) or 2. The second one holds what the first leaves, for nodes not trained with 4-bit activations.</dd>
 </dl>
 
 #### Inputs (4 - 6)
@@ -4869,7 +4873,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>weight_scale_2</tt> : T3</dt>
 <dd>Global fp32 weight scale (scalar).</dd>
 <dt><tt>input_scale</tt> (optional) : T3</dt>
-<dd>Optional global fp32 activation scale (scalar). Accepted for parity with quantized checkpoints; it is a no-op on the weight-only FP16/BF16 path and is reserved for the native NVFP4 path on Blackwell.</dd>
+<dd>Optional global fp32 activation scale (scalar), amax / 2688 as in quantized checkpoints. Where SM 12.x encodes the activations in NVFP4, every 16 values share an E4M3 scale in units of it. It has no effect on the FP16/BF16 activation paths.</dd>
 <dt><tt>bias</tt> (optional) : T</dt>
 <dd>Optional bias of shape [N].</dd>
 </dl>
