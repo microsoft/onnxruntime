@@ -417,7 +417,8 @@ class TestMatMulNBitsOverlap(unittest.TestCase):
                 binding = graph.io_binding()
                 binding.bind_ortvalue_input("A", device_a)
                 binding.bind_ortvalue_output("Y", device_y)
-                for run in range(4):  # the first run captures the CUDA graph, the others replay it
+                # Runs 0 and 1 warm up, run 2 captures the CUDA graph, and the later runs replay it with new activations.
+                for run in range(6):
                     with self.subTest(prefetch=prefetch, m=m, run=run):
                         a, _ = _bf16_values(rng.standard_normal((m, width)))
                         expected = a
