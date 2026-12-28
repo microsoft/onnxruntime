@@ -1664,19 +1664,33 @@ Status QMoE::AddSharedExpert([[maybe_unused]] OpKernelContext* context) const {
                   "QMoE: launching the deferred merge of the routed experts failed.");
   }
   namespace gemv = onnxruntime::llm::kernels::fpA_intB_gemv;
-  auto weight = GetScratchBuffer<BFloat16>(static_cast<size_t>(hidden * inter), GetComputeStream(context));
-  ORT_RETURN_IF_NOT(
-      gemv::dequantize_int8_interleaved(gemv::KernelType::BF16Int8Groupwise, context->Input<Tensor>(22)->DataRaw(),
-                                        shared_expert_scales_.get(), weight.get(), static_cast<int>(hidden),
-                                        static_cast<int>(inter), 32, stream),
-      "QMoE: unsupported shape or alignment of shared_expert_weight");
+  const void* weight = context->Input<Tensor>(22)->DataRaw();
   auto shared = GetScratchBuffer<BFloat16>(static_cast<size_t>(rows * hidden), GetComputeStream(context));
-  const BFloat16 one = BFloat16(1.0f);
-  const BFloat16 zero = BFloat16(0.0f);
-  CUBLAS_RETURN_IF_ERROR(cublasGemmHelper(
-      GetCublasHandle(context), CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(hidden), static_cast<int>(rows),
-      static_cast<int>(inter), &one, weight.get(), static_cast<int>(inter), activation->Data<BFloat16>(),
-      static_cast<int>(inter), &zero, shared.get(), static_cast<int>(hidden), GetDeviceProp(), UseTF32()));
+  // From SM 8.9, up to 32 rows read the INT8 weights with the tensor core kernels of MatMulNBits, which sum in 32 bits
+  // like cuBLAS. Other rows and devices multiply a dequantized copy in scratch memory.
+  gemv::Params params(activation->DataRaw(), nullptr, weight, shared_expert_scales_.get(), nullptr, nullptr,
+                      shared.get(), 1.f, static_cast<int>(rows), static_cast<int>(hidden), static_cast<int>(inter), 32,
+                      gemv::KernelType::BF16Int8Groupwise);
+  params.tensor_core = true;
+  params.device_sm = sm_;
+  params.device_sm_count = GetDeviceProp().multiProcessorCount;
+  const bool aligned = reinterpret_cast<uintptr_t>(activation->DataRaw()) % 16 == 0 &&
+                       reinterpret_cast<uintptr_t>(weight) % 16 == 0;
+  if (sm_ >= 89 && aligned && rows <= 8) {
+    gemv::kernel_launcher(80, params, stream);
+  } else if (!gemv::LaunchBf16Int8ShortGemm(params, stream)) {
+    auto dense_weight = GetScratchBuffer<BFloat16>(static_cast<size_t>(hidden * inter), GetComputeStream(context));
+    ORT_RETURN_IF_NOT(gemv::dequantize_int8_interleaved(gemv::KernelType::BF16Int8Groupwise, weight,
+                                                        shared_expert_scales_.get(), dense_weight.get(),
+                                                        static_cast<int>(hidden), static_cast<int>(inter), 32, stream),
+                      "QMoE: unsupported shape or alignment of shared_expert_weight");
+    const BFloat16 one = BFloat16(1.0f);
+    const BFloat16 zero = BFloat16(0.0f);
+    CUBLAS_RETURN_IF_ERROR(cublasGemmHelper(
+        GetCublasHandle(context), CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(hidden), static_cast<int>(rows),
+        static_cast<int>(inter), &one, dense_weight.get(), static_cast<int>(inter), activation->Data<BFloat16>(),
+        static_cast<int>(inter), &zero, shared.get(), static_cast<int>(hidden), GetDeviceProp(), UseTF32()));
+  }
   return LaunchProjectedSigmoidGateMul(
       stream, reinterpret_cast<const uint16_t*>(shared.get()), reinterpret_cast<const uint16_t*>(input->DataRaw()),
       reinterpret_cast<const uint16_t*>(gate_weight->DataRaw()), reinterpret_cast<const uint16_t*>(output->DataRaw()),

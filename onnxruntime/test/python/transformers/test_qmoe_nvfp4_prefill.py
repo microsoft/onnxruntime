@@ -225,20 +225,26 @@ class TestQMoENvfp4Prefill(unittest.TestCase):
 
     @_needs_shared_expert
     def test_shared_expert_with_unaligned_output(self):
-        # The decode kernel stores 16 bytes at a time; for another address the shared expert is added by other kernels.
-        feeds = self.shared_model.feeds(5, shared=True)
-        want = self.shared_model.session("separate").run(None, feeds)[0]
-        padded = np.zeros(want.size + 4, np.uint16)
-        buffer = _cuda_value(padded)
+        # The decode kernel stores 16 bytes at a time; for another address the shared expert is added by other kernels,
+        # which read the INT8 weights for up to 32 rows and multiply dequantized weights for more rows.
+        prompts = {rows: self.shared_model.feeds(rows, shared=True) for rows in (1, 5, 20, 100)}
+        separate = self.shared_model.session("separate")
+        wants = {rows: separate.run(None, feeds)[0] for rows, feeds in prompts.items()}
+        del separate
         session = self.shared_model.session("fused", bf16_output=True)
-        binding = session.io_binding()
-        for name, value in feeds.items():
-            binding.bind_cpu_input(name, value)
-        binding.bind_output("y", "cuda", 0, _BF16, want.shape, buffer.data_ptr() + 8)
-        session.run_with_iobinding(binding)
-        bits = _cuda_value_to_numpy(buffer, padded)[4:].reshape(want.shape)
-        got = (bits.astype(np.uint32) << 16).view(np.float32)
-        np.testing.assert_allclose(got, want, rtol=0, atol=2.0**-7 * np.abs(want).max())
+        for rows, feeds in prompts.items():
+            with self.subTest(rows=rows):
+                want = wants[rows]
+                padded = np.zeros(want.size + 4, np.uint16)
+                buffer = _cuda_value(padded)
+                binding = session.io_binding()
+                for name, value in feeds.items():
+                    binding.bind_cpu_input(name, value)
+                binding.bind_output("y", "cuda", 0, _BF16, want.shape, buffer.data_ptr() + 8)
+                session.run_with_iobinding(binding)
+                bits = _cuda_value_to_numpy(buffer, padded)[4:].reshape(want.shape)
+                got = (bits.astype(np.uint32) << 16).view(np.float32)
+                np.testing.assert_allclose(got, want, rtol=0, atol=2.0**-7 * np.abs(want).max())
 
     @_needs_shared_expert
     def test_shared_expert_with_flat_scales(self):
