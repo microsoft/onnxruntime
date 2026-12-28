@@ -242,10 +242,9 @@ struct ProgramInput {
                                  uint32_t offset_in_elements,
                                  int component = 1);
 
-  // Only mark read-only inputs whose shader supports storage views and arbitrary element offsets.
-  // Existing views and the indirect dispatch buffer retain their original bindings.
-  static ProgramInput Packable(ProgramInput input) {
-    input.can_pack = true;
+  // Opt out when the shader requires a dedicated binding or a specific storage layout.
+  static ProgramInput NoPack(ProgramInput input) {
+    input.allow_packing = false;
     return input;
   }
 
@@ -256,7 +255,7 @@ struct ProgramInput {
   TensorShape override_shape;
   bool is_buffer_view{false};
   uint32_t buffer_offset_in_elements{0};
-  bool can_pack{false};
+  bool allow_packing{true};
 };
 
 struct ProgramOutput {

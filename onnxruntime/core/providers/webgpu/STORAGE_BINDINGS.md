@@ -18,51 +18,45 @@ allocations or copies.
   inputs until the next one would exceed the budget. Split does the converse.
   Both keep the full axis stride across batches. With one segment per tensor
   and an eight-binding limit, 17 inputs or outputs can use groups of 7, 7 and 3.
-* **Mark compatible reads.** When a shader needs simultaneous inputs, mark
-  candidates at registration. Prefer small state, scale or metadata tensors
-  over weights and KV caches. For example, two rotary tables can share storage.
+* **Let the framework pack ordinary reads.** If a shader needs simultaneous
+  inputs, register them with `AddInput` or `AddInputs` as usual. For example,
+  with nine bindings on an eight-binding device, two small inputs of the same
+  type can share one binding. No packing is performed on a device with room
+  for all nine.
+
+## Automatic input packing
+
+The planner considers smaller inputs first and groups compatible tensor and
+shader storage types until the dispatch fits. Each packed buffer must fit in
+one storage binding. The planner can create several such buffers. It pads
+scalar FP16 view offsets to 32-bit word boundaries because subgroup matrix
+loads require aligned offsets and a single segment. These constraints apply
+before shader generation, when the planner cannot yet see the access pattern.
+
+The planner skips empty tensors, existing buffer views, sub-byte types, and
+buffers shared with outputs or indirect dispatch arguments. If a shader needs
+a dedicated binding for another reason, opt that input out explicitly.
 
 ```cpp
-program.AddInputs({
-    ProgramInput::Packable({cos_cache, ProgramTensorMetadataDependency::TypeAndRank}),
-    ProgramInput::Packable({sin_cache, ProgramTensorMetadataDependency::TypeAndRank}),
-});
+program.AddInput(ProgramInput::NoPack({input, ProgramTensorMetadataDependency::Type}));
 return context.RunProgram(program);
 ```
 
-A packable input must support arbitrary storage-element offsets and segmented
-reads through the shader accessors. Keep inputs with special pointer, alignment
-or aliasing requirements unmarked. Existing views and indirect dispatch
-arguments retain their original bindings.
+A compute copy writes each selected input into temporary GPU storage. These
+copies participate in graph capture and replay. Dispatch-local views preserve
+logical shapes and supply offsets in storage elements, including vector
+elements. The original program remains unchanged. The runtime recomputes
+segments and the cache key for the new layout.
 
-The planner groups matching tensor and shader storage types. Each compute copy
-writes into a temporary tensor using storage values, so the copies participate
-in graph capture and replay. Dispatch-local views preserve the logical shapes
-and supply offsets in storage elements, including vector elements. The original
-program remains unchanged. The runtime recomputes segments and the cache key
-from the resulting layout.
+Packing cannot reduce output bindings or the segments of a large input. If
+the planner cannot fit the dispatch, it reports the program, binding demand
+and device limit before allocating temporary buffers or recording copies.
+Such a kernel needs smaller batches or a different algorithm. For example,
+stepwise LSTM can write its sequence output in a separate dispatch.
 
-The packed allocation, element offsets and each copy must fit the device.
-Packing cannot reduce the number of output bindings or eliminate the segments
-needed to store the data itself. If the planner cannot fit the dispatch, it
-reports the program, binding demand and device limit before creating a pipeline.
-Such a kernel needs smaller batches or an alternate implementation.
+## Checks
 
-## Examples and checks
-
-| Path | Candidates or fallback |
-| --- | --- |
-| Einsum | Variadic operands |
-| GRU and LSTM | Recurrent states, gates, biases and peepholes. The stepwise LSTM can write the sequence separately. |
-| GQA and quantized rotary cache updates | Cosine and sine tables |
-| DynamicSparseAttention | Rotary tables during cache append, then selection indices, counts and sequence lengths during attention |
-| SparsePagedAttention | Slot mapping, selection indices and counts during main attention |
-| SparseAttentionIndexer | Rotary tables during compressed-key generation |
-| VarlenNGramHashMapping | Hash parameters, EOS and history inputs |
-| VarlenCausalConvWithState | Weight and bias |
-| MatMulNBitsQkv | Three scale tensors after separate normalization |
-
-Run `WebGpuDispatchExecutionTest.StorageBindingBudget` for exact-limit, over-limit
-and unresolvable cases. `WebGpuStorageBindingTest.*` requests a real eight-binding
+Run `WebGpuDispatchExecutionTest.StorageBinding*` for exact-limit, over-limit,
+opt-out and aliasing cases. `WebGpuStorageBindingTest.*` requests a real eight-binding
 device, disables CPU fallback and exercises segmented tensors and graph replay.
 The sparse-attention suites also exercise the EP's eight-binding cap.

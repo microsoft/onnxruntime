@@ -457,7 +457,7 @@ Status Einsum::ComputeInternal(ComputeContext& context) const {
   EinsumProgram program{input_tensors.size(), equation};
 
   for (size_t i = 0; i < input_tensors.size(); ++i) {
-    program.AddInput(ProgramInput::Packable({input_tensors[i], ProgramTensorMetadataDependency::TypeAndRank}));
+    program.AddInput({input_tensors[i], ProgramTensorMetadataDependency::TypeAndRank});
   }
 
   // Add output and base uniforms.

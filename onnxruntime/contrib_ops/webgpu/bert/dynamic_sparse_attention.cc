@@ -815,8 +815,8 @@ Status DynamicSparseAttention::ComputeInternal(onnxruntime::webgpu::ComputeConte
   }
   if (parameters.do_rotary) {
     append_kv_program.AddInputs({
-        ProgramInput::Packable({cos_cache, ProgramTensorMetadataDependency::TypeAndRank}),
-        ProgramInput::Packable({sin_cache, ProgramTensorMetadataDependency::TypeAndRank}),
+        {cos_cache, ProgramTensorMetadataDependency::TypeAndRank},
+        {sin_cache, ProgramTensorMetadataDependency::TypeAndRank},
     });
   }
   if (has_position_ids) {
@@ -863,11 +863,11 @@ Status DynamicSparseAttention::ComputeInternal(onnxruntime::webgpu::ComputeConte
   }
   if (has_selection) {
     attention_program.AddInputs({
-        ProgramInput::Packable({selected_indices, ProgramTensorMetadataDependency::TypeAndRank}),
-        ProgramInput::Packable({selected_counts, ProgramTensorMetadataDependency::TypeAndRank}),
+        {selected_indices, ProgramTensorMetadataDependency::TypeAndRank},
+        {selected_counts, ProgramTensorMetadataDependency::TypeAndRank},
     });
   }
-  attention_program.AddInput(ProgramInput::Packable({seqlens_k, ProgramTensorMetadataDependency::TypeAndRank}));
+  attention_program.AddInput({seqlens_k, ProgramTensorMetadataDependency::TypeAndRank});
   if (head_sink != nullptr) {
     attention_program.AddInput({head_sink, ProgramTensorMetadataDependency::TypeAndRank});
   }

@@ -59,20 +59,39 @@ uint64_t StorageElements(const ProgramInput& input) {
                  static_cast<uint64_t>(NumberOfComponents(input.var_type)));
 }
 
-// Plan before dispatching any copies. Sorting by size avoids copying a large
-// input when two small parameters already save enough bindings.
+// Matrix loads require a single segment and word-aligned f16 offsets. The shader
+// generator only discovers those loads after planning, so honor both constraints here.
+uint64_t AlignedOffset(uint64_t elements, ProgramVariableDataType type) {
+  return type == ProgramVariableDataType::Float16 ? elements + (elements % 2) : elements;
+}
+
+bool CanPack(const ProgramBase& program, const ProgramInput& input) {
+  if (!input.allow_packing || input.is_buffer_view || !input.tensor || input.tensor->SizeInBytes() == 0 ||
+      input.var_type == ProgramVariableDataType::InvalidType || input.var_type == ProgramVariableDataType::Int4x8 ||
+      input.var_type == ProgramVariableDataType::Uint4x8) {
+    return false;
+  }
+
+  // Distinct tensor objects can refer to the same WebGPU buffer.
+  const auto* buffer = input.tensor->DataRaw();
+  const auto* indirect = program.IndirectDispatchTensor();
+  if (indirect && indirect->DataRaw() == buffer) return false;
+  return std::none_of(program.Outputs().begin(), program.Outputs().end(), [buffer](const ProgramOutput& output) {
+    return output.tensor && output.tensor->DataRaw() == buffer;
+  });
+}
+
+// Plan before dispatching any copies. Consider small parameters first so that a
+// compatible pair of small inputs wins over a large weight or cache tensor.
 Status PlanPacking(const ProgramBase& program, const wgpu::Limits& limits, uint64_t bindings,
                    InlinedVector<PackingGroup>& plan) {
   const auto& inputs = program.Inputs();
   const uint64_t limit = limits.maxStorageBuffersPerShaderStage;
-  const uint64_t segment_size = limits.maxStorageBufferBindingSize;
+  const uint64_t max_bytes = std::min(limits.maxStorageBufferBindingSize, limits.maxBufferSize);
   InlinedVector<size_t> candidates;
-  for (size_t i = 0; i < inputs.size(); ++i) {
-    const auto& input = inputs[i];
-    // The copy layout assumes a whole number of bytes per tensor element.
-    if (input.can_pack && !input.is_buffer_view && input.tensor && input.tensor != program.IndirectDispatchTensor() &&
-        input.var_type != ProgramVariableDataType::InvalidType && input.var_type != ProgramVariableDataType::Int4x8 &&
-        input.var_type != ProgramVariableDataType::Uint4x8 && input.tensor->SizeInBytes() != 0) {
+  // A packing copy itself needs one source and one destination binding.
+  for (size_t i = 0; limit >= 2 && i < inputs.size(); ++i) {
+    if (CanPack(program, inputs[i]) && inputs[i].tensor->SizeInBytes() <= max_bytes) {
       candidates.push_back(i);
     }
   }
@@ -81,40 +100,31 @@ Status PlanPacking(const ProgramBase& program, const wgpu::Limits& limits, uint6
   });
 
   uint64_t remaining = bindings;
-  while (remaining > limit && !candidates.empty()) {
-    const auto& first = inputs[candidates.front()];
-    const uint64_t element_size = NumberOfComponents(first.var_type) * first.tensor->DataType()->Size();
-    PackingGroup group;
-    uint64_t saving = 0;
-    uint64_t original = 0;
-    // Keep each compatible group in size order and consume it in one pass.
-    const auto end = std::stable_partition(candidates.begin(), candidates.end(), [&](size_t index) {
-      const auto& input = inputs[index];
-      return input.var_type == first.var_type && input.tensor->DataType() == first.tensor->DataType();
+  for (size_t index : candidates) {
+    const auto& input = inputs[index];
+    const uint64_t bytes = NumberOfComponents(input.var_type) * input.tensor->DataType()->Size();
+    const uint64_t capacity = std::min<uint64_t>(max_bytes / bytes, std::numeric_limits<uint32_t>::max());
+    const uint64_t size = StorageElements(input);
+    auto group = std::find_if(plan.begin(), plan.end(), [&](const PackingGroup& candidate) {
+      const auto& first = inputs[candidate.indices.front()];
+      return first.var_type == input.var_type && first.tensor->DataType() == input.tensor->DataType() &&
+             AlignedOffset(candidate.elements, input.var_type) + size <= capacity;
     });
-    for (auto it = candidates.begin(); it != end; ++it) {
-      const auto& input = inputs[*it];
-      const uint64_t elements = group.elements + StorageElements(input);
-      if (elements > std::numeric_limits<uint32_t>::max() || elements > limits.maxBufferSize / element_size) {
-        break;
+    if (group == plan.end()) {
+      // A new group must have room for another input at least this large.
+      if (plan.size() < limit && AlignedOffset(size, input.var_type) + size <= capacity) {
+        plan.push_back({{index}, size});
       }
-      const auto src = GetStorageBufferSegmentCount(input.tensor->SizeInBytes(), segment_size);
-      const auto dst = GetStorageBufferSegmentCount(elements * element_size, segment_size);
-      // Each copy reads one source and writes the entire destination binding set.
-      if (static_cast<uint64_t>(src) + dst > limit) break;
-      group.indices.push_back(*it);
-      group.elements = elements;
-      original += src;
-      saving = original > dst ? original - dst : 0;
-      if (saving >= remaining - limit) break;
+      continue;
     }
-    // If even the smallest input cannot be copied, neither can larger ones of this type.
-    candidates.erase(candidates.begin(), group.indices.empty() ? end : candidates.begin() + group.indices.size());
-    if (saving > 0) {
-      remaining -= saving;
-      plan.push_back(std::move(group));
-    }
+    group->indices.push_back(index);
+    group->elements = AlignedOffset(group->elements, input.var_type) + size;
+    if (--remaining <= limit) break;
   }
+  plan.erase(std::remove_if(plan.begin(), plan.end(), [](const PackingGroup& group) {
+               return group.indices.size() < 2;
+             }),
+             plan.end());
   ORT_RETURN_IF(remaining > limit, "Program ", program.Name(), " needs ", bindings,
                 " storage bindings (", remaining, " after eligible input packing), exceeding ",
                 "maxStorageBuffersPerShaderStage (", limit, ").");
@@ -135,20 +145,21 @@ Status ComputeContextBase::RunWithPackedInputs(const ProgramBase& program, uint6
     const int components = NumberOfComponents(first.var_type);
     auto& packed = buffers.emplace_back(
         CreateGPUTensor(first.tensor->DataType(), TensorShape{narrow<int64_t>(group.elements * components)}));
-    uint32_t offset = 0;
+    uint64_t offset = 0;
     for (size_t index : group.indices) {
       const auto& input = program.Inputs()[index];
       const auto size = narrow<uint32_t>(StorageElements(input));
+      offset = AlignedOffset(offset, input.var_type);
       PackInputProgram copy;
       copy.AddInput({input.tensor, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten, components})
           .AddOutput({&packed, ProgramTensorMetadataDependency::None, ProgramOutput::Flatten, components})
           .SetDispatchGroupSize((size - 1) / WORKGROUP_SIZE + 1)
-          .AddUniformVariables({size, offset});
+          .AddUniformVariables({size, narrow<uint32_t>(offset)});
       // Compute copies participate in graph capture, including replay with new inputs.
       ORT_RETURN_IF_ERROR(RunProgram(copy));
       packed_program.inputs_[index] = ProgramInput::BufferView(
           &packed, input.dependency, input.use_override_shape ? input.override_shape : input.tensor->Shape(),
-          offset, components);
+          narrow<uint32_t>(offset), components);
       offset += size;
     }
   }

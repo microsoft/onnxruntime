@@ -134,16 +134,23 @@ class WebGpuStorageBindingTest : public testing::Test {
     float initial_key_scale = 0.f;
     for (int run = 0; run < 3; ++run) {
       if (run == 2) {
-        // Changing caches on replay proves that the packing copies are captured,
-        // rather than accidentally reusing data left by the warmup/capture runs.
+        // The two length tensors are the smallest compatible pair. Replay must
+        // refresh them so that the new K/V lands in row 1 and row 0 survives.
         for (auto& input : test.GetInputData()) {
-          if (input.def.Name() != "cos_cache" && input.def.Name() != "query") continue;
+          if (!input.def.Exists()) continue;
           auto& cpu = *input.data.GetMutable<Tensor>();
-          if (input.def.Name() == "cos_cache") {
+          if (input.def.Name() == "seqlens_k") {
+            cpu.MutableData<int32_t>()[0] = 1;
+          } else if (input.def.Name() == "total_sequence_length") {
+            cpu.MutableData<int32_t>()[0] = 2;
+          } else if (input.def.Name() == "cos_cache") {
             std::fill_n(cpu.MutableData<float>(), cpu.Shape().Size(), 2.f);
-          } else {
-            std::fill_n(cpu.MutableData<float>() + 48, 16, 0.f);
+          } else if (input.def.Name() == "query") {
+            // Zero queries give both cache rows equal attention weights.
+            std::fill_n(cpu.MutableData<float>(), 32, 0.f);
             cpu.MutableData<float>()[48] = 3.f;
+          } else {
+            continue;
           }
           ASSERT_STATUS_OK(transfer->CopyTensor(cpu, *inputs.at(input.def.Name()).GetMutable<Tensor>()));
         }
@@ -156,21 +163,26 @@ class WebGpuStorageBindingTest : public testing::Test {
         // A 16-element impulse transforms to unit coordinates 1/4. Q4 snaps
         // those to its outer centroid 0.2377; the inverse transform scales by 4.
         const float quantized_impulse_factor = bits == 4 ? 4.f * .2377f : 1.f;
-        const float expected = i % 16 == 0 ? (run == 2 ? 3.f : 2.f) * quantized_impulse_factor : 0.f;
+        const float expected = i % 16 == 0 ? (run == 2 ? 2.5f : 2.f) * quantized_impulse_factor : 0.f;
         EXPECT_NEAR(result.Data<float>()[i], expected, 1e-4f);
       }
       const auto& key = inputs.at("past_key").Get<Tensor>();
       Tensor key_copy(key.DataType(), key.Shape(), cpu_allocator);
       ASSERT_STATUS_OK(transfer->CopyTensor(key, key_copy));
       if (bits == 0) {
-        for (int i = 0; i < 16; ++i) EXPECT_NEAR(key_copy.Data<float>()[i], run == 2 ? 2.f : 1.f, 1e-5f);
+        for (int i = 0; i < 16; ++i) {
+          EXPECT_NEAR(key_copy.Data<float>()[i], 1.f, 1e-5f);
+          if (run == 2) EXPECT_NEAR(key_copy.Data<float>()[16 + i], 2.f, 1e-5f);
+        }
       } else {
-        // Each quantized row starts with an fp32 scale. Doubling cosine must
-        // double that scale on replay, exercising the captured packing copy.
+        // Each quantized row starts with an fp32 scale. Doubling cosine doubles the new row's scale.
         const float scale = key_copy.Data<float>()[0];
         ASSERT_GT(scale, 0.f);
         if (run == 0) initial_key_scale = scale;
-        EXPECT_NEAR(scale, initial_key_scale * (run == 2 ? 2.f : 1.f), initial_key_scale * 1e-4f);
+        EXPECT_NEAR(scale, initial_key_scale, initial_key_scale * 1e-4f);
+        if (run == 2) {
+          EXPECT_NEAR(key_copy.Data<float>()[key.Shape()[3]], 2.f * initial_key_scale, initial_key_scale * 1e-4f);
+        }
       }
     }
     EXPECT_TRUE(ep->IsGraphCaptured(0));
@@ -373,16 +385,18 @@ TEST_F(WebGpuStorageBindingTest, StepwiseLstmWithSegmentedSequence) {
   Run(test, {}, 256);
 }
 
-TEST_F(WebGpuStorageBindingTest, EinsumPackedViewsAcrossStorageSegments) {
+TEST_F(WebGpuStorageBindingTest, EinsumMultiplePackedBuffers) {
+  // 33 inputs of 12 bytes cannot share a single 256-byte binding.
+  // Give each group a distinct non-unit factor to check both backing buffers.
   OpTester test("Einsum", 12);
   std::string equation;
   for (int i = 0; i < 33; ++i) {
     if (i) equation += ',';
     equation += 'i';
-    test.AddInput<float>(("X" + std::to_string(i)).c_str(), {3}, {1.f, 1.f, 1.f});
+    test.AddInput<float>(("X" + std::to_string(i)).c_str(), {3}, {i == 1 ? 2.f : 1.f, i == 22 ? 3.f : 1.f, 1.f});
   }
   test.AddAttribute("equation", equation + "->i");
-  test.AddOutput<float>("Y", {3}, {1.f, 1.f, 1.f});
+  test.AddOutput<float>("Y", {3}, {2.f, 3.f, 1.f});
   Run(test, {}, 256);
 }
 

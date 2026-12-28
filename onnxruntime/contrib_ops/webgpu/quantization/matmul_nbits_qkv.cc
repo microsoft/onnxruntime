@@ -386,11 +386,11 @@ Status MatMulNBitsQkv::ComputeInternal(onnxruntime::webgpu::ComputeContext& cont
   }
   program
       .AddInputs({{q_b, ProgramTensorMetadataDependency::TypeAndRank, static_cast<int>(components_b_with_u32)},
-                  ProgramInput::Packable({q_scales, ProgramTensorMetadataDependency::TypeAndRank}),
+                  {q_scales, ProgramTensorMetadataDependency::TypeAndRank},
                   {k_b, ProgramTensorMetadataDependency::TypeAndRank, static_cast<int>(components_b_with_u32)},
-                  ProgramInput::Packable({k_scales, ProgramTensorMetadataDependency::TypeAndRank}),
+                  {k_scales, ProgramTensorMetadataDependency::TypeAndRank},
                   {v_b, ProgramTensorMetadataDependency::TypeAndRank, static_cast<int>(components_b_with_u32)},
-                  ProgramInput::Packable({v_scales, ProgramTensorMetadataDependency::TypeAndRank})})
+                  {v_scales, ProgramTensorMetadataDependency::TypeAndRank}})
       .AddOutputs({{q_output, ProgramTensorMetadataDependency::TypeAndRank},
                    {k_output, ProgramTensorMetadataDependency::TypeAndRank},
                    {v_output, ProgramTensorMetadataDependency::TypeAndRank}})

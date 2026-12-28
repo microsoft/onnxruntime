@@ -334,7 +334,6 @@ Status RunSparseMainPartial(onnxruntime::webgpu::ComputeContext& context,
   const uint32_t local_window_size =
       parameters.local_window_size > 0 ? static_cast<uint32_t>(parameters.local_window_size) : 0u;
 
-  using onnxruntime::webgpu::ProgramInput;
   SparsePagedAttentionMainProgram program{parameters.head_size, is_causal, use_local_window,
                                           use_selected, dedup_selected, slot_mapping != nullptr,
                                           direct_output};
@@ -346,12 +345,12 @@ Status RunSparseMainPartial(onnxruntime::webgpu::ComputeContext& context,
       {block_table, ProgramTensorMetadataDependency::TypeAndRank},
   });
   if (slot_mapping != nullptr) {
-    program.AddInput(ProgramInput::Packable({slot_mapping, ProgramTensorMetadataDependency::TypeAndRank}));
+    program.AddInputs({{slot_mapping, ProgramTensorMetadataDependency::TypeAndRank}});
   }
   if (use_selected) {
     program.AddInputs({
-        ProgramInput::Packable({selected_indices, ProgramTensorMetadataDependency::TypeAndRank}),
-        ProgramInput::Packable({selected_counts, ProgramTensorMetadataDependency::TypeAndRank}),
+        {selected_indices, ProgramTensorMetadataDependency::TypeAndRank},
+        {selected_counts, ProgramTensorMetadataDependency::TypeAndRank},
     });
   }
   program
@@ -923,7 +922,7 @@ Status SparsePagedAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext
       partial_main = context.CreateGPUTensor(float_type, partial_shape);
       main_output = &partial_main;
     }
-    // RunProgram accounts for shared selection and slot-mapping storage before enforcing the limit.
+    // Let RunProgram try packing the main attention inputs before rejecting this stage.
     ORT_RETURN_IF_ERROR(RunSparseMainPartial(
         context, parameters, is_causal_, local_plus_selected, main_uses_selected,
         local_plus_selected && main_uses_selected, slot_mapping, direct_output,

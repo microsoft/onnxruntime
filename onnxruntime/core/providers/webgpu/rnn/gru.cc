@@ -521,9 +521,9 @@ Status Gru::ComputeStepwise(ComputeContext& context) const {
       hidden_prog.AddInputs({{X, ProgramTensorMetadataDependency::Type}})
           .AddInputs({{W, ProgramTensorMetadataDependency::Type}})
           .AddInputs({{R, ProgramTensorMetadataDependency::Type}})
-          .AddInputs({ProgramInput::Packable({h_read, ProgramTensorMetadataDependency::Type})})
-          .AddInputs({ProgramInput::Packable({&Z, ProgramTensorMetadataDependency::Type})})
-          .AddInputs({ProgramInput::Packable({&Reset, ProgramTensorMetadataDependency::Type})});
+          .AddInputs({{h_read, ProgramTensorMetadataDependency::Type}})
+          .AddInputs({{&Z, ProgramTensorMetadataDependency::Type}})
+          .AddInputs({{&Reset, ProgramTensorMetadataDependency::Type}});
       if (B != nullptr) hidden_prog.AddInputs({{B, ProgramTensorMetadataDependency::Type}});
       if (has_seq_lens) hidden_prog.AddInputs({{sequence_lens, ProgramTensorMetadataDependency::Type}});
       hidden_prog.AddOutputs({{h_write, ProgramTensorMetadataDependency::None}});

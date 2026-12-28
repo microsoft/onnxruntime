@@ -443,8 +443,16 @@ class BindingBudgetProgram final : public Program<BindingBudgetProgram> {
     for (size_t i = 0; i < Inputs().size(); ++i) {
       const auto& input = shader.AddInput("arg" + std::to_string(i), ShaderUsage::None);
       const auto read = input.GetByOffset("0u");
-      if (read.find("uniforms.") != std::string::npos) ++views;
-      body << "sum += " << read << ";\n";
+      if (read.find("uniforms.") != std::string::npos) {
+        ORT_RETURN_IF_NOT(Inputs()[i].allow_packing, "Opted-out input was packed");
+        ++views;
+      }
+      if (Inputs()[i].var_type == ProgramVariableDataType::Float16) {
+        // Register the matrix load's offset constraint without emitting a matrix
+        // instruction, so the test only requires shader-f16 support.
+        (void)input.SubgroupMatrixLoad("SgMatLeft", "row_major", "0u", "16u");
+      }
+      body << "sum += f32(" << read << ");\n";
     }
     ORT_RETURN_IF_NOT(views == views_, "Expected ", views_, " input views, got ", views);
     const auto& output = shader.AddOutput("result", ShaderUsage::None);
@@ -468,7 +476,7 @@ TEST_F(WebGpuDispatchExecutionTest, StorageBindingBudget) {
     SCOPED_TRACE(count);
     BindingBudgetProgram program{count < limit ? 0u : count - limit + 2u};
     for (uint32_t i = 0; i < count; ++i) {
-      program.AddInput(ProgramInput::Packable({&input, ProgramTensorMetadataDependency::Type}));
+      program.AddInput({&input, ProgramTensorMetadataDependency::Type});
     }
     program.AddOutput({&output, ProgramTensorMetadataDependency::None}).SetDispatchGroupSize(1);
     ASSERT_NO_FATAL_FAILURE(RunAndReadProgram(Ep(), program, destination.Get(), result));
@@ -478,18 +486,83 @@ TEST_F(WebGpuDispatchExecutionTest, StorageBindingBudget) {
       EXPECT_FALSE(original.is_buffer_view);
     }
   }
+  // Preserve the first input and pack the next two, even when all share the same source.
+  BindingBudgetProgram mixed{2};
+  mixed.AddInput(ProgramInput::NoPack({&input, ProgramTensorMetadataDependency::Type}));
+  for (uint32_t i = 1; i < limit; ++i) {
+    mixed.AddInput({&input, ProgramTensorMetadataDependency::Type});
+  }
+  mixed.AddOutput({&output, ProgramTensorMetadataDependency::None}).SetDispatchGroupSize(1);
+  ASSERT_NO_FATAL_FAILURE(RunAndReadProgram(Ep(), mixed, destination.Get(), result));
+  EXPECT_EQ(result.front(), 3.f * limit);
+
   for (uint32_t eligible : {0u, 2u}) {
     BindingBudgetProgram program{0};
     for (uint32_t i = 0; i < limit + 1; ++i) {
       if (i < eligible) {
-        program.AddInput(ProgramInput::Packable({&input, ProgramTensorMetadataDependency::Type}));
-      } else {
         program.AddInput({&input, ProgramTensorMetadataDependency::Type});
+      } else {
+        program.AddInput(ProgramInput::NoPack({&input, ProgramTensorMetadataDependency::Type}));
       }
     }
     program.AddOutput({&output, ProgramTensorMetadataDependency::None}).SetDispatchGroupSize(1);
     ASSERT_STATUS_NOT_OK_AND_HAS_SUBSTR(RunProgramForStatus(Ep(), program), "after eligible input packing");
   }
+}
+
+TEST_F(WebGpuDispatchExecutionTest, StorageBindingFp16Alignment) {
+  const auto& context = WebGpuContextFactory::GetContext(Ep().GetDeviceId());
+  if (!context.DeviceHasFeature(wgpu::FeatureName::ShaderF16)) GTEST_SKIP() << "shader-f16 is unavailable";
+  const auto limit = context.DeviceLimits().maxStorageBuffersPerShaderStage;
+  // Three halves per input require a padding element before the next view.
+  std::vector<MLFloat16> data{MLFloat16(3.f), MLFloat16(2.f), MLFloat16(1.f), MLFloat16(0.f)};
+  std::vector<float> result{0.f};
+  auto source = CreateStorageBuffer(Ep(), data);
+  auto destination = CreateStorageBuffer(Ep(), result);
+  const OrtMemoryInfo info(WEBGPU_BUFFER, OrtDeviceAllocator, WebGpuDevice(0), OrtMemTypeDefault);
+  Tensor input(DataTypeImpl::GetType<MLFloat16>(), TensorShape{3}, source.Get(), info);
+  Tensor output(DataTypeImpl::GetType<float>(), TensorShape{1}, destination.Get(), info);
+  BindingBudgetProgram program{2};
+  for (uint32_t i = 0; i < limit; ++i) {
+    program.AddInput({&input, ProgramTensorMetadataDependency::Type});
+  }
+  program.AddOutput({&output}).SetDispatchGroupSize(1);
+  ASSERT_NO_FATAL_FAILURE(RunAndReadProgram(Ep(), program, destination.Get(), result));
+  EXPECT_EQ(result.front(), 3.f * limit);
+}
+
+TEST_F(WebGpuDispatchExecutionTest, StorageBindingExclusions) {
+  const auto limit = WebGpuContextFactory::GetContext(Ep().GetDeviceId()).DeviceLimits().maxStorageBuffersPerShaderStage;
+  std::vector<float> data{3.f};
+  auto source = CreateStorageBuffer(Ep(), data);
+  auto destination = CreateStorageBuffer(Ep(), data);
+  const OrtMemoryInfo info(WEBGPU_BUFFER, OrtDeviceAllocator, WebGpuDevice(0), OrtMemTypeDefault);
+  Tensor input(DataTypeImpl::GetType<float>(), TensorShape{1}, source.Get(), info);
+  Tensor output(DataTypeImpl::GetType<float>(), TensorShape{1}, destination.Get(), info);
+  Tensor output_alias(DataTypeImpl::GetType<float>(), TensorShape{1}, destination.Get(), info);
+  // Only one ordinary input remains eligible. The planner must reject the layout
+  // before any copy or shader build, including when two tensors alias one buffer.
+  for (auto protected_input : {ProgramInput{&output_alias},
+                               ProgramInput::BufferView(&input, ProgramTensorMetadataDependency::Type, {1}, 0)}) {
+    BindingBudgetProgram program{0};
+    program.AddInput(std::move(protected_input)).AddInput({&input});
+    for (uint32_t i = 2; i < limit; ++i) {
+      program.AddInput(ProgramInput::NoPack({&input}));
+    }
+    program.AddOutput({&output}).SetDispatchGroupSize(1);
+    ASSERT_STATUS_NOT_OK_AND_HAS_SUBSTR(RunProgramForStatus(Ep(), program), "after eligible input packing");
+  }
+
+  auto args = CreateStorageBuffer(Ep(), data);
+  Tensor indirect_args(DataTypeImpl::GetType<float>(), TensorShape{1}, args.Get(), info);
+  Tensor indirect_alias(DataTypeImpl::GetType<float>(), TensorShape{1}, args.Get(), info);
+  BindingBudgetProgram indirect{0};
+  indirect.AddInput({&indirect_alias}).AddInput({&input});
+  for (uint32_t i = 3; i < limit; ++i) {
+    indirect.AddInput(ProgramInput::NoPack({&input}));
+  }
+  indirect.SetIndirectDispatchTensor(&indirect_args).AddOutput({&output});
+  ASSERT_STATUS_NOT_OK_AND_HAS_SUBSTR(RunProgramForStatus(Ep(), indirect), "after eligible input packing");
 }
 
 TEST_F(WebGpuDispatchExecutionTest, PackedMatMulSupportsNonDefaultValidTuning) {

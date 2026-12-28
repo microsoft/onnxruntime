@@ -486,10 +486,10 @@ Status Lstm::ComputeStepwise(ComputeContext& context) const {
       program.AddInputs({{X, ProgramTensorMetadataDependency::Type}})
           .AddInputs({{W, ProgramTensorMetadataDependency::Type}})
           .AddInputs({{R, ProgramTensorMetadataDependency::Type}})
-          .AddInputs({ProgramInput::Packable({h_read, ProgramTensorMetadataDependency::Type})})
-          .AddInputs({ProgramInput::Packable({c_read, ProgramTensorMetadataDependency::Type})});
-      if (B != nullptr) program.AddInputs({ProgramInput::Packable({B, ProgramTensorMetadataDependency::Type})});
-      if (P != nullptr) program.AddInputs({ProgramInput::Packable({P, ProgramTensorMetadataDependency::Type})});
+          .AddInputs({{h_read, ProgramTensorMetadataDependency::Type}})
+          .AddInputs({{c_read, ProgramTensorMetadataDependency::Type}});
+      if (B != nullptr) program.AddInputs({{B, ProgramTensorMetadataDependency::Type}});
+      if (P != nullptr) program.AddInputs({{P, ProgramTensorMetadataDependency::Type}});
       if (has_seq_lens) program.AddInputs({{sequence_lens, ProgramTensorMetadataDependency::Type}});
 
       program.AddOutputs({{h_write, ProgramTensorMetadataDependency::None}})
@@ -911,10 +911,10 @@ Status Lstm::ComputeWithGemm(ComputeContext& context) const {
                              std::vector<std::string>(activation_fns.begin(), activation_fns.end())};
     program.AddInputs({{&xw, ProgramTensorMetadataDependency::Type},
                        {&g, ProgramTensorMetadataDependency::Type},
-                       ProgramInput::Packable({h_read, ProgramTensorMetadataDependency::Type}),
-                       ProgramInput::Packable({c_read, ProgramTensorMetadataDependency::Type})});
-    if (B != nullptr) program.AddInput(ProgramInput::Packable({B, ProgramTensorMetadataDependency::Type}));
-    if (P != nullptr) program.AddInput(ProgramInput::Packable({P, ProgramTensorMetadataDependency::Type}));
+                       {h_read, ProgramTensorMetadataDependency::Type},
+                       {c_read, ProgramTensorMetadataDependency::Type}});
+    if (B != nullptr) program.AddInput({B, ProgramTensorMetadataDependency::Type});
+    if (P != nullptr) program.AddInput({P, ProgramTensorMetadataDependency::Type});
     if (has_seq_lens) program.AddInput({sequence_lens, ProgramTensorMetadataDependency::Type});
     program.AddOutputs({{h_write, ProgramTensorMetadataDependency::Type},
                         {c_write, ProgramTensorMetadataDependency::Type}});

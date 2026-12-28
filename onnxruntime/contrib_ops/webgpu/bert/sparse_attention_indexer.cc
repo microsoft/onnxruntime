@@ -17,7 +17,6 @@ namespace contrib {
 namespace webgpu {
 
 namespace sai = onnxruntime::contrib::sparse_attention_indexer;
-using onnxruntime::webgpu::ProgramInput;
 using onnxruntime::webgpu::ProgramTensorMetadataDependency;
 using onnxruntime::webgpu::ShaderUsage;
 using onnxruntime::webgpu::ShaderVariableHelper;
@@ -976,8 +975,8 @@ Status SparseAttentionIndexer::ComputeCsa(onnxruntime::webgpu::ComputeContext& c
     }
     compress.AddInputs({{bias, ProgramTensorMetadataDependency::Type},
                         {key_norm, ProgramTensorMetadataDependency::Type},
-                        ProgramInput::Packable({cos_cache, ProgramTensorMetadataDependency::Type}),
-                        ProgramInput::Packable({sin_cache, ProgramTensorMetadataDependency::Type})})
+                        {cos_cache, ProgramTensorMetadataDependency::Type},
+                        {sin_cache, ProgramTensorMetadataDependency::Type}})
         .AddOutputs({{present_compressed, ProgramTensorMetadataDependency::Type},
                      {&*scoring_compressed_keys, ProgramTensorMetadataDependency::Type}})
         .SetWorkgroupSize(kSerialWorkgroupSize)

@@ -668,15 +668,15 @@ Status VarlenNGramHashMapping::ComputeInternal(ComputeContext& context) const {
     VarlenNGramHashMappingProgram program{has_past_ids, has_eos_token_id, has_nearest_reset};
     program.CacheHint(has_past_ids, has_eos_token_id, has_nearest_reset)
         .AddInputs({{input_ids, ProgramTensorMetadataDependency::None},
-                    ProgramInput::Packable({multipliers, ProgramTensorMetadataDependency::None}),
-                    ProgramInput::Packable({vocab_sizes, ProgramTensorMetadataDependency::None}),
+                    {multipliers, ProgramTensorMetadataDependency::None},
+                    {vocab_sizes, ProgramTensorMetadataDependency::None},
                     {cu_seqlens, ProgramTensorMetadataDependency::None},
                     {&is_valid, ProgramTensorMetadataDependency::None}});
     if (has_past_ids) {
       program.AddInput({past_ids, ProgramTensorMetadataDependency::None});
     }
     if (has_eos_token_id) {
-      program.AddInput(ProgramInput::Packable({eos_token_id, ProgramTensorMetadataDependency::None}));
+      program.AddInput({eos_token_id, ProgramTensorMetadataDependency::None});
     }
     if (has_nearest_reset) {
       program.AddInput({&nearest_reset, ProgramTensorMetadataDependency::None});
@@ -713,13 +713,13 @@ Status VarlenNGramHashMapping::ComputeInternal(ComputeContext& context) const {
     present_program.AddInput({cu_seqlens, ProgramTensorMetadataDependency::None});
     present_program.AddInput({&is_valid, ProgramTensorMetadataDependency::None});
     if (has_present_ids && has_eos_token_id) {
-      present_program.AddInput(ProgramInput::Packable({eos_token_id, ProgramTensorMetadataDependency::None}));
+      present_program.AddInput({eos_token_id, ProgramTensorMetadataDependency::None});
     }
     if (has_present_ids) {
       present_program.AddInput({input_ids, ProgramTensorMetadataDependency::None});
     }
     if (has_present_ids && has_past_ids) {
-      present_program.AddInput(ProgramInput::Packable({past_ids, ProgramTensorMetadataDependency::None}));
+      present_program.AddInput({past_ids, ProgramTensorMetadataDependency::None});
     }
     if (has_present_segment_ids) {
       present_program.AddInput({segment_ids, ProgramTensorMetadataDependency::None});
