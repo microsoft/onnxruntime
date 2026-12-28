@@ -12,6 +12,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include "ort_ep_op_conformance/case.h"
@@ -19,12 +20,20 @@
 
 namespace ort_ep_op_conformance {
 
-// A reason to skip cases on an EP: one case, selected by its ID, or every case of an operator, selected by the domain
-// and operator parts of case IDs.
-struct Skip {
-  std::string case_id;  // Set for a case skip.
-  std::string domain;   // Set, with op_type, for an operator skip.
+// Selects the case whose ID is case_id.
+struct CaseSelector {
+  std::string case_id;
+};
+
+// Selects every case of an operator, by the domain and operator parts of case IDs.
+struct OperatorSelector {
+  std::string domain;
   std::string op_type;
+};
+
+// A reason to skip the cases that selector selects on an EP.
+struct Skip {
+  std::variant<CaseSelector, OperatorSelector> selector;
   std::string reason;
 };
 using Skips = std::vector<Skip>;

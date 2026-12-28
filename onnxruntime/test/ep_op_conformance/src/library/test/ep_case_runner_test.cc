@@ -20,19 +20,10 @@ using test::IdentityDataset;
 using test::MakeCase;
 using test::TestCaseId;
 
-Skip CaseSkip(std::string id, std::string reason) {
-  Skip skip;
-  skip.case_id = std::move(id);
-  skip.reason = std::move(reason);
-  return skip;
-}
+Skip CaseSkip(std::string id, std::string reason) { return {CaseSelector{std::move(id)}, std::move(reason)}; }
 
 Skip OperatorSkip(std::string domain, std::string op_type, std::string reason) {
-  Skip skip;
-  skip.domain = std::move(domain);
-  skip.op_type = std::move(op_type);
-  skip.reason = std::move(reason);
-  return skip;
+  return {OperatorSelector{std::move(domain), std::move(op_type)}, std::move(reason)};
 }
 
 TEST(EpCaseRunnerTest, Pass) {
@@ -109,7 +100,7 @@ TEST(EpCaseRunnerTest, HostSkipsCase) {
   runner.behavior.skip = SkipCase{"EP is not available"};
   const std::vector<Case> cases{MakeCase(TestCaseId("a"))};
   const auto report = runner.RunAll(cases);
-  ASSERT_EQ(report.results.size(), 1U);
+  ASSERT_EQ(report.results.size(), cases.size());
   EXPECT_EQ(report.results[0].outcome, Outcome::kSkip);
   EXPECT_EQ(report.results[0].reason, "EP is not available");
   EXPECT_TRUE(report.results[0].phase.empty());

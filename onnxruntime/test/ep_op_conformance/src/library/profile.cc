@@ -56,18 +56,28 @@ Result<Skips> ParseSkips(const Json& value) {
       const auto field = fields.find(name);
       return field == fields.end() ? std::string() : field->second;
     };
-    // A case skip may name any ID, not only a valid case ID, so that a profile used with several kit versions can
-    // skip a case that only a newer kit has, even if that kit extends the case ID format. Such a skip selects no case.
-    Skip skip{text("case"), text("domain"), text("operator"), text("reason")};
+    Skip skip;
+    skip.reason = text("reason");
     if (skip.reason.empty()) {
       return invalid("each skip needs a reason");
     }
-    const bool has_case = !skip.case_id.empty();
-    if (has_case ? !skip.domain.empty() || !skip.op_type.empty() : skip.domain.empty() || skip.op_type.empty()) {
+    const auto case_id = text("case");
+    const auto domain = text("domain");
+    const auto op_type = text("operator");
+    if (!case_id.empty() && domain.empty() && op_type.empty()) {
+      if (!cases.insert(case_id).second) {
+        return invalid("duplicate skip for " + case_id);
+      }
+      // case_id may be any ID, not only a valid case ID, so that a profile used with several kit versions can skip a
+      // case that only a newer kit has, even if that kit extends the case ID format. Such a skip selects no case.
+      skip.selector = CaseSelector{case_id};
+    } else if (case_id.empty() && !domain.empty() && !op_type.empty()) {
+      if (!operators.emplace(domain, op_type).second) {
+        return invalid("duplicate skip for " + domain + " " + op_type);
+      }
+      skip.selector = OperatorSelector{domain, op_type};
+    } else {
       return invalid("each skip selects either a case, or a domain and an operator");
-    }
-    if (has_case ? !cases.insert(skip.case_id).second : !operators.emplace(skip.domain, skip.op_type).second) {
-      return invalid("duplicate skip for " + (has_case ? skip.case_id : skip.domain + " " + skip.op_type));
     }
     skips.push_back(std::move(skip));
   }

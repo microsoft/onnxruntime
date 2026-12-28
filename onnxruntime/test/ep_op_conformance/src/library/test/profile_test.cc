@@ -5,6 +5,8 @@
 
 #include <gtest/gtest.h>
 
+#include <variant>
+
 namespace ort_ep_op_conformance {
 namespace {
 
@@ -25,11 +27,14 @@ TEST(ProfileTest, PluginProfile) {
   EXPECT_EQ(profile.Value().options.at("key"), "value");
   const auto& skips = profile.Value().skips;
   ASSERT_EQ(skips.size(), 2u);
-  EXPECT_EQ(skips[0].case_id, "case.id");
+  const auto* case_selector = std::get_if<CaseSelector>(&skips[0].selector);
+  ASSERT_NE(case_selector, nullptr);
+  EXPECT_EQ(case_selector->case_id, "case.id");
   EXPECT_EQ(skips[0].reason, "reason");
-  EXPECT_TRUE(skips[1].case_id.empty());
-  EXPECT_EQ(skips[1].domain, "ai.onnx");
-  EXPECT_EQ(skips[1].op_type, "Mul");
+  const auto* operator_selector = std::get_if<OperatorSelector>(&skips[1].selector);
+  ASSERT_NE(operator_selector, nullptr);
+  EXPECT_EQ(operator_selector->domain, "ai.onnx");
+  EXPECT_EQ(operator_selector->op_type, "Mul");
   EXPECT_EQ(skips[1].reason, "operator reason");
 }
 

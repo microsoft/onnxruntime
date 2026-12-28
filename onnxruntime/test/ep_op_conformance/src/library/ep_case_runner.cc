@@ -68,7 +68,10 @@ Status RunDataset(CaseSession& session, const std::map<std::string, Comparison>&
 
 // The skip that applies to a case: its case skip, or else its operator's skip.
 const Skip* FindSkip(const Skips& skips, const std::string& id) {
-  const auto case_skip = std::find_if(skips.begin(), skips.end(), [&id](const Skip& skip) { return skip.case_id == id; });
+  const auto case_skip = std::find_if(skips.begin(), skips.end(), [&id](const Skip& skip) {
+    const auto* selector = std::get_if<CaseSelector>(&skip.selector);
+    return selector && selector->case_id == id;
+  });
   if (case_skip != skips.end()) {
     return &*case_skip;
   }
@@ -78,7 +81,8 @@ const Skip* FindSkip(const Skips& skips, const std::string& id) {
     return nullptr;
   }
   const auto operator_skip = std::find_if(skips.begin(), skips.end(), [&parts](const Skip& skip) {
-    return skip.case_id.empty() && skip.domain == parts->domain && skip.op_type == parts->op_type;
+    const auto* selector = std::get_if<OperatorSelector>(&skip.selector);
+    return selector && selector->domain == parts->domain && selector->op_type == parts->op_type;
   });
   return operator_skip == skips.end() ? nullptr : &*operator_skip;
 }
@@ -94,8 +98,9 @@ std::vector<std::string> EpCaseRunner::UnmatchedSkips(std::span<const Case> test
   }
   std::vector<std::string> unmatched;
   for (const auto& skip : skips_) {
-    if (!skip.case_id.empty() && !ids.contains(skip.case_id)) {
-      unmatched.push_back(skip.case_id);
+    const auto* selector = std::get_if<CaseSelector>(&skip.selector);
+    if (selector && !ids.contains(selector->case_id)) {
+      unmatched.push_back(selector->case_id);
     }
   }
   std::sort(unmatched.begin(), unmatched.end());
