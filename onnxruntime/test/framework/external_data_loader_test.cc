@@ -1444,6 +1444,89 @@ TEST(ExternalDataLoaderManagerTest, NativeSourceCreatorInvokedAfterConstantIfInl
   EXPECT_EQ(state->loaded_tensors[0].file, shared_file.get());
 }
 
+TEST(ExternalDataLoaderManagerTest, NativeSourceCreatorInvokedAfterUnsqueezeElimination) {
+  PathString data_path = ORT_TSTR("external_native_creator_unsqueeze_XXXXXX");
+  ScopedFileDeleter data_deleter;
+  std::vector<float> weights(64, 4.0f);
+  std::string payload(16, '\0');
+  payload.append(reinterpret_cast<const char*>(weights.data()), weights.size() * sizeof(float));
+  ASSERT_NO_FATAL_FAILURE(WriteTestFile(payload, data_path, data_deleter));
+
+  std::unique_ptr<RandomAccessFile> opened_file;
+  ASSERT_STATUS_OK(Env::Default().OpenRandomAccessFile(data_path.c_str(), opened_file));
+  std::shared_ptr<RandomAccessFile> shared_file{std::move(opened_file)};
+  auto files = std::make_shared<
+      InlinedHashMap<PathString, std::shared_ptr<RandomAccessFile>>>();
+  files->emplace(ORT_TSTR("virtual/weights.bin"), shared_file);
+
+  ONNX_NAMESPACE::ModelProto model_proto;
+  model_proto.set_ir_version(ONNX_NAMESPACE::IR_VERSION);
+  model_proto.add_opset_import()->set_version(12);
+  auto& graph_proto = *model_proto.mutable_graph();
+  graph_proto.set_name("native_creator_unsqueeze");
+
+  auto set_2d_float_type = [](ONNX_NAMESPACE::ValueInfoProto* value_info, const char* name) {
+    value_info->set_name(name);
+    auto* tensor_type = value_info->mutable_type()->mutable_tensor_type();
+    tensor_type->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+    tensor_type->mutable_shape()->add_dim()->set_dim_value(1);
+    tensor_type->mutable_shape()->add_dim()->set_dim_value(64);
+  };
+  set_2d_float_type(graph_proto.add_input(), "X");
+  set_2d_float_type(graph_proto.add_output(), "Y");
+
+  auto* weight = graph_proto.add_initializer();
+  weight->set_name("raw_w");
+  weight->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+  weight->add_dims(64);
+  weight->set_data_location(ONNX_NAMESPACE::TensorProto_DataLocation_EXTERNAL);
+  auto* loc = weight->add_external_data();
+  loc->set_key("location");
+  loc->set_value("virtual/weights.bin");
+  auto* off = weight->add_external_data();
+  off->set_key("offset");
+  off->set_value("16");
+  auto* len = weight->add_external_data();
+  len->set_key("length");
+  len->set_value("256");
+
+  auto* unsqueeze = graph_proto.add_node();
+  unsqueeze->set_op_type("Unsqueeze");
+  unsqueeze->add_input("raw_w");
+  unsqueeze->add_output("unsqueezed_w");
+  auto* axes = unsqueeze->add_attribute();
+  axes->set_name("axes");
+  axes->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_INTS);
+  axes->add_ints(0);
+
+  auto* add = graph_proto.add_node();
+  add->set_op_type("Add");
+  add->add_input("X");
+  add->add_input("unsqueezed_w");
+  add->add_output("Y");
+
+  std::string serialized = model_proto.SerializeAsString();
+  SessionOptions options;
+  options.graph_optimization_level = TransformerLevel::Level1;
+  options.external_initializer_file_sources = files;
+
+  auto state = std::make_shared<NativeCreatorState>();
+  InferenceSession session(options, GetEnvironment());
+  ASSERT_STATUS_OK(session.RegisterExecutionProvider(
+      std::make_unique<CPUExecutionProviderWithNativeCreatorLoader>(state)));
+  ASSERT_STATUS_OK(session.Load(serialized.data(), static_cast<int>(serialized.size())));
+  ASSERT_STATUS_OK(session.Initialize());
+
+  ASSERT_EQ(state->registered_candidates.size(), 1u);
+  EXPECT_NE(state->registered_candidates[0].tensor_name, "raw_w");
+  EXPECT_EQ(state->registered_candidates[0].location, ORT_TSTR("virtual/weights.bin"));
+  EXPECT_EQ(state->registered_candidates[0].file, shared_file.get());
+  EXPECT_EQ(state->registered_candidates[0].offset, 16);
+  EXPECT_EQ(state->registered_candidates[0].length, 256u);
+  ASSERT_EQ(state->loaded_tensors.size(), 1u);
+  EXPECT_EQ(state->loaded_tensors[0].tensor_name, state->registered_candidates[0].tensor_name);
+}
+
 class GpuExecutionProviderWithNativeCreatorLoader final : public IExecutionProvider {
  public:
   static constexpr const char* kType = "GpuNativeCreatorTestExecutionProvider";
