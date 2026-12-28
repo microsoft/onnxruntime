@@ -2306,6 +2306,189 @@ class TestSwigluQMoEBf16(unittest.TestCase):
                 # INT8 activations add about 1% of each row's range.
                 torch.testing.assert_close(on, off, rtol=5e-2, atol=5e-2 * float(off.abs().max()))
 
+    def test_swiglu_qmoe_w4a8_prefill_sparse_uneven_routing_parity(self):
+        """INT4 block-32 W4A8 prefill parity under sparse/uneven expert routing: exercises empty experts,
+        1..16-row tiles where the second M-warp skips all 16-row groups, 17..64-row partial/full tiles,
+        multi-tile experts, row-map indirection, and multi-cycle 4-stage K pipelining."""
+        torch.manual_seed(1603)
+        numpy.random.seed(1603)
+        # 145 tokens x top-2 = 290 expanded rows (non-multiple of 64). Per-expert counts cover:
+        # 0 (empty), 1/7/16 (wm=1 skips all), 17 (both warps 1 strip), 33/38 (2+1 strips),
+        # 49/64 (2+2 strips), and 65 (64+1 multi-tile).
+        rows = 145
+        expert_counts = [0, 1, 7, 16, 17, 33, 49, 64, 65, 38]
+        self.assertEqual(sum(expert_counts), rows * 2)
+        self.assertLess(max(expert_counts), rows)
+
+        config = SwigluMoeConfig(
+            hidden_size=512,
+            intermediate_size=256,
+            num_local_experts=len(expert_counts),
+            num_experts_per_token=2,
+        )
+        moe = SwigluMoEBlock(
+            config, batch_size=1, sequence_length=rows, quant_bits=4, onnx_dtype=TensorProto.BFLOAT16, block_size=32
+        )
+        self.assertTrue(moe.recreate_onnx_model())
+
+        pool = [expert_idx for expert_idx, count in enumerate(expert_counts) for _ in range(count)]
+        router_logits = torch.full((rows, config.num_local_experts), -10.0, device=device, dtype=torch.bfloat16)
+        for token_idx in range(rows):
+            e0, e1 = pool[token_idx], pool[token_idx + rows]
+            self.assertNotEqual(e0, e1)
+            router_logits[token_idx, e0] = 10.0
+            router_logits[token_idx, e1] = 9.0
+
+        hidden = torch.randn(rows, config.hidden_size, device=device).to(torch.bfloat16)
+
+        # Compute FP32 dequantized PyTorch reference using the exact custom router logits.
+        routing_weights, selected_experts = torch.topk(router_logits.float(), config.num_experts_per_token, dim=-1)
+        routing_weights = F.softmax(routing_weights, dim=1, dtype=torch.float)
+        torch_ref = torch.zeros(rows, config.hidden_size, dtype=torch.float32, device=device)
+        expert_mask = F.one_hot(selected_experts, num_classes=config.num_local_experts).permute(2, 1, 0)
+        with torch.no_grad():
+            for expert_idx, expert_layer in enumerate(moe.experts):
+                idx, top_x = torch.where(expert_mask[expert_idx])
+                if top_x.shape[0] == 0:
+                    continue
+                torch_ref.index_add_(0, top_x, expert_layer(hidden[top_x]).float() * routing_weights[top_x, idx, None])
+        torch_ref = torch_ref.cpu()
+
+        def run(w4a8_prefill):
+            so = onnxruntime.SessionOptions()
+            so.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
+            so.add_session_config_entry("ep.cuda.qmoe_w4a8_prefill", w4a8_prefill)
+            sess = onnxruntime.InferenceSession(
+                moe.moe_onnx_graph, so, providers=[resolve_cuda_plugin_ep("CUDAExecutionProvider")]
+            )
+            output = torch.zeros_like(hidden)
+            binding = sess.io_binding()
+            for name, tensor in (("input", hidden), ("router_probs", router_logits), ("output", output)):
+                bind = binding.bind_output if name == "output" else binding.bind_input
+                bind(
+                    name=name,
+                    device_type=tensor.device.type,
+                    device_id=tensor.device.index or 0,
+                    element_type=TensorProto.BFLOAT16,
+                    shape=tensor.shape,
+                    buffer_ptr=tensor.data_ptr(),
+                )
+            binding.synchronize_inputs()
+            sess.run_with_iobinding(binding)
+            binding.synchronize_outputs()
+            return output.float().cpu()
+
+        off = run("off")
+        self.assertTrue(torch.isfinite(off).all())
+        atol_ref = max(5e-2, 5e-2 * float(torch_ref.abs().max()))
+        torch.testing.assert_close(off, torch_ref, rtol=5e-2, atol=atol_ref)
+
+        for mode in ("on", "row", "group"):
+            with self.subTest(mode=mode):
+                on = run(mode)
+                if torch.equal(on, off):
+                    self.skipTest("W4A8 prefill did not dispatch")
+                self.assertTrue(torch.isfinite(on).all())
+                torch.testing.assert_close(on, off, rtol=5e-2, atol=atol_ref)
+                torch.testing.assert_close(on, torch_ref, rtol=5e-2, atol=atol_ref)
+
+    def test_swiglu_qmoe_w4a8_prefill_nonfinite_tail_and_multiblock(self):
+        """INT4 block-32 W4A8 prefill non-finite row fix across multiple 64-row blocks and a non-multiple-of-64
+        tail block, including multiple non-finite rows in the same block and the final tail rows."""
+        torch.manual_seed(1604)
+        numpy.random.seed(1604)
+        # 145 tokens x top-2 = 290 expanded rows = 4 * 64 + 34 (tail block covers expanded rows 256..289).
+        # Expert 0 owns [0..49] (block 0), expert 2 owns [120..189] (blocks 1-2), and expert 4 owns [272..289]
+        # (entirely inside the 34-row tail block, including the very last expanded row 289).
+        rows = 145
+        expert_counts = [50, 70, 70, 82, 18]
+        self.assertEqual(sum(expert_counts), rows * 2)
+        config = SwigluMoeConfig(
+            hidden_size=256,
+            intermediate_size=128,
+            num_local_experts=len(expert_counts),
+            num_experts_per_token=2,
+        )
+        moe = SwigluMoEBlock(
+            config, batch_size=1, sequence_length=rows, quant_bits=4, onnx_dtype=TensorProto.BFLOAT16, block_size=32
+        )
+        with torch.no_grad():
+            for expert in moe.experts:
+                expert.w1.weight[:, 7] = 0.05
+        self.assertTrue(moe.recreate_onnx_model())
+        limited_model_bytes = moe.moe_onnx_graph
+        model = load_model_from_string(limited_model_bytes)
+        for attr in model.graph.node[0].attribute:
+            if attr.name == "swiglu_limit":
+                attr.f = float("inf")
+        unlimited_model_bytes = model.SerializeToString()
+
+        pool = [expert_idx for expert_idx, count in enumerate(expert_counts) for _ in range(count)]
+        router_logits = torch.full((rows, config.num_local_experts), -10.0, device=device, dtype=torch.bfloat16)
+        for token_idx in range(rows):
+            e0, e1 = pool[token_idx], pool[token_idx + rows]
+            self.assertNotEqual(e0, e1)
+            router_logits[token_idx, e0] = 10.0
+            router_logits[token_idx, e1] = 9.0
+
+        # Tokens 0, 1 route to (expert 0, expert 2): two rows in block 0 and two rows in middle blocks > 64.
+        # Tokens 127, 144 route to (expert 2, expert 4): two rows guaranteed inside the tail block [272..289].
+        bad_rows = [0, 1, 127, 144]
+        self.assertEqual(pool[127 + rows], 4)
+        self.assertEqual(pool[144 + rows], 4)
+
+        clean = torch.randn(rows, config.hidden_size, device=device).to(torch.bfloat16)
+
+        def run(model_bytes, hidden, w4a8_prefill):
+            so = onnxruntime.SessionOptions()
+            so.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
+            so.add_session_config_entry("ep.cuda.qmoe_w4a8_prefill", w4a8_prefill)
+            sess = onnxruntime.InferenceSession(
+                model_bytes, so, providers=[resolve_cuda_plugin_ep("CUDAExecutionProvider")]
+            )
+            output = torch.zeros_like(hidden)
+            binding = sess.io_binding()
+            for name, tensor in (("input", hidden), ("router_probs", router_logits), ("output", output)):
+                bind = binding.bind_output if name == "output" else binding.bind_input
+                bind(
+                    name=name,
+                    device_type=tensor.device.type,
+                    device_id=tensor.device.index or 0,
+                    element_type=TensorProto.BFLOAT16,
+                    shape=tensor.shape,
+                    buffer_ptr=tensor.data_ptr(),
+                )
+            binding.synchronize_inputs()
+            sess.run_with_iobinding(binding)
+            binding.synchronize_outputs()
+            return output.float().cpu()
+
+        finite_mask = torch.ones(rows, dtype=torch.bool)
+        finite_mask[bad_rows] = False
+        modes = ("on",) if os.environ.get("ORT_QMOE_W4A8_PER_GROUP") else ("on", "group")
+        for mode in modes:
+            for bad_value, model_bytes in (
+                (float("nan"), unlimited_model_bytes),
+                (float("inf"), limited_model_bytes),
+                (float("-inf"), limited_model_bytes),
+            ):
+                with self.subTest(mode=mode, bad_value=bad_value):
+                    hidden = clean.clone()
+                    for r in bad_rows:
+                        hidden[r, 7] = bad_value
+                    off = run(model_bytes, hidden, "off")
+                    on = run(model_bytes, hidden, mode)
+                    if torch.equal(on[finite_mask], off[finite_mask]):
+                        self.skipTest("W4A8 prefill did not dispatch")
+                    if math.isnan(bad_value):
+                        self.assertTrue(torch.isnan(off[bad_rows]).all())
+                        self.assertTrue(torch.isnan(on[bad_rows]).all())
+                    else:
+                        self.assertTrue(torch.isfinite(off[bad_rows]).all())
+                        torch.testing.assert_close(on[bad_rows], off[bad_rows], rtol=5e-2, atol=5e-2, equal_nan=True)
+                    self.assertTrue(torch.isfinite(on[finite_mask]).all())
+                    torch.testing.assert_close(on[finite_mask], off[finite_mask], rtol=5e-2, atol=5e-2)
+
     @parameterized.expand(bf16_test_cases)
     def test_swiglu_qmoe_bf16_parity(self, batch_size, sequence_length, quant_bits):
         """Test BF16 QMoE with symmetric quantization."""
