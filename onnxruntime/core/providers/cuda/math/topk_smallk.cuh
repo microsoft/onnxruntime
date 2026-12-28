@@ -147,13 +147,15 @@ __global__ void __launch_bounds__(kThreads, 2) PartialTopK(const T* __restrict__
     const int64_t index = at * kVec + j;
     return index < dimension ? Composite<T>(x.v[j], index, largest) : 0;
   };
-  // Merges the warps' descending lists into warp 0's; the other warps' results are partial.
+  // Merges the warps' descending lists into warp 0's; the other warps' results are partial. A warp publishes its list
+  // only in the round that merges it, so no round writes a slot that the previous one may still be reading.
   const auto merge_block = [&](uint64_t m) {
 #pragma unroll
     for (int step = 1; step < kWarps; step <<= 1) {
-      warp_best[warp * 32 + lane] = m;
+      const int position = warp & (2 * step - 1);
+      if (position == step) warp_best[warp * 32 + lane] = m;
       __syncthreads();
-      if ((warp & (2 * step - 1)) == 0) m = WarpMergeDescending(m, warp_best[(warp + step) * 32 + lane]);
+      if (position == 0) m = WarpMergeDescending(m, warp_best[(warp + step) * 32 + lane]);
     }
     return m;
   };
