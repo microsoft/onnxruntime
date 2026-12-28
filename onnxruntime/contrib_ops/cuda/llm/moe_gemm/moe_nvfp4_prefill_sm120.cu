@@ -174,12 +174,14 @@ struct BlockScale {
 };
 
 // gate * sigmoid(gate) * linear. The reciprocal is the refinement step of the IEEE division without its slow path, which
-// only values above 2^126 need: there the sigmoid is below 2^-126 and the product far below the smallest block scale.
+// only denominators above 2^126 need. The sigmoid is subnormal there, and an approximation will do: the product only
+// matters if FC1 has overflowed, and then it must be infinite and not NaN.
 __device__ __forceinline__ float SwiGlu(float gate, float linear) {
   const float denominator = 1.0f + expf(-gate);
   const float approximation = ReciprocalApprox(denominator);
   const float error = __fmaf_rn(-denominator, approximation, 1.0f);
-  const float sigmoid = denominator < 0x1p126f ? __fmaf_rn(approximation, error, approximation) : 0.0f;
+  const float sigmoid = denominator < 0x1p126f ? __fmaf_rn(approximation, error, approximation)
+                                               : ReciprocalApprox(denominator * 0x1p-32f) * 0x1p-32f;
   return (gate == -CUDART_INF_F ? 0.0f : gate * sigmoid) * linear;
 }
 
