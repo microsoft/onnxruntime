@@ -155,11 +155,14 @@ class RandomAccessFile {
 
 #if !defined(ORT_MINIMAL_BUILD) || defined(ENABLE_D3D12_FILE_LOADING)
   /**
-   * Return the underlying native handle for this open file, or `std::nullopt` when unavailable.
+   * Return a borrowed view of the underlying native handle for this open file, or `std::nullopt`
+   * when unavailable.
    *
-   * Ownership remains with `*this`: callers must not close the returned handle, it remains valid
-   * only while `*this` is alive, and callers must not modify shared open-file state such as the
-   * file cursor or descriptor status flags (use positional operations or reopen an independent handle).
+   * Ownership remains with `*this`: callers must not close the returned handle and it remains valid
+   * only while `*this` is alive. On Windows, the handle may be either synchronous or
+   * `FILE_FLAG_OVERLAPPED` (so `ReadFile` with `OVERLAPPED` can still move a synchronous caller's
+   * shared cursor). Callers must not change shared file cursors or descriptor status flags; prefer
+   * `pread` on POSIX and read-only file mappings or `ReOpenFile` on Windows.
    */
   virtual std::optional<OrtFileHandle> GetNativeHandle() const noexcept { return std::nullopt; }
 #endif
@@ -369,9 +372,10 @@ class Env {
    *   preserve the caller's file cursor.
    * - `handle` must refer to a regular file: on Windows, a readable disk `HANDLE` (duplicated with
    *   read-only access); on supported POSIX platforms, a file descriptor already opened read-only
-   *   (`O_RDONLY`, without `O_PATH` or `O_DIRECT`). On POSIX, destroying the returned `RandomAccessFile`
-   *   closes its duplicated descriptor, which per POSIX `close()` semantics releases any process-associated
-   *   `fcntl` record locks on that file.
+   *   (`O_RDONLY`, without `O_PATH` or `O_DIRECT`). On POSIX, the duplicate shares open-file status
+   *   flags with `handle` (which callers must keep unchanged while the returned file is in use), and
+   *   destroying the returned `RandomAccessFile` closes its duplicated descriptor, which per POSIX
+   *   `close()` semantics releases any process-associated `fcntl` record locks on that file.
    * - On failure, any provisional duplicate is closed and `file` is left unchanged.
    */
   virtual common::Status CreateRandomAccessFileFromHandle(
