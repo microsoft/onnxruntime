@@ -5752,6 +5752,14 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
         static_cast<int>(info.GetAttrOrDefault<int64_t>("stream_rows", default_stream_rows)), 0, 8192);
     if (is_int_bank && stream_rows_ > 0 && min_resident_slots >= num_experts_) {
       stream_rows_ = 0;
+      // Every expert stays on the GPU, so prompts take the tiles of the synchronous path. The grouped GEMM needs many
+      // routes per expert, more than the default for calls that compute experts on the CPU gives it.
+      int64_t explicit_attr = 0;
+      if (std::getenv("ORT_QMOE_MAX_SYNC_TILE_TOKENS") == nullptr &&
+          !info.GetAttr<int64_t>("max_sync_tile_tokens", &explicit_attr).IsOK()) {
+        max_sync_tile_tokens_ = std::max(max_sync_tile_tokens_, 2048);
+        max_routes_ = SafeInt<int>(std::max(max_sync_tile_tokens_, async_max_tokens_)) * k_;
+      }
     }
   }
   prefill_chunk_tokens_ = static_cast<int>(
