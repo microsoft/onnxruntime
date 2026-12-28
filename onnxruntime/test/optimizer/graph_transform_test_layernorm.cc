@@ -35,6 +35,9 @@
 #include "test/optimizer/graph_transform_test_fixture.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/unittest_util/graph_transform_test_builder.h"
+#if defined(USE_WEBGPU)
+#include "test/optimizer/webgpu_fusion_test_util.h"
+#endif
 
 using namespace std;
 using namespace ONNX_NAMESPACE;
@@ -2179,43 +2182,182 @@ TEST_F(GraphTransformationTests, SkipSimplifiedLayerNormFusionUnsupportedNormNoF
   }
 }
 
-// The fused kernels add the bias to input + skip, which rounds differently, so a bias Add stays outside the node.
-TEST_F(GraphTransformationTests, SkipSimplifiedLayerNormFusionKeepsBiasAdd) {
-  for (const bool biased_is_first_input : {true, false}) {
-    auto build_test_case = [biased_is_first_input](ModelTestBuilder& builder) {
-      constexpr int64_t hidden_size = 8;
-      auto* input = builder.MakeInput<MLFloat16>({{1, 4, hidden_size}});
-      auto* skip = builder.MakeInput<MLFloat16>({{1, 4, hidden_size}});
-      auto* bias =
-          builder.MakeInitializer<MLFloat16>({hidden_size}, std::vector<MLFloat16>(hidden_size, MLFloat16(0.5f)));
-      auto* gamma =
-          builder.MakeInitializer<MLFloat16>({hidden_size}, std::vector<MLFloat16>(hidden_size, MLFloat16(1.0f)));
-      auto* biased = builder.MakeIntermediate();
-      auto* residual = builder.MakeIntermediate();
-      builder.AddNode("Add", {input, bias}, {biased});
-      builder.AddNode("Add",
-                      biased_is_first_input ? std::vector<NodeArg*>{biased, skip} : std::vector<NodeArg*>{skip, biased},
-                      {residual});
-      builder.AddNode("SimplifiedLayerNormalization", {residual, gamma}, {builder.MakeOutput()});
-    };
+// RMSNorm as decomposed by Chromium's WebNN ORT backend.
+static void AddDecomposedRmsNorm(ModelTestBuilder& builder, NodeArg* input, NodeArg* scale, NodeArg* pow_exponent,
+                                 NodeArg* epsilon) {
+  auto* axes = builder.Make1DInitializer<int64_t>({2});
+  auto* pow_out = builder.MakeIntermediate();
+  auto* reduce_mean_out = builder.MakeIntermediate();
+  auto* add_out = builder.MakeIntermediate();
+  auto* sqrt_out = builder.MakeIntermediate();
+  auto* div_out = builder.MakeIntermediate();
 
-    auto post_graph_checker = [](Graph& graph) {
-      auto op_to_count = CountOpsInGraph(graph);
-      TEST_RETURN_IF_NOT(op_to_count["com.microsoft.SkipSimplifiedLayerNormalization"] == 1);
-      TEST_RETURN_IF_NOT(op_to_count["Add"] == 1);
-      for (const Node& node : graph.Nodes()) {
-        if (node.OpType() == "SkipSimplifiedLayerNormalization") {
-          TEST_RETURN_IF_NOT(node.InputDefs().size() == 3);
-          TEST_RETURN_IF_NOT(node.OutputDefs().size() == 1);
-        }
-      }
-      return Status::OK();
-    };
+  builder.AddNode("Pow", {input, pow_exponent}, {pow_out});
+  builder.AddNode("ReduceMean", {pow_out, axes}, {reduce_mean_out}).AddAttribute("keepdims", static_cast<int64_t>(1));
+  builder.AddNode("Add", {reduce_mean_out, epsilon}, {add_out});
+  builder.AddNode("Sqrt", {add_out}, {sqrt_out});
+  builder.AddNode("Div", {input, sqrt_out}, {div_out});
+  builder.AddNode("Mul", {scale, div_out}, {builder.MakeOutput()});
+}
 
-    ASSERT_STATUS_OK(TestGraphTransformer(build_test_case, 21, *logger_, std::make_unique<SkipLayerNormFusion>(),
-                                          TransformerLevel::Level2, 1, nullptr, post_graph_checker));
+// Runs both fusions as registered by GenerateTransformers on a pre-norm layer: input_layernorm, then a residual Add
+// (also consumed by the next layer) followed by post_attention_layernorm.
+TEST_F(GraphTransformationTests, SimplifiedAndSkipLayerNormFusionWebGpu) {
+  constexpr int64_t hidden_size = 8;
+  Model model("SimplifiedAndSkipLayerNormFusionWebGpu", false, ModelMetaData(), PathString(),
+              IOnnxRuntimeOpSchemaRegistryList(), {{kOnnxDomain, 21}, {kMSDomain, 1}}, {}, *logger_);
+  Graph& graph = model.MainGraph();
+  ModelTestBuilder builder(graph);
+
+  auto* embedding = builder.MakeInput<MLFloat16>({{1, 4, hidden_size}});
+  auto* attn_out = builder.MakeInput<MLFloat16>({{1, 4, hidden_size}});
+  auto* mlp_out = builder.MakeInput<MLFloat16>({{1, 4, hidden_size}});
+  auto* scale = builder.MakeInitializer<MLFloat16>({hidden_size}, std::vector<MLFloat16>(hidden_size, MLFloat16(1.0f)));
+  auto* pow_exponent = builder.MakeScalarInitializer<MLFloat16>(MLFloat16(2.0f));
+  auto* epsilon = builder.MakeScalarInitializer<MLFloat16>(MLFloat16(1e-5f));
+  auto* residual = builder.MakeIntermediate();
+
+  AddDecomposedRmsNorm(builder, embedding, scale, pow_exponent, epsilon);
+  builder.AddNode("Add", {embedding, attn_out}, {residual});
+  AddDecomposedRmsNorm(builder, residual, scale, pow_exponent, epsilon);
+  builder.AddNode("Add", {residual, mlp_out}, {builder.MakeOutput()});
+
+  builder.SetGraphOutputs();
+  ASSERT_STATUS_OK(graph.Resolve());
+  for (Node& node : graph.Nodes()) {
+    node.SetExecutionProviderType(kWebGpuExecutionProvider);
+  }
+
+  SessionOptions session_options;
+  CPUExecutionProvider cpu_ep{CPUExecutionProviderInfo()};
+  onnxruntime::GraphTransformerManager graph_transformation_mgr{5};
+  int registered = 0;
+  for (auto& transformer :
+       optimizer_utils::GenerateTransformers(TransformerLevel::Level2, session_options, cpu_ep, *logger_, {})) {
+    if (transformer->Name() == "SimplifiedLayerNormFusion" || transformer->Name() == "SkipLayerNormFusion") {
+      ASSERT_STATUS_OK(graph_transformation_mgr.Register(std::move(transformer), TransformerLevel::Level2));
+      ++registered;
+    }
+  }
+  ASSERT_EQ(registered, 2);
+  ASSERT_STATUS_OK(graph_transformation_mgr.ApplyTransformers(graph, TransformerLevel::Level2, *logger_));
+
+  auto op_to_count = CountOpsInGraph(graph);
+#ifdef ENABLE_TRAINING_CORE
+  // SimplifiedLayerNormFusion skips WebGPU on training builds, leaving both decomposed RMSNorms unfused.
+  EXPECT_EQ(op_to_count["SimplifiedLayerNormalization"], 0);
+  EXPECT_EQ(op_to_count["com.microsoft.SkipSimplifiedLayerNormalization"], 0);
+  EXPECT_EQ(op_to_count["Add"], 4);
+  EXPECT_EQ(op_to_count["Pow"], 2);
+#else
+  EXPECT_EQ(op_to_count["SimplifiedLayerNormalization"], 1);
+  EXPECT_EQ(op_to_count["com.microsoft.SkipSimplifiedLayerNormalization"], 1);
+  EXPECT_EQ(op_to_count["Add"], 1);
+  EXPECT_EQ(op_to_count["Pow"], 0);
+
+  for (const Node& node : graph.Nodes()) {
+    if (node.OpType() == "SkipSimplifiedLayerNormalization") {
+      EXPECT_EQ(node.GetExecutionProviderType(), kWebGpuExecutionProvider);
+      ASSERT_EQ(node.InputDefs().size(), 3u);
+      ASSERT_EQ(node.OutputDefs().size(), 4u);
+      EXPECT_EQ(node.OutputDefs()[3]->Name(), residual->Name());
+    }
+  }
+#endif
+}
+
+template <typename T>
+static void BuildSkipSimplifiedBiasAddGraph(ModelTestBuilder& builder, float large_value, bool biased_is_first_input,
+                                            std::string& residual_name) {
+  constexpr int64_t hidden_size = 8;
+  // Row 0 hits the rounding cancellation case: Add(Add(large, 1), -large) == 0, while (large + -large) + 1 == 1.
+  // Row 1 covers general non-zero normalization.
+  const T kLarge(large_value);
+  const T kNegLarge(-large_value);
+  std::vector<T> input_data{
+      kLarge, kLarge, kLarge, kLarge, kLarge, kLarge, kLarge, kLarge,
+      T(-1.5f), T(-0.5f), T(0.25f), T(1.0f), T(2.0f), T(-2.5f), T(0.75f), T(1.5f)};
+  std::vector<T> skip_data{
+      kNegLarge, kNegLarge, kNegLarge, kNegLarge, kNegLarge, kNegLarge, kNegLarge, kNegLarge,
+      T(0.5f), T(1.0f), T(-0.25f), T(0.5f), T(-1.0f), T(0.5f), T(0.25f), T(-0.5f)};
+  auto* input = builder.MakeInput<T>({1, 2, hidden_size}, input_data);
+  auto* skip = builder.MakeInput<T>({1, 2, hidden_size}, skip_data);
+  auto* bias = builder.MakeInitializer<T>({hidden_size}, std::vector<T>(hidden_size, T(1.0f)));
+  auto* gamma = builder.MakeInitializer<T>({hidden_size}, std::vector<T>(hidden_size, T(1.0f)));
+  auto* downstream_one = builder.MakeScalarInitializer<T>(T(1.0f));
+  auto* biased = builder.MakeIntermediate();
+  auto* residual = builder.MakeIntermediate();
+  builder.AddNode("Add", {input, bias}, {biased});
+  builder.AddNode("Add",
+                  biased_is_first_input ? std::vector<NodeArg*>{biased, skip} : std::vector<NodeArg*>{skip, biased},
+                  {residual});
+  builder.AddNode("SimplifiedLayerNormalization", {residual, gamma}, {builder.MakeOutput()})
+      .AddAttribute("epsilon", 1e-5f);
+  builder.AddNode("Add", {residual, downstream_one}, {builder.MakeOutput()});
+  residual_name = residual->Name();
+}
+
+static void CheckSkipSimplifiedBiasAddGraph(const Graph& graph, const std::string& residual_name,
+                                            std::string_view expected_ep = {}) {
+  auto op_to_count = CountOpsInGraph(graph);
+  EXPECT_EQ(op_to_count["com.microsoft.SkipSimplifiedLayerNormalization"], 1);
+  EXPECT_EQ(op_to_count["Add"], 2);
+  for (const Node& node : graph.Nodes()) {
+    if (!expected_ep.empty()) {
+      EXPECT_EQ(node.GetExecutionProviderType(), expected_ep);
+    }
+    if (node.OpType() == "SkipSimplifiedLayerNormalization") {
+      ASSERT_EQ(node.InputDefs().size(), 3u);
+      ASSERT_EQ(node.OutputDefs().size(), 4u);
+      EXPECT_EQ(node.OutputDefs()[3]->Name(), residual_name);
+    }
   }
 }
+
+// The fused kernels add the bias to input + skip, which rounds differently, so a bias Add stays outside the node.
+// With FP32 x=2^24, skip=-2^24, bias=1 (the FP32 counterpart of FP16 x=2048, skip=-2048, bias=1),
+// Add(Add(x, bias), skip) rounds to 0 while (x + skip) + bias rounds to 1, which would change both the normalized
+// output (0 -> 1) and a downstream Add(residual, 1) (1 -> 2).
+TEST_F(GraphTransformationTests, SkipSimplifiedLayerNormFusionKeepsBiasAdd) {
+  for (const bool biased_is_first_input : {true, false}) {
+    SCOPED_TRACE(MakeString("biased_is_first_input=", biased_is_first_input));
+    std::string residual_name;
+    auto build_test_case = [biased_is_first_input, &residual_name](ModelTestBuilder& builder) {
+      // 2^24: ULP is 2 in FP32, so 2^24 + 1.0f rounds to 2^24.
+      BuildSkipSimplifiedBiasAddGraph<float>(builder, 16777216.0f, biased_is_first_input, residual_name);
+    };
+    auto check_transformed_graph = [&residual_name](InferenceSessionWrapper& session) {
+      CheckSkipSimplifiedBiasAddGraph(session.GetGraph(), residual_name);
+    };
+    TransformerTester(build_test_case, check_transformed_graph, TransformerLevel::Default, TransformerLevel::Level2, 21,
+                      1e-5, 1e-5, std::make_unique<SkipLayerNormFusion>());
+  }
+}
+
+#if defined(USE_WEBGPU)
+// Same bias-Add rounding case on WebGPU with FP16 x=2048, skip=-2048, bias=1 and a shared residual consumer.
+TEST_F(GraphTransformationTests, SkipSimplifiedLayerNormFusionKeepsBiasAddWebGpu) {
+  if (!DefaultWebGpuExecutionProvider()) {
+    GTEST_SKIP() << "WebGPU EP unavailable in this build.";
+  }
+  for (const bool biased_is_first_input : {true, false}) {
+    SCOPED_TRACE(MakeString("biased_is_first_input=", biased_is_first_input));
+    std::string residual_name;
+    auto build_test_case = [biased_is_first_input, &residual_name](ModelTestBuilder& builder) {
+      BuildSkipSimplifiedBiasAddGraph<MLFloat16>(builder, 2048.0f, biased_is_first_input, residual_name);
+    };
+    auto check_transformed_graph = [&residual_name](InferenceSessionWrapper& session) {
+      CheckSkipSimplifiedBiasAddGraph(session.GetGraph(), residual_name, kWebGpuExecutionProvider);
+    };
+    RunWebGpuFusionTransformerTest(
+        build_test_case, check_transformed_graph, TransformerLevel::Level1, TransformerLevel::Level2, 21, 1e-3, 1e-3,
+        /*transformer=*/nullptr, []() { return DefaultWebGpuExecutionProvider(); },
+        [](SessionOptions& session_options) {
+          ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+        });
+  }
+}
+#endif
 
 TEST_F(GraphTransformationTests, GroupQueryAttentionFusionTest) {
   TestGQAFusion(
