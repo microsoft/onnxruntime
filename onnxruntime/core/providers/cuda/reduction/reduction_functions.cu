@@ -559,6 +559,11 @@ struct SumState<double> {
   // thread partials can be merged without losing a small value between large values.
   __device__ __forceinline__ void Add(double value) {
     const double next = __dadd_rn(sum, value);
+    // An infinite or NaN sum has no rounding error to recover, and computing one would turn +inf into NaN (inf - inf).
+    if (!isfinite(next)) {
+      sum = next;
+      return;
+    }
     const double error = fabs(sum) >= fabs(value)
                              ? __dadd_rn(__dsub_rn(sum, next), value)
                              : __dadd_rn(__dsub_rn(value, next), sum);
@@ -593,7 +598,7 @@ __device__ __forceinline__ T CastReduceSumResult(TAccum value) {
 }
 
 template <typename T, int BlockSize>
-__global__ void reduce_sum_nd_kernel(const T* input, T* output, ReduceSumNdMetadata metadata) {
+__global__ void reduce_sum_nd_kernel(const T* input, T* output, ReduceSumNdMetadata metadata, bool compute_mean) {
   using TAccum = std::conditional_t<std::is_integral_v<T>, double, AccumulationType_t<T>>;
   using BlockReduce = cub::BlockReduce<SumState<TAccum>, BlockSize>;
   __shared__ typename BlockReduce::TempStorage reduce_storage;
@@ -633,16 +638,112 @@ __global__ void reduce_sum_nd_kernel(const T* input, T* output, ReduceSumNdMetad
 
     const SumState<TAccum> block_sum = BlockReduce(reduce_storage).Reduce(thread_sum, MergeSumState<TAccum>{});
     if (threadIdx.x == 0) {
-      output[output_index] = CastReduceSumResult<T>(block_sum.Result());
+      TAccum res = block_sum.Result();
+      if (compute_mean) {
+        if constexpr (std::is_integral_v<T>) {
+          res = trunc(res / static_cast<double>(metadata.reduction_count));
+        } else {
+          res = res / static_cast<TAccum>(metadata.reduction_count);
+        }
+      }
+      output[output_index] = CastReduceSumResult<T>(res);
     }
     __syncthreads();  // reduce_storage is reused by the next grid-stride iteration.
   }
+}
+
+// Blocks of `threads` threads for `count` > 0 items. count can be INT32_MAX, so threads - 1 is not added first.
+constexpr int BlocksFor(int count, int threads) { return count / threads + (count % threads != 0 ? 1 : 0); }
+
+template <typename T>
+__global__ void reduce_middle_axis_vec8_2b_kernel(const uint4* __restrict__ input_v,
+                                                  uint4* __restrict__ output_v,
+                                                  fast_divmod inner_vec_div,
+                                                  int reduce_count,
+                                                  int inner_vecs,
+                                                  int total_vecs,
+                                                  float divisor) {
+  const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+  if (idx >= total_vecs) return;
+  int outer_idx = 0, inner_vec = 0;
+  inner_vec_div.divmod(idx, outer_idx, inner_vec);
+  const int64_t base_vec = static_cast<int64_t>(outer_idx) * reduce_count * inner_vecs + inner_vec;
+  float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  for (int r = 0; r < reduce_count; ++r) {
+    const uint4 u = input_v[base_vec + static_cast<int64_t>(r) * inner_vecs];
+    const T* elems = reinterpret_cast<const T*>(&u);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      acc[k] += static_cast<float>(elems[k]);
+    }
+  }
+  uint4 out_u{};
+  T* out_elems = reinterpret_cast<T*>(&out_u);
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    out_elems[k] = static_cast<T>(acc[k] / divisor);
+  }
+  output_v[idx] = out_u;
+}
+
+__global__ void reduce_middle_axis_vec4_f32_kernel(const float4* __restrict__ input_v,
+                                                   float4* __restrict__ output_v,
+                                                   fast_divmod inner_vec_div,
+                                                   int reduce_count,
+                                                   int inner_vecs,
+                                                   int total_vecs,
+                                                   float divisor) {
+  const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+  if (idx >= total_vecs) return;
+  int outer_idx = 0, inner_vec = 0;
+  inner_vec_div.divmod(idx, outer_idx, inner_vec);
+  const int64_t base_vec = static_cast<int64_t>(outer_idx) * reduce_count * inner_vecs + inner_vec;
+  float ax = 0.f, ay = 0.f, az = 0.f, aw = 0.f;
+  for (int r = 0; r < reduce_count; ++r) {
+    const float4 v = input_v[base_vec + static_cast<int64_t>(r) * inner_vecs];
+    ax += v.x;
+    ay += v.y;
+    az += v.z;
+    aw += v.w;
+  }
+  output_v[idx] = make_float4(ax / divisor, ay / divisor, az / divisor, aw / divisor);
+}
+
+template <typename T>
+__global__ void reduce_middle_axis_scalar_kernel(const T* __restrict__ input,
+                                                 T* __restrict__ output,
+                                                 fast_divmod inner_div,
+                                                 int reduce_count,
+                                                 int inner_count,
+                                                 int total_out,
+                                                 bool compute_mean) {
+  using TAccum = std::conditional_t<std::is_integral_v<T>, double, AccumulationType_t<T>>;
+  const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+  if (idx >= total_out) return;
+  int outer_idx = 0, inner_idx = 0;
+  inner_div.divmod(idx, outer_idx, inner_idx);
+  const int64_t base = static_cast<int64_t>(outer_idx) * reduce_count * inner_count + inner_idx;
+  // The compensated sum of the general kernel, so integer and double inputs cancel exactly as there.
+  SumState<TAccum> sum{};
+  for (int r = 0; r < reduce_count; ++r) {
+    sum.Add(static_cast<TAccum>(input[base + static_cast<int64_t>(r) * inner_count]));
+  }
+  TAccum acc = sum.Result();
+  if (compute_mean) {
+    if constexpr (std::is_integral_v<T>) {
+      acc = trunc(acc / static_cast<double>(reduce_count));
+    } else {
+      acc = acc / static_cast<TAccum>(reduce_count);
+    }
+  }
+  output[idx] = CastReduceSumResult<T>(acc);
 }
 }  // namespace detail
 
 template <typename T>
 Status reduce_sum_nd(cudaStream_t stream, const T* input, T* output,
-                     gsl::span<const int64_t> dims, gsl::span<const int64_t> axes) {
+                     gsl::span<const int64_t> dims, gsl::span<const int64_t> axes,
+                     bool compute_mean) {
   ORT_RETURN_IF_NOT(dims.size() <= detail::kMaxReduceRank,
                     "The general CUDA ReduceSum kernel supports ranks up to ", detail::kMaxReduceRank, ".");
 
@@ -694,16 +795,66 @@ Status reduce_sum_nd(cudaStream_t stream, const T* input, T* output,
   metadata.output_count = static_cast<int64_t>(output_count);
   metadata.reduction_count = static_cast<int64_t>(reduction_count);
 
+  // Fast vectorized path for single-span strided reductions [outer_count, reduce_count, inner_count]
+  // with moderate reduction length (e.g. [B, S, 4, hidden] hyper-connection branch reductions).
+  const bool is_contiguous_middle_or_leading =
+      metadata.reduction_segment_count == 1 &&
+      ((metadata.output_segment_count == 2 && metadata.output_segment_strides[1] == 1 &&
+        metadata.reduction_segment_strides[0] == metadata.output_segment_sizes[1]) ||
+       (metadata.output_segment_count == 1 && metadata.output_segment_strides[0] == 1 &&
+        metadata.reduction_segment_strides[0] == metadata.output_segment_sizes[0]));
+  if (is_contiguous_middle_or_leading &&
+      metadata.reduction_count >= 1 && metadata.reduction_count <= 64 &&
+      metadata.output_count > 0 && metadata.output_count <= std::numeric_limits<int32_t>::max()) {
+    const int64_t inner64 = metadata.output_segment_sizes[metadata.output_segment_count - 1];
+    if (inner64 >= 8 && inner64 <= std::numeric_limits<int32_t>::max()) {
+      const int inner_count = static_cast<int>(inner64);
+      const int r_count = static_cast<int>(metadata.reduction_count);
+      const int total_out = static_cast<int>(metadata.output_count);
+      constexpr int kThreads = 256;
+      const bool aligned16 =
+          ((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(output)) & 15u) == 0;
+      // Divides like the scalar kernels (not a multiply by the reciprocal), so every path rounds the mean the same way.
+      const float divisor = compute_mean ? static_cast<float>(r_count) : 1.0f;
+      if constexpr (sizeof(T) == 2 && !std::is_integral_v<T>) {
+        if (aligned16 && (inner_count & 7) == 0) {
+          const int inner_vecs = inner_count >> 3;
+          const int total_vecs = total_out >> 3;
+          const int grid = detail::BlocksFor(total_vecs, kThreads);
+          detail::reduce_middle_axis_vec8_2b_kernel<T><<<grid, kThreads, 0, stream>>>(
+              reinterpret_cast<const uint4*>(input), reinterpret_cast<uint4*>(output),
+              fast_divmod(inner_vecs), r_count, inner_vecs, total_vecs, divisor);
+          return CUDA_CALL(cudaGetLastError());
+        }
+      } else if constexpr (std::is_same_v<T, float>) {
+        if (aligned16 && (inner_count & 3) == 0) {
+          const int inner_vecs = inner_count >> 2;
+          const int total_vecs = total_out >> 2;
+          const int grid = detail::BlocksFor(total_vecs, kThreads);
+          detail::reduce_middle_axis_vec4_f32_kernel<<<grid, kThreads, 0, stream>>>(
+              reinterpret_cast<const float4*>(input), reinterpret_cast<float4*>(output),
+              fast_divmod(inner_vecs), r_count, inner_vecs, total_vecs, divisor);
+          return CUDA_CALL(cudaGetLastError());
+        }
+      }
+      const int grid = detail::BlocksFor(total_out, kThreads);
+      detail::reduce_middle_axis_scalar_kernel<T><<<grid, kThreads, 0, stream>>>(
+          input, output, fast_divmod(inner_count), r_count, inner_count, total_out, compute_mean);
+      return CUDA_CALL(cudaGetLastError());
+    }
+  }
+
   constexpr int block_size = 256;
   constexpr int max_blocks = 65535;
   const int grid_size = static_cast<int>(std::min<int64_t>(max_blocks, metadata.output_count));
-  detail::reduce_sum_nd_kernel<T, block_size><<<grid_size, block_size, 0, stream>>>(input, output, metadata);
+  detail::reduce_sum_nd_kernel<T, block_size><<<grid_size, block_size, 0, stream>>>(
+      input, output, metadata, compute_mean);
   return CUDA_CALL(cudaGetLastError());
 }
 
 #define INSTANTIATE_REDUCE_SUM_ND(T)                                               \
   template Status reduce_sum_nd<T>(cudaStream_t stream, const T* input, T* output, \
-                                   gsl::span<const int64_t> dims, gsl::span<const int64_t> axes)
+                                   gsl::span<const int64_t> dims, gsl::span<const int64_t> axes, bool compute_mean)
 INSTANTIATE_REDUCE_SUM_ND(half);
 INSTANTIATE_REDUCE_SUM_ND(float);
 INSTANTIATE_REDUCE_SUM_ND(double);

@@ -2,12 +2,20 @@
 // Licensed under the MIT License.
 
 #include <array>
+#include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <limits>
+#include <memory>
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
+
+#include <nlohmann/json.hpp>
 
 #include "core/framework/provider_options.h"
 #include "core/framework/tensor_shape.h"
@@ -26,6 +34,8 @@
 
 #include "gtest/gtest.h"
 #include "gmock/gmock.h"
+#include "gsl/gsl"
+#include "nlohmann/json.hpp"
 
 using namespace ONNX_NAMESPACE;
 using namespace onnxruntime::logging;
@@ -36,6 +46,8 @@ namespace {
 
 using onnxruntime::MLFloat16;
 
+constexpr size_t kOpenVINOEpContextTestMaxDataSize = size_t{1} << 30;
+
 // Returns true only on Intel CPUs.
 //
 // The OVIR EP context tests are gated on this because that path is currently
@@ -45,6 +57,135 @@ using onnxruntime::MLFloat16;
 // crash. On those CPUs the OVIR EP context tests are skipped.
 bool IsIntelCPU() {
   return onnxruntime::CPUIDInfo::GetCPUIDInfo().GetCPUVendor() == "Intel";
+}
+
+struct OpenVINOEpContextCallbackState {
+  bool write_called = false;
+  bool read_called = false;
+  size_t write_count = 0;
+  size_t read_count = 0;
+  size_t allocation_count = 0;
+  size_t max_data_size = kOpenVINOEpContextTestMaxDataSize;
+  bool fail_write = false;
+  bool fail_read = false;
+  bool return_empty = false;
+  std::string name;
+  std::vector<char> payload;
+  std::unordered_map<std::string, std::vector<char>> payloads_by_name;
+  std::vector<std::string> read_names;
+};
+
+OrtStatus* ORT_API_CALL StoreOpenVINOEpContextData(void* state, const char* name, const void* buffer,
+                                                   size_t buffer_size) {
+  auto& callback_state = *static_cast<OpenVINOEpContextCallbackState*>(state);
+  callback_state.write_called = true;
+  ++callback_state.write_count;
+  callback_state.name = name;
+  if (callback_state.fail_write) {
+    return Ort::GetApi().CreateStatus(ORT_FAIL, "synthetic OpenVINO EPContext write callback failure");
+  }
+  callback_state.payload.clear();
+  if (buffer_size != 0) {
+    if (buffer == nullptr) {
+      return Ort::GetApi().CreateStatus(ORT_INVALID_ARGUMENT,
+                                        "OpenVINO EPContext write callback received a null non-empty payload");
+    }
+    callback_state.payload.assign(static_cast<const char*>(buffer), static_cast<const char*>(buffer) + buffer_size);
+  }
+  return nullptr;
+}
+
+OrtStatus* ORT_API_CALL LoadOpenVINOEpContextData(void* state, const char* name, OrtAllocator* allocator,
+                                                  void** buffer, size_t* buffer_size) {
+  auto& callback_state = *static_cast<OpenVINOEpContextCallbackState*>(state);
+  callback_state.read_called = true;
+  ++callback_state.read_count;
+  callback_state.read_names.emplace_back(name);
+  *buffer = nullptr;
+  *buffer_size = 0;
+  if (callback_state.fail_read) {
+    return Ort::GetApi().CreateStatus(ORT_FAIL, "synthetic OpenVINO EPContext read callback failure");
+  }
+
+  const std::vector<char>* payload = &callback_state.payload;
+  if (!callback_state.payloads_by_name.empty()) {
+    const auto payload_it = callback_state.payloads_by_name.find(name);
+    if (payload_it == callback_state.payloads_by_name.end()) {
+      return Ort::GetApi().CreateStatus(ORT_INVALID_ARGUMENT, "Unexpected OpenVINO EPContext data name");
+    }
+    payload = &payload_it->second;
+  } else if (callback_state.name != name) {
+    return Ort::GetApi().CreateStatus(ORT_INVALID_ARGUMENT, "Unexpected OpenVINO EPContext data name");
+  }
+
+  if (callback_state.return_empty) {
+    return nullptr;
+  }
+  if (payload->size() > callback_state.max_data_size) {
+    return Ort::GetApi().CreateStatus(ORT_INVALID_ARGUMENT,
+                                      "OpenVINO application callback rejected payload exceeding its allocation limit");
+  }
+  *buffer_size = payload->size();
+  if (payload->empty()) {
+    return nullptr;
+  }
+
+  ++callback_state.allocation_count;
+  OrtStatus* status = Ort::GetApi().AllocatorAlloc(allocator, payload->size(), buffer);
+  if (status == nullptr) {
+    std::copy(payload->begin(), payload->end(), static_cast<char*>(*buffer));
+  }
+  return status;
+}
+
+TEST(OpenVINOEpContextCallbackTest, ApplicationReadLimitIsCheckedBeforeAllocation) {
+  OpenVINOEpContextCallbackState callback_state;
+  callback_state.name = "context.bin";
+  callback_state.payload = {'o', 'v'};
+  callback_state.max_data_size = callback_state.payload.size() - 1;
+  Ort::AllocatorWithDefaultOptions allocator;
+  void* buffer = nullptr;
+  size_t buffer_size = 0;
+  Ort::Status status{LoadOpenVINOEpContextData(&callback_state, "context.bin", allocator, &buffer, &buffer_size)};
+  EXPECT_EQ(status.GetErrorCode(), ORT_INVALID_ARGUMENT);
+  EXPECT_THAT(status.GetErrorMessage(), testing::HasSubstr("application callback"));
+  EXPECT_EQ(callback_state.allocation_count, 0u);
+  EXPECT_EQ(buffer, nullptr);
+  EXPECT_EQ(buffer_size, 0u);
+
+  callback_state.max_data_size = callback_state.payload.size();
+  status = Ort::Status{LoadOpenVINOEpContextData(&callback_state, "context.bin", allocator, &buffer, &buffer_size)};
+  std::unique_ptr<void, Ort::detail::AllocatedFree> buffer_guard{buffer, Ort::detail::AllocatedFree{allocator}};
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  EXPECT_EQ(callback_state.allocation_count, 1u);
+  ASSERT_EQ(buffer_size, callback_state.payload.size());
+  ASSERT_NE(buffer, nullptr);
+  EXPECT_EQ(std::vector<char>(static_cast<char*>(buffer), static_cast<char*>(buffer) + buffer_size),
+            callback_state.payload);
+}
+
+std::string GetExternalEpContextDataName(const std::filesystem::path& model_path) {
+  ONNX_NAMESPACE::ModelProto model_proto;
+  ORT_THROW_IF_ERROR(onnxruntime::Model::Load(model_path, model_proto));
+  for (const auto& node : model_proto.graph().node()) {
+    if (node.op_type() != "EPContext") {
+      continue;
+    }
+
+    bool is_external = false;
+    std::string name;
+    for (const auto& attr : node.attribute()) {
+      if (attr.name() == "embed_mode") {
+        is_external = attr.i() == 0;
+      } else if (attr.name() == "ep_cache_context") {
+        name = attr.s();
+      }
+    }
+    if (is_external && !name.empty()) {
+      return name;
+    }
+  }
+  ORT_THROW("External EPContext data name not found in ", model_path.string());
 }
 
 // Runs a mul_1-style model (X[3,2] -> Y[3,2], Y = X * {1,2,3,4,5,6}) with
@@ -261,6 +402,82 @@ TEST_F(OVEPEPContextOVIRTests, RunEpCtxOvirModel) {
   RunAndValidate(session);
 }
 
+TEST_F(OVEPEPContextOVIRTests, RunEpCtxOvirModelFromArray) {
+  std::ifstream model_stream(kOvirModelPath, std::ios::binary);
+  ASSERT_TRUE(model_stream);
+  const std::string model_data{std::istreambuf_iterator<char>{model_stream},
+                               std::istreambuf_iterator<char>{}};
+
+  Ort::SessionOptions session_options;
+  const std::filesystem::path absolute_model_path = std::filesystem::absolute(kOvirModelPath);
+  session_options.AddConfigEntry(kOrtSessionOptionEpContextFilePath, absolute_model_path.string().c_str());
+  std::unordered_map<std::string, std::string> ov_options = {{"device_type", kDevice}};
+  session_options.AppendExecutionProvider_OpenVINO_V2(ov_options);
+
+  Ort::Session session(*ort_env, model_data.data(), model_data.size(), session_options);
+  RunAndValidate(session);
+}
+
+TEST_F(OVEPEPContextOVIRTests, RunEpCtxOvirModelWithMixedCaseExtension) {
+  const std::filesystem::path out_dir = std::filesystem::path("testdata") / "ovir_epctx_mixed_case";
+  std::filesystem::remove_all(out_dir);
+  std::filesystem::create_directories(out_dir);
+  auto cleanup = gsl::finally([&]() { std::filesystem::remove_all(out_dir); });
+
+  const std::filesystem::path model_path = out_dir / "mixed_case.onnx";
+  const std::filesystem::path xml_path = out_dir / "mixed_case.XML";
+  const std::filesystem::path bin_path = out_dir / "mixed_case.bin";
+  std::filesystem::copy_file("testdata/mul_1_ep_ctx_ovir.xml", xml_path);
+  std::filesystem::copy_file("testdata/mul_1_ep_ctx_ovir.bin", bin_path);
+
+  ONNX_NAMESPACE::ModelProto model_proto;
+  ASSERT_STATUS_OK(Model::Load(kOvirModelPath, model_proto));
+  bool updated_context_name = false;
+  for (auto& node : *model_proto.mutable_graph()->mutable_node()) {
+    if (node.op_type() != "EPContext") {
+      continue;
+    }
+    for (auto& attribute : *node.mutable_attribute()) {
+      if (attribute.name() == "ep_cache_context") {
+        attribute.set_s(xml_path.filename().string());
+        updated_context_name = true;
+      }
+    }
+  }
+  ASSERT_TRUE(updated_context_name);
+  {
+    std::ofstream output_stream(model_path, std::ios::binary);
+    ASSERT_TRUE(output_stream);
+    ASSERT_TRUE(model_proto.SerializeToOstream(&output_stream));
+  }
+
+  Ort::SessionOptions session_options;
+  std::unordered_map<std::string, std::string> ov_options = {{"device_type", kDevice}};
+  session_options.AppendExecutionProvider_OpenVINO_V2(ov_options);
+  Ort::Session session(*ort_env, model_path.c_str(), session_options);
+  RunAndValidate(session);
+}
+
+TEST_F(OVEPEPContextOVIRTests, ReadCallbackIsRejectedBeforeFilesystemFallback) {
+  OpenVINOEpContextCallbackState callback_state;
+  Ort::SessionOptions session_options;
+  session_options.SetEpContextDataReadFunc(LoadOpenVINOEpContextData, &callback_state);
+  std::unordered_map<std::string, std::string> ov_options = {{"device_type", kDevice}};
+  session_options.AppendExecutionProvider_OpenVINO_V2(ov_options);
+
+  std::string error;
+  try {
+    Ort::Session session(*ort_env, kOvirModelPath, session_options);
+    FAIL() << "Expected OVIR EPContext read callback rejection";
+  } catch (const Ort::Exception& ex) {
+    error = ex.what();
+  }
+
+  EXPECT_THAT(error,
+              testing::HasSubstr("OpenVINO OVIR EPContext does not support EPContext data read callbacks"));
+  EXPECT_FALSE(callback_state.read_called);
+}
+
 // Negative / security test: an OVIR-encapsulated EP context model whose
 // "ep_cache_context" attribute points outside the model directory via "../"
 // traversal (e.g. "../../../etc/evil.xml") must be rejected at session-creation
@@ -387,9 +604,22 @@ TEST_P(OVEPOVIRModelsExportEPContextTests, ExportEpCtxFromOVIRModel) {
   ASSERT_TRUE(std::filesystem::exists(epctx_model))
       << "EP context model was not generated at " << epctx_model;
 
+  OpenVINOEpContextCallbackState callback_state;
+  if (!embed_mode) {
+    callback_state.name = GetExternalEpContextDataName(epctx_model);
+    const std::filesystem::path sidecar_path = epctx_model.parent_path() / callback_state.name;
+    std::ifstream sidecar_stream(sidecar_path, std::ios::binary);
+    ASSERT_TRUE(sidecar_stream);
+    callback_state.payload.assign(std::istreambuf_iterator<char>{sidecar_stream}, std::istreambuf_iterator<char>{});
+    sidecar_stream.close();
+    ASSERT_FALSE(callback_state.payload.empty());
+    ASSERT_TRUE(std::filesystem::remove(sidecar_path));
+  }
+
   // --- Load + run the generated EP context model ---
   {
     Ort::SessionOptions session_options;
+    session_options.SetEpContextDataReadFunc(LoadOpenVINOEpContextData, &callback_state);
     std::unordered_map<std::string, std::string> ov_options = {{"device_type", kDevice}};
     session_options.AppendExecutionProvider_OpenVINO_V2(ov_options);
 
@@ -398,7 +628,19 @@ TEST_P(OVEPOVIRModelsExportEPContextTests, ExportEpCtxFromOVIRModel) {
     RunAndValidate(session);
   }
 
+  EXPECT_EQ(callback_state.read_called, !embed_mode);
+  EXPECT_EQ(callback_state.read_count, embed_mode ? 0u : 1u);
+
   if (!embed_mode) {
+    // Restore the sidecar to exercise the independent filesystem-path tests below.
+    {
+      std::ofstream sidecar_stream(epctx_model.parent_path() / callback_state.name, std::ios::binary);
+      ASSERT_TRUE(sidecar_stream);
+      sidecar_stream.write(callback_state.payload.data(), gsl::narrow<std::streamsize>(callback_state.payload.size()));
+      sidecar_stream.close();
+      ASSERT_TRUE(sidecar_stream);
+    }
+
     const std::filesystem::path external_initializers_dir = out_dir / "external_initializers";
     std::filesystem::create_directories(external_initializers_dir);
 
@@ -434,6 +676,425 @@ TEST_P(OVEPOVIRModelsExportEPContextTests, ExportEpCtxFromOVIRModel) {
   }
 
   std::filesystem::remove_all(out_dir);
+}
+
+TEST_F(OVEPOVIRModelsExportEPContextTests, CompileApiExternalDataUsesCallbacks) {
+  const std::filesystem::path out_dir = std::filesystem::path("testdata") / "ovir_epctx_compile_callbacks";
+  std::filesystem::remove_all(out_dir);
+  std::filesystem::create_directories(out_dir);
+  const std::filesystem::path epctx_model = out_dir / "mul_1_ovir_epctx_compile.onnx";
+  auto cleanup = gsl::finally([&]() { std::filesystem::remove_all(out_dir); });
+
+  Ort::SessionOptions session_options;
+  std::unordered_map<std::string, std::string> ov_options = {{"device_type", kDevice}};
+  session_options.AppendExecutionProvider_OpenVINO_V2(ov_options);
+
+  OpenVINOEpContextCallbackState callback_state;
+  Ort::ModelCompilationOptions compile_options(*ort_env, session_options);
+  compile_options.SetInputModelPath(kOvirModelPath);
+  compile_options.SetOutputModelPath(epctx_model.c_str());
+  compile_options.SetEpContextEmbedMode(false);
+  compile_options.SetEpContextDataWriteFunc(StoreOpenVINOEpContextData, &callback_state);
+
+  Ort::Status compile_status = Ort::CompileModel(*ort_env, compile_options);
+  ASSERT_TRUE(compile_status.IsOK()) << compile_status.GetErrorMessage();
+  ASSERT_TRUE(std::filesystem::exists(epctx_model));
+  ASSERT_TRUE(callback_state.write_called);
+  ASSERT_EQ(callback_state.write_count, 1u);
+  ASSERT_FALSE(callback_state.name.empty());
+  ASSERT_FALSE(callback_state.payload.empty());
+  ASSERT_FALSE(std::filesystem::exists(epctx_model.parent_path() / callback_state.name));
+
+  callback_state.max_data_size = callback_state.payload.size() - 1;
+  session_options.SetEpContextDataReadFunc(LoadOpenVINOEpContextData, &callback_state);
+  std::string oversized_error;
+  try {
+    Ort::Session session(*ort_env, epctx_model.c_str(), session_options);
+    FAIL() << "Expected application callback allocation-limit rejection";
+  } catch (const Ort::Exception& ex) {
+    oversized_error = ex.what();
+    EXPECT_EQ(ex.GetOrtErrorCode(), ORT_INVALID_ARGUMENT);
+  }
+  EXPECT_TRUE(callback_state.read_called);
+  EXPECT_EQ(callback_state.read_count, 1u);
+  EXPECT_EQ(callback_state.allocation_count, 0u);
+  EXPECT_THAT(oversized_error,
+              testing::HasSubstr("OpenVINO application callback rejected payload exceeding its allocation limit"));
+  EXPECT_FALSE(std::filesystem::exists(epctx_model.parent_path() / callback_state.name));
+
+  callback_state.read_called = false;
+  callback_state.max_data_size = callback_state.payload.size();
+  callback_state.return_empty = true;
+  std::string empty_error;
+  try {
+    Ort::Session session(*ort_env, epctx_model.c_str(), session_options);
+    FAIL() << "Expected empty OpenVINO EPContext callback payload rejection";
+  } catch (const Ort::Exception& ex) {
+    empty_error = ex.what();
+    EXPECT_EQ(ex.GetOrtErrorCode(), ORT_INVALID_ARGUMENT);
+  }
+  EXPECT_TRUE(callback_state.read_called);
+  EXPECT_EQ(callback_state.read_count, 2u);
+  EXPECT_THAT(empty_error, testing::HasSubstr("OpenVINO EPContext read callback returned an empty payload"));
+  EXPECT_FALSE(std::filesystem::exists(epctx_model.parent_path() / callback_state.name));
+
+  callback_state.return_empty = false;
+  callback_state.read_called = false;
+  callback_state.fail_read = true;
+  std::string read_error;
+  try {
+    Ort::Session session(*ort_env, epctx_model.c_str(), session_options);
+    FAIL() << "Expected OpenVINO EPContext read callback failure";
+  } catch (const Ort::Exception& ex) {
+    read_error = ex.what();
+  }
+  EXPECT_TRUE(callback_state.read_called);
+  EXPECT_EQ(callback_state.read_count, 3u);
+  EXPECT_THAT(read_error, testing::HasSubstr("synthetic OpenVINO EPContext read callback failure"));
+  EXPECT_FALSE(std::filesystem::exists(epctx_model.parent_path() / callback_state.name));
+
+  callback_state.fail_read = false;
+  callback_state.read_called = false;
+  Ort::Session session(*ort_env, epctx_model.c_str(), session_options);
+  EXPECT_TRUE(callback_state.read_called);
+  EXPECT_EQ(callback_state.read_count, 4u);
+  EXPECT_EQ(callback_state.allocation_count, 1u);
+  RunAndValidate(session);
+
+  ONNX_NAMESPACE::ModelProto model_proto;
+  ASSERT_STATUS_OK(Model::Load(epctx_model, model_proto));
+  const std::filesystem::path substring_model = out_dir / "native_callback_name.onnx";
+  const std::string substring_name = "native_callback_name.xml_native.bin";
+  bool updated_context_name = false;
+  for (auto& node : *model_proto.mutable_graph()->mutable_node()) {
+    if (node.op_type() != "EPContext") {
+      continue;
+    }
+    for (auto& attribute : *node.mutable_attribute()) {
+      if (attribute.name() == "ep_cache_context") {
+        attribute.set_s(substring_name);
+        updated_context_name = true;
+      }
+    }
+  }
+  ASSERT_TRUE(updated_context_name);
+  {
+    std::ofstream model_stream(substring_model, std::ios::binary);
+    ASSERT_TRUE(model_stream);
+    ASSERT_TRUE(model_proto.SerializeToOstream(&model_stream));
+  }
+
+  callback_state.name = substring_name;
+  callback_state.read_called = false;
+  ASSERT_NO_THROW((Ort::Session(*ort_env, substring_model.c_str(), session_options)));
+  EXPECT_TRUE(callback_state.read_called);
+  EXPECT_FALSE(std::filesystem::exists(substring_model.parent_path() / substring_name));
+
+  const auto valid_payload = callback_state.payload;
+  const auto expect_invalid_payload = [&](const std::vector<char>& payload, const char* error) {
+    callback_state.payload = payload;
+    callback_state.max_data_size = payload.size();
+    try {
+      Ort::Session invalid_session(*ort_env, substring_model.c_str(), session_options);
+      ADD_FAILURE() << "Expected malformed callback payload rejection";
+    } catch (const Ort::Exception& ex) {
+      EXPECT_THAT(ex.what(), testing::HasSubstr(error));
+      EXPECT_THAT(ex.what(), testing::Not(testing::HasSubstr("bad_alloc")));
+    }
+  };
+  std::array<uint64_t, 5> malformed_header{};
+  ASSERT_GE(valid_payload.size(), sizeof(malformed_header));
+  std::memcpy(malformed_header.data(), valid_payload.data(), sizeof(malformed_header));
+  for (const size_t field : {size_t{3}, size_t{4}}) {
+    auto header = malformed_header;
+    header[field] = std::numeric_limits<uint64_t>::max();
+    auto payload = valid_payload;
+    std::memcpy(payload.data(), header.data(), sizeof(header));
+    expect_invalid_payload(payload, "Binary data range exceeds stream size");
+  }
+  expect_invalid_payload(std::vector<char>(valid_payload.begin(), valid_payload.begin() + 1),
+                         "Binary data range exceeds stream size");
+  for (const auto& [offset, size] : std::array<std::pair<int64_t, int64_t>, 4>{{
+           {0, std::numeric_limits<int64_t>::max()},
+           {std::numeric_limits<int64_t>::max(), 1},
+           {-1, 1},
+           {0, -1},
+       }}) {
+    const nlohmann::json metadata = {
+        {"version", "1.0.0"},
+        {"blob_metadata_map", {{"blob", {{"data_offset", offset}, {"size", size}}}}}};
+    const auto bson = nlohmann::json::to_bson(metadata);
+    auto header = malformed_header;
+    header[3] = sizeof(header);
+    header[4] = bson.size();
+    std::vector<char> payload(sizeof(header) + bson.size());
+    std::memcpy(payload.data(), header.data(), sizeof(header));
+    std::memcpy(payload.data() + sizeof(header), bson.data(), bson.size());
+    expect_invalid_payload(payload, offset < 0 || size < 0 ? "non-negative integers"
+                                                           : "Binary data range exceeds stream size");
+  }
+  {
+    nlohmann::json metadata = {
+        {"version", "1.0.0"},
+        {"blob_metadata_map", {
+                                  {"first", {{"data_offset", 0}, {"size", 1}}},
+                                  {"second", {{"data_offset", 0}, {"size", 1}}},
+                              }}};
+    const auto payload_size = sizeof(malformed_header) + nlohmann::json::to_bson(metadata).size();
+    for (auto& blob : metadata["blob_metadata_map"]) {
+      blob["size"] = payload_size;
+    }
+    const auto bson = nlohmann::json::to_bson(metadata);
+    auto header = malformed_header;
+    header[3] = sizeof(header);
+    header[4] = bson.size();
+    std::vector<char> payload(sizeof(header) + bson.size());
+    std::memcpy(payload.data(), header.data(), sizeof(header));
+    std::memcpy(payload.data() + sizeof(header), bson.data(), bson.size());
+    expect_invalid_payload(payload, "Total blob data size exceeds stream size");
+  }
+  callback_state.payload = valid_payload;
+
+  // Keep the native-format header but supply shared-weight metadata without enabling session sharing.
+  std::array<uint64_t, 5> header{};
+  ASSERT_GE(callback_state.payload.size(), sizeof(header));
+  std::memcpy(header.data(), callback_state.payload.data(), sizeof(header));
+  const nlohmann::json metadata = {
+      {"version", "1.0.0"},
+      {"weights_metadata_map", {{"weight", {{"location", "missing_shared_weights.bin"}, {"data_offset", 0}, {"size", 1}}}}},
+      {"blob_metadata_map", nlohmann::json::object()}};
+  const auto bson = nlohmann::json::to_bson(metadata);
+  header[3] = sizeof(header);
+  header[4] = bson.size();
+  callback_state.payload.resize(sizeof(header) + bson.size());
+  std::memcpy(callback_state.payload.data(), header.data(), sizeof(header));
+  std::memcpy(callback_state.payload.data() + sizeof(header), bson.data(), bson.size());
+  callback_state.max_data_size = callback_state.payload.size();
+  callback_state.read_called = false;
+  try {
+    Ort::Session shared_weight_session(*ort_env, substring_model.c_str(), session_options);
+    FAIL() << "Expected callback-backed external shared weights to be rejected";
+  } catch (const Ort::Exception& ex) {
+    EXPECT_THAT(ex.what(),
+                testing::HasSubstr("OpenVINO callback-backed EPContext does not support external shared weights"));
+    EXPECT_THAT(ex.what(), testing::Not(testing::HasSubstr("Failed to open weight file")));
+  }
+  EXPECT_TRUE(callback_state.read_called);
+  EXPECT_FALSE(std::filesystem::exists(out_dir / "missing_shared_weights.bin"));
+}
+
+TEST_F(OVEPOVIRModelsExportEPContextTests, ReadCallbackDeduplicatesNamesWithinOneSession) {
+  const std::filesystem::path out_dir = std::filesystem::path("testdata") / "ovir_epctx_distinct_callbacks";
+  std::filesystem::remove_all(out_dir);
+  std::filesystem::create_directories(out_dir);
+  auto cleanup = gsl::finally([&]() { std::filesystem::remove_all(out_dir); });
+
+  ONNX_NAMESPACE::ModelProto source_model;
+  ASSERT_STATUS_OK(Model::Load(kOvirModelPath, source_model));
+  auto combined_model = source_model;
+  auto* combined_graph = combined_model.mutable_graph();
+  combined_graph->clear_node();
+  combined_graph->clear_input();
+  combined_graph->clear_output();
+  combined_graph->clear_value_info();
+  std::ifstream xml_stream(std::filesystem::path(kOvirModelPath).replace_extension(".xml"));
+  ASSERT_TRUE(xml_stream);
+  const std::string source_xml{std::istreambuf_iterator<char>(xml_stream), std::istreambuf_iterator<char>()};
+  std::array<uint64_t, 5> combined_header{};
+  std::vector<char> combined_payload(sizeof(combined_header));
+  nlohmann::json combined_metadata = {{"version", "1.0.0"}, {"blob_metadata_map", nlohmann::json::object()}};
+  Ort::SessionOptions session_options;
+  std::unordered_map<std::string, std::string> ov_options = {{"device_type", kDevice}};
+  session_options.AppendExecutionProvider_OpenVINO_V2(ov_options);
+  // Rename the OVIR tensor names as well: native imports retain their compiled input/output bindings.
+  for (size_t i = 0; i < 3; ++i) {
+    auto branch_model = source_model;
+    auto* branch_graph = branch_model.mutable_graph();
+    const auto prefix = "branch_" + std::to_string(i) + "_";
+    auto xml = source_xml;
+    for (const auto& name : {"X", "Y"}) {
+      const auto old_name = "\"" + std::string(name) + "\"";
+      const auto new_name = "\"" + prefix + name + "\"";
+      size_t position = 0;
+      while ((position = xml.find(old_name, position)) != std::string::npos) {
+        xml.replace(position, old_name.size(), new_name);
+        position += new_name.size();
+      }
+    }
+    const auto xml_path = out_dir / (prefix + "model.xml");
+    std::ofstream renamed_xml(xml_path);
+    ASSERT_TRUE(renamed_xml);
+    renamed_xml << xml;
+    renamed_xml.close();
+    std::filesystem::copy_file(std::filesystem::path(kOvirModelPath).replace_extension(".bin"),
+                               out_dir / (prefix + "model.bin"));
+    for (auto& branch_node : *branch_graph->mutable_node()) {
+      auto* node = &branch_node;
+      node->set_name(prefix + node->name());
+      for (auto& input : *node->mutable_input()) {
+        if (!input.empty()) input = prefix + input;
+      }
+      for (auto& output : *node->mutable_output()) {
+        if (!output.empty()) output = prefix + output;
+      }
+      for (auto& attribute : *node->mutable_attribute()) {
+        if (attribute.name() == "ep_cache_context") attribute.set_s(xml_path.filename().string());
+      }
+    }
+    for (auto& input : *branch_graph->mutable_input()) {
+      input.set_name(prefix + input.name());
+    }
+    for (auto& output : *branch_graph->mutable_output()) {
+      output.set_name(prefix + output.name());
+    }
+    const auto source_path = out_dir / (prefix + "model.onnx");
+    {
+      std::ofstream model_stream(source_path, std::ios::binary);
+      ASSERT_TRUE(branch_model.SerializeToOstream(&model_stream));
+    }
+    const auto native_path = out_dir / (prefix + "native.onnx");
+    OpenVINOEpContextCallbackState write_state;
+    Ort::ModelCompilationOptions compile_options(*ort_env, session_options);
+    compile_options.SetInputModelPath(source_path.c_str());
+    compile_options.SetOutputModelPath(native_path.c_str());
+    compile_options.SetEpContextEmbedMode(false);
+    compile_options.SetEpContextDataWriteFunc(StoreOpenVINOEpContextData, &write_state);
+    Ort::Status compile_status = Ort::CompileModel(*ort_env, compile_options);
+    ASSERT_TRUE(compile_status.IsOK()) << compile_status.GetErrorMessage();
+    ASSERT_EQ(write_state.write_count, 1u);
+    const auto& payload = write_state.payload;
+    ASSERT_GE(payload.size(), sizeof(combined_header));
+    std::array<uint64_t, 5> header{};
+    std::memcpy(header.data(), payload.data(), sizeof(header));
+    const auto metadata = nlohmann::json::from_bson(payload.begin() + header[3],
+                                                    payload.begin() + header[3] + header[4]);
+    for (const auto& [name, entry] : metadata.at("blob_metadata_map").items()) {
+      const auto offset = entry.at("data_offset").get<size_t>();
+      const auto size = entry.at("size").get<size_t>();
+      ASSERT_LE(offset, payload.size());
+      ASSERT_LE(size, payload.size() - offset);
+      combined_metadata["blob_metadata_map"][prefix + name] =
+          {{"data_offset", combined_payload.size()}, {"size", size}};
+      combined_payload.insert(combined_payload.end(), payload.begin() + offset, payload.begin() + offset + size);
+    }
+    combined_header = header;
+    ONNX_NAMESPACE::ModelProto native_model;
+    ASSERT_STATUS_OK(Model::Load(native_path, native_model));
+    for (const auto& source_node : native_model.graph().node()) {
+      auto* node = combined_graph->add_node();
+      *node = source_node;
+      node->set_name(prefix + node->name());
+      for (auto& attribute : *node->mutable_attribute()) {
+        if (attribute.name() == "partition_name") attribute.set_s(prefix + attribute.s());
+        if (attribute.name() == "ep_cache_context") attribute.set_s("first_native.bin");
+      }
+    }
+    for (const auto& input : native_model.graph().input()) *combined_graph->add_input() = input;
+    for (const auto& output : native_model.graph().output()) *combined_graph->add_output() = output;
+  }
+  combined_header[3] = combined_payload.size();
+  const auto bson = nlohmann::json::to_bson(combined_metadata);
+  combined_header[4] = bson.size();
+  combined_payload.insert(combined_payload.end(), bson.begin(), bson.end());
+  std::memcpy(combined_payload.data(), combined_header.data(), sizeof(combined_header));
+  ASSERT_EQ(combined_graph->node_size(), 3);
+  const std::string second_name = "second_native.bin";
+  bool updated_name = false;
+  for (auto& attribute : *combined_graph->mutable_node(2)->mutable_attribute()) {
+    if (attribute.name() == "ep_cache_context") {
+      attribute.set_s(second_name);
+      updated_name = true;
+    }
+  }
+  ASSERT_TRUE(updated_name);
+  const auto combined_path = out_dir / "combined_epctx.onnx";
+  {
+    std::ofstream model_stream(combined_path, std::ios::binary);
+    ASSERT_TRUE(combined_model.SerializeToOstream(&model_stream));
+  }
+  OpenVINOEpContextCallbackState read_state;
+  read_state.payloads_by_name.emplace("first_native.bin", combined_payload);
+  read_state.payloads_by_name.emplace(second_name, combined_payload);
+  session_options.SetEpContextDataReadFunc(LoadOpenVINOEpContextData, &read_state);
+  ASSERT_NO_THROW((Ort::Session(*ort_env, combined_path.c_str(), session_options)));
+  EXPECT_EQ(read_state.read_count, 2u);
+  EXPECT_THAT(read_state.read_names,
+              testing::UnorderedElementsAre("first_native.bin", second_name));
+}
+
+TEST_F(OVEPOVIRModelsExportEPContextTests, CompileApiWriteCallbackErrorDoesNotFallbackToDisk) {
+  const std::filesystem::path out_dir = std::filesystem::path("testdata") / "ovir_epctx_callback_error";
+  std::filesystem::remove_all(out_dir);
+  std::filesystem::create_directories(out_dir);
+  const std::filesystem::path epctx_model = out_dir / "mul_1_ovir_epctx_error.onnx";
+  auto cleanup = gsl::finally([&]() { std::filesystem::remove_all(out_dir); });
+
+  Ort::SessionOptions session_options;
+  std::unordered_map<std::string, std::string> ov_options = {{"device_type", kDevice}};
+  session_options.AppendExecutionProvider_OpenVINO_V2(ov_options);
+
+  OpenVINOEpContextCallbackState callback_state;
+  callback_state.fail_write = true;
+  Ort::ModelCompilationOptions compile_options(*ort_env, session_options);
+  compile_options.SetInputModelPath(kOvirModelPath);
+  compile_options.SetOutputModelPath(epctx_model.c_str());
+  compile_options.SetEpContextEmbedMode(false);
+  compile_options.SetEpContextDataWriteFunc(StoreOpenVINOEpContextData, &callback_state);
+
+  Ort::Status status = Ort::CompileModel(*ort_env, compile_options);
+  EXPECT_FALSE(status.IsOK());
+  EXPECT_EQ(status.GetErrorCode(), ORT_FAIL);
+  EXPECT_THAT(status.GetErrorMessage(),
+              testing::HasSubstr("synthetic OpenVINO EPContext write callback failure"));
+  EXPECT_TRUE(callback_state.write_called);
+  if (!callback_state.name.empty()) {
+    EXPECT_FALSE(std::filesystem::exists(epctx_model.parent_path() / callback_state.name));
+  }
+}
+
+TEST_F(OVEPOVIRModelsExportEPContextTests, EpContextCallbacksRejectSharedContexts) {
+  OpenVINOEpContextCallbackState callback_state;
+
+  {
+    Ort::SessionOptions session_options;
+    session_options.SetEpContextDataReadFunc(LoadOpenVINOEpContextData, &callback_state);
+    session_options.AddConfigEntry(kOrtSessionOptionShareEpContexts, "1");
+    std::unordered_map<std::string, std::string> ov_options = {{"device_type", kDevice}};
+    session_options.AppendExecutionProvider_OpenVINO_V2(ov_options);
+
+    std::string error;
+    try {
+      Ort::Session session(*ort_env, kOvirModelPath, session_options);
+      FAIL() << "Expected OpenVINO shared-context read callback rejection";
+    } catch (const Ort::Exception& ex) {
+      error = ex.what();
+    }
+    EXPECT_THAT(error,
+                testing::HasSubstr("OpenVINO shared EP contexts do not support EPContext data callbacks"));
+  }
+
+  {
+    const std::filesystem::path output_model =
+        std::filesystem::path("testdata") / "openvino_shared_context_callback_rejection.onnx";
+    std::filesystem::remove(output_model);
+    auto cleanup = gsl::finally([&]() { std::filesystem::remove(output_model); });
+
+    Ort::SessionOptions session_options;
+    session_options.AddConfigEntry(kOrtSessionOptionShareEpContexts, "1");
+    std::unordered_map<std::string, std::string> ov_options = {{"device_type", kDevice}};
+    session_options.AppendExecutionProvider_OpenVINO_V2(ov_options);
+
+    Ort::ModelCompilationOptions compile_options(*ort_env, session_options);
+    compile_options.SetInputModelPath(kOvirModelPath);
+    compile_options.SetOutputModelPath(output_model.c_str());
+    compile_options.SetEpContextDataWriteFunc(StoreOpenVINOEpContextData, &callback_state);
+
+    Ort::Status status = Ort::CompileModel(*ort_env, compile_options);
+    EXPECT_FALSE(status.IsOK());
+    EXPECT_THAT(status.GetErrorMessage(),
+                testing::HasSubstr("OpenVINO shared EP contexts do not support EPContext data callbacks"));
+    EXPECT_FALSE(std::filesystem::exists(output_model));
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -621,6 +1282,238 @@ TEST(OVEPConstantOutputTests, KeepsConstantOutputShapeOnNameCollision) {
   std::vector<float> actual_dx = RunConstantOutput(model_data, "X8", large_shape, "D/x", count_dx);
   EXPECT_EQ(count_dx, expected_dx.size());
   EXPECT_THAT(actual_dx, ::testing::ElementsAreArray(expected_dx));
+}
+
+namespace {
+
+struct OvBinHeader {
+  uint64_t magic;
+  uint64_t version;
+  uint64_t header_size;
+  uint64_t bson_start_offset;
+  uint64_t bson_size;
+};
+
+// Patches a generated OVEP .bin sidecar's BSON header to attach a shared weight
+// metadata entry for `tensor_name` pointing to `weight_location`.
+void PatchSharedWeightLocationInBin(const std::filesystem::path& bin_path,
+                                    const std::string& tensor_name,
+                                    const std::string& weight_location,
+                                    uint64_t data_offset,
+                                    uint64_t byte_size) {
+  std::fstream fs(bin_path, std::ios::in | std::ios::out | std::ios::binary);
+  ASSERT_TRUE(fs.is_open()) << "Failed to open bin sidecar: " << bin_path;
+
+  OvBinHeader header{};
+  fs.read(reinterpret_cast<char*>(&header), sizeof(header));
+  ASSERT_TRUE(fs.good()) << "Failed to read OVEP bin header.";
+
+  fs.seekg(static_cast<std::streamoff>(header.bson_start_offset));
+  std::vector<uint8_t> bson_data(static_cast<size_t>(header.bson_size));
+  fs.read(reinterpret_cast<char*>(bson_data.data()), static_cast<std::streamsize>(bson_data.size()));
+  ASSERT_TRUE(fs.good()) << "Failed to read BSON metadata.";
+
+  nlohmann::json j = nlohmann::json::from_bson(bson_data);
+  j["weights_metadata_map"][tensor_name] = {
+      {"location", weight_location},
+      {"data_offset", static_cast<int64_t>(data_offset)},
+      {"size", static_cast<int64_t>(byte_size)},
+  };
+
+  std::vector<uint8_t> updated_bson = nlohmann::json::to_bson(j);
+  uint64_t min_blob_offset = UINT64_MAX;
+  for (const auto& [_, blob_entry] : j["blob_metadata_map"].items()) {
+    min_blob_offset = std::min(min_blob_offset, blob_entry["data_offset"].get<uint64_t>());
+  }
+  ASSERT_LE(header.bson_start_offset + updated_bson.size(), min_blob_offset)
+      << "Updated BSON metadata exceeds pre-blob alignment padding.";
+
+  header.bson_size = updated_bson.size();
+  fs.seekp(static_cast<std::streamoff>(header.bson_start_offset));
+  fs.write(reinterpret_cast<const char*>(updated_bson.data()),
+           static_cast<std::streamsize>(updated_bson.size()));
+  fs.seekp(0);
+  fs.write(reinterpret_cast<const char*>(&header), sizeof(header));
+  ASSERT_TRUE(fs.good()) << "Failed to write updated OVEP bin header/BSON.";
+}
+
+// Exports a tiny Add(X, W) -> Y model as a non-embedded OpenVINO EPContext model
+// into `model_dir / "model_ctx.onnx"` with its sibling `.bin` sidecar.
+void ExportAddModelAsEpContext(const std::filesystem::path& model_dir,
+                               std::filesystem::path& out_ctx_model,
+                               std::filesystem::path& out_bin_path) {
+  std::filesystem::create_directories(model_dir);
+
+  ONNX_NAMESPACE::ModelProto model;
+  model.set_ir_version(ONNX_NAMESPACE::IR_VERSION);
+  auto* opset = model.add_opset_import();
+  opset->set_domain("");
+  opset->set_version(13);
+
+  auto* graph = model.mutable_graph();
+  graph->set_name("shared_weights_path_test");
+  const std::array<int64_t, 1> shape = {4};
+  AddValueInfo(graph->add_input(), "X", ONNX_NAMESPACE::TensorProto_DataType_FLOAT, shape);
+  AddValueInfo(graph->add_input(), "W", ONNX_NAMESPACE::TensorProto_DataType_FLOAT, shape);
+  AddNode(graph, "Add", "add_xw", {"X", "W"}, "Y");
+  AddValueInfo(graph->add_output(), "Y", ONNX_NAMESPACE::TensorProto_DataType_FLOAT, shape);
+
+  const std::filesystem::path src_model = model_dir / "src.onnx";
+  {
+    std::ofstream ofs(src_model, std::ios::binary);
+    ASSERT_TRUE(ofs.is_open());
+    ASSERT_TRUE(model.SerializeToOstream(&ofs));
+  }
+
+  out_ctx_model = model_dir / "model_ctx.onnx";
+  Ort::SessionOptions export_opts;
+  export_opts.AddConfigEntry(kOrtSessionOptionEpContextEnable, "1");
+  export_opts.AddConfigEntry(kOrtSessionOptionEpContextFilePath, out_ctx_model.string().c_str());
+  export_opts.AddConfigEntry(kOrtSessionOptionEpContextEmbedMode, "0");
+  export_opts.AddConfigEntry(kOrtSessionOptionShareEpContexts, "1");
+  std::unordered_map<std::string, std::string> ov_options = {{"device_type", "CPU"}};
+  export_opts.AppendExecutionProvider_OpenVINO_V2(ov_options);
+
+  Ort::Session export_session(*ort_env, src_model.c_str(), export_opts);
+  ASSERT_TRUE(std::filesystem::exists(out_ctx_model));
+
+  // Locate the generated sibling .bin sidecar.
+  out_bin_path.clear();
+  for (const auto& entry : std::filesystem::directory_iterator(model_dir)) {
+    if (entry.path().extension() == ".bin") {
+      out_bin_path = entry.path();
+      break;
+    }
+  }
+  ASSERT_FALSE(out_bin_path.empty()) << "Expected a generated .bin sidecar in " << model_dir;
+}
+
+}  // namespace
+
+class OVEPSharedWeightsPathTests : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    if (!IsIntelCPU()) {
+      GTEST_SKIP() << "OVEP embed_mode=0 CPU round-trip is only validated on Intel CPUs; skipping on non-Intel silicon.";
+    }
+  }
+
+  void TearDown() override {
+    if (!base_dir_.empty()) {
+      std::error_code ec;
+      std::filesystem::remove_all(base_dir_, ec);
+    }
+  }
+
+  std::filesystem::path InitTestDir(const std::string& name) {
+    base_dir_ = std::filesystem::path("testdata") / name;
+    std::error_code ec;
+    std::filesystem::remove_all(base_dir_, ec);
+    const std::filesystem::path model_dir = base_dir_ / "model_subdir";
+    std::filesystem::create_directories(model_dir);
+    return model_dir;
+  }
+
+  std::filesystem::path base_dir_;
+};
+
+TEST_F(OVEPSharedWeightsPathTests, RejectsSharedWeightsPathTraversal) {
+  const std::filesystem::path model_dir = InitTestDir("ovep_shared_weights_traversal");
+
+  // Create a file outside model_dir that a traversal path would reach if unvalidated.
+  const std::filesystem::path outside_file = base_dir_ / "outside_weights.bin";
+  {
+    const std::array<float, 4> sentinel = {1.f, 2.f, 3.f, 4.f};
+    std::ofstream ofs(outside_file, std::ios::binary);
+    ASSERT_TRUE(ofs.is_open());
+    ofs.write(reinterpret_cast<const char*>(sentinel.data()), sizeof(sentinel));
+  }
+
+  std::filesystem::path ctx_model;
+  std::filesystem::path bin_path;
+  ASSERT_NO_FATAL_FAILURE(ExportAddModelAsEpContext(model_dir, ctx_model, bin_path));
+  ASSERT_NO_FATAL_FAILURE(PatchSharedWeightLocationInBin(bin_path, "W", "../outside_weights.bin", 0, 4 * sizeof(float)));
+
+  Ort::SessionOptions load_opts;
+  load_opts.AddConfigEntry(kOrtSessionOptionShareEpContexts, "1");
+  std::unordered_map<std::string, std::string> ov_options = {{"device_type", "CPU"}};
+  load_opts.AppendExecutionProvider_OpenVINO_V2(ov_options);
+
+  bool threw = false;
+  std::string error_message;
+  try {
+    Ort::Session session(*ort_env, ctx_model.c_str(), load_opts);
+  } catch (const Ort::Exception& ex) {
+    threw = true;
+    error_message = ex.what();
+  }
+
+  ASSERT_TRUE(threw) << "Expected shared-weights path traversal to be rejected.";
+  EXPECT_THAT(error_message, ::testing::HasSubstr("escapes model directory"))
+      << "Unexpected error message: " << error_message;
+}
+
+TEST_F(OVEPSharedWeightsPathTests, RejectsAbsoluteSharedWeightsPath) {
+  const std::filesystem::path model_dir = InitTestDir("ovep_shared_weights_abs");
+
+  const std::filesystem::path outside_file = std::filesystem::absolute(base_dir_ / "outside_weights.bin");
+  {
+    const std::array<float, 4> sentinel = {1.f, 2.f, 3.f, 4.f};
+    std::ofstream ofs(outside_file, std::ios::binary);
+    ASSERT_TRUE(ofs.is_open());
+    ofs.write(reinterpret_cast<const char*>(sentinel.data()), sizeof(sentinel));
+  }
+
+  std::filesystem::path ctx_model;
+  std::filesystem::path bin_path;
+  ASSERT_NO_FATAL_FAILURE(ExportAddModelAsEpContext(model_dir, ctx_model, bin_path));
+  ASSERT_NO_FATAL_FAILURE(PatchSharedWeightLocationInBin(bin_path, "W", outside_file.string(), 0, 4 * sizeof(float)));
+
+  Ort::SessionOptions load_opts;
+  load_opts.AddConfigEntry(kOrtSessionOptionShareEpContexts, "1");
+  std::unordered_map<std::string, std::string> ov_options = {{"device_type", "CPU"}};
+  load_opts.AppendExecutionProvider_OpenVINO_V2(ov_options);
+
+  bool threw = false;
+  std::string error_message;
+  try {
+    Ort::Session session(*ort_env, ctx_model.c_str(), load_opts);
+  } catch (const Ort::Exception& ex) {
+    threw = true;
+    error_message = ex.what();
+  }
+
+  ASSERT_TRUE(threw) << "Expected absolute shared-weights path to be rejected.";
+  EXPECT_THAT(error_message, ::testing::AnyOf(::testing::HasSubstr("relative path"),
+                                              ::testing::HasSubstr("Absolute path not allowed")))
+      << "Unexpected error message: " << error_message;
+}
+
+TEST_F(OVEPSharedWeightsPathTests, LoadsValidRelativeSharedWeightsPath) {
+  const std::filesystem::path model_dir = InitTestDir("ovep_shared_weights_valid");
+
+  std::filesystem::path ctx_model;
+  std::filesystem::path bin_path;
+  ASSERT_NO_FATAL_FAILURE(ExportAddModelAsEpContext(model_dir, ctx_model, bin_path));
+
+  const std::filesystem::path weights_file = model_dir / "weights.bin";
+  {
+    const std::array<float, 4> weights = {10.f, 20.f, 30.f, 40.f};
+    std::ofstream ofs(weights_file, std::ios::binary);
+    ASSERT_TRUE(ofs.is_open());
+    ofs.write(reinterpret_cast<const char*>(weights.data()), sizeof(weights));
+  }
+
+  ASSERT_NO_FATAL_FAILURE(PatchSharedWeightLocationInBin(bin_path, "W", "weights.bin", 0, 4 * sizeof(float)));
+
+  Ort::SessionOptions load_opts;
+  load_opts.AddConfigEntry(kOrtSessionOptionShareEpContexts, "1");
+  std::unordered_map<std::string, std::string> ov_options = {{"device_type", "CPU"}};
+  load_opts.AppendExecutionProvider_OpenVINO_V2(ov_options);
+
+  EXPECT_NO_THROW({
+    Ort::Session session(*ort_env, ctx_model.c_str(), load_opts);
+  });
 }
 
 }  // namespace test

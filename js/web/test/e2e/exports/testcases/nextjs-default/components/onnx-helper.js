@@ -1,4 +1,5 @@
 import * as ort from 'onnxruntime-web';
+import * as ortWebgpu from 'onnxruntime-web/webgpu';
 
 // Model data for "test_abs/model.onnx"
 const testModelData =
@@ -15,23 +16,25 @@ const base64StringToUint8Array = (base64String) => {
 };
 
 let mySession;
+let activeOrt = ort;
 
 const assert = (cond, msg) => {
   if (!cond) throw new Error(msg);
 };
 
-export const createTestSession = async (multiThreaded, proxy) => {
+export const createTestSession = async (multiThreaded, proxy, useWebgpu = false) => {
+  activeOrt = useWebgpu ? ortWebgpu : ort;
   const model = base64StringToUint8Array(testModelData);
-  const options = {};
+  const options = useWebgpu ? { executionProviders: ['webgpu'] } : {};
 
   if (multiThreaded) {
-    ort.env.wasm.numThreads = 2;
+    activeOrt.env.wasm.numThreads = 2;
     assert(typeof SharedArrayBuffer !== 'undefined', 'SharedArrayBuffer is not supported');
   }
   if (proxy) {
-    ort.env.wasm.proxy = true;
+    activeOrt.env.wasm.proxy = true;
   }
-  mySession = await ort.InferenceSession.create(model, options);
+  mySession = await activeOrt.InferenceSession.create(model, options);
 };
 
 export const runTestSessionAndValidate = async () => {
@@ -40,11 +43,11 @@ export const runTestSessionAndValidate = async () => {
     const inputData = [...Array(60).keys()].map((i) => (i % 2 === 0 ? i : -i));
     const expectedOutputData = inputData.map((i) => Math.abs(i));
 
-    const fetches = await mySession.run({ x: new ort.Tensor('float32', inputData, [3, 4, 5]) });
+    const fetches = await mySession.run({ x: new activeOrt.Tensor('float32', inputData, [3, 4, 5]) });
 
     const y = fetches.y;
 
-    assert(y instanceof ort.Tensor, 'unexpected result');
+    assert(y instanceof activeOrt.Tensor, 'unexpected result');
     assert(y.dims.length === 3 && y.dims[0] === 3 && y.dims[1] === 4 && y.dims[2] === 5, 'incorrect shape');
 
     for (let i = 0; i < expectedOutputData.length; i++) {

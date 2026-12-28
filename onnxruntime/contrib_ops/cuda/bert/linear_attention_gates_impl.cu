@@ -103,6 +103,11 @@ __global__ void GatedRMSNormWarp128Kernel(
     const T* __restrict__ gate,
     int64_t num_rows,
     float epsilon) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  // The projection after the norm is launched with programmatic dependent launch and loads its weights before it
+  // waits for this kernel, so let it start now.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
   const int warp_id = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int64_t row = static_cast<int64_t>(blockIdx.x) * kWarpsPerBlock + warp_id;

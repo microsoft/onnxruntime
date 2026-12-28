@@ -4,6 +4,7 @@
 #include "core/providers/webgpu/tensor/split.h"
 #include "core/providers/webgpu/shader_helper.h"
 #include "core/providers/webgpu/webgpu_supported_types.h"
+#include "core/providers/webgpu/webgpu_utils.h"
 
 namespace onnxruntime {
 namespace webgpu {
@@ -21,9 +22,13 @@ Status SplitProgram::GenerateShaderCode(ShaderHelper& shader) const {
   // Splitting along `axis` cuts the input into `outer` identical blocks of `total_segment_elements`,
   // and each output takes one contiguous run out of every block. So the flat offset alone decides
   // both which output an element belongs to and where it lands, with no indices arithmetic.
-  shader.MainFunctionBody() << shader.GuardAgainstOutOfBoundsWorkgroupSizes("uniforms.input_size")
-                            << "  let outer_index = global_idx / uniforms.total_segment_elements;\n"
-                            << "  let within_outer = global_idx % uniforms.total_segment_elements;\n"
+  // A program covers a group of consecutive outputs, which take the run of `group_elements` starting at
+  // `group_start` in every block.
+  shader.MainFunctionBody() << shader.GuardAgainstOutOfBoundsWorkgroupSizes("uniforms.output_size")
+                            << "  let outer_index = global_idx / uniforms.group_elements;\n"
+                            << "  let within_outer = global_idx % uniforms.group_elements;\n"
+                            << "  let input_offset = outer_index * uniforms.total_segment_elements + "
+                               "uniforms.group_start + within_outer;\n"
                             << "  var segment_start = 0u;\n";
 
   for (size_t i = 0; i < output_count_; ++i) {
@@ -34,7 +39,7 @@ Status SplitProgram::GenerateShaderCode(ShaderHelper& shader) const {
         << "    if (within_outer < segment_start + segment_size) {\n"
         << "      "
         << outputs[i]->SetByOffset("outer_index * segment_size + within_outer - segment_start",
-                                   input.GetByOffset("global_idx"))
+                                   input.GetByOffset("input_offset"))
         << "\n"
         << "      return;\n"
         << "    }\n"
@@ -124,19 +129,49 @@ Status Split::ComputeInternal(ComputeContext& context) const {
   }
 
   const uint32_t element_count = input_size / components;
+  const uint32_t outer_count = element_count / total_segment_elements;
 
-  SplitProgram program{non_empty_output_indices.size()};
-  program.AddInput({input, ProgramTensorMetadataDependency::Type, TensorShape({element_count}), components});
-  for (int output_idx : non_empty_output_indices) {
-    Tensor* output = all_outputs[output_idx];
-    program.AddOutput({output, ProgramTensorMetadataDependency::Type,
-                       TensorShape({output->Shape().Size() / components}), components});
+  // Every program binds the input and a group of outputs. A tensor larger than maxStorageBufferBindingSize takes
+  // one storage buffer binding per segment, so groups are packed by segment count to fit the per-stage limit.
+  const auto& limits = context.DeviceLimits();
+  const auto binding_count = [&limits](const Tensor& tensor) -> uint64_t {
+    return GetStorageBufferSegmentCount(tensor.SizeInBytes(), limits.maxStorageBufferBindingSize);
+  };
+  const uint64_t max_bindings = limits.maxStorageBuffersPerShaderStage;
+  const uint64_t input_bindings = binding_count(*input);
+
+  uint32_t group_start = 0;
+  for (size_t first = 0, count = 0; first < non_empty_output_indices.size(); first += count) {
+    uint64_t bindings = input_bindings;
+    uint32_t group_elements = 0;
+    for (count = 0; first + count < non_empty_output_indices.size(); ++count) {
+      const uint64_t output_bindings = binding_count(*all_outputs[non_empty_output_indices[first + count]]);
+      if (bindings + output_bindings > max_bindings) {
+        break;
+      }
+      bindings += output_bindings;
+      group_elements += segment_sizes[first + count];
+    }
+    ORT_RETURN_IF(count == 0, "Split input and output need ", input_bindings, " + ",
+                  binding_count(*all_outputs[non_empty_output_indices[first]]),
+                  " storage buffer bindings, exceeding maxStorageBuffersPerShaderStage (", max_bindings, ").");
+    const uint32_t output_size = outer_count * group_elements;
+
+    SplitProgram program{count};
+    program.AddInput({input, ProgramTensorMetadataDependency::Type, TensorShape({element_count}), components});
+    for (size_t i = first; i < first + count; ++i) {
+      Tensor* output = all_outputs[non_empty_output_indices[i]];
+      program.AddOutput({output, ProgramTensorMetadataDependency::Type,
+                         TensorShape({output->Shape().Size() / components}), components});
+    }
+    program.SetDispatchGroupSize((output_size + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE)
+        .CacheHint(count, components)
+        .AddUniformVariables({output_size, total_segment_elements, group_start, group_elements,
+                              gsl::span<const uint32_t>(segment_sizes.data() + first, count)});
+    ORT_RETURN_IF_ERROR(context.RunProgram(program));
+    group_start += group_elements;
   }
-  program.SetDispatchGroupSize((element_count + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE)
-      .CacheHint(non_empty_output_indices.size(), components)
-      .AddUniformVariables({element_count, total_segment_elements,
-                            gsl::span<const uint32_t>(segment_sizes.data(), segment_sizes.size())});
-  return context.RunProgram(program);
+  return Status::OK();
 }
 
 #define WEBGPU_SPLIT_KERNEL(OP_TYPE, VERSION, KERNEL_CLASS, TYPE)                                         \

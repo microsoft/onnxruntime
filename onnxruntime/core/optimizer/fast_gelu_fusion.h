@@ -26,6 +26,11 @@ x * 0.5 * (1.0 + tanh((sqrt(2 / pi) * (x + 0.044715 * pow(x, 3))))), where x is 
 */
 class FastGeluFusion : public GraphTransformer {
  public:
+  gsl::span<const std::string_view> GetRequiredOpTypes() const override {
+    static constexpr std::array<std::string_view, 1> kOps = {"Tanh"};
+    return kOps;
+  }
+
   FastGeluFusion(const InlinedHashSet<std::string_view>& compatible_execution_providers = {}) noexcept
       : GraphTransformer("FastGeluFusion", compatible_execution_providers) {}
 

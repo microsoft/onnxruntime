@@ -26,7 +26,7 @@ class ImageScaler final : public OpKernel {
 
     const auto& dims = X->Shape().GetDims();
 
-    if (dims.size() < 4) {
+    if (dims.size() != 4) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                              "Input is expected to have four dimensions corresponding to [N,C,H,W], got ", dims.size());
     }

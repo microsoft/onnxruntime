@@ -19,6 +19,7 @@
 # --------------------------------------------------------------------------
 import copy
 import json
+import math
 import os
 import time
 import unittest
@@ -2025,6 +2026,73 @@ class TestSwigluQMoE(unittest.TestCase):
         )
         swiglu_moe.parity_check()
 
+    @parameterized.expand(
+        [
+            # (num_experts, top_k, hidden_size, intermediate_size, has_bias, onnx_dtype)
+            # Fused single-token routing for 64 < num_experts <= 256 plus the INT8 per-channel FC2
+            # decode kernel with the finalize fused in (instantiated for top-8, intermediate 768,
+            # no expert biases).
+            (128, 8, 2048, 768, False, TensorProto.FLOAT16),
+            # Fused routing only: with expert biases, or an FC2 shape that is not instantiated, FC2
+            # takes the existing kernel.
+            (128, 8, 2048, 768, True, TensorProto.FLOAT16),
+            (128, 8, 512, 512, False, TensorProto.FLOAT16),
+            (96, 4, 512, 512, True, TensorProto.FLOAT16),
+            # top_k below the per-lane capacity of the warp top-k (4 for E <= 128, 8 above), so the
+            # j < k masks of the fused routing matter, at both ends of its 64 < E <= 256 range.
+            (65, 2, 512, 512, False, TensorProto.FLOAT16),
+            (200, 5, 512, 512, False, TensorProto.FLOAT16),
+            (256, 8, 512, 512, False, TensorProto.FLOAT16),
+            # bf16 router logits.
+            (128, 8, 512, 512, False, TensorProto.BFLOAT16),
+            (200, 5, 512, 512, True, TensorProto.BFLOAT16),
+        ]
+    )
+    def test_swiglu_qmoe_decode_fast_parity(
+        self, num_experts, top_k, hidden_size, intermediate_size, has_bias, onnx_dtype
+    ):
+        # One token, INT8 per-channel: the shapes the ORT_QMOE_DECODE_FAST paths (on by default) handle.
+        if onnx_dtype == TensorProto.BFLOAT16 and not has_bf16_qmoe():
+            self.skipTest("BF16 QMoE requires Ampere+ GPU")
+        torch.manual_seed(46)
+        numpy.random.seed(46)
+
+        config = SwigluMoeConfig(
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            num_local_experts=num_experts,
+            num_experts_per_token=top_k,
+        )
+
+        swiglu_moe = SwigluMoEBlock(
+            config,
+            batch_size=1,
+            sequence_length=1,
+            quant_bits=8,
+            onnx_dtype=onnx_dtype,
+            use_asymmetric_quant=False,
+        )
+        if not has_bias:
+            # Without fc1/fc2 bias inputs, as in Qwen3-MoE.
+            for expert in swiglu_moe.experts:
+                expert.w1.bias = None
+                expert.w2.bias = None
+        if not swiglu_moe.recreate_onnx_model():
+            # create_ort_session only prints the error, so re-create the session here to tell a
+            # runner that is compiled out (ORT_QUICK_BUILD drops the bf16 int4/int8 runners) from a failure.
+            sess_options = onnxruntime.SessionOptions()
+            sess_options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
+            try:
+                onnxruntime.InferenceSession(
+                    swiglu_moe.moe_onnx_graph, sess_options, providers=[resolve_cuda_plugin_ep("CUDAExecutionProvider")]
+                )
+            except Exception as e:
+                if "Build configuration may be missing the corresponding kernel" in str(e):
+                    self.skipTest(f"QMoE runner not enabled in this build (e.g. ORT_QUICK_BUILD): {e}")
+                raise
+            raise AssertionError("Model update failed")
+        swiglu_moe.parity_check(recreate_model=False)
+
     @parameterized.expand(qmoe_cutlass_gemm_blockwise_test_cases)
     def test_swiglu_qmoe_blockwise_cutlass_gemm_parity(self, batch_size, sequence_length, quant_bits, block_size):
         torch.manual_seed(44)
@@ -2092,6 +2160,151 @@ bf16_test_cases = [
 @unittest.skipIf(not has_bf16_qmoe(), "skipping bf16 QMoE tests (requires Ampere+ GPU).")
 class TestSwigluQMoEBf16(unittest.TestCase):
     """BF16 QMoE tests for int4 and int8 quantization."""
+
+    def test_swiglu_qmoe_w4a8_prefill_nonfinite_row(self):
+        """INT4 block-32 prefill on the W4A8 INT8 path: a token with a NaN or infinite activation matches the BF16
+        path, including the signs that infinities keep through the clipped SwiGLU."""
+        capability = torch.cuda.get_device_capability()
+        if not (capability[0] >= 12 or capability == (8, 9)):
+            self.skipTest("W4A8 prefill runs by default on CUDA SM120+ and SM 8.9")
+        torch.manual_seed(1601)
+        numpy.random.seed(1601)
+        rows, bad_row = 160, 5
+        # The W4A8 workspace reuses the expanded FC1 input buffer, so the intermediate size must not exceed hidden.
+        config = SwigluMoeConfig(hidden_size=256, intermediate_size=128, num_local_experts=4, num_experts_per_token=2)
+        moe = SwigluMoEBlock(
+            config, batch_size=1, sequence_length=rows, quant_bits=4, onnx_dtype=TensorProto.BFLOAT16, block_size=32
+        )
+        # Positive FC1 weights on the poisoned input give every gate/up projection of an infinite token the token's
+        # sign. The clipped SwiGLU keeps +Inf finite and maps a -Inf gate to zero; NaN projections would clip the
+        # linear term to -limit instead.
+        with torch.no_grad():
+            for expert in moe.experts:
+                expert.w1.weight[:, 7] = 0.05
+        self.assertTrue(moe.recreate_onnx_model())
+        limited_model_bytes = moe.moe_onnx_graph
+        # A finite swiglu_limit clamps a NaN gate (fminf) on every path, so the NaN case leaves the activation
+        # unlimited. The infinite cases keep the limit: clipping a NaN instead of +Inf would flip the linear term.
+        model = load_model_from_string(limited_model_bytes)
+        for attr in model.graph.node[0].attribute:
+            if attr.name == "swiglu_limit":
+                attr.f = float("inf")
+        unlimited_model_bytes = model.SerializeToString()
+
+        clean = torch.randn(rows, config.hidden_size).to(device).to(torch.bfloat16)
+        # Route with the clean activations so only the expert inputs carry the non-finite value.
+        router_logits = moe.gate(clean).detach()
+
+        def run(model_bytes, hidden, w4a8_prefill):
+            so = onnxruntime.SessionOptions()
+            so.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
+            so.add_session_config_entry("ep.cuda.qmoe_w4a8_prefill", w4a8_prefill)
+            sess = onnxruntime.InferenceSession(
+                model_bytes, so, providers=[resolve_cuda_plugin_ep("CUDAExecutionProvider")]
+            )
+            output = torch.zeros_like(hidden)
+            binding = sess.io_binding()
+            for name, tensor in (("input", hidden), ("router_probs", router_logits), ("output", output)):
+                bind = binding.bind_output if name == "output" else binding.bind_input
+                bind(
+                    name=name,
+                    device_type=tensor.device.type,
+                    device_id=tensor.device.index or 0,
+                    element_type=TensorProto.BFLOAT16,
+                    shape=tensor.shape,
+                    buffer_ptr=tensor.data_ptr(),
+                )
+            binding.synchronize_inputs()
+            sess.run_with_iobinding(binding)
+            binding.synchronize_outputs()
+            return output.float().cpu()
+
+        finite_rows = torch.arange(rows) != bad_row
+        for bad_value, model_bytes in (
+            (float("nan"), unlimited_model_bytes),
+            (float("inf"), limited_model_bytes),
+            (float("-inf"), limited_model_bytes),
+        ):
+            with self.subTest(bad_value=bad_value):
+                hidden = clean.clone()
+                hidden[bad_row, 7] = bad_value
+                off = run(model_bytes, hidden, "off")
+                on = run(model_bytes, hidden, "on")
+                if torch.equal(on[finite_rows], off[finite_rows]):
+                    self.skipTest("W4A8 prefill did not dispatch")
+                if math.isnan(bad_value):
+                    self.assertTrue(torch.isnan(off[bad_row]).all())
+                    self.assertTrue(torch.isnan(on[bad_row]).all())
+                else:
+                    self.assertTrue(torch.isfinite(off[bad_row]).all())
+                    torch.testing.assert_close(on[bad_row], off[bad_row], rtol=5e-2, atol=5e-2, equal_nan=True)
+                self.assertTrue(torch.isfinite(on[finite_rows]).all())
+                # INT8 activations add about 1% of each row's range.
+                torch.testing.assert_close(on[finite_rows], off[finite_rows], rtol=5e-2, atol=5e-2)
+
+    def test_swiglu_qmoe_w4a8_prefill_tiny_rows(self):
+        """INT4 block-32 prefill on the W4A8 INT8 path with activations so small that 127 / max_abs overflows FP32.
+        With zero biases and larger FC1 weights, every intermediate stays in BF16's normal range, so the result shows
+        whether the per-row and per-group quantization keeps these rows instead of saturating or zeroing their codes."""
+        capability = torch.cuda.get_device_capability()
+        if not (capability[0] >= 12 or capability == (8, 9)):
+            self.skipTest("W4A8 prefill runs by default on CUDA SM120+ and SM 8.9")
+        if os.environ.get("ORT_QMOE_W4A8_PER_GROUP"):
+            self.skipTest("ORT_QMOE_W4A8_PER_GROUP overrides the activation quantization mode")
+        torch.manual_seed(1602)
+        numpy.random.seed(1602)
+        rows = 160
+        config = SwigluMoeConfig(hidden_size=256, intermediate_size=128, num_local_experts=4, num_experts_per_token=2)
+        moe = SwigluMoEBlock(
+            config, batch_size=1, sequence_length=rows, quant_bits=4, onnx_dtype=TensorProto.BFLOAT16, block_size=32
+        )
+        with torch.no_grad():
+            for expert in moe.experts:
+                expert.w1.weight.mul_(2.0**12)
+                expert.w1.bias.zero_()
+                expert.w2.bias.zero_()
+        self.assertTrue(moe.recreate_onnx_model())
+
+        clean = torch.randn(rows, config.hidden_size).to(device).to(torch.bfloat16)
+        router_logits = moe.gate(clean).detach()
+        # Every max_abs stays below about 2^-121, where 127 / max_abs overflows FP32.
+        hidden = (torch.randn(rows, config.hidden_size, device=device) * 2.0**-124).to(torch.bfloat16)
+        self.assertLess(float(hidden.float().abs().max()), 2.0**-121)
+
+        def run(w4a8_prefill):
+            so = onnxruntime.SessionOptions()
+            so.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
+            so.add_session_config_entry("ep.cuda.qmoe_w4a8_prefill", w4a8_prefill)
+            sess = onnxruntime.InferenceSession(
+                moe.moe_onnx_graph, so, providers=[resolve_cuda_plugin_ep("CUDAExecutionProvider")]
+            )
+            output = torch.zeros_like(hidden)
+            binding = sess.io_binding()
+            for name, tensor in (("input", hidden), ("router_probs", router_logits), ("output", output)):
+                bind = binding.bind_output if name == "output" else binding.bind_input
+                bind(
+                    name=name,
+                    device_type=tensor.device.type,
+                    device_id=tensor.device.index or 0,
+                    element_type=TensorProto.BFLOAT16,
+                    shape=tensor.shape,
+                    buffer_ptr=tensor.data_ptr(),
+                )
+            binding.synchronize_inputs()
+            sess.run_with_iobinding(binding)
+            binding.synchronize_outputs()
+            return output.float().cpu()
+
+        off = run("off")
+        self.assertTrue(torch.isfinite(off).all())
+        for mode in ("row", "group"):
+            with self.subTest(mode=mode):
+                on = run(mode)
+                if torch.equal(on, off):
+                    self.skipTest("W4A8 prefill did not dispatch")
+                self.assertTrue(torch.isfinite(on).all())
+                # INT8 activations add about 1% of each row's range.
+                torch.testing.assert_close(on, off, rtol=5e-2, atol=5e-2 * float(off.abs().max()))
 
     @parameterized.expand(bf16_test_cases)
     def test_swiglu_qmoe_bf16_parity(self, batch_size, sequence_length, quant_bits):
@@ -2213,6 +2426,20 @@ def _qmoe_gemv_benchmark_cases():
             "onnx_dtype": "FLOAT16",
             "quant_bits": 4,
             "block_size": 0,
+        },
+        {
+            # Qwen3-30B-A3B MoE layer: INT8 per-channel, no expert biases.
+            "name": "qwen3_30b_a3b_m1_top8_int8_fp16_2048x768_e128",
+            "batch_size": 1,
+            "sequence_length": 1,
+            "hidden_size": 2048,
+            "intermediate_size": 768,
+            "num_experts": 128,
+            "top_k": 8,
+            "onnx_dtype": "FLOAT16",
+            "quant_bits": 8,
+            "block_size": 0,
+            "has_bias": False,
         },
         {
             "name": "blockwise_int4_b64_m1_top2_fp16_1024x4096_e8",
@@ -2404,6 +2631,13 @@ def run_qmoe_gemv_benchmark(case):
         block_size=case.get("block_size", 0),
         use_asymmetric_quant=False,
     )
+    if not case.get("has_bias", True):
+        # The block builds its graph with fc1/fc2 biases in __init__; rebuild it without them.
+        for expert in qmoe.experts:
+            expert.w1.bias = None
+            expert.w2.bias = None
+        if not qmoe.recreate_onnx_model():
+            raise RuntimeError("Failed to rebuild the QMoE benchmark model without biases")
     hidden_states = torch.randn(
         case["batch_size"], case["sequence_length"], case["hidden_size"], device=device, dtype=torch_dtype
     )
@@ -2415,6 +2649,7 @@ def run_qmoe_gemv_benchmark(case):
         "disable_gemv": os.getenv("ORT_DISABLE_MOE_GEMV") == "1",
         "disable_splitk2_swiglu": os.getenv("ORT_DISABLE_MOE_GEMV_SPLITK2_SWIGLU") == "1",
         "expanded_num_rows": case["batch_size"] * case["sequence_length"] * case["top_k"],
+        "has_bias": case.get("has_bias", True),
         "has_invalid_output": bool(torch.isnan(output).any() or torch.isinf(output).any()),
         "latency_ms": qmoe.last_ort_latency_ms,
         "quant_bits": case.get("quant_bits", 4),

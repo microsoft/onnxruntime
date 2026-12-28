@@ -1339,18 +1339,18 @@ TEST(CausalConvWithStateTest, DilationAboveIntMaxIsRejected) {
   test.Run(OpTester::ExpectResult::kExpectFailure, "dilation must be <= INT_MAX");
 }
 
-// The state tensors grow linearly with state_window, so the schema caps it at 8.
+// The state tensors grow linearly with state_window, so the schema caps it at 32.
 TEST(CausalConvWithStateTest, StateWindowAboveMaxIsRejected) {
   OpTester test("CausalConvWithState", 1, onnxruntime::kMSDomain);
   test.AddAttribute<std::string>("activation", "none");
-  test.AddAttribute<int64_t>("state_window", 9);
+  test.AddAttribute<int64_t>("state_window", 33);
   test.AddInput<float>("input", {1, 1, 2}, {1.0f, 2.0f});
   test.AddInput<float>("weight", {1, 1, 2}, {0.5f, 0.25f});
   test.AddOptionalInputEdge<float>();
   test.AddOptionalInputEdge<float>();
   test.AddOutput<float>("output", {1, 1, 2}, {0.5f, 1.25f});
-  test.AddOutput<float>("present_state", {9, 1, 1, 1}, std::vector<float>(9, 0.0f));
-  test.Run(OpTester::ExpectResult::kExpectFailure, "state_window must be in [0, 8]");
+  test.AddOutput<float>("present_state", {33, 1, 1, 1}, std::vector<float>(33, 0.0f));
+  test.Run(OpTester::ExpectResult::kExpectFailure, "state_window must be in [0, 32]");
 }
 
 // These tests exercise shape inference which uses fail_shape_inference (throws InferenceError).
@@ -1949,7 +1949,7 @@ TEST(CausalConvWithStateTest, EmptyBatchCudaStillValidatesInputs) {
 TEST(ContribOpVarlenCausalConvWithStateTest, SchemaResolution) {
   const auto* schema = ONNX_NAMESPACE::OpSchemaRegistry::Schema("VarlenCausalConvWithState", 1, kMSDomain);
   ASSERT_NE(schema, nullptr);
-  EXPECT_EQ(schema->inputs().size(), 8u);
+  EXPECT_EQ(schema->inputs().size(), 14u);
   EXPECT_EQ(schema->outputs().size(), 3u);
   EXPECT_GT(schema->attributes().count("activation"), 0u);
   EXPECT_EQ(schema->attributes().count("ndim"), 0u);
@@ -1963,6 +1963,9 @@ TEST(ContribOpVarlenCausalConvWithStateTest, SchemaResolution) {
   EXPECT_EQ(schema->inputs()[4].GetTypes().count(bfloat16_type), 1u);
   EXPECT_EQ(schema->inputs()[6].GetTypes().count(bfloat16_type), 1u);
   EXPECT_EQ(schema->inputs()[7].GetTypes().count(bfloat16_type), 1u);
+  EXPECT_EQ(schema->inputs()[8].GetTypes().count(bfloat16_type), 1u);
+  EXPECT_EQ(schema->inputs()[9].GetTypes().count(bfloat16_type), 1u);
+  EXPECT_EQ(schema->inputs()[10].GetTypes().count(bfloat16_type), 1u);
   EXPECT_EQ(schema->outputs()[1].GetTypes().count(bfloat16_type), 1u);
   EXPECT_EQ(schema->outputs()[2].GetTypes().count(bfloat16_type), 1u);
 }
@@ -2012,10 +2015,12 @@ Status ResolveDynamicVarlenShape(const std::vector<int64_t>& delta_dims = {3, 4,
 
 TEST(ContribOpVarlenCausalConvWithStateTest, DynamicShapeInference) {
   EXPECT_TRUE(ResolveDynamicVarlenShape().IsOK());
+  EXPECT_TRUE(ResolveDynamicVarlenShape({3, 4, 2}, {}).IsOK());
 }
 
 TEST(ContribOpVarlenCausalConvWithStateTest, DynamicShapeInferenceRejectsInvalidInputs) {
-  EXPECT_FALSE(ResolveDynamicVarlenShape({3, 4, 2}, {}).IsOK());
+  EXPECT_FALSE(ResolveDynamicVarlenShape({3, 3, 2}, {}).IsOK());
+  EXPECT_FALSE(ResolveDynamicVarlenShape({3, 4, 2}, {}, 2, 2, 1).IsOK());
   EXPECT_FALSE(ResolveDynamicVarlenShape({}, {3, 1}).IsOK());
   EXPECT_FALSE(ResolveDynamicVarlenShape({3, 4, 2}, {3, 1}, 0).IsOK());
   EXPECT_FALSE(ResolveDynamicVarlenShape({3, 4, 2}, {3, 1}, 3).IsOK());
@@ -3402,7 +3407,7 @@ TEST(ContribOpVarlenCausalConvWithStateTest, RejectsMalformedCaptureCountShape) 
 
 TEST(ContribOpVarlenCausalConvWithStateTest, StateUpdateCapacityIsBounded) {
   OpTester tester("VarlenCausalConvWithState", 1, onnxruntime::kMSDomain);
-  tester.AddAttribute<int64_t>("state_update_capacity", 9);
+  tester.AddAttribute<int64_t>("state_update_capacity", 33);
   tester.AddInput<float>("input", {1, 1}, {1.0f});
   tester.AddInput<float>("weight", {1, 1, 2}, {1.0f, 1.0f});
   tester.AddInput<int32_t>("cumulative_sequence_length", {2}, {0, 1});
@@ -3411,8 +3416,8 @@ TEST(ContribOpVarlenCausalConvWithStateTest, StateUpdateCapacityIsBounded) {
   tester.AddInput<int32_t>("capture_count", {1}, {1});
   tester.AddOutput<float>("output", {1, 1}, {1.0f});
   tester.AddOutput<float>("final_state", {1, 1, 1}, {1.0f});
-  tester.AddOutput<float>("state_update", {1, 9, 1}, std::vector<float>(9, 0.0f));
-  tester.Run(OpTester::ExpectResult::kExpectFailure, "state_update_capacity must be in [0, 8]");
+  tester.AddOutput<float>("state_update", {1, 33, 1}, std::vector<float>(33, 0.0f));
+  tester.Run(OpTester::ExpectResult::kExpectFailure, "state_update_capacity must be in [0, 32]");
 }
 
 TEST(ContribOpVarlenCausalConvWithStateTest, CpuFloatFp16Bf16RaggedDilationAndCompactCapture) {

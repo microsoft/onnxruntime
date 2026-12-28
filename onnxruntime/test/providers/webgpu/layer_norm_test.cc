@@ -16,6 +16,10 @@
 #include "test/providers/provider_test_utils.h"
 #include "test/util/include/default_providers.h"
 #include "test/util/include/test_environment.h"
+#if defined(USE_WEBGPU) && !defined(ORT_MINIMAL_BUILD) && !defined(ENABLE_TRAINING_CORE)
+#include "test/util/include/test_utils.h"
+#include "test/unittest_util/graph_transform_test_builder.h"
+#endif
 
 #if !defined(DISABLE_CONTRIB_OPS)
 
@@ -23,11 +27,117 @@ namespace onnxruntime {
 namespace test {
 namespace {
 
+#if defined(USE_WEBGPU) && !defined(ORT_MINIMAL_BUILD) && !defined(ENABLE_TRAINING_CORE)
+template <typename T>
+void RunSimplifiedLayerNormFusionTest(bool rank_one = false, bool scale_first = false, bool promoted_fp16 = false) {
+  SCOPED_TRACE(::onnxruntime::MakeString("rank_one=", rank_one, ", scale_first=", scale_first,
+                                         ", promoted_fp16=", promoted_fp16));
+  auto ep = DefaultWebGpuExecutionProvider();
+  if (!ep) {
+    GTEST_SKIP() << "WebGPU execution provider is not available.";
+  }
+  const std::unordered_map<std::string, int> opsets{{kOnnxDomain, 17}};
+  Model model("DecomposedRMSNorm", false, ModelMetaData(), PathString(),
+              IOnnxRuntimeOpSchemaRegistryList(), opsets, {}, DefaultLoggingManager().DefaultLogger());
+  auto& graph = model.MainGraph();
+  ModelTestBuilder builder(graph);
+  std::vector<T> values{T(-2.0f), T(-0.5f), T(0.25f), T(3.0f),
+                        T(0.125f), T(1.0f), T(-1.5f), T(2.5f)};
+  if (rank_one) values.resize(4);
+  if (promoted_fp16) values.assign(8, T(1e-6f));
+  auto* input = builder.MakeInput<T>(rank_one ? std::vector<int64_t>{4} : std::vector<int64_t>{2, 4}, values);
+  auto* scale = builder.MakeInitializer<T>(
+      {4}, promoted_fp16 ? std::vector<T>(4, T(1.0f)) : std::vector<T>{T(0.5f), T(1.0f), T(1.5f), T(2.0f)});
+  NodeArg* base = input;
+  if (promoted_fp16) {
+    base = builder.MakeIntermediate();
+    builder.AddNode("Cast", {input}, {base}).AddAttribute("to", int64_t{ONNX_NAMESPACE::TensorProto_DataType_FLOAT});
+  }
+  NodeArg* exponent = promoted_fp16 ? builder.MakeScalarInitializer<float>(2.0f)
+                                    : builder.MakeScalarInitializer<T>(T(2.0f));
+  NodeArg* epsilon = promoted_fp16 ? builder.MakeScalarInitializer<float>(1e-10f)
+                                   : builder.MakeScalarInitializer<T>(T(0.125f));
+  auto* squared = builder.MakeIntermediate();
+  auto* mean = builder.MakeIntermediate();
+  auto* variance = builder.MakeIntermediate();
+  auto* stddev = builder.MakeIntermediate();
+  auto* normalized = builder.MakeIntermediate();
+  auto* output = builder.MakeOutput();
+  builder.AddNode("Pow", {base, exponent}, {squared});
+  builder.AddNode("ReduceMean", {squared}, {mean}).AddAttribute("axes", std::vector<int64_t>{-1});
+  builder.AddNode("Add", {mean, epsilon}, {variance});
+  builder.AddNode("Sqrt", {variance}, {stddev});
+  builder.AddNode("Div", {base, stddev}, {normalized});
+  if (promoted_fp16) {
+    auto* cast_output = builder.MakeIntermediate();
+    builder.AddNode("Cast", {normalized}, {cast_output})
+        .AddAttribute("to", int64_t{ONNX_NAMESPACE::TensorProto_DataType_FLOAT16});
+    normalized = cast_output;
+  }
+  builder.AddNode("Mul", scale_first ? std::vector<NodeArg*>{scale, normalized} : std::vector<NodeArg*>{normalized, scale},
+                  {output});
+  builder.SetGraphOutputs();
+  ASSERT_STATUS_OK(graph.Resolve());
+  std::string data;
+  ASSERT_TRUE(model.ToProto().SerializeToString(&data));
+  const gsl::span<const std::byte> bytes{reinterpret_cast<const std::byte*>(data.data()), data.size()};
+  const std::function<void(const Graph&)> check_fusion =
+      [scale_name = scale->Name(), promoted_fp16](const Graph& optimized) {
+        if (promoted_fp16) {
+          int casts = 0;
+          for (const auto& node : optimized.Nodes()) {
+            EXPECT_NE(node.OpType(), "SimplifiedLayerNormalization");
+            if (node.OpType() == "Cast") ++casts;
+          }
+          EXPECT_EQ(casts, 2);
+          return;
+        }
+        ASSERT_EQ(optimized.NumberOfNodes(), 1);
+        const auto& node = *optimized.Nodes().begin();
+        EXPECT_EQ(node.OpType(), "SimplifiedLayerNormalization");
+        EXPECT_EQ(node.GetExecutionProviderType(), kWebGpuExecutionProvider);
+        ASSERT_EQ(node.InputDefs().size(), 2u);
+        EXPECT_EQ(node.InputDefs()[1]->Name(), scale_name);
+        ASSERT_EQ(node.OutputDefs().size(), 1u);
+        EXPECT_EQ(node.OutputDefs()[0]->TypeAsProto()->tensor_type().elem_type(),
+                  utils::ToTensorProtoElementType<T>());
+      };
+  EPVerificationParams params;
+  params.ep_node_assignment = ExpectedEPNodeAssignment::All;
+  // FP16 CPU fallback rounds intermediate results; the fused shader accumulates in FP32.
+  params.fp32_abs_err = promoted_fp16 ? 1e-4f : (std::is_same_v<T, MLFloat16> ? 0.005f : 1e-5f);
+  params.graph_verifier = &check_fusion;
+  RunAndVerifyOutputsWithEP(bytes, "SimplifiedLayerNormFusionWebGpu", std::move(ep), builder.feeds_, params);
+}
+
+TEST(LayerNorm_WebGPU, SimplifiedLayerNormFusionFloat32) {
+  RunSimplifiedLayerNormFusionTest<float>();
+}
+
+TEST(LayerNorm_WebGPU, SimplifiedLayerNormFusionRankOneFloat32) {
+  for (bool scale_first : {false, true}) {
+    RunSimplifiedLayerNormFusionTest<float>(true, scale_first);
+  }
+}
+
+TEST(LayerNorm_WebGPU, SimplifiedLayerNormFusionRejectsPromotedFp16) {
+  RunSimplifiedLayerNormFusionTest<MLFloat16>(false, false, true);
+}
+
+TEST(LayerNorm_WebGPU, SimplifiedLayerNormFusionFloat16) {
+  RunSimplifiedLayerNormFusionTest<MLFloat16>();
+}
+#endif
+
+// `with_stats` adds Mean and InvStdDev, or only InvStdDev for SimplifiedLayerNormalization.
 template <typename T, typename V>
-void RunLayerNormTest(bool simplified, bool has_bias) {
-  // Cover scalar, vec2, vec4, multiple elements per thread, and split normalization.
-  for (const auto& dims : {TensorShapeVector{2, 3}, {2, 6}, {2, 128}, {2, 260}, {2, 1024}, {1, 1024}}) {
-    SCOPED_TRACE(MakeString("shape=", TensorShape(dims), ", simplified=", simplified, ", bias=", has_bias));
+void RunLayerNormTest(bool simplified, bool has_bias, bool with_stats) {
+  // Cover scalar, vec2, vec4, multiple elements per thread, and split normalization. The simplified shader gives each
+  // row 1 to 256 threads, and these shapes hit every count; the last eight span several workgroups, most leaving the
+  // last one partly empty.
+  for (const auto& dims : {TensorShapeVector{2, 3}, {2, 6}, {2, 128}, {2, 260}, {2, 1024}, {1, 1024}, {300, 6}, {300, 7}, {150, 18}, {70, 128}, {37, 37}, {21, 260}, {3, 1028}, {3, 2052}}) {
+    SCOPED_TRACE(MakeString("shape=", TensorShape(dims), ", simplified=", simplified, ", bias=", has_bias,
+                            ", stats=", with_stats));
     auto webgpu_ep = DefaultWebGpuExecutionProvider();
     if (!webgpu_ep) {
       GTEST_SKIP() << "WebGPU execution provider is not available.";
@@ -57,7 +167,8 @@ void RunLayerNormTest(bool simplified, bool has_bias) {
     for (int64_t n = 0; n < norm_count; ++n) {
       double sum = 0.0;
       for (int64_t j = 0; j < norm_size; ++j) {
-        input.emplace_back(0.25f * static_cast<float>(j % 17 - 8) + 0.5f * static_cast<float>(n));
+        // A prime period longer than the rows in one workgroup keeps nearby rows distinct.
+        input.emplace_back(0.25f * static_cast<float>(j % 17 - 8) + 0.5f * static_cast<float>(n % 257));
         sum += static_cast<float>(input.back());
       }
       const double row_mean = simplified ? 0.0 : sum / norm_size;
@@ -87,22 +198,28 @@ void RunLayerNormTest(bool simplified, bool has_bias) {
     constexpr float tolerance = std::is_same_v<V, MLFloat16> ? 0.002f : 1e-5f;
     test.SetOutputAbsErr("Y", tolerance);
     test.SetOutputRelErr("Y", tolerance);
-    if (!simplified) {
-      test.AddOutput<float>("Mean", {norm_count, 1}, mean.data(), mean.size());
+    if (with_stats) {
+      if (!simplified) {
+        test.AddOutput<float>("Mean", {norm_count, 1}, mean.data(), mean.size());
+      }
       test.AddOutput<float>("InvStdDev", {norm_count, 1}, inv_std_dev.data(), inv_std_dev.size());
     }
     SessionOptions session_options;
     ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
     test.Config(session_options).ConfigEp(std::move(webgpu_ep)).RunWithConfig();
-    ASSERT_EQ(test.GetFetches().size(), simplified ? 1u : 3u);
+    if (testing::Test::IsSkipped()) {
+      return;
+    }
+    ASSERT_EQ(test.GetFetches().size(), with_stats ? (simplified ? 2u : 3u) : 1u);
   }
 }
 
 template <typename T, typename V>
 void RunLayerNormTests() {
-  RunLayerNormTest<T, V>(false, false);
-  RunLayerNormTest<T, V>(false, true);
-  RunLayerNormTest<T, V>(true, false);
+  RunLayerNormTest<T, V>(false, false, true);
+  RunLayerNormTest<T, V>(false, true, true);
+  RunLayerNormTest<T, V>(true, false, false);
+  RunLayerNormTest<T, V>(true, false, true);
 }
 
 template <typename T>
@@ -175,6 +292,9 @@ void RunLayerNormLargeOffsetTest(bool constant) {
         SessionOptions session_options;
         ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
         test.Config(session_options).ConfigEp(std::move(webgpu_ep)).RunWithConfig();
+        if (testing::Test::IsSkipped()) {
+          return;
+        }
         ASSERT_EQ(test.GetFetches().size(), 3u);
       }
     }

@@ -31,11 +31,11 @@ build (`--use_webgpu shared_lib`). The resulting binaries are then packaged into
 - A multi-platform NuGet package `Microsoft.ML.OnnxRuntime.EP.WebGpu`, built from [`csharp/`](csharp/).
 - Per-platform zip packages for Foundry Local consumption.
 
-On Windows, the packages also bundle the DirectX Shader Compiler runtime (`dxcompiler.dll`) from the
-[DXC GitHub releases](https://github.com/microsoft/DirectXShaderCompiler/releases); CI fetches it automatically.
-The Windows Python wheels, NuGet package, and Foundry Local zip packages produced by CI also bundle the pinned preview
+On Windows, the packages also bundle the DirectX Shader Compiler runtime (`dxcompiler.dll`), which is built from
+source with Dawn.
+The Windows Python wheels, NuGet package, and Foundry Local zip packages produced by CI also bundle the pinned retail
 D3D12 Agility SDK runtime. See the [Agility SDK guidance](../docs/BuildWithDawnAgilitySDK.md) for Windows, driver, and
-Developer Mode prerequisites.
+runtime DLL requirements.
 
 Packaging is driven by the *WebGPU Plugin EP Packaging Pipeline*
 ([`plugin-webgpu-pipeline.yml`](../tools/ci_build/github/azure-pipelines/plugin-webgpu-pipeline.yml)),
@@ -114,3 +114,20 @@ See the user-facing package READMEs (bundled into the published packages) for fu
 
 - Python: [`python/onnxruntime_ep_webgpu/README.md`](python/onnxruntime_ep_webgpu/README.md)
 - C# / .NET: [`csharp/Microsoft.ML.OnnxRuntime.EP.WebGpu/README.md`](csharp/Microsoft.ML.OnnxRuntime.EP.WebGpu/README.md)
+
+### Profiling
+
+On ORT 1.25 and later, session profiling includes GPU timestamp events when the selected device supports timestamp
+queries. Enable `SessionOptions.enable_profiling` in Python (or `SessionOptions::EnableProfiling` in C++) and finish
+with `session.end_profiling()` (`Session::EndProfilingAllocated` in C++). WebGPU events use the `Api` category:
+GPU shader dispatch events include `cache_key` and `shapes`, while WebGPU CPU-side step events (such as
+`WebGPU::Encode`, `WebGPU::Submit`, and `WebGPU::Wait`) are tagged with `"execution_side": "cpu"`. `Node` events
+describe core CPU-side operator execution, even when their provider is `WebGpuExecutionProvider`.
+C++ run-level profiling via `RunOptions::EnableProfiling` is also supported; do not enable session and run profiling
+at the same time. ORT 1.24 hosts do not expose the plugin profiling API and only produce core CPU-side events.
+
+GPU profiling uses device-wide timestamp-query state. Only one profiling interval may be active on a device at a
+time: end session profiling before starting another profiled Session, and serialize profiled runs and other runs
+on the same device, including across Sessions. Sessions may remain alive while another Session is profiled;
+their profiling intervals must not overlap. Profiling adds synchronization and timestamp-query overhead, so
+disable it when measuring end-to-end throughput.

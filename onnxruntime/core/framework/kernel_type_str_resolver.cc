@@ -3,11 +3,15 @@
 
 #include "core/framework/kernel_type_str_resolver.h"
 
+#include <algorithm>
+#include <array>
 #include <mutex>  // for std::lock_guard
+#include <string_view>
 
 #include "core/common/narrow.h"
 #include "core/flatbuffers/schema/ort.fbs.h"
 #include "core/flatbuffers/flatbuffers_utils.h"
+#include "core/graph/constants.h"
 #include "core/graph/op_identifier_utils.h"
 
 namespace fb = flatbuffers;
@@ -40,11 +44,54 @@ static OpKernelTypeStrMap::const_iterator LookUpOpId(const OpIdentifier& op_id,
   return op_it;
 }
 
+// CPU-only minimal builds do not register kernels for these ops.
+#if !defined(ORT_MINIMAL_BUILD) || defined(USE_CUDA) || defined(USE_WEBGPU)
+#define ORT_UPGRADE_RENAMED_KERNEL_TYPE_STRS 1
+
+static bool IsIncompatibleLegacyKvCacheConstraint(const Node& node, const OpIdentifier& op_id,
+                                                  std::string_view type_str) {
+  if (op_id.domain != kMSDomain || op_id.since_version != 1) return false;
+  const bool dsa = op_id.op_type == "DynamicSparseAttention";
+  const bool paged = op_id.op_type == "PagedAttention";
+  const bool sparse_paged = op_id.op_type == "SparsePagedAttention";
+  if (!(dsa || paged || sparse_paged) ||
+      (dsa ? type_str != "TCache" && type_str != "S" : type_str != "T_CACHE" && type_str != "T_KV_SCALE")) {
+    return false;
+  }
+
+  const auto inputs = node.InputDefs();
+  const auto outputs = node.OutputDefs();
+  const auto exists = [](const NodeArg* arg) { return arg != nullptr && arg->Exists(); };
+  const auto differ = [&](size_t k, size_t v) {
+    return v < inputs.size() && exists(inputs[k]) && exists(inputs[v]) && inputs[k]->Type() != inputs[v]->Type();
+  };
+  const auto has_new_format = [&](const char* name) {
+    const auto it = node.GetAttributes().find(name);
+    return it != node.GetAttributes().end() && !it->second.s().empty();
+  };
+  const auto has_new_arg = [&](const auto& args, size_t first_new_arg) {
+    for (size_t i = first_new_arg; i < args.size(); ++i) {
+      if (exists(args[i])) return true;
+    }
+    return false;
+  };
+  const size_t scale_index = dsa ? 18 : (paged ? 14 : 19);
+  return differ(3, 4) || differ(scale_index, scale_index + 1) ||
+         has_new_format("k_cache_format") || has_new_format("v_cache_format") ||
+         has_new_arg(inputs, dsa ? 21 : (paged ? 24 : 22)) || has_new_arg(outputs, dsa ? 4 : 3);
+}
+#endif  // defined(ORT_UPGRADE_RENAMED_KERNEL_TYPE_STRS)
+
 Status KernelTypeStrResolver::ResolveKernelTypeStr(const Node& node, std::string_view kernel_type_str,
                                                    gsl::span<const ArgTypeAndIndex>& resolved_args) const {
   const auto op_id = utils::MakeOpId(node);
   const auto op_it = LookUpOpId(op_id, op_kernel_type_str_map_);
   ORT_RETURN_IF(op_it == op_kernel_type_str_map_.end(), "Failed to find op_id: ", op_id);
+#if defined(ORT_UPGRADE_RENAMED_KERNEL_TYPE_STRS)
+  // Kernel matching checks only the first present argument for each legacy constraint.
+  ORT_RETURN_IF(IsIncompatibleLegacyKvCacheConstraint(node, op_id, kernel_type_str),
+                "Kernel constraint '", kernel_type_str, "' cannot represent the KV cache layout of ", node.Name());
+#endif
   const auto& type_str_map = op_it->second;
 
   // TODO(edgchen1) maybe we can use transparent hash/eq to enable lookup with string_view
@@ -59,6 +106,61 @@ Status KernelTypeStrResolver::ResolveKernelTypeStr(const Node& node, std::string
   resolved_args = type_str_it->second;
   return Status::OK();
 }
+
+#if defined(ORT_UPGRADE_RENAMED_KERNEL_TYPE_STRS)
+// Kernel type strings that were split after being released: a legacy string covers what are now a "first" string
+// (for the listed args) and a "second" string (for its remaining args).
+struct RenamedKernelTypeStr {
+  std::string_view op_type;
+  std::string_view legacy_str;
+  std::string_view first_str;
+  std::string_view second_str;
+  std::array<ArgTypeAndIndex, 2> first_args;
+};
+
+// com.microsoft opset 1 KV cache attention ops: one cache / scale type became separate key and value types.
+static constexpr RenamedKernelTypeStr kRenamedKernelTypeStrs[] = {
+    {"PagedAttention", "T_CACHE", "T_CACHE_K", "T_CACHE_V", {{{ArgType::kInput, 3}, {ArgType::kOutput, 1}}}},
+    {"PagedAttention", "T_KV_SCALE", "T_K_SCALE", "T_V_SCALE", {{{ArgType::kInput, 14}, {ArgType::kInput, 14}}}},
+    {"SparsePagedAttention", "T_CACHE", "T_CACHE_K", "T_CACHE_V", {{{ArgType::kInput, 3}, {ArgType::kOutput, 1}}}},
+    {"SparsePagedAttention", "T_KV_SCALE", "T_K_SCALE", "T_V_SCALE", {{{ArgType::kInput, 19}, {ArgType::kInput, 19}}}},
+    {"DynamicSparseAttention", "TCache", "TCacheK", "TCacheV", {{{ArgType::kInput, 3}, {ArgType::kOutput, 1}}}},
+    {"DynamicSparseAttention", "S", "SK", "SV", {{{ArgType::kInput, 18}, {ArgType::kInput, 18}}}},
+};
+
+// Makes both the legacy and the split kernel type strings resolvable for one op:
+//  - a legacy string (from an ORT format model saved by an earlier runtime) is split into the current strings, so the
+//    current kernels match it;
+//  - the current strings get the legacy string as an alias for their union, so a kernel registered by an older,
+//    separately built CUDA plugin EP that still names the legacy constraint keeps matching.
+static void ReconcileRenamedKernelTypeStrs(const OpIdentifier& op_id, KernelTypeStrToArgsMap& type_str_map) {
+  if (op_id.domain != kMSDomain || op_id.since_version != 1) return;
+  for (const auto& rename : kRenamedKernelTypeStrs) {
+    if (op_id.op_type != rename.op_type) continue;
+    const auto legacy_it = type_str_map.find(std::string{rename.legacy_str});
+    const auto first_it = type_str_map.find(std::string{rename.first_str});
+    const auto second_it = type_str_map.find(std::string{rename.second_str});
+    const bool has_legacy = legacy_it != type_str_map.end();
+    const bool has_first = first_it != type_str_map.end();
+    const bool has_second = second_it != type_str_map.end();
+    if (has_legacy && !has_first && !has_second) {
+      InlinedVector<ArgTypeAndIndex> first_args;
+      InlinedVector<ArgTypeAndIndex> second_args;
+      for (const auto& arg : legacy_it->second) {
+        const bool is_first = std::find(rename.first_args.begin(), rename.first_args.end(), arg) !=
+                              rename.first_args.end();
+        (is_first ? first_args : second_args).push_back(arg);
+      }
+      type_str_map.emplace(std::string{rename.first_str}, std::move(first_args));
+      type_str_map.emplace(std::string{rename.second_str}, std::move(second_args));
+    } else if (!has_legacy && has_first && has_second) {
+      InlinedVector<ArgTypeAndIndex> legacy_args = first_it->second;
+      legacy_args.insert(legacy_args.end(), second_it->second.begin(), second_it->second.end());
+      type_str_map.emplace(std::string{rename.legacy_str}, std::move(legacy_args));
+    }
+  }
+}
+#endif  // defined(ORT_UPGRADE_RENAMED_KERNEL_TYPE_STRS)
 
 #if !defined(ORT_MINIMAL_BUILD)
 Status KernelTypeStrResolver::RegisterOpSchema(const ONNX_NAMESPACE::OpSchema& op_schema, bool* registered_out) {
@@ -124,6 +226,7 @@ Status KernelTypeStrResolver::RegisterOpSchema(const ONNX_NAMESPACE::OpSchema& o
   ORT_RETURN_IF_ERROR(process_formal_params(ArgType::kInput));
   ORT_RETURN_IF_ERROR(process_formal_params(ArgType::kOutput));
 
+  ReconcileRenamedKernelTypeStrs(op_id, kernel_type_str_map);
   op_kernel_type_str_map_.emplace(std::move(op_id), std::move(kernel_type_str_map));
   if (registered_out) {
     *registered_out = true;
@@ -268,6 +371,11 @@ static std::string LoadFromOrtFormatImpl(const fbs::KernelTypeStrResolver& fbs_k
     }
   }
 
+#if defined(ORT_UPGRADE_RENAMED_KERNEL_TYPE_STRS)
+  for (auto& [op_id, type_str_map] : op_kernel_type_str_map) {
+    ReconcileRenamedKernelTypeStrs(op_id, type_str_map);
+  }
+#endif
   op_kernel_type_str_map_out = std::move(op_kernel_type_str_map);
   return "";
 }

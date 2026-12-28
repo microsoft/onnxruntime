@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -53,6 +54,7 @@
 #include "core/graph/onnx_protobuf.h"
 #include "core/providers/cuda/cuda_execution_provider.h"
 #include "core/providers/cuda/cuda_execution_provider_info.h"
+#include "core/session/onnxruntime_run_options_config_keys.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 
 #include "contrib_ops/cuda/quantization/matmul_nbits_workspace_estimate.h"
@@ -465,6 +467,49 @@ TEST(MatMulNBitsWorkspace, LegacyLevel1EstimateRemainsAvailableWithoutFpA) {
   EXPECT_EQ(estimate->initialization_scratch_bytes, 0U);
 }
 
+TEST(MatMulNBitsWorkspace, LegacyLevel2MatchesLevel1AndResolvedChunkPolicy) {
+  if (CudaDeviceComputeCapabilityOrNegative() < 0) {
+    GTEST_SKIP() << "A CUDA device is required to construct the kernel.";
+  }
+
+  for (const bool force_chunked : {false, true}) {
+    SCOPED_TRACE(force_chunked ? "chunked" : "unchunked");
+    ScopedEnvironmentVariables scoped_env(
+        EnvVarMap{{"ORT_FPA_INTB_GEMM", optional<std::string>{"1"}},
+                  {"ORT_MATMULNBITS_FORCE_CHUNKED", optional<std::string>{force_chunked ? "1" : "0"}},
+                  {"ORT_MATMULNBITS_CHUNK_SIZE", optional<std::string>{"64"}}});
+    const std::string model_bytes = BuildMatMulNBitsModelBytes("seq", 0, kE2eM, kE2eN, kE2eK, 0, false);
+    SessionOptions so;
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBGemm, "0"));
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaMatMulNBitsMChunkSize, "1"));
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsResourceCudaPartitioningSettings, "4096,"));
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsStrictWorkspaceVerification, "1"));
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    InferenceSessionWrapper session(so, GetEnvironment());
+    auto cuda_ep = std::make_shared<CUDAExecutionProvider>(CUDAExecutionProviderInfo{});
+    ASSERT_STATUS_OK(session.RegisterExecutionProvider(cuda_ep));
+    ASSERT_STATUS_OK(session.Load(model_bytes.data(), static_cast<int>(model_bytes.size())));
+    ASSERT_STATUS_OK(session.Initialize());
+
+    const Node* node = FindNodeByOpType(session.GetGraph(), "MatMulNBits");
+    ASSERT_NE(node, nullptr);
+    ASSERT_EQ(node->GetExecutionProviderType(), kCudaExecutionProvider);
+    const auto estimate = EstimateMatMulNBitsMemoryForTest(
+        node, cuda_ep->GetDeviceProp(), {/*fpa_intb_gemm=*/std::string_view{"0"}});
+    ASSERT_TRUE(estimate.has_value());
+    const size_t expected_workspace = static_cast<size_t>(force_chunked ? 64 : kE2eN) * kE2eK * sizeof(MLFloat16);
+    EXPECT_EQ(estimate->runtime_workspace_bytes, std::optional<size_t>{expected_workspace});
+
+    const OpKernel* kernel = session.GetSessionState().GetKernel(node->Index());
+    ASSERT_NE(kernel, nullptr);
+    const std::array<WorkspaceInputShape, 1> shapes{WorkspaceInputShape::PresentWithoutShape()};
+    InlinedVector<WorkspaceRequirement> requirements;
+    ASSERT_STATUS_OK(kernel->DeclareWorkspaceRequirements(gsl::make_span(shapes), requirements));
+    ASSERT_EQ(requirements.size(), 1u);
+    EXPECT_EQ(requirements[0].size_bytes, expected_workspace);
+  }
+}
+
 TEST(MatMulNBitsWorkspace, GetCapabilityBudgetChargesLegacyDequantWorkspace) {
   if (CudaDeviceComputeCapabilityOrNegative() < 0) {
     GTEST_SKIP() << "No CUDA device available; skipping budget integration test.";
@@ -626,6 +671,133 @@ TEST(MatMulNBitsWorkspace, Level1UpperBoundIncludesUnchunkedRowsBelowSizeGate) {
   ASSERT_TRUE(exact.has_value());
   EXPECT_EQ(bounded->runtime_workspace_bytes, std::optional<size_t>{734048});
   EXPECT_EQ(exact->runtime_workspace_bytes, std::optional<size_t>{1792});
+}
+
+TEST(MatMulNBitsWorkspace, Level2CoversUnchunkedRowsBelowShapeHintAndUnknownM) {
+  if (CudaDeviceComputeCapabilityOrNegative() < kMinFpAIntBSm) {
+    GTEST_SKIP() << "The fpA_intB path requires a compatible CUDA device.";
+  }
+
+  ScopedEnvironmentVariables scoped_env(
+      EnvVarMap{{"ORT_MATMULNBITS_FORCE_CHUNKED", optional<std::string>{"0"}}});
+  const std::string model_bytes = BuildMatMulNBitsModelBytes("seq");
+  SessionOptions so;
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBGemm, "1"));
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBProfileM, "1"));
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaMatMulNBitsMChunkSize, "256"));
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsMaxShapeOverride, "A:[104858,1024]"));
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsResourceCudaPartitioningSettings, "262144,"));
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsStrictWorkspaceVerification, "1"));
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  InferenceSessionWrapper session(so, GetEnvironment());
+  auto cuda_ep = std::make_shared<CUDAExecutionProvider>(CUDAExecutionProviderInfo{});
+  ASSERT_STATUS_OK(session.RegisterExecutionProvider(cuda_ep));
+  ASSERT_STATUS_OK(session.Load(model_bytes.data(), static_cast<int>(model_bytes.size())));
+  ASSERT_STATUS_OK(session.Initialize());
+
+  const Node* node = FindNodeByOpType(session.GetGraph(), "MatMulNBits");
+  ASSERT_NE(node, nullptr);
+  ASSERT_EQ(node->GetExecutionProviderType(), kCudaExecutionProvider);
+  const TensorShape max_shape({104858, kE2eK});
+  const auto estimate = EstimateMatMulNBitsMemoryForTest(
+      node, max_shape.GetDims(), cuda_ep->GetDeviceProp(),
+      {/*fpa_intb_gemm=*/std::string_view{"1"},
+       /*profile_m=*/std::string_view{"1"},
+       /*input_shape_is_upper_bound=*/true,
+       /*m_chunk_size=*/std::string_view{"256"}});
+  ASSERT_TRUE(estimate.has_value());
+  ASSERT_EQ(estimate->runtime_workspace_bytes, std::optional<size_t>{734048});
+
+  const OpKernel* kernel = session.GetSessionState().GetKernel(node->Index());
+  ASSERT_NE(kernel, nullptr);
+  for (const auto& shape : {WorkspaceInputShape::PresentWithShape(max_shape),
+                            WorkspaceInputShape::PresentWithoutShape()}) {
+    const std::array<WorkspaceInputShape, 1> shapes{shape};
+    InlinedVector<WorkspaceRequirement> requirements;
+    ASSERT_STATUS_OK(kernel->DeclareWorkspaceRequirements(gsl::make_span(shapes), requirements));
+    ASSERT_EQ(requirements.size(), 1u);
+    EXPECT_EQ(requirements[0].size_bytes, *estimate->runtime_workspace_bytes);
+  }
+}
+
+TEST(MatMulNBitsWorkspace, Level2DistinguishesStaticEmptyShapeFromZeroHint) {
+  if (CudaDeviceComputeCapabilityOrNegative() < kMinFpAIntBSm) {
+    GTEST_SKIP() << "The fpA_intB path requires a compatible CUDA device.";
+  }
+
+  for (const bool static_empty : {false, true}) {
+    SCOPED_TRACE(static_empty ? "static empty shape" : "zero hint");
+    const std::string model_bytes = BuildMatMulNBitsModelBytes(static_empty ? nullptr : "seq", 0, 0);
+    SessionOptions so;
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBGemm, "1"));
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBProfileM, "1"));
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaMatMulNBitsMChunkSize, "0"));
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    InferenceSessionWrapper session(so, GetEnvironment());
+    ASSERT_STATUS_OK(session.RegisterExecutionProvider(
+        std::make_shared<CUDAExecutionProvider>(CUDAExecutionProviderInfo{})));
+    ASSERT_STATUS_OK(session.Load(model_bytes.data(), static_cast<int>(model_bytes.size())));
+    ASSERT_STATUS_OK(session.Initialize());
+
+    const Node* node = FindNodeByOpType(session.GetGraph(), "MatMulNBits");
+    ASSERT_NE(node, nullptr);
+    ASSERT_EQ(node->GetExecutionProviderType(), kCudaExecutionProvider);
+    const OpKernel* kernel = session.GetSessionState().GetKernel(node->Index());
+    ASSERT_NE(kernel, nullptr);
+    const std::array<WorkspaceInputShape, 1> shapes{
+        WorkspaceInputShape::PresentWithShape(TensorShape({0, kE2eK}))};
+    InlinedVector<WorkspaceRequirement> requirements;
+    ASSERT_STATUS_OK(kernel->DeclareWorkspaceRequirements(gsl::make_span(shapes), requirements));
+    if (static_empty) {
+      ASSERT_EQ(requirements.size(), 1u);
+      EXPECT_EQ(requirements[0].size_bytes, 0u);
+    } else {
+      EXPECT_TRUE(requirements.empty());
+    }
+  }
+}
+
+TEST(MatMulNBitsWorkspace, Level2DequantScratchCoversChunkedShapeHintsAndUnknownM) {
+  if (CudaDeviceComputeCapabilityOrNegative() < kMinFpAIntBSm) {
+    GTEST_SKIP() << "The fpA_intB path requires a compatible CUDA device.";
+  }
+
+  ScopedEnvironmentVariables scoped_env(
+      EnvVarMap{{"ORT_MATMULNBITS_FORCE_CHUNKED", optional<std::string>{"1"}}});
+  const std::string model_bytes = BuildMatMulNBitsModelBytes(
+      "seq", 0, kE2eM, kE2eN, kE2eK, 0, /*include_bias=*/false, /*bits=*/8);
+  SessionOptions so;
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBGemm, "1"));
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBProfileM, "1"));
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaMatMulNBitsMChunkSize, "256"));
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBDequantGemmMinM, "512"));
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsMaxShapeOverride, "A:[1024,1024]"));
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsResourceCudaPartitioningSettings, "262144,"));
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsStrictWorkspaceVerification, "1"));
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  InferenceSessionWrapper session(so, GetEnvironment());
+  auto cuda_ep = std::make_shared<CUDAExecutionProvider>(CUDAExecutionProviderInfo{});
+  ASSERT_STATUS_OK(session.RegisterExecutionProvider(cuda_ep));
+  ASSERT_STATUS_OK(session.Load(model_bytes.data(), static_cast<int>(model_bytes.size())));
+  ASSERT_STATUS_OK(session.Initialize());
+
+  const Node* node = FindNodeByOpType(session.GetGraph(), "MatMulNBits");
+  ASSERT_NE(node, nullptr);
+  ASSERT_EQ(node->GetExecutionProviderType(), kCudaExecutionProvider);
+  const OpKernel* kernel = session.GetSessionState().GetKernel(node->Index());
+  ASSERT_NE(kernel, nullptr);
+
+  constexpr size_t kScratchBytes = static_cast<size_t>(kE2eN * kE2eK) * sizeof(MLFloat16);
+  for (const int64_t rows : {int64_t{511}, int64_t{512}, int64_t{1024}, int64_t{-1}}) {
+    SCOPED_TRACE(rows);
+    const TensorShape shape({rows, kE2eK});
+    const std::array<WorkspaceInputShape, 1> shapes{
+        rows < 0 ? WorkspaceInputShape::PresentWithoutShape() : WorkspaceInputShape::PresentWithShape(shape)};
+    InlinedVector<WorkspaceRequirement> requirements;
+    ASSERT_STATUS_OK(kernel->DeclareWorkspaceRequirements(gsl::make_span(shapes), requirements));
+    ASSERT_EQ(requirements.size(), 1u);
+    EXPECT_EQ(requirements[0].size_bytes, rows == 511 ? 1792u : kScratchBytes);
+  }
 }
 
 // At or above ep.cuda.fpa_intb_dequant_gemm_min_m the INT8 kernel dequantizes the weights into an [N, K] scratch matrix
@@ -978,8 +1150,7 @@ TEST(MatMulNBitsWorkspace, EndToEndWorkspaceAgreement) {
   ASSERT_EQ(unknown_k_requirements.size(), 1u);
   EXPECT_GT(unknown_k_requirements[0].size_bytes, 0u);
 
-  // A zero in any leading dimension proves m == 0 even if another leading dimension is unknown
-  // or a huge earlier prefix would overflow. Level 2 omits zero-sized slots by contract.
+  // Zero-shaped hints do not prove this dynamic node has an empty runtime output.
   const std::vector<TensorShapeVector> known_zero_partial_shapes{
       {0, -1, kE2eK},
       {-1, 0, kE2eK},
@@ -1317,6 +1488,123 @@ TEST(MatMulNBitsWorkspace, DequantGemmScratchAgreementAcrossLevels) {
       mismatches += static_cast<float>(output_data[i]) != static_cast<float>(8 * kE2eK) ? 1 : 0;
     }
     EXPECT_EQ(mismatches, 0u);
+  }
+}
+
+// SM 12.0 W8A8 INT8 prefill route (ep.cuda.matmul_nbits_w8a8_prefill): its INT8 weight copy plus one chunk of INT8
+// activations and INT32 output must be reserved by Level 1 and Level 2, matching the runtime request.
+TEST(MatMulNBitsWorkspace, W8A8ScratchAgreementAcrossLevels) {
+  const int compute_capability = CudaDeviceComputeCapabilityOrNegative();
+  if (compute_capability != 120 && compute_capability != 89) {
+    GTEST_SKIP() << "The MatMulNBits W8A8 prefill route is enabled by default only on SM 12.0 and SM 8.9";
+  }
+
+  constexpr int64_t kRows = 512;
+  constexpr uint8_t kPackedWeightByte = 0x88;  // 136 minus the implicit zero point 128 dequantizes to 8.
+  const auto align256 = [](size_t v) { return (v + 255u) & ~size_t{255u}; };
+  const auto cutlass_bytes = [](int64_t rows) {
+    return static_cast<size_t>((rows + 15) / 16) * static_cast<size_t>((kE2eN + 63) / 64) * 7 * sizeof(float);
+  };
+  // N = 256 keeps the INT32 output chunk (128 MiB) above every M used here, so one chunk covers all rows.
+  const auto w8a8_bytes = [&](int64_t rows) {
+    const size_t r = static_cast<size_t>(rows);
+    return align256(static_cast<size_t>(kE2eN * kE2eK)) + align256(kE2eN * sizeof(float)) + align256(r * kE2eK) +
+           align256(r * sizeof(float)) + align256(r * kE2eN * sizeof(int32_t));
+  };
+
+  // The session option must win over the conflicting environment value in the estimator and in the kernel.
+  ScopedEnvironmentVariables scoped_env(
+      EnvVarMap{{"ORT_FPA_INTB_GEMM", optional<std::string>{"0"}},
+                {"ORT_MATMUL_NBITS_W8A8_PREFILL", optional<std::string>{"1"}},
+                {"ORT_FPA_INTB_W8A8_MIN_M", std::nullopt},
+                {"ORT_FPA_INTB_DEQUANT_GEMM_MIN_M", std::nullopt},
+                {"ORT_MATMULNBITS_M_CHUNK_SIZE", optional<std::string>{"0"}},
+                {"ORT_MATMULNBITS_FORCE_CHUNKED", optional<std::string>{"0"}}});
+
+  const std::string model_bytes = BuildMatMulNBitsModelBytes(
+      nullptr, 0, kRows, kE2eN, kE2eK, kPackedWeightByte, /*include_bias=*/false, /*bits=*/8);
+
+  for (const char* prefill : {"1", "0"}) {
+    SCOPED_TRACE(std::string{"ep.cuda.matmul_nbits_w8a8_prefill="} + prefill);
+    const bool enabled = prefill[0] == '1';
+    const auto expected_bytes = [&](int64_t rows) {
+      return enabled && rows >= 512 ? std::max(cutlass_bytes(rows), w8a8_bytes(rows)) : cutlass_bytes(rows);
+    };
+
+    SessionOptions so;
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBGemm, "1"));
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaMatMulNBitsW8A8Prefill, prefill));
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBProfileM, "16"));
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBDequantGemmMinM, "0"));
+    InferenceSessionWrapper session(so, GetEnvironment());
+    CUDAExecutionProviderInfo cuda_info{};
+    cuda_info.enable_cuda_graph = enabled;
+    auto cuda_ep = std::make_shared<CUDAExecutionProvider>(cuda_info);
+    ASSERT_STATUS_OK(session.RegisterExecutionProvider(cuda_ep));
+    ASSERT_STATUS_OK(session.Load(model_bytes.data(), static_cast<int>(model_bytes.size())));
+    ASSERT_STATUS_OK(session.Initialize());
+
+    const Node* mm_node = FindNodeByOpType(session.GetGraph(), "MatMulNBits");
+    ASSERT_NE(mm_node, nullptr);
+    ASSERT_EQ(mm_node->GetExecutionProviderType(), kCudaExecutionProvider);
+    const OpKernel* op_kernel = session.GetSessionState().GetKernel(mm_node->Index());
+    ASSERT_NE(op_kernel, nullptr);
+
+    for (const int64_t rows : {int64_t{511}, kRows, int64_t{4096}}) {
+      SCOPED_TRACE("M=" + std::to_string(rows));
+      const std::array<int64_t, 2> a_shape{rows, kE2eK};
+      contrib::cuda::MatMulNBitsMemoryEstimateOptions options{};
+      options.fpa_intb_gemm = std::string_view{"1"};
+      options.w8a8_prefill = std::string_view{prefill};
+      const auto level1 = EstimateMatMulNBitsMemoryForTest(mm_node, a_shape, cuda_ep->GetDeviceProp(), options);
+      ASSERT_TRUE(level1.has_value());
+      ASSERT_TRUE(level1->runtime_workspace_bytes.has_value());
+      EXPECT_EQ(*level1->runtime_workspace_bytes, expected_bytes(rows));
+
+      const std::array<WorkspaceInputShape, 1> input_shapes{
+          WorkspaceInputShape::PresentWithShape(TensorShape({rows, kE2eK}))};
+      InlinedVector<WorkspaceRequirement> requirements;
+      ASSERT_STATUS_OK(op_kernel->DeclareWorkspaceRequirements(gsl::make_span(input_shapes), requirements));
+      ASSERT_EQ(requirements.size(), 1u);
+      EXPECT_EQ(requirements[0].size_bytes, expected_bytes(rows));
+    }
+
+    // A = 1 and every weight = 8 give Y = 8 * K; INT8 rounding of these values is exact.
+    std::vector<MLFloat16> a_data(static_cast<size_t>(kRows * kE2eK), MLFloat16(1.0f));
+    OrtValue a_value;
+    CreateMLValue<MLFloat16>(std::array<int64_t, 2>{kRows, kE2eK}, a_data.data(), OrtMemoryInfo(), &a_value);
+    NameMLValMap feeds;
+    feeds.emplace("A", a_value);
+    const std::vector<std::string> output_names{"Y"};
+    std::vector<OrtValue> fetches;
+    const auto check_output = [&]() {
+      ASSERT_EQ(fetches.size(), 1u);
+      const Tensor& output = fetches[0].Get<Tensor>();
+      ASSERT_EQ(output.Shape(), TensorShape({kRows, kE2eN}));
+      const MLFloat16* output_data = output.Data<MLFloat16>();
+      size_t mismatches = 0;
+      for (int64_t i = 0; i < kRows * kE2eN; ++i) {
+        const float error = std::abs(static_cast<float>(output_data[i]) - static_cast<float>(8 * kE2eK));
+        mismatches += error <= 8.0f ? 0 : 1;
+      }
+      EXPECT_EQ(mismatches, 0u);
+    };
+    if (enabled) {
+      // Run performs warmup and capture internally. Only M=16 was pre-profiled, so the W8A8 warmup must prepare
+      // the M=512 CUTLASS tactic before capture.
+      ASSERT_STATUS_OK(session.Run(feeds, output_names, &fetches));
+      ASSERT_TRUE(cuda_ep->IsGraphCaptured(0));
+      EXPECT_EQ(GetMatMulNBitsLastComputeWorkspaceBytes(op_kernel), cutlass_bytes(kRows));
+      check_output();
+      ASSERT_STATUS_OK(session.Run(feeds, output_names, &fetches));
+      check_output();
+    }
+
+    RunOptions eager_options;
+    ASSERT_STATUS_OK(eager_options.config_options.AddConfigEntry(kOrtRunOptionsConfigCudaGraphAnnotation, "-1"));
+    ASSERT_STATUS_OK(session.Run(eager_options, feeds, output_names, &fetches));
+    EXPECT_EQ(GetMatMulNBitsLastComputeWorkspaceBytes(op_kernel), expected_bytes(kRows));
+    check_output();
   }
 }
 

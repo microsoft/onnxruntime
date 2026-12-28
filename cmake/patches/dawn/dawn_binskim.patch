@@ -1,9 +1,7 @@
 diff --git a/src/tint/CMakeLists.txt b/src/tint/CMakeLists.txt
-index 3042c516e4..81c776fecd 100644
 --- a/src/tint/CMakeLists.txt
 +++ b/src/tint/CMakeLists.txt
-@@ -151,9 +151,7 @@ function(tint_default_compile_options TARGET)
-       /wd4018 # '>=': signed/unsigned mismatch (Comes from protobuf library)
+@@ -154,8 +154,6 @@
        /wd4068 # unknown pragma
        /wd4127 # conditional expression is constant
        /wd4201 # nonstandard extension used: nameless struct/union (Comes from protobuf library)

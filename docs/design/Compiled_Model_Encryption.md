@@ -82,6 +82,94 @@ formats. Node.js execution does not establish React Native coverage: its callbac
 bridge is a separate implementation. Objective-C and React Native still require
 Apple or mobile runners for end-to-end validation.
 
+### Opt-in React Native device workflow
+
+The E2E app's **Run Encrypted EPContext Workflow** action compiles through a
+test-only native fixture, persists both assets as AES-GCM ciphertext, then loads
+model bytes and runs numerical inference through the public React Native session
+and real JSI read callback. It also rejects wrong keys, tampering, authenticated
+name mismatches, missing callbacks, and invalid compiled context payloads.
+The fixture generates a new key per compilation and uses distinct counter nonces
+for the two assets. This is not production key-management coverage.
+
+Enable `ORT_RN_TEST_EP_CONTEXT=ON` when configuring the binding's Android CMake
+target, or set `ORT_RN_TEST_EP_CONTEXT=1` while installing the iOS pod. These
+compilation/plugin-selection hooks are absent from production builds. Use matching
+ORT 1.31 headers and native libraries. Build and provision the example plugin
+and `onnxruntime/test/testdata/encrypted_ep_context_mul.onnx` for the device's
+architecture. The plugin must be loadable in the app sandbox (and signed where
+required); desktop DLLs cannot be used on mobile.
+
+Provision `ort-encryption-config.json` in `RNFS.DocumentDirectoryPath`:
+
+```json
+{"plugin": "<absolute device path to example plugin>", "sourceModel": "<absolute device path to Mul model>"}
+```
+
+Run the action manually, or set `ORT_RN_ENCRYPTION_E2E=1` in the Detox runner
+environment and run
+`npx detox test --configuration <device configuration> -t "Encrypted compiled EPContext"`
+from `js/react_native/e2e`. The Detox test asserts
+the exact success result after two numerical cases and all negative controls.
+Without this opt-in, it is explicitly skipped. Host Jest crypto/configuration
+tests and native-header syntax checks do **not** establish device coverage.
+The React Native CI Android emulator and iOS simulator jobs enable this opt-in automatically.
+The Android build job cross-compiles the plugin for the emulator's x86_64 ABI using
+the same checkout as the ORT AAR. The test plugin links a private static libc++
+and exports only the existing EP/test-hook ABI, so it does not require newer C++
+symbols from React Native's packaged `libc++_shared.so`. CI checks that the plugin
+has no shared-libc++ dependency. The app packages it in `jniLibs` and loads it by
+library name through Android's linker namespace, avoiding executable code in
+writable app data. The model/configuration are APK assets; the app copies the
+source model into the per-run document subdirectory before compilation and removes
+it before checking ciphertext-only persistence. The same directory cleanup runs
+if asset copying, binding warmup, or compilation fails. Gradle enables the
+native test hooks only when `ORT_RN_TEST_EP_CONTEXT=1`. Missing assets, plugin load
+errors, or unavailable hooks fail the mandatory Detox test rather than skip it.
+
+The iOS build
+job compiles the plugin for the same arm64 simulator architecture as the ORT pod,
+using only the runtime-supplied API pointers rather than linking another ORT
+runtime. The E2E job enables the native hooks at pod installation, bundles and
+ad-hoc signs the plugin/model/configuration, and requires the exact Detox success
+assertion. Missing provisioning, authentication failures, and inference failures
+fail the job instead of skipping the test. The app reads this bundle configuration
+only when no document-directory configuration was supplied.
+
+This establishes coverage only after the actual CI emulator/simulator test passes;
+Windows host checks are not a substitute. Physical-device coverage is not claimed.
+
+### Opt-in Objective-C Apple workflow
+
+`ORTEncryptedEpContextTest.testEncryptedCompiledContextInference` compiles through
+the native fixture and stores the compiled ONNX and external EPContext as
+AES-256-CBC encrypt-then-HMAC-SHA256 records. Independent random encryption and
+authentication keys and random IVs are generated using Security.framework.
+The asset name, IV, and ciphertext are authenticated before decryption.
+The public Objective-C session/read-block APIs restore the context and run two
+numerical input cases. Wrong authentication keys, tampering, name mismatches,
+missing callbacks, callback authentication errors, and invalid payloads are
+negative controls.
+
+Full macOS CMake/CTest builds create the separate `onnxruntime_objc_encryption_test`
+target and provision its example plugin and model automatically. Run
+`ctest --test-dir <build directory> -C Release -R '^XCTest.onnxruntime_objc_encryption_test$' --output-on-failure`.
+The target fails if its required plugin path is missing. Its sources live under
+`onnxruntime/test/platform/apple`, outside the `objectivec/` tree copied to the
+Swift package repository. The ordinary `onnxruntime_objc_test` target has no example
+plugin dependency and does not establish encrypted-workflow coverage.
+
+The test-only `ORTEpContextFixture` adapter confines native registration, device
+selection, and compilation to fixture setup because those operations lack public
+Objective-C APIs. The test itself uses the public Objective-C session/read-block
+and tensor APIs for loading and inference; it does not add new binding APIs.
+
+Compilation/persistence writes only ciphertext, but the public Objective-C session
+constructor accepts only a model path. The test therefore temporarily writes the
+decrypted compiled ONNX during loading and removes it during cleanup. External
+context plaintext remains in memory. This is **not** no-plaintext-at-any-time
+coverage, and still requires an Apple runner for build and execution validation.
+
 The portable React Native C++ policy tests can run on Windows:
 
 ```powershell
@@ -691,6 +779,15 @@ Plugin EPs implement the `OrtEp` struct and access ORT functionality through `Or
 
 ### Adoption by EPs
 
+- **OpenVINO:** snapshots session callbacks and supports native external EPContext import and export. Embedded
+  contexts bypass the callbacks. Callback errors propagate without filesystem fallback, and import buffers are
+  released after deserialization. Native binary metadata and all blob ranges are checked against the supplied stream
+  length before allocating their storage. Total native-blob storage is also bounded by that length, preventing
+  overlapping entries from amplifying allocations. Each distinct external data name is read once per provider
+  initialization. Models containing multiple native EPContext nodes import each cached partition separately.
+  Callbacks are incompatible with shared EP contexts; callback-backed binaries with
+  external shared-weight metadata are rejected before inference. External OVIR (XML plus weights) remains a
+  filesystem-only format and is explicitly rejected when a read callback is registered.
 - **New EPs:** extract the `OrtEpContextConfig` in `CreateEp()` and store it (e.g. as a
   `Ort::EpContextConfig` member). During `Compile()`, read/write EPContext binaries
   through the config (directly via the getters, or via the reference helper, which handles the
@@ -742,6 +839,12 @@ The stable transport and strict support negotiation are exercised end-to-end by 
 adopt the transport separately because each provider owns its external-context format, sharing behavior, and
 filesystem optimizations. A provider must route only non-embedded EPContext data through the callbacks, reject
 incompatible modes before filesystem I/O, and add hardware-backed tests before advertising support.
+
+- **QNN:** snapshots the session callbacks when creating the provider and advertises READ and WRITE support.
+  External context imports use the read callback's allocator-owned buffer; external exports pass the serialized
+  context to the write callback. Callback failures do not fall back to files. Embedded contexts bypass both callbacks.
+  Callback registration is incompatible with shared EP contexts and VTCM backup-buffer sharing, and read callbacks
+  disable path-based file-mapped-weight loading.
 
 The in-tree CUDA and WebGPU plugin EPs do not currently emit EPContext models. TensorRT has an EPContext
 implementation but still requires provider-owned callback integration, support advertisement, and hardware-backed
