@@ -1,5 +1,6 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
+#include "core/framework/tensorprotoutils.h"
 #include "core/optimizer/initializer.h"
 #include "core/optimizer/skip_layer_norm_fusion.h"
 #include "core/graph/contrib_ops/contrib_defs.h"
@@ -25,10 +26,12 @@ static bool IsSupportedDataType(const Node& node) {
   return true;
 }
 
-static bool CheckFirstAdd(Node& add, ProviderType providertype) {
+// For SimplifiedLayerNormalization (is_simplified), the Add may have other consumers, which are rewired to the
+// input_skip_bias_sum output of the fused SkipSimplifiedLayerNormalization.
+static bool CheckFirstAdd(Node& add, ProviderType providertype, bool is_simplified) {
   if (providertype != add.GetExecutionProviderType() ||
       !IsSupportedDataType(add) ||
-      add.GetOutputEdgesCount() != 1) {
+      (!is_simplified && add.GetOutputEdgesCount() != 1)) {
     return false;
   }
 
@@ -158,6 +161,10 @@ After fusion:
           \    /
     SkipLayerNormalization
 
+SimplifiedLayerNormalization is fused into SkipSimplifiedLayerNormalization in the same way, except that DML and JS only
+support Format 3. In pre-norm models the sum is also the residual input of the next layer, so Add1 may have other
+consumers; they are rewired to the input_skip_bias_sum output (output 3) of SkipSimplifiedLayerNormalization.
+
 Note: This fusion doesn't consider the following case:
       [Sub1]   [Sub2]
          \       /
@@ -173,6 +180,7 @@ Status SkipLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_le
   GraphViewer graph_viewer(graph);
   const auto& node_topology_list = graph_viewer.GetNodesInTopologicalOrder();
   InlinedVector<std::reference_wrapper<Node>> nodes_to_remove;
+  InlinedHashSet<NodeIndex> fused_add_nodes;
   for (auto node_index : node_topology_list) {
     Node* p_layernorm = graph.GetNode(node_index);
     if (p_layernorm == nullptr)
@@ -181,10 +189,27 @@ Status SkipLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_le
     Node& ln_node = *p_layernorm;
     ORT_RETURN_IF_ERROR(Recurse(ln_node, modified, graph_level, logger));
 
-    if (!graph_utils::IsSupportedOptypeVersionAndDomain(ln_node, "LayerNormalization", {1, 17}) ||
+    const bool is_simplified =
+        graph_utils::IsSupportedOptypeVersionAndDomain(ln_node, "SimplifiedLayerNormalization", {1});
+    if ((!is_simplified && !graph_utils::IsSupportedOptypeVersionAndDomain(ln_node, "LayerNormalization", {1, 17})) ||
         !graph_utils::IsSupportedProvider(ln_node, GetCompatibleExecutionProviders()) ||
         !IsSupportedDataType(ln_node)) {
       continue;
+    }
+
+    if (is_simplified) {
+      // SkipSimplifiedLayerNormalization uses one type for its inputs and outputs, and only the normalized output
+      // of SimplifiedLayerNormalization is carried over.
+      if (ln_node.InputDefs()[0]->Type() != ln_node.OutputDefs()[0]->Type() ||
+          (ln_node.OutputDefs().size() > 1 && ln_node.OutputDefs()[1]->Exists())) {
+        continue;
+      }
+      // SkipSimplifiedLayerNormalization has no axis attribute and always normalizes the last dimension.
+      // CheckFirstAdd only accepts 3D inputs, so that is axis -1 (the default) or 2.
+      const auto* axis_attr = graph_utils::GetNodeAttribute(ln_node, "axis");
+      if (axis_attr != nullptr && axis_attr->i() != -1 && axis_attr->i() != 2) {
+        continue;
+      }
     }
 
     enum class Format : int8_t {
@@ -197,28 +222,33 @@ Status SkipLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_le
     Node* p_add1 = nullptr;
     Node* p_add2 = nullptr;
     Format matched_format = Format::None;
+    ProviderType provider_type = ln_node.GetExecutionProviderType();
+    // The DML and JS kernels do not read SkipSimplifiedLayerNormalization's bias from input 3.
+    const bool allow_bias_fusion =
+        !is_simplified || (provider_type != kDmlExecutionProvider && provider_type != kJsExecutionProvider);
 
     // The matcher paths are passed inline via FindPath's std::initializer_list overload. Their
     // backing arrays are stack temporaries, so they stay clear of the GCC 15 -Wfree-nonheap-object
     // false positive that fired on the equivalent local std::vector's heap-buffer destructor.
     std::vector<const Node::EdgeEnd*> edges;
     // Format 1
-    if (graph_utils::FindPath(ln_node, true,
+    if (allow_bias_fusion &&
+        graph_utils::FindPath(ln_node, true,
                               {{0, 0, "Add", {7, 13, 14}, kOnnxDomain},
                                {0, 0, "Add", {7, 13, 14}, kOnnxDomain}},
                               edges, logger)) {
       p_add1 = const_cast<Node*>(&edges[0]->GetNode());
       p_add2 = const_cast<Node*>(&edges[1]->GetNode());
 
-      if (CheckFirstAdd(*p_add1, ln_node.GetExecutionProviderType()) &&
-          CheckSecondAdd(graph, *p_add2, ln_node.GetExecutionProviderType()) &&
+      if (CheckFirstAdd(*p_add1, provider_type, is_simplified) &&
+          CheckSecondAdd(graph, *p_add2, provider_type) &&
           !graph.NodeProducesGraphOutput(*p_add1) &&
           !graph.NodeProducesGraphOutput(*p_add2)) {
         matched_format = Format::Format1;
       }
     }
 
-    if (matched_format == Format::None) {
+    if (allow_bias_fusion && matched_format == Format::None) {
       // Format 2
       if (graph_utils::FindPath(ln_node, true,
                                 {{0, 0, "Add", {7, 13, 14}, kOnnxDomain},
@@ -227,8 +257,8 @@ Status SkipLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_le
         p_add1 = const_cast<Node*>(&edges[0]->GetNode());
         p_add2 = const_cast<Node*>(&edges[1]->GetNode());
 
-        if (CheckFirstAdd(*p_add1, ln_node.GetExecutionProviderType()) &&
-            CheckSecondAdd(graph, *p_add2, ln_node.GetExecutionProviderType()) &&
+        if (CheckFirstAdd(*p_add1, provider_type, is_simplified) &&
+            CheckSecondAdd(graph, *p_add2, provider_type) &&
             !graph.NodeProducesGraphOutput(*p_add1) &&
             !graph.NodeProducesGraphOutput(*p_add2)) {
           matched_format = Format::Format2;
@@ -243,14 +273,15 @@ Status SkipLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_le
                                 edges, logger)) {
         p_add1 = const_cast<Node*>(&edges[0]->GetNode());
 
-        if (CheckFirstAdd(*p_add1, ln_node.GetExecutionProviderType()) &&
+        if (CheckFirstAdd(*p_add1, provider_type, is_simplified) &&
             !graph.NodeProducesGraphOutput(*p_add1)) {
           matched_format = Format::Format3;
         }
       }
     }
 
-    if (matched_format == Format::None) {
+    // With is_simplified, an Add may feed more than one norm; fuse it only once.
+    if (matched_format == Format::None || fused_add_nodes.count(p_add1->Index()) > 0) {
       continue;
     }
     const size_t first_node_to_remove = nodes_to_remove.size();
@@ -260,6 +291,17 @@ Status SkipLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_le
     const NodeArg* gamma_arg = ln_node.MutableInputDefs()[1];
     const TensorShapeProto* gamma_shape = gamma_arg->Shape();
     if (gamma_shape != nullptr && gamma_shape->dim_size() != 1) {
+      continue;
+    }
+    // SkipSimplifiedLayerNormalization does not broadcast gamma, and its CPU kernel rejects a zero hidden size.
+    if (is_simplified &&
+        (gamma_shape == nullptr || gamma_shape->dim(0) != p_add1->InputDefs()[0]->Shape()->dim(2) ||
+         (gamma_shape->dim(0).has_dim_value() && gamma_shape->dim(0).dim_value() == 0))) {
+      continue;
+    }
+    // If Add1 has other consumers, the fused node also produces its output. A gamma computed by a node could
+    // depend on that output, which would create a cycle.
+    if (p_add1->GetOutputEdgesCount() > 1 && graph.GetProducerNode(gamma_arg->Name()) != nullptr) {
       continue;
     }
     if (ln_node.MutableInputDefs().size() > 2) {
@@ -275,8 +317,12 @@ Status SkipLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_le
     // Get the inputs for the new SkipLayerNormalization node.
     InlinedVector<NodeArg*> skip_layer_norm_input_defs{p_add1->MutableInputDefs()[0],
                                                        p_add1->MutableInputDefs()[1],
-                                                       ln_node.MutableInputDefs()[1],
-                                                       ln_node.MutableInputDefs().size() == 2 ? &beta_place_holder : ln_node.MutableInputDefs()[2]};
+                                                       ln_node.MutableInputDefs()[1]};
+    // SkipSimplifiedLayerNormalization has no beta input.
+    if (!is_simplified) {
+      skip_layer_norm_input_defs.push_back(
+          ln_node.MutableInputDefs().size() == 2 ? &beta_place_holder : ln_node.MutableInputDefs()[2]);
+    }
 
     if (matched_format == Format::Format1) {
       skip_layer_norm_input_defs[0] = p_add2->MutableInputDefs()[0];
@@ -290,20 +336,35 @@ Status SkipLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_le
 
     nodes_to_remove.push_back(*p_add1);
     nodes_to_remove.push_back(ln_node);
+    fused_add_nodes.insert(p_add1->Index());
+
+    InlinedVector<NodeArg*> skip_layer_norm_output_defs(ln_node.MutableOutputDefs().begin(),
+                                                        ln_node.MutableOutputDefs().end());
+    NodeArg output_place_holder("", nullptr);
+    if (is_simplified) {
+      skip_layer_norm_output_defs.resize(1);
+      // The sum still has other consumers; produce it as output 3 (input_skip_bias_sum).
+      if (p_add1->GetOutputEdgesCount() > 1) {
+        skip_layer_norm_output_defs.insert(skip_layer_norm_output_defs.end(),
+                                           {&output_place_holder, &output_place_holder,
+                                            p_add1->MutableOutputDefs()[0]});
+      }
+    }
 
     // If input types are different than output type and output type is float, insert cast node after inputs.
     for (auto& input_def : skip_layer_norm_input_defs) {
       input_def = CastToFloat(graph,
                               input_def,
                               ln_node.MutableOutputDefs()[0]->TypeAsProto()->tensor_type().elem_type(),
-                              ln_node.GetExecutionProviderType());
+                              provider_type);
     }
 
-    Node& skip_layer_norm_node = graph.AddNode(graph.GenerateNodeName("SkipLayerNormalization"),
-                                               "SkipLayerNormalization",
+    const std::string op_type = is_simplified ? "SkipSimplifiedLayerNormalization" : "SkipLayerNormalization";
+    Node& skip_layer_norm_node = graph.AddNode(graph.GenerateNodeName(op_type),
+                                               op_type,
                                                "fused SkipLayerNorm subgraphs ",
                                                skip_layer_norm_input_defs,
-                                               ln_node.MutableOutputDefs(), {}, kMSDomain);
+                                               skip_layer_norm_output_defs, {}, kMSDomain);
     // Get attribute "epsilon" from "LayerNormalization" node if available. Else, default value
     // will be used.
     NodeAttributes ln_attrs = ln_node.GetAttributes();
@@ -314,7 +375,7 @@ Status SkipLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_le
       skip_layer_norm_node.AddAttribute("epsilon", contrib::kDefaultSkipLayerNormEpsilon);
     }
     // Assign provider to this new node. Provider should be same as the provider for old node.
-    skip_layer_norm_node.SetExecutionProviderType(ln_node.GetExecutionProviderType());
+    skip_layer_norm_node.SetExecutionProviderType(provider_type);
 
     InlinedVector<NodeIndex> source_node_indices;
     source_node_indices.reserve(nodes_to_remove.size() - first_node_to_remove);
