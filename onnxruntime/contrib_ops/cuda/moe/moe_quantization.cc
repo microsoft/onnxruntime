@@ -2341,8 +2341,20 @@ Status QMoE::ComputeExperts(OpKernelContext* context, bool* shared_expert_done) 
   }
 
   bool use_packed_int_gemv = false;
-  const void* packed_int_fc1 = preloaded_int2_or_mixed ? fc1_experts_weights->DataRaw() : packed_fc1_weights_.get();
-  const void* packed_int_fc2 = preloaded_int2_or_mixed ? fc2_experts_weights->DataRaw() : packed_fc2_weights_.get();
+  // Decode steps of INT4 experts with a shared expert: one kernel sums the routed experts and adds the shared one, and FC2
+  // starts while FC1 still runs. The generic runner needs three kernels for the sum, and none of these overlap.
+  static const bool int4_decode_enabled =
+      onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_INT4_FUSED_DECODE", 1) != 0;
+  const bool use_int4_decode =
+      int4_decode_enabled && quant_type_ == "int" && !has_int3_ && !is_mixed_width && expert_weight_bits_ == 4 &&
+      block_size_ == 32 && input->IsDataType<BFloat16>() && router_probs->IsDataType<BFloat16>() && sm_ >= 90 &&
+      shared_expert_scales_ != nullptr && offload_backend_ == nullptr && routing_type_ == 0 && is_fused_swiglu &&
+      swiglu_fusion == 1 && !has_any_zero_point && fc1_experts_bias_optional == nullptr &&
+      fc2_experts_bias_optional == nullptr && moe_tc_min_rows_ > 0 && moe_params.num_rows >= 1 &&
+      moe_params.num_rows <= 8 && moe_params.num_rows * k_ >= moe_tc_min_rows_;
+  const bool weights_from_input = preloaded_int2_or_mixed || (use_int4_decode && packed_fc1_weights_ == nullptr);
+  const void* packed_int_fc1 = weights_from_input ? fc1_experts_weights->DataRaw() : packed_fc1_weights_.get();
+  const void* packed_int_fc2 = weights_from_input ? fc2_experts_weights->DataRaw() : packed_fc2_weights_.get();
   const int64_t packed_int_expanded = moe_params.num_rows * static_cast<int64_t>(k_);
   const bool packed_int_fc1_shape_supported = onnxruntime::llm::kernels::moe_gemv::is_moe_gemv_supported(
       sm_, packed_int_expanded, moe_params.inter_size * 2, moe_params.hidden_size,
@@ -2353,7 +2365,7 @@ Status QMoE::ComputeExperts(OpKernelContext* context, bool* shared_expert_done) 
   const bool packed_int_routing_supported =
       moe_params.num_rows <= 256 && moe_params.num_experts <= 512 &&
       (k_ == 1 || k_ == 2 || k_ == 4 || k_ == 6 || k_ == 8 || k_ == 10);
-  if (enable_int2_gemv_ && !has_any_zero_point && is_fused_swiglu && swiglu_fusion == 1 &&
+  if ((enable_int2_gemv_ || use_int4_decode) && !has_any_zero_point && is_fused_swiglu && swiglu_fusion == 1 &&
       (block_size_ == 32 || block_size_ == 64 || block_size_ == 128) &&
       packed_int_fc1 != nullptr && packed_int_fc2 != nullptr) {
     use_packed_int_gemv = packed_int_fc1_shape_supported && packed_int_fc2_shape_supported &&
@@ -3264,8 +3276,9 @@ Status QMoE::ComputeExperts(OpKernelContext* context, bool* shared_expert_done) 
   };
 
   if (!use_int_dequant_fallback || use_packed_int) {
-    const auto& fc1_prepared_scales = use_packed_int ? gemv_int_fc1_scales_ : packed_fc1_scales_;
-    const auto& fc2_prepared_scales = use_packed_int ? gemv_int_fc2_scales_ : packed_fc2_scales_;
+    const bool gemv_scales = use_packed_int && !use_int4_decode;
+    const auto& fc1_prepared_scales = gemv_scales ? gemv_int_fc1_scales_ : packed_fc1_scales_;
+    const auto& fc2_prepared_scales = gemv_scales ? gemv_int_fc2_scales_ : packed_fc2_scales_;
     prepare_scale_zp(fc1_scales, fc1_zeros, fc1_prepared_scales, packed_fc1_bias_,
                      transposed_fc1_scales_holder, transposed_fc1_zp_holder, transient_fc1_bias, p_fc1_scales, p_fc1_zp,
                      fc1_expert_weight_bits_);
@@ -3507,18 +3520,33 @@ Status QMoE::ComputeExperts(OpKernelContext* context, bool* shared_expert_done) 
     int* p_exp = p_exp_buf.get();
     int64_t* p_efto = p_efto_buf.get();
 
-    const auto fused_routing = route_tile(0, num_rows);
-    ORT_ENFORCE(fused_routing.router_logits == nullptr,
-                "QMoE packed INT GEMV requires materialized routing outputs.");
+    bool routed = false;
+#if !defined(BUILD_CUDA_EP_AS_PLUGIN) && !defined(ORT_MINIMAL_BUILD)
+    const bool capture_routes = routing_snapshot_.has_value();
+#else
+    constexpr bool capture_routes = false;
+#endif
+    if (use_int4_decode && !capture_routes) {
+      routed = LaunchFusedRouteMaps(static_cast<const __nv_bfloat16*>(router_probs->DataRaw()), expert_scales,
+                                    expert_indices, p_r2u, unpermuted_row_to_permuted_row, p_exp, p_efto,
+                                    static_cast<int>(num_rows), num_experts, static_cast<int>(k_),
+                                    normalize_routing_weights_, /*pdl=*/true, stream,
+                                    onnxruntime::cuda::CapturedDecodeActiveRows(stream));
+    }
+    if (!routed) {
+      const auto fused_routing = route_tile(0, num_rows);
+      ORT_ENFORCE(fused_routing.router_logits == nullptr,
+                  "QMoE packed INT GEMV requires materialized routing outputs.");
+    }
 #if !defined(BUILD_CUDA_EP_AS_PLUGIN) && !defined(ORT_MINIMAL_BUILD)
     if (routing_snapshot_) {
       ORT_RETURN_IF_ERROR(routing_snapshot_->Capture(
           expert_indices, SafeInt<size_t>(num_rows) * SafeInt<size_t>(k_), stream));
     }
 #endif
-    const bool expert_maps_built = ck::fusedBuildExpertMapsSortFirstToken(
-        expert_indices, p_r2u, unpermuted_row_to_permuted_row, p_exp, p_efto,
-        num_rows, num_experts, static_cast<int>(k_), 0, num_experts, stream);
+    const bool expert_maps_built = routed || ck::fusedBuildExpertMapsSortFirstToken(
+                                                 expert_indices, p_r2u, unpermuted_row_to_permuted_row, p_exp, p_efto,
+                                                 num_rows, num_experts, static_cast<int>(k_), 0, num_experts, stream);
     ORT_ENFORCE(expert_maps_built,
                 "QMoE packed INT GEMV failed to build fused expert maps for a supported routing configuration.");
 
@@ -3555,7 +3583,7 @@ Status QMoE::ComputeExperts(OpKernelContext* context, bool* shared_expert_done) 
             fc1_output, static_cast<const WeightType*>(packed_int_fc2),
             static_cast<const T*>(p_fc2_scales), fc2_bias, fc2_output,
             p_efto, p_exp, num_experts, expanded, hidden, inter, static_cast<int>(block_size_), sm_, stream,
-            moe_tc_min_rows_);
+            moe_tc_min_rows_, /*overlap=*/use_int4_decode);
       };
       if (fc1_expert_weight_bits_ == 2) {
         launch_fc1(static_cast<cutlass::uint2b_t*>(nullptr));

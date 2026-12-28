@@ -46,12 +46,14 @@ bool is_moe_gemv_fused_finalize_supported(int sm, int64_t num_rows, int64_t expe
 // Launches symmetric INT MoE GEMV. group_size <= 0 means per-channel scales;
 // group_size 32/64/128 means block-wise scales laid out as [num_experts, k_blocks, n].
 // T is half or __nv_bfloat16. WeightType is cutlass::uint2b_t, cutlass::uint4b_t, or uint8_t.
+// `overlap` lets the BF16 INT4 kernel start while FC1, which must be the kernel in front of it, still runs.
 // Returns true when the Tensor Core kernel handled the launch and false when the fallback GEMV path ran.
 template <typename T, typename WeightType>
 bool launch_moe_gemv_int_symmetric(
     const T* act, const WeightType* weight, const T* scales, const T* bias, T* out,
     const int64_t* expert_first_token_offset, const int* permuted_row_to_expert, int num_experts, int64_t expanded_num_rows,
-    int64_t n, int64_t k, int group_size, int sm, cudaStream_t stream, int tensor_core_min_rows = 33);
+    int64_t n, int64_t k, int group_size, int sm, cudaStream_t stream, int tensor_core_min_rows = 33,
+    bool overlap = false);
 
 // Launches the FC2 symmetric INT MoE GEMV with the MoE finalize reduction fused into the epilogue,
 // writing the reduced [num_rows, n] output directly and making a separate finalizeMoeRouting launch
