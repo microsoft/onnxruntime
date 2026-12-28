@@ -410,26 +410,54 @@ class TestFloat16ModelPathConversion(unittest.TestCase):
 class TestFloat16DynamicQuantizeLinear(unittest.TestCase):
     """DynamicQuantizeLinear only accepts float32 input, so the op must stay in float32."""
 
-    @parameterized.expand([(True,), (False,)])
-    def test_dynamic_quantize_linear(self, keep_io_types):
-        nodes = [
-            helper.make_node("DynamicQuantizeLinear", ["X"], ["y", "scale", "zero_point"], name="DQL"),
-            helper.make_node("DequantizeLinear", ["y", "scale", "zero_point"], ["Y"], name="DQ"),
-        ]
+    def _check(self, nodes, data, opset, outputs=("Y",), **kwargs):
         graph = helper.make_graph(
             nodes,
             "dynamic_quantize_linear",
             [helper.make_tensor_value_info("X", TensorProto.FLOAT, [4])],
-            [helper.make_tensor_value_info("Y", TensorProto.FLOAT, [4])],
+            [helper.make_tensor_value_info(name, TensorProto.FLOAT, None) for name in outputs],
         )
-        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 19)], ir_version=9)
-        data = np.array([-1.0, 0.0, 0.5, 2.0], dtype=np.float32)
-
-        converted = convert_float_to_float16(model, keep_io_types=keep_io_types)
-
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)], ir_version=9)
+        converted = convert_float_to_float16(model, **kwargs)
         session = ort.InferenceSession(converted.SerializeToString(), providers=["CPUExecutionProvider"])
-        output = session.run(None, {"X": data if keep_io_types else data.astype(np.float16)})[0]
-        np.testing.assert_allclose(output, data, atol=0.02)
+        return session.run(None, {"X": data if kwargs.get("keep_io_types") else data.astype(np.float16)})
+
+    @parameterized.expand(
+        [
+            (opset, keep_io_types, use_bfloat16)
+            for opset in (13, 19)
+            for keep_io_types in (True, False)
+            for use_bfloat16 in (True, False)
+        ]
+    )
+    def test_dequantize(self, opset, keep_io_types, use_bfloat16):
+        nodes = [
+            helper.make_node("Relu", ["X"], ["A"], name="Relu"),
+            helper.make_node("DynamicQuantizeLinear", ["A"], ["y", "scale", "zero_point"], name="DQL"),
+            helper.make_node("DequantizeLinear", ["y", "scale", "zero_point"], ["Y"], name="DQ"),
+        ]
+        # With the small range, the scale would be 0 in float16.
+        for max_value in (2.0, 2.0**-18):
+            data = np.array([0.0, 0.25, 0.5, 1.0], dtype=np.float32) * max_value
+            output = self._check(
+                nodes,
+                data,
+                opset,
+                keep_io_types=keep_io_types,
+                use_bfloat16_as_blocked_nodes_dtype=use_bfloat16,
+            )[0]
+            np.testing.assert_allclose(output, data, atol=max_value * 0.02)
+
+    def test_scale_is_also_used_by_fp16_node(self):
+        nodes = [
+            helper.make_node("DynamicQuantizeLinear", ["X"], ["y", "scale", "zero_point"], name="DQL"),
+            helper.make_node("DequantizeLinear", ["y", "scale", "zero_point"], ["Y"], name="DQ"),
+            helper.make_node("Mul", ["X", "scale"], ["Z"], name="Mul"),
+        ]
+        data = np.array([0.0, 0.5, 1.0, 2.0], dtype=np.float32)
+        dequantized, scaled = self._check(nodes, data, 13, outputs=("Y", "Z"), keep_io_types=True)
+        np.testing.assert_allclose(dequantized, data, atol=0.02)
+        np.testing.assert_allclose(scaled, data * 2.0 / 255, atol=1e-4)
 
 
 if __name__ == "__main__":
