@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT / "tools" / "ci_build"))
 test_resume = importlib.import_module("test_resume")
 
 CTEST = shutil.which("ctest")
+BASH = shutil.which("bash")
 RESUME_ENV = {"ORT_DISABLE_TEST_RESUME": "", "ORT_TEST_BUILD_ARTIFACT_ID": "12345", "GITHUB_STEP_SUMMARY": ""}
 
 
@@ -588,7 +589,7 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
             "inputs.build_config == 'Debug' && 'success' || 'skipped'", gate["steps"][0]["env"]["EXPECTED_TEST_RESULT"]
         )
 
-    @unittest.skipUnless(shutil.which("bash"), "Bash is required for the Wasm launcher fixture")
+    @unittest.skipUnless(BASH, "Bash is required for the Wasm launcher fixture")
     def test_wasm_node_launcher_matches_cmake_selection(self):
         jobs = yaml.safe_load(
             (ROOT / ".github/workflows/linux-wasm-ci-build-and-test-workflow.yml").read_text(encoding="utf-8")
@@ -638,18 +639,25 @@ python() { :; }
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as td:
                 script = fixture + stage + relocate + run + "\n./wasm-node"
                 result = subprocess.run(
-                    ["bash", "-ec", script],
+                    [BASH, "--noprofile", "--norc", "-ec", script],
                     cwd=td,
                     env={**os.environ, "mode": mode},
                     check=False,
                     capture_output=True,
                     text=True,
                 )
-                if expected is None:
-                    self.assertNotEqual(result.returncode, 0)
+                diagnostics = f"{BASH}\nstdout: {result.stdout}\nstderr: {result.stderr}"
+                self.assertEqual(result.returncode, 1 if expected is None else 0, diagnostics)
+                if mode == "mixed":
+                    self.assertIn(
+                        "Expected both Wasm tests to use the same Node executable", result.stdout, diagnostics
+                    )
+                elif mode == "swapped":
+                    relocated = Path(td) / "wasm-tests" / "CTestTestfile.cmake"
+                    self.assertTrue(relocated.is_file(), diagnostics)
+                    self.assertIn('"--entry=onnxruntime_test_all"', relocated.read_text(encoding="utf-8"), diagnostics)
                 else:
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(result.stdout.strip(), expected)
+                    self.assertEqual(result.stdout.strip(), expected, diagnostics)
 
     def test_browser_suites_have_matching_build_and_execution_conditions(self):
         jobs = yaml.safe_load((ROOT / ".github/workflows/windows-web-ci-workflow.yml").read_text(encoding="utf-8"))[
