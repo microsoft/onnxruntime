@@ -301,6 +301,8 @@ void RunUniformCases(gsl::span<const UniformCase> cases, bool fp16_subnormals_pr
               : 0.0;
       const bool has_substantial_fp16_subnormals = (span > 0.0) && (fp16_subnormal_overlap >= 0.1 * span);
       const bool has_fp16_subnormal_ftz_distortion = (span > 0.0) && (fp16_subnormal_overlap >= 0.01 * span);
+      const bool within_dtype_range =
+          (tc.expected_dtype != TensorProto::FLOAT16) || (low_d >= -65504.0 && high_d <= 65504.0);
 
       if (has_substantial_fp16_subnormals && fp16_subnormals_preserved && expected_size >= 1024) {
         const float min_normal = std::ldexp(1.0f, -14);
@@ -314,7 +316,7 @@ void RunUniformCases(gsl::span<const UniformCase> cases, bool fp16_subnormals_pr
         EXPECT_GT(subnormal_count, 0u);
       }
 
-      if (expected_size >= 8 && span >= 16.0 * approx_ulp &&
+      if (within_dtype_range && expected_size >= 8 && span >= 16.0 * approx_ulp &&
           (!has_fp16_subnormal_ftz_distortion || fp16_subnormals_preserved)) {
         std::vector<float> sorted = values;
         std::sort(sorted.begin(), sorted.end());
@@ -322,7 +324,7 @@ void RunUniformCases(gsl::span<const UniformCase> cases, bool fp16_subnormals_pr
         EXPECT_GT(distinct_count, std::min<size_t>(expected_size / 2u, 64u));
       }
 
-      if (expected_low < 0.0f && expected_high > 0.0f && expected_size >= 128 &&
+      if (within_dtype_range && expected_low < 0.0f && expected_high > 0.0f && expected_size >= 128 &&
           -low_d >= 0.05 * span && high_d >= 0.05 * span && span >= 16.0 * approx_ulp) {
         size_t neg_count = 0;
         size_t pos_count = 0;
@@ -337,7 +339,7 @@ void RunUniformCases(gsl::span<const UniformCase> cases, bool fp16_subnormals_pr
         EXPECT_GT(pos_count, 0u);
       }
 
-      if (expected_size >= 1024 && span >= 16.0 * approx_ulp &&
+      if (within_dtype_range && expected_size >= 1024 && span >= 16.0 * approx_ulp &&
           (!has_fp16_subnormal_ftz_distortion || fp16_subnormals_preserved)) {
         double sum = 0.0;
         for (float v : values) {
@@ -376,6 +378,7 @@ TEST(WebGpuRandomTest, RandomNormalAndLike) {
       {"Normal_DefaultAttrs_Opset7", 7, LikeInputType::kNone, std::nullopt, TensorProto::FLOAT, {128, 128}, std::nullopt, std::nullopt, std::nullopt},
       {"Normal_UnseededCustomAttrs", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {128, 128}, 5.0f, 2.0f, std::nullopt},
       {"Normal_ZeroScale", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {17}, 3.25f, 0.0f, 42.0f},
+      {"Normal_NegZeroScale", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {16}, -2.25f, -0.0f, 42.0f},
       {"Normal_SmallTail1", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {1}, 0.0f, 1.0f, 11.0f},
       {"Normal_SmallTail3", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {3}, 0.0f, 1.0f, 13.0f},
       {"Normal_Scalar", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {}, -0.5f, 2.0f, 14.0f},
@@ -404,6 +407,8 @@ TEST(WebGpuRandomTest, RandomNormalAndLikeFP16) {
 
 TEST(WebGpuRandomTest, RandomUniformAndLike) {
   const float tiny_base = std::ldexp(1.0f, -102);
+  const float flt_min = std::numeric_limits<float>::min();
+  const float flt_max = std::numeric_limits<float>::max();
   const std::vector<UniformCase> cases = {
       {"Uniform_FP32_Vectorized_Opset7", 7, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {256, 256}, 0.0f, 10.0f, 123.0f},
       {"Uniform_FP32_Vectorized_Opset22", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {256, 256}, -8.0f, 4.0f, 456.0f},
@@ -434,6 +439,21 @@ TEST(WebGpuRandomTest, RandomUniformAndLike) {
       {"Uniform_FP32_SmallSpan_NearFltMin", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {4096}, std::numeric_limits<float>::min(), 2.0f * std::numeric_limits<float>::min(), 107.0f},
       {"UniformLike_FP32_SmallSpan_NegNearFltMin", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {4095}, -2.0f * std::numeric_limits<float>::min(), -std::numeric_limits<float>::min(), 107.0f},
       {"Uniform_FP32_SmallSpan_CrossZero", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {4096}, -std::ldexp(1.0f, -104), std::ldexp(1.0f, -104), 107.0f},
+      // Huge finite spans that stay on `kDirect` (span <= FLT_MAX); guards against `(r >> 8) * span` overflow.
+      {"Uniform_FP32_DirectMaxFiniteSpan_NegToZero", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {4096}, -flt_max, 0.0f, 107.0f},
+      {"UniformLike_FP32_DirectMaxFiniteSpan_ZeroToPos", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {4095}, 0.0f, flt_max, 107.0f},
+      {"Uniform_FP32_DirectMaxFiniteSpan_Symmetric", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {4096}, -0.5f * flt_max, 0.5f * flt_max, 107.0f},
+      // Exact 2^-102 threshold between `kDirect` and `kScaledPow2`.
+      {"Uniform_FP32_ThresholdDirect_NegToZero", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {4096}, -tiny_base, 0.0f, 107.0f},
+      {"UniformLike_FP32_ThresholdScaled_NegToZero", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {4095}, -std::nextafter(tiny_base, 0.0f), 0.0f, 107.0f},
+      // FP32 subnormal intervals (< FLT_MIN, straddling FLT_MIN, and kDirect with subnormal endpoints).
+      {"Uniform_FP32_Subnormal_Positive", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {4096}, 0.25f * flt_min, flt_min, 107.0f},
+      {"UniformLike_FP32_Subnormal_ToZero", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {4095}, -0.5f * flt_min, 0.0f, 107.0f},
+      {"Uniform_FP32_Subnormal_FromZero", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {4096}, 0.0f, flt_min, 107.0f},
+      {"Uniform_FP32_Subnormal_CrossNormal", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {4096}, 0.5f * flt_min, 2.0f * flt_min, 107.0f},
+      {"UniformLike_FP32_Subnormal_Deep", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {4095}, std::ldexp(1.0f, -140), std::ldexp(1.0f, -130), 107.0f},
+      {"Uniform_FP32_Direct_SubnormalLow", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {4096}, 0.5f * flt_min, 1.0f, 107.0f},
+      {"UniformLike_FP32_Direct_SubnormalHigh", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {4095}, -1.0f, -0.5f * flt_min, 107.0f},
   };
   RunUniformCases(cases);
 }
@@ -469,6 +489,11 @@ TEST(WebGpuRandomTest, RandomUniformAndLikeFP16) {
       // Empty outputs remain valid even when the interval contains no finite FLOAT16 value.
       {"Uniform_FP16_Empty_NoValidHalf", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {0, 4}, 1.0001f, 1.0002f, 107.0f},
       {"UniformLike_FP16_Empty_AboveMax", 22, LikeInputType::kFloat16, std::nullopt, TensorProto::FLOAT16, {0, 3}, 70000.0f, 80000.0f, 107.0f},
+      // Saturation/overflow/tiny-cross-zero FLOAT16 boundary regressions.
+      {"Uniform_FP16_MaxFiniteClamp", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {256}, 65504.0f, 70000.0f, 107.0f},
+      {"UniformLike_FP16_MinFiniteClamp", 22, LikeInputType::kFloat16, std::nullopt, TensorProto::FLOAT16, {255}, -70000.0f, -65503.0f, 107.0f},
+      {"Uniform_FP16_OverflowSpan", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {4096}, -2e38f, 2e38f, 107.0f},
+      {"UniformLike_FP16_SmallSpan_CrossZero", 22, LikeInputType::kFloat16, std::nullopt, TensorProto::FLOAT16, {255}, -std::ldexp(1.0f, -105), std::ldexp(1.0f, -105), 107.0f},
   };
   RunUniformCases(cases, fp16_subnormals_preserved);
 
@@ -491,6 +516,8 @@ TEST(WebGpuRandomTest, RandomUniformAndLikeFP16) {
       {"Uniform_FP16_EqualNarrowBounds", false, {16}, 1.0001f, 1.0001f, "requires finite bounds with low < high"},
       {"Uniform_FP16_EqualAboveMax", false, {16}, 70000.0f, 70000.0f, "requires finite bounds with low < high"},
       {"UniformLike_FP16_ReversedAboveMax", true, {15}, 80000.0f, 70000.0f, "requires finite bounds with low < high"},
+      {"Uniform_FP16_ExcludedNegMax", false, {16}, -70000.0f, -65504.0f, "contains no finite FLOAT16 value"},
+      {"UniformLike_FP16_LowJustAboveMax", true, {15}, std::nextafter(65504.0f, std::numeric_limits<float>::infinity()), 70000.0f, "contains no finite FLOAT16 value"},
   };
   for (const auto& tc : invalid_cases) {
     SCOPED_TRACE(tc.name);

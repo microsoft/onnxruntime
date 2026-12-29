@@ -84,6 +84,7 @@ float StepUpFloat16(MLFloat16 value) noexcept {
 }
 
 constexpr int kSmallSpanShift = 64;
+constexpr int kSampleBits = 24;
 
 struct UniformParams {
   float scale;
@@ -132,17 +133,18 @@ UniformParams ComputeUniformParams(float low, float high, int32_t dtype) noexcep
     params.scale = step;
     params.bias = mid;
   } else if (span_d < min_direct_span_d) {
-    // Guard small spans against fast-math reassociation of `(r >> 8u) * 2^-24 * span` into
-    // `(r >> 8u) * (span * 2^-24)`, where `span * 2^-24 < FLT_MIN` flushes to zero on FTZ GPUs.
-    // Computing `span_d` in double also avoids flushing normal-bound differences on host CPUs with FTZ set.
-    // Since `span < 2^-102` implies `|low|, |high| < 2^-78`, scaling both by `2^64` is exact and
-    // keeps `span * 2^64 * 2^-24 >= 2^-109 >> FLT_MIN`.
+    // Pre-scale `span` by `2^(64 - 24)` (`>= 2^-109 >> FLT_MIN`) and clamp in the `2^64`-scaled domain
+    // so there is no reassociable two-multiply product and all `f32` `min`/`max` operands stay normal
+    // (`>= 2^-85`) before `unscale_pow2_64`. Computing `span_d` in double also avoids flushing
+    // normal-bound differences on host CPUs with FTZ set.
     params.scale_mode = UniformScaleMode::kScaledPow2;
-    params.scale = static_cast<float>(std::ldexp(span_d, kSmallSpanShift));
+    params.scale = static_cast<float>(std::ldexp(span_d, kSmallSpanShift - kSampleBits));
     params.bias = static_cast<float>(std::ldexp(low_d, kSmallSpanShift));
   } else {
+    // Pre-scale by `2^-24` on the host so the shader performs a single FMA `sample * scale + bias`,
+    // preventing fast-math reassociation into `(f32(r >> 8u) * span) * 2^-24` (overflows when `span > 2^104`).
     params.scale_mode = UniformScaleMode::kDirect;
-    params.scale = span;
+    params.scale = std::ldexp(span, -kSampleBits);
     params.bias = low;
   }
 
@@ -175,24 +177,27 @@ UniformParams ComputeUniformParams(float low, float high, int32_t dtype) noexcep
     params.max_val = std::nextafter(high, low);
   }
 
-  // Only replace values that flush to zero on FTZ GPUs when 0 is excluded from [low, high),
-  // clamped outputs can actually reach the subnormal band (-min_normal, +min_normal),
-  // and a normal representable replacement exists within [low, high).
-  constexpr float kMaxUnitSample = 1.0f - (1.0f / 16777216.0f);
-  float max_upper_clamped = params.max_val;
-  if (params.scale_mode != UniformScaleMode::kCenteredInt) {
-    const float upper_raw = std::fmax(kMaxUnitSample * params.scale + params.bias,
-                                      std::fma(kMaxUnitSample, params.scale, params.bias));
-    const float upper_unscaled =
-        (params.scale_mode == UniformScaleMode::kScaledPow2)
-            ? static_cast<float>(std::ldexp(static_cast<double>(upper_raw), -kSmallSpanShift))
-            : upper_raw;
-    max_upper_clamped = std::fmin(params.max_val, upper_unscaled);
-  }
-  if (high <= 0.0f && max_upper_clamped > -min_normal && low <= -min_normal && -min_normal < high) {
-    params.zero_replacement = -min_normal;
-  } else if (low > 0.0f && params.min_val < min_normal && low <= min_normal && min_normal < high) {
-    params.zero_replacement = min_normal;
+  if (params.scale_mode == UniformScaleMode::kScaledPow2) {
+    // Clamp in the 2^64-scaled domain where every non-zero float32 endpoint is normal (>= 2^-85),
+    // avoiding FTZ/DAZ flushing in min/max/== before `unscale_pow2_64` produces the final IEEE-754 bits.
+    params.min_val = static_cast<float>(std::ldexp(static_cast<double>(params.min_val), kSmallSpanShift));
+    params.max_val = static_cast<float>(std::ldexp(static_cast<double>(params.max_val), kSmallSpanShift));
+  } else {
+    // Only replace values that flush to zero on FTZ GPUs when 0 is excluded from [low, high),
+    // clamped outputs can actually reach the subnormal band (-min_normal, +min_normal),
+    // and a normal representable replacement exists within [low, high).
+    float max_upper_clamped = params.max_val;
+    if (params.scale_mode == UniformScaleMode::kDirect) {
+      constexpr float kMaxIntSample = static_cast<float>((1u << kSampleBits) - 1u);
+      const float upper_raw = std::fmax(kMaxIntSample * params.scale + params.bias,
+                                        std::fma(kMaxIntSample, params.scale, params.bias));
+      max_upper_clamped = std::fmin(params.max_val, upper_raw);
+    }
+    if (high <= 0.0f && max_upper_clamped > -min_normal && low <= -min_normal && -min_normal < high) {
+      params.zero_replacement = -min_normal;
+    } else if (low > 0.0f && params.min_val < min_normal && low <= min_normal && min_normal < high) {
+      params.zero_replacement = min_normal;
+    }
   }
 
   return params;
@@ -365,15 +370,18 @@ fn unscale_pow2_64(scaled: vec4<f32>) -> vec4<f32> {
   } else {
     if (scale_mode_ == UniformScaleMode::kCenteredInt) {
       body << "  let sample = vec4<f32>(vec4<i32>(r >> vec4<u32>(8u)) - vec4<i32>(8388608i));\n"
-           << "  let raw = sample * uniforms.scale + uniforms.bias;\n";
+           << "  let raw = sample * uniforms.scale + uniforms.bias;\n"
+           << "  let clamped = min(max(raw, vec4<f32>(uniforms.min_val)), vec4<f32>(uniforms.max_val));\n";
     } else if (scale_mode_ == UniformScaleMode::kScaledPow2) {
-      body << "  let sample = vec4<f32>(r >> vec4<u32>(8u)) * (1.0 / 16777216.0);\n"
-           << "  let raw = unscale_pow2_64(sample * uniforms.scale + uniforms.bias);\n";
+      body << "  let sample = vec4<f32>(r >> vec4<u32>(8u));\n"
+           << "  let scaled_raw = sample * uniforms.scale + uniforms.bias;\n"
+           << "  let scaled_clamped = min(max(scaled_raw, vec4<f32>(uniforms.min_val)), vec4<f32>(uniforms.max_val));\n"
+           << "  let clamped = unscale_pow2_64(scaled_clamped);\n";
     } else {
-      body << "  let sample = vec4<f32>(r >> vec4<u32>(8u)) * (1.0 / 16777216.0);\n"
-           << "  let raw = sample * uniforms.scale + uniforms.bias;\n";
+      body << "  let sample = vec4<f32>(r >> vec4<u32>(8u));\n"
+           << "  let raw = sample * uniforms.scale + uniforms.bias;\n"
+           << "  let clamped = min(max(raw, vec4<f32>(uniforms.min_val)), vec4<f32>(uniforms.max_val));\n";
     }
-    body << "  let clamped = min(max(raw, vec4<f32>(uniforms.min_val)), vec4<f32>(uniforms.max_val));\n";
     if (has_zero_replacement_) {
       body << "  let converted = vec4<output_element_t>(clamped);\n"
            << "  let out_values = select(converted, vec4<output_element_t>(output_element_t(uniforms.zero_replacement)),\n"
@@ -435,6 +443,8 @@ Status RandomBase::ComputeRandom(ComputeContext& context,
 
   const int64_t size = shape.Size();
   ORT_RETURN_IF_NOT(size >= 0, "Invalid negative output tensor size: ", size);
+  ORT_RETURN_IF_NOT(size <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max()),
+                    "Random output tensor size exceeds WebGPU supported maximum: ", size);
 
   Tensor* output_tensor = context.Output(0, shape);
   ORT_RETURN_IF(output_tensor == nullptr, "Failed to allocate output tensor.");
@@ -445,9 +455,6 @@ Status RandomBase::ComputeRandom(ComputeContext& context,
   if (size == 0) {
     return Status::OK();
   }
-
-  ORT_RETURN_IF_NOT(size <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max()),
-                    "Random output tensor size exceeds WebGPU supported maximum: ", size);
 
   const uint32_t output_size = static_cast<uint32_t>(size);
   const uint32_t vec_size = static_cast<uint32_t>((static_cast<uint64_t>(output_size) + 3u) / 4u);

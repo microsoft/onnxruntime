@@ -20,9 +20,9 @@ enum class RandomDistribution {
 };
 
 enum class UniformScaleMode : uint32_t {
-  kDirect = 0,       // Finite normal-step span: sample * scale + bias
-  kCenteredInt = 1,  // Overflowing span (high - low == +Inf): centered int sample * step + mid
-  kScaledPow2 = 2,   // Tiny span (< 2^-102): bitcast-unscale(sample * (span * 2^64) + (low * 2^64), -64)
+  kDirect = 0,       // Finite normal-step span: (r >> 8) * (span * 2^-24) + low
+  kCenteredInt = 1,  // Overflowing span (high - low == +Inf): ((r >> 8) - 2^23) * step + mid
+  kScaledPow2 = 2,   // Tiny span (< 2^-102): bitcast-unscale(clamp((r >> 8) * (span * 2^40) + low * 2^64), -64)
 };
 
 class RandomProgram final : public Program<RandomProgram> {
