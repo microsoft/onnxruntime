@@ -10,7 +10,7 @@
 #param output_final_state
 #use .getByOffset .setByOffset
 
-fn gdnSingleSubgroup(local_idx: u32, workgroup_idx: u32) {
+fn gdnSingleSubgroup(lane: u32, workgroup_idx: u32) {
   let value_tiles = uniforms.head_size_v / VALUE_CHANNELS_PER_WORKGROUP;
   if (workgroup_idx >= uniforms.batch_size * uniforms.num_heads_v * value_tiles) {
     return;
@@ -19,7 +19,7 @@ fn gdnSingleSubgroup(local_idx: u32, workgroup_idx: u32) {
   let value_head = (workgroup_idx / value_tiles) % uniforms.num_heads_v;
   let batch = workgroup_idx / (value_tiles * uniforms.num_heads_v);
   let query_head = value_head / (uniforms.num_heads_v / uniforms.num_heads_q);
-  let key_start = local_idx * 4u;
+  let key_start = lane * 4u;
   var state: array<vec4<f32>, VALUE_CHANNELS_PER_WORKGROUP>;
 #if has_initial_state
   for (var channel = 0u; channel < VALUE_CHANNELS_PER_WORKGROUP; channel++) {
@@ -59,7 +59,7 @@ fn gdnSingleSubgroup(local_idx: u32, workgroup_idx: u32) {
     q *= inverseSqrt(subgroupAdd(dot(q, q)) + 1e-12);
     var gate = 0.0f;
     var beta_value = 0.0f;
-    if (local_idx == 0u) {
+    if (lane == 0u) {
 #if use_packed_params
       gate = exp(parameters.getByOffset((token * uniforms.num_heads_v + value_head) * 2u));
       beta_value = parameters.getByOffset((token * uniforms.num_heads_v + value_head) * 2u + 1u);
@@ -94,7 +94,7 @@ fn gdnSingleSubgroup(local_idx: u32, workgroup_idx: u32) {
       result[channel] = (projected_value + deltas[channel] * key_query_value) * uniforms.scale;
       state[channel] += k * deltas[channel];
     }
-    if (local_idx == 0u) {
+    if (lane == 0u) {
 #if vectorized_value_io
       output.setByOffset(value_vector_offset, output_value_t(result));
 #else
@@ -108,7 +108,7 @@ fn gdnSingleSubgroup(local_idx: u32, workgroup_idx: u32) {
     let slot = token - first;
     if (slot < captured) {
       let row_base = batch * row_width;
-      if (value_start == 0u && local_idx == 0u) {
+      if (value_start == 0u && lane == 0u) {
         state_update.setByOffset(row_base + slot * uniforms.num_heads_v + value_head, gate_value);
       }
       if (value_start == 0u && value_head == query_head * (uniforms.num_heads_v / uniforms.num_heads_q)) {
@@ -118,7 +118,7 @@ fn gdnSingleSubgroup(local_idx: u32, workgroup_idx: u32) {
           state_update.setByOffset(offset, k[component]);
         }
       }
-      if (local_idx == 0u) {
+      if (lane == 0u) {
         for (var channel = 0u; channel < VALUE_CHANNELS_PER_WORKGROUP; channel++) {
           let offset = row_base + delta_offset + (slot * uniforms.num_heads_v + value_head) * uniforms.head_size_v +
                        value_start + channel;

@@ -18,6 +18,7 @@ namespace {
 constexpr uint32_t kValueChannelsPerWorkgroup = 4;
 constexpr uint32_t kParallelPrefillChunkSize = 32;
 constexpr uint32_t kDeltaPrefillChunkSize = 16;
+constexpr uint32_t kMinChunkwisePrefillTokensPerSequence = 32;
 
 GatedDeltaNetUpdateRule ParseUpdateRule(const std::string& rule) {
   if (rule == "linear") return GatedDeltaNetUpdateRule::Linear;
@@ -692,7 +693,8 @@ Status GatedDeltaNet::ComputeInternal(onnxruntime::webgpu::ComputeContext& conte
                                      context.AdapterInfo().vendor == std::string_view{"apple"} &&
                                      update_rule_ == GatedDeltaNetUpdateRule::GatedDelta &&
                                      qwen_gate_ && sigmoid_beta_ && qk_l2_norm_ && !capture_state_updates &&
-                                     total_tokens / batch >= 32 && dk > 0 && dv > 0 && dk <= 128 && dv <= 128 && dk % 4 == 0 &&
+                                     total_tokens / batch >= kMinChunkwisePrefillTokensPerSequence &&
+                                     dk > 0 && dv > 0 && dk <= 128 && dv <= 128 && dk % 4 == 0 &&
                                      delta_workspace_bytes <= delta_workspace_cap && max_storage_buffers >= 5 &&
                                      delta_workgroup_bytes <= context.DeviceLimits().maxComputeWorkgroupStorageSize &&
                                      fits_single_binding(delta_prepared_elements * sizeof(float)) &&
@@ -978,16 +980,21 @@ Status GatedDeltaNet::ComputeInternal(onnxruntime::webgpu::ComputeContext& conte
 
   const bool vectorized_value_io = !use_packed_qkv && dv % kValueChannelsPerWorkgroup == 0;
   const int value_io_components = vectorized_value_io ? onnxruntime::narrow<int>(kValueChannelsPerWorkgroup) : 1;
-  const bool subgroup_reductions = detail::SupportsAppleGdnSubgroups(
-                                       context.AdapterInfo().vendor, context.AdapterInfo().backendType,
-                                       context.AdapterInfo().subgroupMinSize, context.AdapterInfo().subgroupMaxSize,
-                                       context.DeviceLimits(), workgroup_size) &&
-                                   context.HasFeature(wgpu::FeatureName::Subgroups);
-  const bool single_subgroup = subgroup_reductions && !decay_per_key_dim && !kda_gate_ &&
+  const auto& adapter = context.AdapterInfo();
+  const bool apple_subgroups = detail::SupportsAppleGdnSubgroups(
+                                   adapter.vendor, adapter.backendType, adapter.subgroupMinSize,
+                                   adapter.subgroupMaxSize) &&
+                               context.HasFeature(wgpu::FeatureName::Subgroups);
+  // The single-subgroup kernel is faster throughout the short-update range on Metal.
+  // Use the same average sequence length as the chunkwise prefill check for ragged batches.
+  const bool single_subgroup = apple_subgroups && !decay_per_key_dim && !kda_gate_ &&
                                dk == 128 && dv == 128 &&
-                               total_tokens <= batch * 8 &&
+                               sequence_length < kMinChunkwisePrefillTokensPerSequence &&
                                update_rule_ == GatedDeltaNetUpdateRule::GatedDelta &&
                                qwen_gate_ && sigmoid_beta_ && qk_l2_norm_;
+  const bool subgroup_reductions = !single_subgroup && apple_subgroups &&
+                                   workgroup_size >= 32 && workgroup_size <= 1024 &&
+                                   context.HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName::SubgroupId);
   const uint32_t recurrent_workgroup_size = single_subgroup ? 32u : workgroup_size;
   GatedDeltaNetProgram program{update_rule_, cu_seqlens != nullptr, initial_state != nullptr, state_alias,
                                final_state != nullptr, qwen_gate_, kda_gate_, decay_per_key_dim,
@@ -1014,6 +1021,7 @@ Status GatedDeltaNet::ComputeInternal(onnxruntime::webgpu::ComputeContext& conte
   }
   if (capture_state_updates) program.AddOutput({state_update, ProgramTensorMetadataDependency::None});
   program
+      .SetUseSubgroupId(subgroup_reductions)
       .SetDispatchGroupSize(onnxruntime::narrow<uint32_t>(batch * hv) * value_tiles)
       .SetWorkgroupSize(recurrent_workgroup_size)
       .CacheHint(static_cast<int>(update_rule_), cu_seqlens != nullptr, initial_state != nullptr, state_alias,

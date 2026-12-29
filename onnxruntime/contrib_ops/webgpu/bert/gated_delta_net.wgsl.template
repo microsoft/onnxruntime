@@ -22,9 +22,7 @@
 
 const VALUE_CHANNELS_PER_WORKGROUP: u32 = value_channels_per_workgroup;
 #if subgroup_reductions
-const REDUCTION_RESULT_INDEX = workgroup_size_x / 32u;
-#else
-const REDUCTION_RESULT_INDEX = 0u;
+const SUBGROUP_COUNT = workgroup_size_x / 32u;
 #endif
 var<workgroup> retrieved: array<f32, workgroup_size_x * VALUE_CHANNELS_PER_WORKGROUP>;
 var<workgroup> pre_output: array<f32, workgroup_size_x * VALUE_CHANNELS_PER_WORKGROUP>;
@@ -59,7 +57,7 @@ fn gdn_sigmoid(x: f32) -> f32 {
 
 $MAIN {
 #if single_subgroup
-  gdnSingleSubgroup(local_idx, workgroup_idx);
+  gdnSingleSubgroup(sg_id, workgroup_idx);
 #else
   let workgroup = workgroup_idx;
   let num_value_tiles = (uniforms.head_size_v + VALUE_CHANNELS_PER_WORKGROUP - 1u) / VALUE_CHANNELS_PER_WORKGROUP;
@@ -69,7 +67,11 @@ $MAIN {
   let value_start = (workgroup % num_value_tiles) * VALUE_CHANNELS_PER_WORKGROUP;
   let value_head = (workgroup / num_value_tiles) % uniforms.num_heads_v;
   let batch = workgroup / (num_value_tiles * uniforms.num_heads_v);
+#if subgroup_reductions
+  let key_index = subgroup_index * 32u + sg_id;
+#else
   let key_index = local_idx;
+#endif
   let query_head = value_head / (uniforms.num_heads_v / uniforms.num_heads_q);
   var state: array<f32, VALUE_CHANNELS_PER_WORKGROUP>;
   if (key_index < uniforms.head_size_qk) {
@@ -125,13 +127,13 @@ $MAIN {
     let key_sum = subgroupAdd(key_value * key_value);
     let query_sum = subgroupAdd(query_value * query_value);
     if (sg_id == 0u) {
-      key_norm[key_index / 32u] = key_sum;
-      query_norm[key_index / 32u] = query_sum;
+      key_norm[subgroup_index] = key_sum;
+      query_norm[subgroup_index] = query_sum;
     }
     workgroupBarrier();
-    let norm_index = min(sg_id, REDUCTION_RESULT_INDEX - 1u);
-    total_key = subgroupAdd(select(0.0f, key_norm[norm_index], sg_id < REDUCTION_RESULT_INDEX));
-    total_query = subgroupAdd(select(0.0f, query_norm[norm_index], sg_id < REDUCTION_RESULT_INDEX));
+    let norm_index = min(sg_id, SUBGROUP_COUNT - 1u);
+    total_key = subgroupAdd(select(0.0f, key_norm[norm_index], sg_id < SUBGROUP_COUNT));
+    total_query = subgroupAdd(select(0.0f, query_norm[norm_index], sg_id < SUBGROUP_COUNT));
 #else
     key_norm[key_index] = key_value * key_value;
     query_norm[key_index] = query_value * query_value;
@@ -208,32 +210,27 @@ $MAIN {
       let retrieved_sum = subgroupAdd(state[value_offset] * key_value);
       let output_sum = subgroupAdd(state[value_offset] * query_value);
       if (sg_id == 0u) {
-        let reduction_offset = value_offset * workgroup_size_x + key_index / 32u;
+        let reduction_offset = value_offset * workgroup_size_x + subgroup_index;
         retrieved[reduction_offset] = retrieved_sum;
         pre_output[reduction_offset] = output_sum;
       }
     }
     let key_query_sum = subgroupAdd(key_value * query_value);
     if (sg_id == 0u) {
-      key_query[key_index / 32u] = key_query_sum;
+      key_query[subgroup_index] = key_query_sum;
     }
     workgroupBarrier();
-    // Masked lanes must not read the separate final-sum slot while it is written.
-    let partial_index = min(sg_id, REDUCTION_RESULT_INDEX - 1u);
+    let partial_index = min(sg_id, SUBGROUP_COUNT - 1u);
+    var retrieved_totals: array<f32, VALUE_CHANNELS_PER_WORKGROUP>;
+    var output_totals: array<f32, VALUE_CHANNELS_PER_WORKGROUP>;
     for (var value_offset = 0u; value_offset < VALUE_CHANNELS_PER_WORKGROUP; value_offset++) {
       let reduction_offset = value_offset * workgroup_size_x;
-      let retrieved_sum = subgroupAdd(select(0.0f, retrieved[reduction_offset + partial_index], sg_id < REDUCTION_RESULT_INDEX));
-      let output_sum = subgroupAdd(select(0.0f, pre_output[reduction_offset + partial_index], sg_id < REDUCTION_RESULT_INDEX));
-      if (key_index == 0u) {
-        retrieved[reduction_offset + REDUCTION_RESULT_INDEX] = retrieved_sum;
-        pre_output[reduction_offset + REDUCTION_RESULT_INDEX] = output_sum;
-      }
+      retrieved_totals[value_offset] =
+          subgroupAdd(select(0.0f, retrieved[reduction_offset + partial_index], sg_id < SUBGROUP_COUNT));
+      output_totals[value_offset] =
+          subgroupAdd(select(0.0f, pre_output[reduction_offset + partial_index], sg_id < SUBGROUP_COUNT));
     }
-    let key_query_total = subgroupAdd(select(0.0f, key_query[partial_index], sg_id < REDUCTION_RESULT_INDEX));
-    if (key_index == 0u) {
-      key_query[REDUCTION_RESULT_INDEX] = key_query_total;
-    }
-    workgroupBarrier();
+    let key_query_total = subgroupAdd(select(0.0f, key_query[partial_index], sg_id < SUBGROUP_COUNT));
 #else
     for (var value_offset = 0u; value_offset < VALUE_CHANNELS_PER_WORKGROUP; value_offset++) {
       let reduction_offset = value_offset * workgroup_size_x + key_index;
@@ -282,7 +279,11 @@ $MAIN {
         if (value_index < uniforms.head_size_v) {
           var retrieved_value = 0.0;
 #if update_rule == 2 || update_rule == 3
-          retrieved_value = retrieved[value_offset * workgroup_size_x + REDUCTION_RESULT_INDEX];
+#if subgroup_reductions
+          retrieved_value = retrieved_totals[value_offset];
+#else
+          retrieved_value = retrieved[value_offset * workgroup_size_x];
+#endif
 #endif
 #if vectorized_value_io
           delta[value_offset] = beta_value * (value_vector[value_offset] - retrieved_value);
@@ -291,9 +292,12 @@ $MAIN {
               (token * uniforms.num_heads_v + value_head) * uniforms.head_size_v + value_index;
           delta[value_offset] = beta_value * (f32(value.getByOffset(value_tensor_offset)) - retrieved_value);
 #endif
+#if subgroup_reductions
+          let output_value = (output_totals[value_offset] + delta[value_offset] * key_query_total) * uniforms.scale;
+#else
           let output_value =
-              (pre_output[value_offset * workgroup_size_x + REDUCTION_RESULT_INDEX] +
-               delta[value_offset] * key_query[REDUCTION_RESULT_INDEX]) * uniforms.scale;
+              (pre_output[value_offset * workgroup_size_x] + delta[value_offset] * key_query[0]) * uniforms.scale;
+#endif
 #if vectorized_value_io
           output_vector[value_offset] = output_value;
 #else

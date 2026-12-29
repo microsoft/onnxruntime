@@ -21,14 +21,11 @@ using namespace onnxruntime::webgpu;
 
 namespace detail {
 
+// The FP32 recurrent specialization is qualified on native Metal, not browser WebGPU.
 inline bool SupportsAppleGdnSubgroups(std::string_view vendor, wgpu::BackendType backend,
-                                      uint32_t subgroup_min, uint32_t subgroup_max,
-                                      const wgpu::Limits& limits, uint32_t threads) {
+                                      uint32_t subgroup_min, uint32_t subgroup_max) {
   return vendor == "apple" && backend == wgpu::BackendType::Metal &&
-         subgroup_min == 32 && subgroup_max == 32 && threads >= 32 && threads <= 1024 &&
-         (threads % 32) == 0 &&
-         limits.maxComputeWorkgroupSizeX >= threads &&
-         limits.maxComputeInvocationsPerWorkgroup >= threads;
+         subgroup_min == 32 && subgroup_max == 32;
 }
 
 }  // namespace detail
@@ -90,7 +87,7 @@ class GatedDeltaNetProgram final : public Program<GatedDeltaNetProgram> {
                        bool kda_gate, bool decay_per_key_dim, bool dt_bias_per_key_dim,
                        bool sigmoid_beta, bool qk_l2_norm, bool use_packed_params, bool capture_state_updates,
                        bool vectorized_value_io, bool subgroup_reductions, bool single_subgroup)
-      : Program{"GatedDeltaNet"},
+      : Program{single_subgroup ? "GatedDeltaNetSingleSubgroup" : "GatedDeltaNet"},
         update_rule_(update_rule),
         has_cu_seqlens_(has_cu_seqlens),
         has_initial_state_(has_initial_state),
