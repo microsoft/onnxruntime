@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <string>
 #include <string_view>
@@ -77,6 +78,22 @@ void RunRouterExhaustedCandidates() {
       selected.push_back(e);
     }
     RunRouterCase<T>(bias, 8, 2, selected, top_k);
+  }
+}
+
+// The lowest finite score is a valid score, not a mark of an excluded expert: such experts can be selected, and a group
+// of them ranks last. 128 experts in 8 groups take the specialized CUDA kernel, 12 in 3 groups the general one.
+template <typename T>
+void RunRouterLowestScores() {
+  for (auto [n_group, experts_per_group] : {std::pair<int64_t, int64_t>{8, 16}, {3, 4}}) {
+    const int64_t experts = n_group * experts_per_group;
+    std::vector<float> bias(static_cast<size_t>(experts), std::numeric_limits<float>::lowest());
+    RunRouterCase<T>(bias, n_group, 2, {0});
+
+    bias[static_cast<size_t>(experts_per_group)] = bias[static_cast<size_t>(experts_per_group + 1)] = -2.0f;
+    std::vector<int64_t> second_group(static_cast<size_t>(experts_per_group));
+    std::iota(second_group.begin(), second_group.end(), experts_per_group);
+    RunRouterCase<T>(bias, n_group, 2, second_group, experts);
   }
 }
 
@@ -278,6 +295,12 @@ TEST(MoEGroupRouterTest, SpecializedPathExhaustedCandidates) {
   RunRouterExhaustedCandidates<float>();
   RunRouterExhaustedCandidates<MLFloat16>();
   RunRouterExhaustedCandidates<BFloat16>();
+}
+
+TEST(MoEGroupRouterTest, LowestFiniteScoresAreCandidates) {
+  RunRouterLowestScores<float>();
+  RunRouterLowestScores<MLFloat16>();
+  RunRouterLowestScores<BFloat16>();
 }
 
 TEST(MoEGroupRouterTest, GeneralAndSpecializedPathsFloat16) {
