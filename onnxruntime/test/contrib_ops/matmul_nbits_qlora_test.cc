@@ -3,12 +3,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <mutex>
 #include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <utility>
-
-#include <gsl/util>
 
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/providers/provider_test_utils.h"
@@ -984,25 +983,35 @@ bool HasAdrenoWave128DP4A(int device_id) {
 void RunAdrenoQLoRAWithDispatchCheck(OpTester& test, std::unique_ptr<IExecutionProvider> ep,
                                      std::string_view program) {
   ASSERT_NE(ep, nullptr);
+  struct DispatchLog {
+    std::mutex mutex;
+    std::vector<std::string> programs;
+  } log;
   SessionOptions session_options;
   session_options.session_log_severity_level = static_cast<int>(logging::Severity::kINFO);
+  session_options.user_logging_param = &log;
+  session_options.user_logging_function = [](void* param, OrtLoggingLevel, const char*, const char*, const char*,
+                                             const char* message) {
+    constexpr std::string_view prefix = "Starting program \"";
+    if (message != nullptr && std::string_view{message}.starts_with(prefix)) {
+      const auto key = std::string_view{message}.substr(prefix.size());
+      auto& log = *static_cast<DispatchLog*>(param);
+      std::lock_guard lock(log.mutex);
+      log.programs.emplace_back(key.substr(0, key.find_first_of("[:\"")));
+    }
+  };
   ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
   std::vector<std::unique_ptr<IExecutionProvider>> eps;
   eps.push_back(std::move(ep));
-  std::string logs;
-  {
-    testing::internal::CaptureStderr();
-    // The shared FP16 skip listener can unwind through test.Run().
-    const auto stop_capture = gsl::finally([&logs] { logs = testing::internal::GetCapturedStderr(); });
-    test.Run(session_options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
-  }
+  test.Run(session_options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
   if (!testing::Test::IsSkipped()) {
-    EXPECT_NE(logs.find(MakeString("Starting program \"", program)), std::string::npos) << logs;
+    EXPECT_NE(std::find(log.programs.begin(), log.programs.end(), program), log.programs.end())
+        << testing::PrintToString(log.programs);
   }
 }
 #endif
 
-template <typename T>
+template <typename T, bool segmented = false>
 void RunAdrenoTiledPrefillUpProjection(bool enable_fp32_accumulation) {
 #if defined(ORT_USE_EP_API_ADAPTERS)
   ORT_UNUSED_PARAMETER(enable_fp32_accumulation);
@@ -1013,14 +1022,29 @@ void RunAdrenoTiledPrefillUpProjection(bool enable_fp32_accumulation) {
                                           enable_fp32_accumulation
                                               ? webgpu::options::kEnableMatmulFp32Accumulation_ON
                                               : webgpu::options::kEnableMatmulFp32Accumulation_OFF));
-  auto ep = WebGpuExecutionProviderWithOptions(options);
+  if constexpr (segmented) {
+    auto ep = DefaultWebGpuExecutionProvider();
+    ASSERT_NE(ep, nullptr);
+    if (!HasAdrenoWave128DP4A(ep->GetDeviceId()) ||
+        webgpu::WebGpuContextFactory::GetContext(ep->GetDeviceId()).DeviceLimits().maxStorageBuffersPerShaderStage < 12) {
+      GTEST_SKIP() << "Requires Qualcomm wave128 DP4A and at least 12 storage bindings.";
+    }
+    ASSERT_STATUS_OK(options.AddConfigEntry(webgpu::options::kMaxStorageBuffersPerShaderStage, "12"));
+  }
+  auto ep = segmented
+                ? WebGpuExecutionProviderWithTestOptions(options, {.max_storage_buffer_binding_size = 256 * 1024})
+                : WebGpuExecutionProviderWithOptions(options);
   ASSERT_NE(ep, nullptr);
   if (!HasAdrenoWave128DP4A(ep->GetDeviceId())) {
     GTEST_SKIP() << "Requires the Qualcomm wave128 DP4A prefill path.";
   }
 
-  // The 16-row, 32-column output tile has a tail in both dimensions.
-  constexpr int64_t m = 129, n = 48, k = 2048, rank = 32, blocks = k / 32;
+  // The segmented FP16 result takes five bindings at 256 KiB per segment.
+  // Binding it twice would need 13 bindings including the three adapter inputs.
+  constexpr int64_t m = segmented ? 1024 : 129;
+  constexpr int64_t n = segmented ? 624 : 48;
+  constexpr int64_t k = segmented ? 128 : 2048;
+  constexpr int64_t rank = 32, blocks = k / 32;
   std::vector<T> x(m * k, T(0.0f)), base_scales(n * blocks), up_scales(n), expected(m * n);
   std::vector<uint8_t> down_weights(rank * k), up_weights(n * rank);
   constexpr float down_scale = 1.0f / 64.0f;
@@ -1103,6 +1127,10 @@ TEST(MatMulNBitsQLoRA, AdrenoTiledPrefillUpProjectionFp16Fp32Accumulation) {
 
 TEST(MatMulNBitsQLoRA, AdrenoTiledPrefillUpProjectionFp32) {
   RunAdrenoTiledPrefillUpProjection<float>(/*enable_fp32_accumulation=*/true);
+}
+
+TEST(MatMulNBitsQLoRA, AdrenoTiledPrefillUpProjectionSegmented) {
+  RunAdrenoTiledPrefillUpProjection<MLFloat16, /*segmented=*/true>(/*enable_fp32_accumulation=*/true);
 }
 
 TEST(MatMulNBitsQLoRA, AdrenoNarrowPrefillFp16UpCancellation) {

@@ -105,7 +105,7 @@ class QLoRABatchedDownProgram final : public Program<QLoRABatchedDownProgram> {
   bool triple_;
 };
 
-// Compute the rank-32 up projection and add it to a separate base output.
+// Compute the rank-32 up projection and add it to the base result.
 class QLoRAOutputProgram final : public Program<QLoRAOutputProgram> {
  public:
   explicit QLoRAOutputProgram(bool acc_f32, bool tiled)
@@ -115,7 +115,7 @@ class QLoRAOutputProgram final : public Program<QLoRAOutputProgram> {
                                           {"N", ProgramUniformVariableDataType::Uint32},
                                           {"M", ProgramUniformVariableDataType::Uint32});
   Status GenerateShaderCode(ShaderHelper& shader) const override {
-    const auto& base = shader.AddInput("base");
+    const auto* base = tiled_ ? nullptr : &shader.AddInput("base");
     const auto& lora_t = shader.AddInput("lora_t", ShaderUsage::None);
     const auto& lora_b = shader.AddInput("lora_b");
     const auto& lora_b_scales = shader.AddInput("lora_b_scales");
@@ -139,11 +139,11 @@ class QLoRAOutputProgram final : public Program<QLoRAOutputProgram> {
           << "let col = col_start + local_idx % 8u * 4u;\n"
           << "if (col < uniforms.N && row < uniforms.size) {\n"
           << "  let offset = row * (uniforms.N / 4u) + col / 4u;\n"
-          << output.SetByOffset("offset", MakeString(base.GetByOffset("offset"), " + qlora_delta4(row, col)"))
+          << output.SetByOffset("offset", MakeString(output.GetByOffset("offset"), " + qlora_delta4(row, col)"))
           << "\n}\n";
       return Status::OK();
     }
-    const auto value = MakeString(base.GetByOffset("global_idx"),
+    const auto value = MakeString(base->GetByOffset("global_idx"),
                                   " + qlora_delta(global_idx / uniforms.N, global_idx % uniforms.N)");
     shader.MainFunctionBody()
         << "if (global_idx >= uniforms.size) { return; }\n"
@@ -195,11 +195,19 @@ QLoRABaseDispatch GetQLoRABaseDispatch(onnxruntime::webgpu::ComputeContext& cont
 Status ApplySeparateQLoRAUp(const Tensor* x, const Tensor* w, const Tensor* s, const Tensor* bq, const Tensor* bs,
                             const Tensor* t, int64_t k, int64_t n, int64_t accuracy_level,
                             onnxruntime::webgpu::ComputeContext& context, Tensor* y, DP4AQuantizedInput* quantized_x) {
-  auto base = context.CreateGPUTensor(y->DataType(), y->Shape());
-  ORT_RETURN_IF_ERROR(ApplyMatMulNBits(x, w, s, nullptr, nullptr, k, n, 32, accuracy_level, 4, context, &base, 0,
+  const auto columns = narrow<uint32_t>(n);
+  const auto rows = narrow<uint32_t>(y->Shape().Size() / n);
+  const bool tiled = UseTiledQLoRAOutput(context, rows, columns);
+  Tensor base_storage;
+  Tensor* base = y;
+  if (!tiled) {
+    base_storage = context.CreateGPUTensor(y->DataType(), y->Shape());
+    base = &base_storage;
+  }
+  ORT_RETURN_IF_ERROR(ApplyMatMulNBits(x, w, s, nullptr, nullptr, k, n, 32, accuracy_level, 4, context, base, 0,
                                        nullptr, 0, quantized_x, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                                        /*active_qlora_base=*/true));
-  return ApplyQLoRAOutput(context, &base, t, bq, bs, y);
+  return ApplyQLoRAOutput(context, base, t, bq, bs, y);
 }
 
 }  // namespace
@@ -262,12 +270,14 @@ Status ApplyQLoRAOutput(onnxruntime::webgpu::ComputeContext& context, const Tens
   const auto size = narrow<uint32_t>(y->Shape().Size());
   const auto columns = narrow<uint32_t>(b->Shape()[0]);
   const auto rows = size / columns;
-  const bool tiled = UseTiledQLoRAOutput(context, rows, columns);
+  const bool tiled = base == y;
   const int components = tiled ? 4 : 1;
   QLoRAOutputProgram program(context.EnableMatmulFp32Accumulation(), tiled);
+  if (!tiled) {
+    program.AddInput({base, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten});
+  }
   program
-      .AddInputs({{base, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten, components},
-                  {t, ProgramTensorMetadataDependency::Type, 4},
+      .AddInputs({{t, ProgramTensorMetadataDependency::Type, 4},
                   {b, ProgramTensorMetadataDependency::Type, 16},
                   {scales, ProgramTensorMetadataDependency::Type}})
       .AddOutput({y, ProgramTensorMetadataDependency::Type, ProgramOutput::Flatten, components})
