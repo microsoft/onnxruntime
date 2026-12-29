@@ -636,6 +636,30 @@ TEST_F(WebGpuStorageBindingTest, ConcatAndSplitCountStorageSegments) {
 }
 
 #ifndef DISABLE_CONTRIB_OPS
+TEST_F(WebGpuStorageBindingTest, NGramHashMappingWithSignedInputIndex) {
+  // A second multiplier segment forces input_ids and eos_token_id to share a binding.
+  for (int count : {3, 65}) {
+    SCOPED_TRACE(count);
+    OpTester test("NGramHashMapping", 1, kMSDomain);
+    test.AddAttribute<int64_t>("max_ngram_size", 3);
+    test.AddAttribute<int64_t>("n_head_per_ngram", 2);
+    test.AddAttribute<int64_t>("pad_id", 0);
+    test.AddAttribute<int64_t>("reset_on_eos", 1);
+    test.AddInput<int32_t>("input_ids", {1, 1}, {6});
+    std::vector<int32_t> multipliers{11, 13, 17};
+    multipliers.insert(multipliers.end(), count - 3, 19);
+    test.AddInput<int32_t>("multipliers", {count}, multipliers);
+    test.AddInput<int32_t>("vocab_sizes", {4}, {101, 103, 107, 109});
+    test.AddInput<int32_t>("past_ids", {1, 2}, {4, 5});
+    test.AddInput<int32_t>("head_offsets", {4}, {0, 0, 0, 0});
+    test.AddInput<int32_t>("eos_token_id", {}, {9});
+    test.AddInput<int32_t>("segment_ids", {1, 1}, {1});
+    test.AddOutput<int32_t>("hash_ids", {1, 1, 4}, {3, 3, 71, 71});
+    test.AddOutput<int32_t>("present_ids", {1, 2}, {5, 6});
+    Run(test, {}, 256);
+  }
+}
+
 TEST_F(WebGpuStorageBindingTest, VarlenNGramWithBothHistoryOutputs) {
   OpTester test("VarlenNGramHashMapping", 1, kMSDomain);
   test.AddAttribute<int64_t>("max_ngram_size", 3);

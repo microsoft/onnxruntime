@@ -606,11 +606,12 @@ std::string ShaderVariableHelper::SubgroupMatrixStore(std::string_view layout, s
 }
 
 std::string ShaderVariableHelper::StorageOffset(std::string_view offset) const {
+  // WGSL accepts signed array indices, but adding a u32 view offset requires a u32 index.
   if (use_uniform_storage_offset_) {
-    return MakeString("(", offset, ") + uniforms.", name_, "_offset");
+    return MakeString("u32(", offset, ") + uniforms.", name_, "_offset");
   }
   if (storage_offset_in_elements_ != 0) {
-    return MakeString("(", offset, ") + ", storage_offset_in_elements_, "u");
+    return MakeString("u32(", offset, ") + ", storage_offset_in_elements_, "u");
   }
   return std::string{offset};
 }
