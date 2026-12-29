@@ -341,6 +341,26 @@ TEST(GatherOpTest, Gather_axis1_indices2d_string) {
   test.Run();
 }
 
+TEST(GatherOpTest, GatherStringAxis0Slice) {
+  OpTester test("Gather");
+  test.AddAttribute<int64_t>("axis", 0LL);
+  test.AddInput<std::string>("data", {2, 2}, {"a", "b", "c", "d"});
+  test.AddInput<int64_t>("indices", {2}, {1LL, 0LL});
+  test.AddOutput<std::string>("output", {2, 2}, {"c", "d", "a", "b"});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "",
+           {kTensorrtExecutionProvider, kDmlExecutionProvider, kOpenVINOExecutionProvider, kQnnExecutionProvider});
+}
+
+TEST(GatherOpTest, GatherStringAxis1SliceWithTrailingDimension) {
+  OpTester test("Gather");
+  test.AddAttribute<int64_t>("axis", 1LL);
+  test.AddInput<std::string>("data", {2, 2, 2}, {"a", "b", "c", "d", "e", "f", "g", "h"});
+  test.AddInput<int64_t>("indices", {1}, {1LL});
+  test.AddOutput<std::string>("output", {2, 1, 2}, {"c", "d", "g", "h"});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "",
+           {kTensorrtExecutionProvider, kDmlExecutionProvider, kOpenVINOExecutionProvider, kQnnExecutionProvider});
+}
+
 TEST(GatherOpTest, Gather_overflow_check) {
   // Skip on 32-bit platforms where allocating the full reference tensor is infeasible due
   // to std::vector::max_size being limited to the size of ptrdiff_t (INT32_MAX on 32-bit).

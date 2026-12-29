@@ -87,8 +87,11 @@ Status GatherCopyData(const Tensor* indices_tensor, const uint8_t* src_base, uin
     const int64_t dst_offset = dst_offset_batch + i * block_size;
 
     if (is_string_type) {
-      reinterpret_cast<std::string*>(dst_base)[dst_offset / element_bytes] =
-          reinterpret_cast<const std::string*>(src_base)[src_offset / element_bytes];
+      auto* dst_slice = reinterpret_cast<std::string*>(dst_base) + dst_offset / element_bytes;
+          const auto* src_slice = reinterpret_cast<const std::string*>(src_base) + src_offset / element_bytes;      
+        for (int64_t j = 0; j < block_size / static_cast<int64_t>(element_bytes); ++j) {        
+            dst_slice[j] = src_slice[j];      
+        }
     } else {
       memcpy(dst_base + dst_offset, src_base + src_offset, narrow<size_t>(block_size));
     }
