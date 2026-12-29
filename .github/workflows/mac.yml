@@ -31,7 +31,7 @@ jobs:
       matrix_include: >-
         [
           {"machine": "arm64", "target": "arm64", "build_config": "Debug"},
-          {"machine": "arm64", "target": "arm64", "build_config": "Release", "ep_op_conformance_runner": true},
+          {"machine": "arm64", "target": "arm64", "build_config": "Release", "ep_op_conformance_test_runner": true},
           {"machine": "arm64", "target": "arm64", "build_config": "Release", "xcode_version": "16"}
         ]
       python_version: "3.14"

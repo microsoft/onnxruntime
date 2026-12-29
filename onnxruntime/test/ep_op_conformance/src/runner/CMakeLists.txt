@@ -21,8 +21,8 @@ target_include_directories(ep_op_conformance_test_runner PRIVATE "${EP_OP_CONFOR
 target_link_libraries(ep_op_conformance_test_runner PRIVATE ep_op_conformance_library ${CMAKE_DL_LIBS})
 
 if(EP_OP_CONFORMANCE_BUILD_TESTS)
-  add_executable(ep_op_conformance_runner_unit_tests arguments.cc arguments.h test/arguments_test.cc)
-  ep_op_conformance_configure(ep_op_conformance_runner_unit_tests)
-  target_link_libraries(ep_op_conformance_runner_unit_tests PRIVATE ep_op_conformance_library GTest::gtest_main)
-  add_test(NAME ep_op_conformance_runner_unit_tests COMMAND ep_op_conformance_runner_unit_tests)
+  add_executable(ep_op_conformance_test_runner_unit_tests arguments.cc arguments.h test/arguments_test.cc)
+  ep_op_conformance_configure(ep_op_conformance_test_runner_unit_tests)
+  target_link_libraries(ep_op_conformance_test_runner_unit_tests PRIVATE ep_op_conformance_library GTest::gtest_main)
+  add_test(NAME ep_op_conformance_test_runner_unit_tests COMMAND ep_op_conformance_test_runner_unit_tests)
 endif()

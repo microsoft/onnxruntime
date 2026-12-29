@@ -2194,7 +2194,7 @@ if(TARGET onnxruntime_provider_test OR onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_
   # The library is linked into onnxruntime_provider_test, so it and the targets that link it are held to ORT's compile
   # settings, consistently. The code builds against ORT's public headers only, as it does in the kit.
   foreach(target ep_op_conformance_library ep_op_conformance_test_runner ep_op_conformance_unit_tests
-                 ep_op_conformance_runner_unit_tests)
+                 ep_op_conformance_test_runner_unit_tests)
     if(TARGET ${target})
       onnxruntime_configure_target(${target} NO_ORT_INCLUDE_DIRS)
     endif()

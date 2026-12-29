@@ -231,7 +231,7 @@ built only in full desktop builds: not in training, minimal, reduced-operator, e
 Android builds. These commands use the build from [building with ORT](#building-with-ort):
 
 ```shell
-python tools/ci_build/build.py --config Release --build_dir build --build --parallel --targets ep_op_conformance_unit_tests ep_op_conformance_runner_unit_tests onnxruntime_provider_test
+python tools/ci_build/build.py --config Release --build_dir build --build --parallel --targets ep_op_conformance_unit_tests ep_op_conformance_test_runner_unit_tests onnxruntime_provider_test
 ctest --test-dir build/Release/ep_op_conformance -C Release --output-on-failure -R '^ep_op_conformance_(runner_)?unit_tests$'
 python onnxruntime/test/ep_op_conformance/tools/test_create_cases_from_json.py
 python onnxruntime/test/ep_op_conformance/tools/test_package_kit.py

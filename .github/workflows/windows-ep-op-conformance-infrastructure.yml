@@ -83,7 +83,7 @@ jobs:
             --build "$build" `
             --config RelWithDebInfo `
             --parallel 4 `
-            --target ep_op_conformance_test_runner ep_op_conformance_unit_tests ep_op_conformance_runner_unit_tests `
+            --target ep_op_conformance_test_runner ep_op_conformance_unit_tests ep_op_conformance_test_runner_unit_tests `
             *> "$diagnostics/build.log"
           if ($LASTEXITCODE -ne 0) { Get-Content "$diagnostics/build.log" -Tail 80; exit 1 }
           & $ctest `
