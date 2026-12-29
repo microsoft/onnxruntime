@@ -1719,7 +1719,7 @@ TEST(GroupQueryAttentionTest, BatchedSubsequentPromptShortRow_WebGPU) {
 }
 
 TEST(GroupQueryAttentionTest, BatchedSubsequentPromptQueryWidth_WebGPU) {
-  // All widths below give a head size of 8 after integer division.
+  // These nonzero widths give a head size of 8 after integer division.
   const auto run = [](bool packed, int width, const char* expected_error = nullptr) {
     SCOPED_TRACE(testing::Message() << "packed=" << packed << " width=" << width);
     auto ep = DefaultWebGpuExecutionProvider();
@@ -1762,6 +1762,41 @@ TEST(GroupQueryAttentionTest, BatchedSubsequentPromptQueryWidth_WebGPU) {
   const char* packed_error = "packed QKV width must be divisible by num_heads + 2 * kv_num_heads";
   run(/*packed=*/true, 84, packed_error);
   run(/*packed=*/true, 88, packed_error);  // Divisible by num_heads alone.
+
+  // A zero width passes divisibility checks and can reach dense prefill at S=32.
+  enum class Layout { Unpacked,
+                      Packed,
+                      SharedKV };
+  for (const auto layout : {Layout::Unpacked, Layout::Packed, Layout::SharedKV}) {
+    const bool packed = layout == Layout::Packed;
+    const int kv_length = layout == Layout::SharedKV ? 0 : 32;
+    SCOPED_TRACE(testing::Message() << "zero width, packed=" << packed << " kv_length=" << kv_length);
+    auto ep = DefaultWebGpuExecutionProvider();
+    if (!ep) {
+      GTEST_SKIP() << "WebGPU EP not available";
+    }
+    OpTester test("GroupQueryAttention", 1, kMSDomain);
+    test.AddAttribute<int64_t>("num_heads", 1);
+    test.AddAttribute<int64_t>("kv_num_heads", 1);
+    test.AddShapeToTensorData(true, /*symbolic_dim=*/packed ? 2 : -1);
+    test.AddInput<float>("query", {2, 32, 0}, {});
+    test.AddShapeToTensorData();
+    if (packed) {
+      test.AddOptionalInputEdge<float>();
+      test.AddOptionalInputEdge<float>();
+    } else {
+      test.AddInput<float>("key", {2, kv_length, 0}, {});
+      test.AddInput<float>("value", {2, kv_length, 0}, {});
+    }
+    test.AddInput<float>("past_key", {2, 1, 33, 0}, {});
+    test.AddInput<float>("past_value", {2, 1, 33, 0}, {});
+    test.AddInput<int32_t>("seqlens_k", {2}, {32, 31});
+    test.AddInput<int32_t>("total_sequence_length", {1}, {33});
+    test.AddOutput<float>("output", {2, 32, 0}, {});
+    std::vector<std::unique_ptr<IExecutionProvider>> providers;
+    providers.push_back(std::move(ep));
+    test.Run(OpTester::ExpectResult::kExpectFailure, "head_size must be positive", {}, nullptr, &providers);
+  }
 }
 
 TEST(GroupQueryAttentionTest, BatchedSubsequentPromptCacheOutputs_WebGPU) {

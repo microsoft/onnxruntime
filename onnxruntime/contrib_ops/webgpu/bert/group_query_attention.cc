@@ -441,6 +441,11 @@ Status GroupQueryAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext&
                              parameters.is_packed_qkv_ ? "packed QKV" : "unpacked query",
                              " width must be divisible by ", divisor, " (", head_count, "), got ", width, ".");
     }
+    if (parameters.head_size_ <= 0) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "WebGPU batched subsequent prompts: head_size must be positive, got ",
+                             parameters.head_size_, ".");
+    }
     // WebGPU's cache copy and rotary shaders use the query element type for both cache tensors.
     if ((past_key && past_key->DataType() != query->DataType()) ||
         (past_value && past_value->DataType() != query->DataType())) {
