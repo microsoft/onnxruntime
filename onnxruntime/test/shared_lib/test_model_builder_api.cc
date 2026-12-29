@@ -506,6 +506,41 @@ TEST(ModelEditorAPITest, BasicModelEdit_CxxApi) {
   }
 }
 
+TEST(ModelEditorAPITest, SymbolicDimensionsKeepTheirNames) {
+  // Symbolic and unknown dimensions on every axis, not just the first.
+  const std::vector<int64_t> dims({2, -1, -1, -1});
+  const std::vector<std::string> symbolic_dims({"", "sequence", "", "hidden"});
+  auto create_value_info = [&](const char* name) {
+    TensorTypeAndShapeInfo tensor_info(ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, dims,
+                                       &symbolic_dims);
+    return ValueInfo(name, TypeInfo::CreateTensorInfo(tensor_info.GetConst()).GetConst());
+  };
+
+  Ort::Graph graph;
+  std::vector<ValueInfo> graph_inputs;
+  graph_inputs.push_back(create_value_info("X"));
+  std::vector<ValueInfo> graph_outputs;
+  graph_outputs.push_back(create_value_info("Y"));
+  graph.SetInputs(graph_inputs);
+  graph.SetOutputs(graph_outputs);
+  Node node("Identity", onnxruntime::kOnnxDomain, "Identity1", {"X"}, {"Y"});
+  graph.AddNode(node);
+
+  std::vector<Model::DomainOpsetPair> opsets{{onnxruntime::kOnnxDomain, 18}};
+  Model model(opsets);
+  model.AddGraph(graph);
+  auto session = CreateSession(*ort_env, model);
+
+  auto check = [&](const TypeInfo& type_info) {
+    auto tensor_info = type_info.GetTensorTypeAndShapeInfo();
+    EXPECT_EQ(tensor_info.GetShape(), dims);
+    const std::vector<const char*> names = tensor_info.GetSymbolicDimensions();
+    EXPECT_EQ(std::vector<std::string>(names.begin(), names.end()), symbolic_dims);
+  };
+  check(session.GetInputTypeInfo(0));
+  check(session.GetOutputTypeInfo(0));
+}
+
 TEST(ModelEditorAPITest, InvalidDimension) {
   try {
     std::vector<int64_t> input_dims = {-2, 2};
