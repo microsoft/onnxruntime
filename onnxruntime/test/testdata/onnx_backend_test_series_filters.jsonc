@@ -792,35 +792,21 @@
         "^test_affine_grid_3d",
         "^test_affine_grid_3d_expanded",
         "^test_dynamicquantizelinear_expanded_cpu",
-        "^test_operator_permute2",
-        "^test_operator_repeat",
-        "^test_operator_repeat_dim_overflow",
-        "^test_negative_log_likelihood.*", // Does not support 5-D or above tensors for SUB op.
-        "^test_softmax_cross_entropy.*", // Does not support 5-D or above tensors for SUB op.
-        "^test_max_float64.*",
-        "^test_min_float64.*",
-        "^test_gather_negative_indices.*",
         "^test_gridsample*",
         "^test_sce.*",
         "^test_nllloss.*",
-        "^test_upsample_nearest.*",
         "^test_reduce_sum_do_not_keepdims*", // Does not support axes as input
-        "^test_reduce_sum_default_axes_keepdims*",
-        "^test_reduce_sum_empty_axes_input_noop*",
         "^test_scatter_elements_with_negative_indices_cpu",
         "^test_scatter_elements_with_duplicate_indices*",
         "^test_scatternd_add*",
         "^test_scatternd_multiply*",
         "^test_squeeze_*", // Does not support axes as input
-        "^test_pow_types_float", // Runs disabled pow tests from the "current_failing_tests" list at the top
         "^test_loop11",
         "^test_loop13_seq",
-        "^test_if",
+        "^test_if_opt",
         "^test_if_seq",
         "^test_sequence_insert_at_back",
         "^test_sequence_insert_at_front",
-        "^test_maxpool_with_argmax_2d_precomputed_strides", //Disabled as it throws segfault
-        "^test_maxpool_with_argmax_2d_precomputed_pads", //Disabled as it throws segfault
         "^test_resize_downsample_scales_cubic", // Runs but there's accuracy mismatch
         "^test_resize_downsample_scales_linear", // Runs but there's accuracy mismatch
         "^test_training_dropout_default_mask", // Runs but there's accuracy mismatch
@@ -831,11 +817,7 @@
         "test_range_int32_type_negative_delta_expanded_cpu", // Error but not a failure.
         "test_range_float_type_positive_delta_expanded_cpu", // Error but not a failure.
         "test_scan_sum_cpu", // Disabled due to output mismatch with tolerance.
-        "test_scan9_sum_cpu", // Disabled due to output mismatch with tolerance.
-        "test_reduce_max_bool_inputs_cpu",
-        "test_gelu_default_1_cpu", // Disabled due to accuracy mismatch
-        "test_gelu_default_2_cpu"
-
+        "test_scan9_sum_cpu" // Disabled due to output mismatch with tolerance.
     ],
     "current_failing_tests_OPENVINO_NPU": [
         "^test_prelu_broadcast",
