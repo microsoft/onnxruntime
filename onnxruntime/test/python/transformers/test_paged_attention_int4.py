@@ -25,6 +25,10 @@ def has_sm80_cuda():
     )
 
 
+def is_sm90():
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
+
+
 def has_fp8_xqa_cuda():
     if os.getenv("ORT_PAGED_ATTENTION_TEST_RUNNER"):
         return True
@@ -404,10 +408,14 @@ def observe_kernels(model, feeds, **kwargs):
     return results, [match and match.group(1) for match in matches], debug_output
 
 
-def run_with_kernel(model, feeds, expected_kernel, **kwargs):
+def run_with_kernel(model, feeds, expected_kernel, expected_gqa_mma=None, **kwargs):
     results, kernels, debug_output = observe_kernels(model, feeds, **kwargs)
     expected_kernels = (expected_kernel,) if isinstance(expected_kernel, str) else expected_kernel
     assert all(kernel in expected_kernels for kernel in kernels), debug_output
+    if expected_gqa_mma is not None:
+        # A build without the SM 9.0 warpgroup kernels reports mma.sync-only.
+        mma = set(re.findall(r"\bGqaMma=(\S+)", debug_output))
+        assert mma <= {expected_gqa_mma, "mma.sync-only"} and mma, debug_output
     return results
 
 
@@ -435,6 +443,14 @@ def cudnn_prefill_supported(heads, kv_heads):
     with patch.dict(os.environ, {"ORT_PAGED_CUDNN_PREFILL": "1"}):
         kernels = observe_kernels(model, feeds)[1]
     return all(kernel == "CUDNN_FLASH_ATTENTION" for kernel in kernels)
+
+
+def gqa_mma_environments(cache_dtype, lengths):
+    """Environments that keep mma.sync for the GQA kernel and that allow wgmma at any KV capacity, each with the MMA of
+    a step without a sliding window."""
+    wgmma = cache_dtype == np.int8 and max(lengths) > 1 and is_sm90()
+    for min_kv, mma in (("-1", "mma.sync"), ("0", "wgmma" if wgmma else "mma.sync")):
+        yield {"ORT_ENABLE_XQA": "1", "ORT_PAGED_GQA_WGMMA_MIN_KV": min_kv}, mma
 
 
 def flash_prefill_kernel(window):
@@ -1092,17 +1108,23 @@ class TestPagedAttentionInt4(unittest.TestCase):
                                     )
 
     def check_gqa_matches_portable(self, model, feeds):
-        outputs = []
-        for enabled, kernel in (("0", "DECODER_ATTENTION"), ("1", "GQA_TC_DECODE")):
-            with patch.dict(os.environ, {"ORT_ENABLE_XQA": enabled, "ORT_PAGED_GQA_DECODE": enabled}):
-                outputs.append(run_with_kernel(model, feeds, kernel)[0])
-        portable, actual = outputs
-        self.assertTrue(np.isfinite(actual["output"].astype(np.float32)).all())
-        np.testing.assert_allclose(
-            actual["output"].astype(np.float32), portable["output"].astype(np.float32), atol=6e-3, rtol=5e-3
-        )
-        for name in ("key_cache_out", "value_cache_out"):
-            np.testing.assert_array_equal(actual[name], portable[name])
+        with patch.dict(os.environ, {"ORT_ENABLE_XQA": "0", "ORT_PAGED_GQA_DECODE": "0"}):
+            portable = run_with_kernel(model, feeds, "DECODER_ATTENTION")[0]
+        # The SM 9.0 wgmma kernel serves the shapes it supports from this KV capacity on; -1 keeps the mma.sync kernel.
+        for wgmma_min_kv in ("-1", "0"):
+            environment = {
+                "ORT_ENABLE_XQA": "1",
+                "ORT_PAGED_GQA_DECODE": "1",
+                "ORT_PAGED_GQA_WGMMA_MIN_KV": wgmma_min_kv,
+            }
+            with self.subTest(wgmma_min_kv=wgmma_min_kv), patch.dict(os.environ, environment):
+                actual = run_with_kernel(model, feeds, "GQA_TC_DECODE")[0]
+                self.assertTrue(np.isfinite(actual["output"].astype(np.float32)).all())
+                np.testing.assert_allclose(
+                    actual["output"].astype(np.float32), portable["output"].astype(np.float32), atol=6e-3, rtol=5e-3
+                )
+                for name in ("key_cache_out", "value_cache_out"):
+                    np.testing.assert_array_equal(actual[name], portable[name])
 
     @unittest.skipUnless(has_sm80_cuda(), "The GQA decode kernel requires an SM80 or newer GPU")
     def test_bf16_gqa_tc_decode_tree(self):
@@ -1183,13 +1205,17 @@ class TestPagedAttentionInt4(unittest.TestCase):
                     feeds["query"] = (feeds["query"].astype(np.float32) / shift).astype(ml_dtypes.bfloat16)
                     feeds["key"] = (feeds["key"].astype(np.float32) * shift).astype(ml_dtypes.bfloat16)
                     feeds["k_scale"] = feeds["k_scale"] * shift
-                    with patch.dict(os.environ, {"ORT_ENABLE_XQA": "1"}):
-                        actual = run_with_kernel(model, feeds, "GQA_TC_DECODE")[0]
-                    np.testing.assert_allclose(
-                        actual["output"].astype(np.float32), expected["output"].astype(np.float32), atol=6e-3, rtol=5e-3
-                    )
-                    for name in ("key_cache_out", "value_cache_out"):
-                        np.testing.assert_array_equal(actual[name], expected[name])
+                    for environment, mma in gqa_mma_environments(cache_dtype, lengths):
+                        with self.subTest(environment=environment), patch.dict(os.environ, environment):
+                            actual = run_with_kernel(model, feeds, "GQA_TC_DECODE", expected_gqa_mma=mma)[0]
+                            np.testing.assert_allclose(
+                                actual["output"].astype(np.float32),
+                                expected["output"].astype(np.float32),
+                                atol=6e-3,
+                                rtol=5e-3,
+                            )
+                            for name in ("key_cache_out", "value_cache_out"):
+                                np.testing.assert_array_equal(actual[name], expected[name])
 
     @unittest.skipUnless(has_sm80_cuda(), "The GQA decode kernel requires an SM80 or newer GPU")
     def test_bf16_gqa_tc_decode_mixed_magnitude_query(self):
@@ -1256,9 +1282,12 @@ class TestPagedAttentionInt4(unittest.TestCase):
                     v_scale = feeds["v_scale"].reshape(2, 128)
                     values = unpack(feeds["value_cache"], v_scale)[pages, target % 128]
                     expected = np.repeat(np.repeat(values, 16, axis=1), lengths, axis=0).reshape(feeds["query"].shape)
-                    with patch.dict(os.environ, {"ORT_ENABLE_XQA": "1"}):
-                        actual = run_with_kernel(model, feeds, "GQA_TC_DECODE")[0]["output"].astype(np.float32)
-                    np.testing.assert_allclose(actual, expected, atol=6e-3, rtol=5e-3)
+                    for environment, mma in gqa_mma_environments(cache_dtype, lengths):
+                        with self.subTest(environment=environment), patch.dict(os.environ, environment):
+                            actual = run_with_kernel(model, feeds, "GQA_TC_DECODE", expected_gqa_mma=mma)[0]
+                            np.testing.assert_allclose(
+                                actual["output"].astype(np.float32), expected, atol=6e-3, rtol=5e-3
+                            )
 
     @unittest.skipUnless(has_sm80_cuda(), "The GQA decode kernel requires an SM80 or newer GPU")
     @unittest.skipIf(os.getenv("ORT_PAGED_ATTENTION_TEST_RUNNER"), "Requires Python offset IO bindings")

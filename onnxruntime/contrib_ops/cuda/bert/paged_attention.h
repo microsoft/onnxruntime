@@ -82,6 +82,7 @@ class PagedAttention final : public CudaKernel {
   // cache, head 128) run on the split-KV tensor-core kernel of paged_gqa_decode.cu instead of XQA. Defaults on;
   // ORT_PAGED_GQA_DECODE=0 keeps XQA.
   bool enable_gqa_decode_;
+  int gqa_wgmma_min_kv_len_;
   // The fused QK-Norm / RoPE prologue of BFloat16 heads of 128 channels runs the vectorized kernel, which is bitwise
   // identical to the per-head one. Defaults on; ORT_PAGED_QK_PROLOGUE_VEC=0 keeps one block per (token, head).
   bool enable_vectorized_qk_prologue_;

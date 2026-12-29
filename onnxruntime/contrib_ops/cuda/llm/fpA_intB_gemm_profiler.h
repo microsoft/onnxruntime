@@ -159,6 +159,8 @@ class WeightOnlyGroupwiseQuantGemmPluginProfiler
   // MatMulNBits activation="swiglu". Tactics are timed as they run then: the GEMV with its fused epilogue, a CUTLASS
   // kernel followed by the staged activation. The paired-K GEMV has no such epilogue, so no paired-K mode applies.
   void setSwiGlu(bool enabled) { mSwiGlu = enabled; }
+  // Times the tensor-core GEMV with the one-FMA dequantization that a node with short scales runs.
+  void setShortScales(bool short_scales) { mShortScales = short_scales; }
 
   void setWaveAwareGemv(bool enabled) {
     mWaveAwareGemv = enabled;
@@ -234,6 +236,7 @@ class WeightOnlyGroupwiseQuantGemmPluginProfiler
   bool mWaveAwareGemv = false;
   bool mTensorCoreGemv = true;
   bool mSwiGlu = false;
+  bool mShortScales = false;
   std::vector<int> mProfileMOverride;
 };
 

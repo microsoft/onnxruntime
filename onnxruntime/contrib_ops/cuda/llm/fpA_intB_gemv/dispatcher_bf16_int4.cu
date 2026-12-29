@@ -59,10 +59,7 @@ __global__ __launch_bounds__(KWarps * 32) void Bf16Int4ShortGemmKernel(
 #pragma unroll
       for (int j = 0; j < 4; ++j) x[row_tile][j] = __ldg(input + j);
     }
-    int4_tc::StepMma<__nv_bfloat16, 0>(acc, lo, hi, sl, sh, x);
-    int4_tc::StepMma<__nv_bfloat16, 1>(acc, lo, hi, sl, sh, x);
-    int4_tc::StepMma<__nv_bfloat16, 2>(acc, lo, hi, sl, sh, x);
-    int4_tc::StepMma<__nv_bfloat16, 3>(acc, lo, hi, sl, sh, x);
+    int4_tc::StepMma<__nv_bfloat16>(acc, lo, hi, sl, sh, x);
   }
   __shared__ float4 partial[RowTiles][KWarps][32];
 #pragma unroll
@@ -108,10 +105,46 @@ bool LaunchShortGemm(const Params& p, cudaStream_t stream) {
   return true;
 }
 
+// Sets *found when the one-FMA dequantization is not exact for a scale.
+template <typename T>
+__global__ void LongScaleKernel(const T* __restrict__ scales, int64_t count, int* found) {
+  bool is_long = false;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+       i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    is_long = is_long || !int4_tc::OneFmaOffsetIsExact(scales[i]);
+  }
+  if (is_long) atomicOr(found, 1);
+}
+
 }  // namespace
+
+cudaError_t Int4ScalesAreShort(const void* scales, KernelType type, int64_t count, int* scratch, cudaStream_t stream,
+                               bool& result) {
+  result = false;
+  if (type != KernelType::BF16Int4Groupwise && type != KernelType::FP16Int4Groupwise) return cudaErrorInvalidValue;
+  int host = 1;
+  cudaError_t err = cudaMemsetAsync(scratch, 0, sizeof(int), stream);
+  if (err == cudaSuccess) {
+    if (type == KernelType::BF16Int4Groupwise) {
+      LongScaleKernel<__nv_bfloat16><<<1024, 256, 0, stream>>>(static_cast<const __nv_bfloat16*>(scales), count, scratch);
+    } else {
+      LongScaleKernel<half><<<1024, 256, 0, stream>>>(static_cast<const half*>(scales), count, scratch);
+    }
+    err = cudaGetLastError();
+  }
+  if (err == cudaSuccess) err = cudaMemcpyAsync(&host, scratch, sizeof(int), cudaMemcpyDeviceToHost, stream);
+  const cudaError_t sync = cudaStreamSynchronize(stream);
+  if (err == cudaSuccess) err = sync;
+  result = err == cudaSuccess && host == 0;
+  return err;
+}
 
 bool LaunchBf16Int4TcGemv(const Params& p, cudaStream_t stream) {
   return int4_tc::LaunchInt4TcGemv<__nv_bfloat16>(p, KernelType::BF16Int4Groupwise, stream);
+}
+
+bool LaunchBf16Int4TcGemvWide(const Params& p, cudaStream_t stream) {
+  return int4_tc::LaunchInt4TcGemvWide<__nv_bfloat16>(p, KernelType::BF16Int4Groupwise, stream);
 }
 
 bool LaunchBf16Int4ShortGemm(const Params& p, cudaStream_t stream, int max_m) {

@@ -6,7 +6,9 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+#include <type_traits>
 
 #include "core/providers/cuda/cu_inc/common.cuh"
 #include "core/providers/cuda/cu_inc/cub.cuh"
@@ -159,6 +161,83 @@ __global__ void __launch_bounds__(kThreads) SandwichNormKernel(const T* __restri
   }
 }
 
+// ILP elements as SandwichNormRows holds them. Eight 16-bit elements stay packed in four registers, where element accesses
+// would go through local memory, and convert in pairs, which runs at the full instruction rate (a single conversion does not).
+template <typename T, int ILP>
+struct Packed {
+  onnxruntime::cuda::aligned_vector<T, ILP> v;
+  __device__ __forceinline__ void Load(const T* p) { v = *reinterpret_cast<const decltype(v)*>(p); }
+  __device__ __forceinline__ void Store(T* p) const { *reinterpret_cast<decltype(v)*>(p) = v; }
+  __device__ __forceinline__ void Unpack(float (&out)[ILP]) const {
+#pragma unroll
+    for (int i = 0; i < ILP; ++i) out[i] = to_float<T>(v.val[i]);
+  }
+  __device__ __forceinline__ void Pack(const float (&in)[ILP]) {
+#pragma unroll
+    for (int i = 0; i < ILP; ++i) v.val[i] = from_float<T>(in[i]);
+  }
+};
+
+template <typename T>
+struct PackedPairs {
+  uint4 v;
+  __device__ __forceinline__ void Load(const T* p) { v = *reinterpret_cast<const uint4*>(p); }
+  __device__ __forceinline__ void Store(T* p) const { *reinterpret_cast<uint4*>(p) = v; }
+  static __device__ __forceinline__ void UnpackPair(uint32_t w, float& lo, float& hi) {
+    Vec2<T> pair;
+    memcpy(&pair, &w, sizeof(pair));
+    const float2 f = to_float2(pair);
+    lo = f.x;
+    hi = f.y;
+  }
+  static __device__ __forceinline__ uint32_t PackPair(float lo, float hi) {
+    Vec2<T> pair;
+    if constexpr (std::is_same_v<T, half>) {
+      pair = __floats2half2_rn(lo, hi);
+    } else {
+      pair = __floats2bfloat162_rn(lo, hi);
+    }
+    uint32_t w;
+    memcpy(&w, &pair, sizeof(w));
+    return w;
+  }
+  __device__ __forceinline__ void Unpack(float (&out)[8]) const {
+    UnpackPair(v.x, out[0], out[1]);
+    UnpackPair(v.y, out[2], out[3]);
+    UnpackPair(v.z, out[4], out[5]);
+    UnpackPair(v.w, out[6], out[7]);
+  }
+  __device__ __forceinline__ void Pack(const float (&in)[8]) {
+    v = make_uint4(PackPair(in[0], in[1]), PackPair(in[2], in[3]), PackPair(in[4], in[5]), PackPair(in[6], in[7]));
+  }
+};
+
+template <>
+struct Packed<half, 8> : PackedPairs<half> {};
+template <>
+struct Packed<__nv_bfloat16, 8> : PackedPairs<__nv_bfloat16> {};
+
+template <typename T, int ILP>
+__device__ __forceinline__ void RoundTo(float (&x)[ILP]) {
+  Packed<T, ILP> packed;
+  packed.Pack(x);
+  packed.Unpack(x);
+}
+
+template <int ILP>
+__device__ __forceinline__ void LoadScales(const float* p, float (&out)[ILP]) {
+  if constexpr (ILP % 4 == 0) {
+#pragma unroll
+    for (int i = 0; i < ILP; i += 4) {
+      const float4 s = *reinterpret_cast<const float4*>(p + i);
+      out[i] = s.x, out[i + 1] = s.y, out[i + 2] = s.z, out[i + 3] = s.w;
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < ILP; ++i) out[i] = p[i];
+  }
+}
+
 // SandwichNormKernel for many rows: the scales are read where they are used (they stay in L1 / L2) instead of before
 // the first reduction, and the rounded residual sum replaces the residual vector in registers, so four 256-thread
 // blocks share an SM instead of one. Same arithmetic in the same order, so the same bits; for a few rows the early
@@ -171,7 +250,6 @@ __global__ void __launch_bounds__(kThreads, 1024 / kThreads) SandwichNormRows(co
                                                                               T* __restrict__ output,
                                                                               T* __restrict__ residual_out, int hidden,
                                                                               float epsilon, float post_epsilon) {
-  using VecT = onnxruntime::cuda::aligned_vector<T, ILP>;
   using BlockReduce = cub::BlockReduce<float, kThreads>;
   __shared__ typename BlockReduce::TempStorage temp_storage;
   __shared__ float inv_post;
@@ -179,31 +257,30 @@ __global__ void __launch_bounds__(kThreads, 1024 / kThreads) SandwichNormRows(co
 
   const int64_t base = static_cast<int64_t>(blockIdx.x) * hidden;
   const int vecs = hidden / ILP;
-  VecT res[VPT];
-  VecT upd[VPT];
+  Packed<T, ILP> res[VPT];
+  Packed<T, ILP> upd[VPT];
   onnxruntime::cuda::PdlWait();
 #pragma unroll
   for (int v = 0; v < VPT; ++v) {
     const int idx = threadIdx.x + v * kThreads;
     if (idx < vecs) {
-      res[v] = *reinterpret_cast<const VecT*>(residual + base + idx * ILP);
+      res[v].Load(residual + base + idx * ILP);
       if (update != nullptr) {
-        upd[v] = *reinterpret_cast<const VecT*>(update + base + idx * ILP);
+        upd[v].Load(update + base + idx * ILP);
       }
     }
   }
   onnxruntime::cuda::PdlLaunchDependents();
 
+  float sum_sq = 0.0f;
   if (update != nullptr) {
-    float sum_sq = 0.0f;
 #pragma unroll
     for (int v = 0; v < VPT; ++v) {
       if (threadIdx.x + v * kThreads < vecs) {
+        float u[ILP];
+        upd[v].Unpack(u);
 #pragma unroll
-        for (int i = 0; i < ILP; ++i) {
-          const float u = to_float<T>(upd[v].val[i]);
-          sum_sq += u * u;
-        }
+        for (int i = 0; i < ILP; ++i) sum_sq += u[i] * u[i];
       }
     }
     const float total = BlockReduce(temp_storage).Sum(sum_sq);
@@ -212,32 +289,41 @@ __global__ void __launch_bounds__(kThreads, 1024 / kThreads) SandwichNormRows(co
     }
     __syncthreads();
     const float inv = inv_post;
+    sum_sq = 0.0f;
 #pragma unroll
     for (int v = 0; v < VPT; ++v) {
       const int idx = threadIdx.x + v * kThreads;
       if (idx < vecs) {
+        float u[ILP];
+        float r[ILP];
+        float ps[ILP];
+        upd[v].Unpack(u);
+        res[v].Unpack(r);
+        LoadScales(post_scale + idx * ILP, ps);
 #pragma unroll
-        for (int i = 0; i < ILP; ++i) {
-          const float ps = post_scale[idx * ILP + i];
-          const float normed = to_float<T>(from_float<T>(to_float<T>(upd[v].val[i]) * inv * ps));
-          // The residual sum is rounded to T, so keeping it in T loses nothing.
-          res[v].val[i] = from_float<T>(to_float<T>(res[v].val[i]) + normed);
-        }
+        for (int i = 0; i < ILP; ++i) u[i] = u[i] * inv * ps[i];
+        RoundTo<T>(u);
+#pragma unroll
+        for (int i = 0; i < ILP; ++i) r[i] += u[i];
+        // The residual sum is rounded to T, so keeping it in T loses nothing.
+        res[v].Pack(r);
+        res[v].Unpack(r);
+#pragma unroll
+        for (int i = 0; i < ILP; ++i) sum_sq += r[i] * r[i];
+      }
+    }
+  } else {
+#pragma unroll
+    for (int v = 0; v < VPT; ++v) {
+      if (threadIdx.x + v * kThreads < vecs) {
+        float r[ILP];
+        res[v].Unpack(r);
+#pragma unroll
+        for (int i = 0; i < ILP; ++i) sum_sq += r[i] * r[i];
       }
     }
   }
 
-  float sum_sq = 0.0f;
-#pragma unroll
-  for (int v = 0; v < VPT; ++v) {
-    if (threadIdx.x + v * kThreads < vecs) {
-#pragma unroll
-      for (int i = 0; i < ILP; ++i) {
-        const float r = to_float<T>(res[v].val[i]);
-        sum_sq += r * r;
-      }
-    }
-  }
   const float total = BlockReduce(temp_storage).Sum(sum_sq);
   if (threadIdx.x == 0) {
     inv_pre = rsqrtf(total / hidden + epsilon);
@@ -248,15 +334,15 @@ __global__ void __launch_bounds__(kThreads, 1024 / kThreads) SandwichNormRows(co
   for (int v = 0; v < VPT; ++v) {
     const int idx = threadIdx.x + v * kThreads;
     if (idx < vecs) {
-      VecT y;
+      float r[ILP];
+      float sc[ILP];
+      res[v].Unpack(r);
+      LoadScales(scale + idx * ILP, sc);
 #pragma unroll
-      for (int i = 0; i < ILP; ++i) {
-        y.val[i] = from_float<T>(to_float<T>(res[v].val[i]) * inv * scale[idx * ILP + i]);
-      }
-      *reinterpret_cast<VecT*>(output + base + idx * ILP) = y;
-      if (residual_out != nullptr) {
-        *reinterpret_cast<VecT*>(residual_out + base + idx * ILP) = res[v];
-      }
+      for (int i = 0; i < ILP; ++i) r[i] = r[i] * inv * sc[i];
+      if (residual_out != nullptr) res[v].Store(residual_out + base + idx * ILP);
+      res[v].Pack(r);
+      res[v].Store(output + base + idx * ILP);
     }
   }
 }
@@ -360,6 +446,11 @@ Status LaunchWithIlp(cudaStream_t stream, const T* residual, const T* update, co
                      float post_epsilon, bool allow_pdl) {
   const int vecs = hidden / ILP;
   const bool streaming = rows >= kStreamingMinRows;
+  // Up to 256 vectors, 256 threads already take one vector each.
+  if (vecs > 256 && vecs <= 1024 && !streaming) {
+    return LaunchWithVpt<T, ILP, 1024>(stream, 1, residual, update, scale, post_scale, output, residual_out, rows,
+                                       hidden, epsilon, post_epsilon, allow_pdl, streaming);
+  }
   if (vecs <= 256 * 8) {
     return LaunchWithVpt<T, ILP, 256>(stream, (vecs + 255) / 256, residual, update, scale, post_scale, output,
                                       residual_out, rows, hidden, epsilon, post_epsilon, allow_pdl, streaming);
