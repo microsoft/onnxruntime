@@ -16,8 +16,11 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <random>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -34,6 +37,7 @@
 #include "test/providers/provider_test_utils.h"
 #include "test/util/include/default_providers.h"
 #include "test/util/include/scoped_env_vars.h"
+#include "test/util/include/temp_dir.h"
 #if USE_FPA_INTB_GEMM
 #include "contrib_ops/cuda/quantization/matmul_nbits_fp8_prefill.h"
 #include "contrib_ops/cuda/quantization/matmul_nbits_sm90_validation.h"
@@ -661,12 +665,52 @@ TEST(MatMulNBitsFpAIntBLayoutTest, Bf16Int8ShortGemmParityAndFallbacks) {
 #if USE_FPA_INTB_GEMM
 namespace {
 
+// The kernel that an ORT_FPA_INTB_DEBUG dump names, with the indented lines of its tactic if it has one.
+std::string SelectedFpAIntBKernel(const std::string& debug_output) {
+  const size_t begin = debug_output.find(" kernel=");
+  if (begin == std::string::npos) {
+    return "";
+  }
+  size_t end = debug_output.find('\n', begin);
+  while (end != std::string::npos && debug_output.compare(end + 1, 1, "\t") == 0) {
+    end = debug_output.find('\n', end + 1);
+  }
+  return debug_output.substr(begin, end - begin);
+}
+
+// Copies the tactic cache file of nodes without an activation as one of nodes with activation="swiglu".
+void CopyTacticsForSwiGlu(const std::filesystem::path& from, const std::filesystem::path& to) {
+  std::ifstream input(from);
+  ORT_ENFORCE(input.is_open(), "No tactic cache file ", from.string());
+  std::ofstream output(to);
+  std::vector<std::string> columns;
+  for (std::string line; std::getline(input, line);) {
+    if (line.empty() || line.front() == '#') {
+      output << line << "\n";
+      continue;
+    }
+    std::vector<std::string> fields;
+    std::istringstream stream(line);
+    for (std::string field; std::getline(stream, field, '\t');) fields.push_back(field);
+    if (columns.empty()) {
+      columns = fields;
+    } else {
+      fields.at(std::find(columns.begin(), columns.end(), "swiglu") - columns.begin()) = "1";
+    }
+    for (size_t i = 0; i < fields.size(); ++i) output << (i == 0 ? "" : "\t") << fields[i];
+    output << "\n";
+  }
+}
+
 // MatMulNBits activation="swiglu": the N weight rows alternate blocks of 4 gate and 4 up rows, and Y = SiLU(gate) * up
 // has N / 2 columns. Every route must equal the default SwiGLU of the unfused projection's output: the fused
 // epilogues of the scalar (M = 1) and tensor-core (M = 2..16) INT4 GEMVs, and the staging buffer of the CUTLASS GEMM
 // (M = 17, 64) and of the dequantize + cuBLAS route (M = 600). The staged SwiGLU kernel takes a row of 528 blocks in two
 // thread blocks, the second one partly filled. `paired_k` is ep.cuda.fpa_intb_gemv_paired_k of the SwiGLU node, which
 // must never select the paired-K GEMV.
+//
+// The profiler times the two nodes separately and may pick kernels that round a projection differently. So the SwiGLU
+// node first runs the unfused node's tactic, handed over in a tactic cache file, for a strict comparison, then its own.
 template <typename T>
 void ExpectInt4SwiGluMatchesUnfusedProjection(const char* paired_k, std::initializer_list<int64_t> row_counts) {
   constexpr int64_t kSwiGluN = 4224, kSwiGluK = 1024, kBlock = 32, kBlocks = kSwiGluK / kBlock;
@@ -678,7 +722,11 @@ void ExpectInt4SwiGluMatchesUnfusedProjection(const char* paired_k, std::initial
     sc = T(((rng() & 1u) ? 1.0f : -1.0f) * (0.002f + 0.001f * static_cast<float>(rng() % 15)));
   }
 
-  const auto run = [&](int64_t m, const std::vector<T>& a, bool swiglu, std::vector<T>& y) {
+  struct Result {
+    std::vector<T> y;
+    std::string kernel;
+  };
+  const auto run = [&](int64_t m, const std::vector<T>& a, bool swiglu, const std::filesystem::path& tactics) {
     const int64_t n_out = swiglu ? kSwiGluN / 2 : kSwiGluN;
     OpTester tester("MatMulNBits", 1, kMSDomain);
     tester.AddAttribute<int64_t>("K", kSwiGluK);
@@ -692,45 +740,69 @@ void ExpectInt4SwiGluMatchesUnfusedProjection(const char* paired_k, std::initial
     tester.AddInput<uint8_t>("B", {kSwiGluN, kBlocks, kBlock / 2}, b, /*is_initializer=*/true);
     tester.AddInput<T>("scales", {kSwiGluN, kBlocks}, scales, /*is_initializer=*/true);
     tester.AddOutput<T>("Y", {m, n_out}, std::vector<T>(static_cast<size_t>(m * n_out)));
+    Result result;
     tester.SetCustomOutputVerifier([&](const std::vector<OrtValue>& fetches, const std::string&) {
       const auto& out = fetches[0].Get<Tensor>();
       ASSERT_EQ(out.Shape(), TensorShape({m, n_out}));
-      y.assign(out.Data<T>(), out.Data<T>() + m * n_out);
+      result.y.assign(out.Data<T>(), out.Data<T>() + m * n_out);
     });
     std::vector<std::unique_ptr<IExecutionProvider>> eps;
     eps.push_back(DefaultCudaExecutionProvider());
     SessionOptions so;
-    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
-    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBGemm, "1"));
-    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBDequantGemmMinM, "512"));
-    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBGemvPairedK,
-                                                      swiglu ? paired_k : "0"));
+    const auto set_option = [&](const char* key, const std::string& value) {
+      ORT_THROW_IF_ERROR(so.config_options.AddConfigEntry(key, value.c_str()));
+    };
+    set_option(kOrtSessionOptionsDisableCPUEPFallback, "1");
+    set_option(kOrtSessionOptionsCudaFpAIntBGemm, "1");
+    set_option(kOrtSessionOptionsCudaFpAIntBDequantGemmMinM, "512");
+    set_option(kOrtSessionOptionsCudaFpAIntBProfileM, std::to_string(m));
+    set_option(kOrtSessionOptionsCudaFpAIntBGemvPairedK, swiglu ? paired_k : "0");
+    set_option(kOrtSessionOptionsCudaFpAIntBShortGemm, "0");  // an SM 12.x kernel without a fused epilogue
+    if (!tactics.empty()) {
+      set_option("ep.cuda.gemm_tactic_cache_prefix", PathToUTF8String(tactics.native()));
+    }
     ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{{"ORT_FPA_INTB_DEBUG", "1"}}};
     testing::internal::CaptureStdout();
     tester.Run(so, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
-    const std::string debug_output = testing::internal::GetCapturedStdout();
-    EXPECT_EQ(debug_output.find("cuda kernel variant: 1\n"), std::string::npos) << debug_output;
+    result.kernel = SelectedFpAIntBKernel(testing::internal::GetCapturedStdout());
+    return result;
   };
 
+  // A tactic cache outlives its session, so no two pairs of runs may share a file name.
+  TemporaryDirectory directory{std::is_same_v<T, BFloat16> ? ORT_TSTR("matmul_nbits_swiglu_tactics_bf16")
+                                                           : ORT_TSTR("matmul_nbits_swiglu_tactics_fp16")};
+  static int next_pair = 0;
   for (int64_t m : row_counts) {
     SCOPED_TRACE(MakeString("M=", m));
     std::vector<T> a(static_cast<size_t>(m * kSwiGluK));
     for (auto& v : a) v = T(static_cast<float>(static_cast<int>(rng() % 33) - 16) * 0.125f);
-    std::vector<T> projected, fused;
-    run(m, a, /*swiglu=*/false, projected);
-    run(m, a, /*swiglu=*/true, fused);
-    ASSERT_EQ(projected.size(), static_cast<size_t>(m * kSwiGluN));
-    ASSERT_EQ(fused.size(), static_cast<size_t>(m * kSwiGluN / 2));
+    const std::filesystem::path pair = std::filesystem::path(directory.Path()) / std::to_string(next_pair++);
+    const auto with_suffix = [&](const char* suffix) { return std::filesystem::path(pair) += suffix; };
+    const Result projected = run(m, a, /*swiglu=*/false, with_suffix("_projection"));
+    CopyTacticsForSwiGlu(with_suffix("_projection.matmulnbits_fpa_intb.tsv"),
+                         with_suffix("_swiglu.matmulnbits_fpa_intb.tsv"));
+    const Result fused = run(m, a, /*swiglu=*/true, with_suffix("_swiglu"));
+    const Result own_tactic = run(m, a, /*swiglu=*/true, {});
+    ASSERT_NE(projected.kernel, "");
+    ASSERT_EQ(fused.kernel, projected.kernel);
+    EXPECT_EQ(own_tactic.kernel.find("cuda kernel variant: 1"), std::string::npos) << own_tactic.kernel;
+    ASSERT_EQ(projected.y.size(), static_cast<size_t>(m * kSwiGluN));
+    ASSERT_EQ(fused.y.size(), static_cast<size_t>(m * kSwiGluN / 2));
+    ASSERT_EQ(own_tactic.y.size(), fused.y.size());
     for (int64_t row = 0; row < m; ++row) {
       for (int64_t j = 0; j < kSwiGluN / 8; ++j) {
         for (int64_t i = 0; i < 4; ++i) {
-          const float gate = projected[static_cast<size_t>(row * kSwiGluN + 8 * j + i)].ToFloat();
-          const float up = projected[static_cast<size_t>(row * kSwiGluN + 8 * j + 4 + i)].ToFloat();
+          const float gate = projected.y[static_cast<size_t>(row * kSwiGluN + 8 * j + i)].ToFloat();
+          const float up = projected.y[static_cast<size_t>(row * kSwiGluN + 8 * j + 4 + i)].ToFloat();
           const float expected = T(gate / (1.0f + std::exp(-gate)) * up).ToFloat();
-          const float actual = fused[static_cast<size_t>(row * kSwiGluN / 2 + 4 * j + i)].ToFloat();
+          const size_t index = static_cast<size_t>(row * kSwiGluN / 2 + 4 * j + i);
           // The kernels evaluate the same expression; allow one BF16 rounding step for host / device expf.
-          ASSERT_NEAR(actual, expected, 1e-6f + 8e-3f * std::abs(expected))
+          ASSERT_NEAR(fused.y[index].ToFloat(), expected, 1e-6f + 8e-3f * std::abs(expected))
               << "row " << row << " output column " << 4 * j + i;
+          // The scalar GEMV accumulates in T, and tactics with a split K round their partial sums to T. Any two tactics
+          // stayed within 0.6 of this limit on random data.
+          ASSERT_NEAR(own_tactic.y[index].ToFloat(), expected, 0.4f + 0.08f * std::abs(expected))
+              << "row " << row << " output column " << 4 * j + i << own_tactic.kernel;
         }
       }
     }
