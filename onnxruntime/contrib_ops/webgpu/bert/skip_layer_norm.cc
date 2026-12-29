@@ -19,13 +19,20 @@ namespace webgpu {
 Status SkipLayerNormProgram::GenerateShaderCode(ShaderHelper& shader) const {
   // Access every tensor through GetByOffset/SetByOffset: a tensor larger than maxStorageBufferBindingSize is bound
   // as several segments, and indexing the storage array directly only reaches the first one.
-  const auto& x = shader.AddInput("x", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
-  const auto& skip = shader.AddInput("skip", ShaderUsage::UseUniform);
+  // A reused buffer must be bound only once, as read_write. Each lane reads its own
+  // input and skip elements before overwriting them.
+  const auto x_usage = ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias;
+  const auto& x = reuse_input_ ? shader.AddOutput("x", x_usage) : shader.AddInput("x", x_usage);
+  const auto& skip = reuse_skip_ ? shader.AddOutput("skip", ShaderUsage::UseUniform)
+                                 : shader.AddInput("skip", ShaderUsage::UseUniform);
   const auto& gamma = shader.AddInput("gamma", ShaderUsage::UseUniform);
   const auto* beta = hasBeta_ ? &shader.AddInput("beta", ShaderUsage::UseUniform) : nullptr;
   const auto* bias = hasBias_ ? &shader.AddInput("bias", ShaderUsage::UseUniform) : nullptr;
-  const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform);
-  const auto* input_skip_bias_sum = has_input_skip_bias_sum_ ? &shader.AddOutput("input_skip_bias_sum", ShaderUsage::UseUniform) : nullptr;
+  const auto& output = reuse_skip_ ? skip : shader.AddOutput("output", ShaderUsage::UseUniform);
+  const auto* input_skip_bias_sum = reuse_input_ ? &x : nullptr;
+  if (has_input_skip_bias_sum_ && !reuse_input_) {
+    input_skip_bias_sum = &shader.AddOutput("input_skip_bias_sum", ShaderUsage::UseUniform);
+  }
 
   std::string simpl1 = (simplified_) ? "" : "- mean * mean ";
   std::string simpl2 = (simplified_) ? "" : "- x_element_t(mean) ";
@@ -93,6 +100,8 @@ Status SkipLayerNormProgram::GenerateShaderCode(ShaderHelper& shader) const {
     // writing the same values to both outputs before normalization.
     const auto& sums = input_skip_bias_sum ? *input_skip_bias_sum : output;
     const int components = x.NumComponents();
+    // The planner can reuse skip only if its shape matches the output (no broadcasting).
+    const char* skip_offset = reuse_skip_ ? "offset + i" : "(offset + i) % (uniforms.skip_size / uniforms.components)";
 
     // Each workgroup row reduces independently. Inactive rows in the last workgroup or a
     // normalized dispatch must participate in barriers without accessing storage.
@@ -107,7 +116,7 @@ Status SkipLayerNormProgram::GenerateShaderCode(ShaderHelper& shader) const {
         << "var sum_squared = f32_val_t(0);\n"
         << "if (row < uniforms.norm_count) {\n"
         << "  for (var i = lane; i < width; i += workgroup_size_x) {\n"
-        << "    let skip_offset = (offset + i) % (uniforms.skip_size / uniforms.components);\n"
+        << "    let skip_offset = " << skip_offset << ";\n"
         << "    let value = " << x.GetByOffset("offset + i") << " + " << skip.GetByOffset("skip_offset")
         << (hasBias_ ? " + " + bias->GetByOffset("i") : "") << ";\n"
         << "    " << sums.SetByOffset("offset + i", "value") << "\n"
@@ -222,18 +231,29 @@ Status RunSkipLayerNormProgram(ComputeContext& context,
   const int components = GetMaxComponents(hidden_size);
   const bool has_input_skip_bias_sum = input_skip_bias_sum != nullptr;
   const uint32_t norm_count = onnxruntime::narrow<uint32_t>(x_shape.SizeToDimension(x_shape.NumDimensions() - 1));
-  const bool split_hidden_dim = hidden_size % 512 == 0 && norm_count == 1;
+  const bool reuse_input = has_input_skip_bias_sum && x->DataRaw() == input_skip_bias_sum->DataRaw();
+  const bool reuse_skip = skip->DataRaw() == output->DataRaw();
+  // The single-row split rereads the entire row in each workgroup. In-place writes
+  // would race those reads, so use the row-local reduction when either input is reused.
+  const bool split_hidden_dim = hidden_size % 512 == 0 && norm_count == 1 && !reuse_input && !reuse_skip;
 
   const uint32_t skip_size = onnxruntime::narrow<uint32_t>(skip->Shape().Size());
 
   SkipLayerNormProgram program{
-      beta != nullptr, bias != nullptr, epsilon, hidden_size, has_input_skip_bias_sum, simplified, split_hidden_dim};
+      beta != nullptr, bias != nullptr, has_input_skip_bias_sum, simplified, split_hidden_dim, reuse_input, reuse_skip};
+  if (reuse_input) {
+    program.AddOutput({input_skip_bias_sum, ProgramTensorMetadataDependency::Type, components});
+  } else {
+    program.AddInput({x, ProgramTensorMetadataDependency::Type, components});
+  }
+  if (!reuse_skip) {
+    program.AddInput({skip, ProgramTensorMetadataDependency::Type, components});
+  }
   program
-      .CacheHint(simplified, beta != nullptr, bias != nullptr, has_input_skip_bias_sum, split_hidden_dim)
-      .AddInputs({{x, ProgramTensorMetadataDependency::Type, components}})
-      .AddInputs({{skip, ProgramTensorMetadataDependency::Type, components}})
+      .CacheHint(simplified, beta != nullptr, bias != nullptr, has_input_skip_bias_sum,
+                 split_hidden_dim, reuse_input, reuse_skip)
       .AddInputs({{gamma, ProgramTensorMetadataDependency::Type, components}})
-      .AddOutputs({{output, ProgramTensorMetadataDependency::None, components}})
+      .AddOutput({output, ProgramTensorMetadataDependency::None, components})
       .AddUniformVariables({
           {static_cast<uint32_t>(components)},
           {hidden_size},
@@ -270,8 +290,8 @@ Status RunSkipLayerNormProgram(ComputeContext& context,
   if (bias != nullptr) {
     program.AddInput({bias, ProgramTensorMetadataDependency::Type, components});
   }
-  if (has_input_skip_bias_sum) {
-    program.AddOutputs({{input_skip_bias_sum, ProgramTensorMetadataDependency::None, components}});
+  if (has_input_skip_bias_sum && !reuse_input) {
+    program.AddOutput({input_skip_bias_sum, ProgramTensorMetadataDependency::None, components});
   }
   return context.RunProgram(program);
 }
@@ -289,7 +309,10 @@ ONNX_OPERATOR_KERNEL_EX(
     kMSDomain,
     1,
     kWebGpuExecutionProvider,
-    (*KernelDefBuilder::Create()).TypeConstraint("T", WebGpuSupportedFloatTypes()),
+    (*KernelDefBuilder::Create())
+        .TypeConstraint("T", WebGpuSupportedFloatTypes())
+        .MayInplace(0, 3)
+        .MayInplace(1, 0),
     SkipLayerNorm<true>);
 
 }  // namespace webgpu

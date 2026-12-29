@@ -138,9 +138,9 @@ TEST(LayerNorm_WebGPU, SkipSimplifiedLayerNormResidualChain) {
               opsets, {}, DefaultLoggingManager().DefaultLogger());
   auto& graph = model.MainGraph();
   ModelTestBuilder builder(graph);
-  // Widths 124 and 128 reuse the same vec4 pipelines with different row and skip sizes.
-  for (int64_t width : {7, 18, 124, 128, 960}) {
-    constexpr int64_t rows = 5;
+  // Widths 124 and 128 share the same vec4 geometry with different row and skip sizes.
+  for (int64_t width : {7, 18, 124, 128, 960, 1024, 3072}) {
+    const int64_t rows = width == 1024 ? 1 : 5;
     std::vector<float> x(rows * width), skip(rows * width), scale(width), bias(width);
     for (int64_t i = 0; i < rows * width; ++i) {
       x[i] = 0.25f * static_cast<float>(i % 17 - 8);
@@ -159,7 +159,17 @@ TEST(LayerNorm_WebGPU, SkipSimplifiedLayerNormResidualChain) {
     auto* unused = builder.MakeOptionalTensor();
     builder.AddNode("SkipSimplifiedLayerNormalization", {input, residual, gamma, norm_bias},
                     {y, unused, unused, sum}, kMSDomain);
-    builder.AddNode("SkipSimplifiedLayerNormalization", {y, sum, gamma}, {builder.MakeOutput()}, kMSDomain);
+    // Keep opposite inputs live at 124 and 128 to exercise each reuse path independently.
+    // Otherwise both can be reused, even for a single row that normally splits across workgroups.
+    auto* next_y = width == 124 ? builder.MakeOutput() : builder.MakeIntermediate();
+    auto* next_sum = width == 128 ? builder.MakeOutput() : builder.MakeIntermediate();
+    builder.AddNode("SkipSimplifiedLayerNormalization", {y, sum, gamma},
+                    {next_y, unused, unused, next_sum}, kMSDomain);
+    auto* last_y = builder.MakeIntermediate();
+    auto* last_sum = builder.MakeIntermediate();
+    builder.AddNode("SkipSimplifiedLayerNormalization", {next_y, next_sum, gamma, norm_bias},
+                    {last_y, unused, unused, last_sum}, kMSDomain);
+    builder.AddNode("SkipSimplifiedLayerNormalization", {last_y, last_sum, gamma}, {builder.MakeOutput()}, kMSDomain);
   }
   builder.SetGraphOutputs();
   ASSERT_STATUS_OK(graph.Resolve());
