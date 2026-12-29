@@ -154,6 +154,7 @@ void WeightOnlyGroupwiseQuantGemmPluginProfiler::runTactic(
     params.wave_aware = mWaveAwareGemv;
     params.tensor_core = mTensorCoreGemv;
     params.short_scales = mShortScales;
+    params.programmatic_launch = mProgrammaticLaunch;
     params.device_sm = mDeviceSm;
     params.device_sm_count = mDeviceSmCount;
     onnxruntime::llm::kernels::fpA_intB_gemv::kernel_launcher(mArch, params, stream);

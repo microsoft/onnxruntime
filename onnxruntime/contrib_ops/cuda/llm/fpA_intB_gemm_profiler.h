@@ -161,6 +161,8 @@ class WeightOnlyGroupwiseQuantGemmPluginProfiler
   void setSwiGlu(bool enabled) { mSwiGlu = enabled; }
   // Times the tensor-core GEMV with the one-FMA dequantization that a node with short scales runs.
   void setShortScales(bool short_scales) { mShortScales = short_scales; }
+  // False times the GEMV without overlap between its launches, as a node runs it with ORT_MATMUL_NBITS_PDL=0.
+  void setProgrammaticLaunch(bool enabled) { mProgrammaticLaunch = enabled; }
 
   void setWaveAwareGemv(bool enabled) {
     mWaveAwareGemv = enabled;
@@ -237,6 +239,7 @@ class WeightOnlyGroupwiseQuantGemmPluginProfiler
   bool mTensorCoreGemv = true;
   bool mSwiGlu = false;
   bool mShortScales = false;
+  bool mProgrammaticLaunch = true;
   std::vector<int> mProfileMOverride;
 };
 
