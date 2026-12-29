@@ -1,7 +1,9 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-import { NODE_TESTS_ROOT, warmup } from './test-utils';
+import { NODE_TESTS_ROOT, requireTestCompletion, warmup } from './test-utils';
+
+requireTestCompletion();
 
 // require onnxruntime-node.
 require('..');

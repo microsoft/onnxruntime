@@ -14,12 +14,13 @@ describe('Standalone Process Tests', () => {
   };
 
   // Helper function to run test script in a separate process
-  const runTest = async (args: string[] = []): Promise<ProcessResult> =>
+  const runTest = async (
+    args: string[] = [],
+    testFile = path.join(__dirname, 'main.js'),
+    env = process.env,
+  ): Promise<ProcessResult> =>
     new Promise((resolve, reject) => {
-      // Use the compiled main.js file from the lib directory
-      const testFile = path.join(__dirname, './main.js');
-
-      const child = spawn('node', [testFile, ...args], { stdio: 'pipe' });
+      const child = spawn(process.execPath, [testFile, ...args], { stdio: 'pipe', env });
 
       let stdout = '';
       let stderr = '';
@@ -52,6 +53,28 @@ describe('Standalone Process Tests', () => {
     assert.ok(!stderr.includes('mutex lock failed'));
     assert.ok(!stderr.includes('std::__1::system_error'));
   };
+
+  const runMocha = async (env = process.env) =>
+    runTest([path.join(__dirname, 'mocha-failures.js'), '--no-color'], require.resolve('mocha/bin/mocha.js'), env);
+
+  it('reports async 64-bit mismatches and finishes the remaining tests', async () => {
+    const { code, stdout, stderr } = await runMocha();
+    const output = stdout + stderr;
+    assert.strictEqual(code, 2, output);
+    assert.match(stdout, /-9007199254740993n/, output);
+    assert.match(stdout, /-9007199254740992n/, output);
+    assert.match(stdout, /18446744073709551615n/, output);
+    assert.match(stdout, /18446744073709551614n/, output);
+    assert.match(stdout, /continues after both failures/, output);
+    assert.match(stdout, /1 passing/, output);
+    assert.match(stdout, /2 failing/, output);
+  });
+
+  it('fails if Mocha exits before finishing the suite', async () => {
+    const { code, stdout, stderr } = await runMocha({ ...process.env, ORT_TEST_EARLY_EXIT: '1' });
+    assert.strictEqual(code, 1, stdout + stderr);
+    assert.match(stderr, /Mocha exited before the Node.js test suite finished/);
+  });
 
   it('should handle normal process exit', async () => {
     const result = await runTest([]);

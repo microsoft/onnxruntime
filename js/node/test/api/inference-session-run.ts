@@ -8,6 +8,7 @@ import { InferenceSession, Tensor } from 'onnxruntime-common';
 import * as path from 'path';
 
 import { binding } from '../../lib/binding';
+import { onnx } from '../ort-schema/protobuf/onnx';
 import { assertTensorEqual, SQUEEZENET_INPUT0_DATA, SQUEEZENET_OUTPUT0_DATA, TEST_DATA_ROOT } from '../test-utils';
 
 describe('API Tests - InferenceSession.run()', async () => {
@@ -67,18 +68,55 @@ describe('API Tests - InferenceSession.run()', async () => {
     supplied.dispose();
   });
 
+  const createAliasingSession = async () => {
+    // Return the input itself to alias its allocation. A WebGPU consumer keeps the input on the GPU
+    // and provides a separate result we can read back after disposing the source.
+    const shape = { dim: [{ dimValue: 1 }, { dimValue: 5 }] };
+    const input = { name: 'input', type: { tensorType: { elemType: onnx.TensorProto.DataType.FLOAT, shape } } };
+    const model = onnx.ModelProto.encode({
+      irVersion: 8,
+      opsetImport: [{ version: 15 }],
+      graph: {
+        name: 'alias',
+        input: [input],
+        output: [input, { ...input, name: 'output' }],
+        node: [{ opType: 'Relu', input: ['input'], output: ['output'] }],
+      },
+    }).finish();
+    return InferenceSession.create(model, {
+      executionProviders: ['webgpu'],
+      preferredOutputLocation: { input: 'gpu-buffer' },
+    });
+  };
+
+  const getAliasedOutput = async (consumer: InferenceSession, source: Tensor) => {
+    const aliased = (await consumer.run({ input: source }, ['input'])).input;
+    assert.notStrictEqual(aliased, source);
+    // eslint-disable-next-line no-underscore-dangle
+    assert.strictEqual(binding.__testGpuBuffersAlias(aliased, source), true);
+    return aliased;
+  };
+
+  const checkAliasedInput = async (consumer: InferenceSession, aliased: Tensor, expected: Tensor) => {
+    const result = await consumer.run({ input: aliased });
+    try {
+      assertTensorEqual(result.output, expected);
+    } finally {
+      result.input.dispose();
+      result.output.dispose();
+    }
+  };
+
   it('retains GPU input ownership for aliasing outputs', async function () {
     if (typeof global.gc !== 'function') {
       this.skip();
     }
 
     const producer = await createWebGpuSession(this);
-    const consumer = await createWebGpuSession(this);
+    const consumer = await createAliasingSession();
     const input = new Tensor('float32', [1, 2, 3, 4, 5], [1, 5]);
     let source: Tensor | undefined = (await producer.run({ input })).output;
-    const aliased = (await consumer.run({ input: source })).output;
-    // eslint-disable-next-line no-underscore-dangle
-    assert.strictEqual(binding.__testGpuBuffersAlias(aliased, source), true);
+    const aliased = await getAliasedOutput(consumer, source);
 
     await producer.release();
     source = undefined;
@@ -86,24 +124,22 @@ describe('API Tests - InferenceSession.run()', async () => {
     await new Promise<void>((resolve) => setImmediate(resolve));
     global.gc!();
 
+    await checkAliasedInput(consumer, aliased, input);
     aliased.dispose();
     await consumer.release();
   });
 
   it('retains aliased GPU allocations after explicitly disposing the source', async function () {
     const producer = await createWebGpuSession(this);
-    const consumer = await createWebGpuSession(this);
+    const consumer = await createAliasingSession();
     const input = new Tensor('float32', [1, 2, 3, 4, 5], [1, 5]);
     const source = (await producer.run({ input })).output;
-    const aliased = (await consumer.run({ input: source })).output;
-    // eslint-disable-next-line no-underscore-dangle
-    assert.strictEqual(binding.__testGpuBuffersAlias(aliased, source), true);
+    const aliased = await getAliasedOutput(consumer, source);
 
     await producer.release();
     source.dispose();
 
-    const consumed = (await consumer.run({ input: aliased })).output;
-    consumed.dispose();
+    await checkAliasedInput(consumer, aliased, input);
     aliased.dispose();
     await consumer.release();
   });

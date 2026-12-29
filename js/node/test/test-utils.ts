@@ -15,6 +15,20 @@ export const TEST_DATA_ROOT = path.join(TEST_ROOT, 'testdata');
 export const ORT_ROOT = path.join(__dirname, '../../..');
 export const NODE_TESTS_ROOT = path.join(ORT_ROOT, 'js/test/data/node');
 
+export function requireTestCompletion(): void {
+  // A reporter error can leave Mocha without pending work before it sets the exit status.
+  const failIncompleteRun = (code: number) => {
+    if (code === 0) {
+      console.error('Mocha exited before the Node.js test suite finished.');
+      process.exitCode = 1;
+    }
+  };
+  process.once('exit', failIncompleteRun);
+  after(() => {
+    process.off('exit', failIncompleteRun);
+  });
+}
+
 export const SQUEEZENET_INPUT0_DATA: number[] = require(path.join(TEST_DATA_ROOT, 'squeezenet.input0.json'));
 export const SQUEEZENET_OUTPUT0_DATA: number[] = require(path.join(TEST_DATA_ROOT, 'squeezenet.output0.json'));
 
@@ -165,12 +179,20 @@ export function assertDataEqual(
     case 'int16':
     case 'uint32':
     case 'int32':
-    case 'uint64':
-    case 'int64':
     case 'bool':
     case 'string':
       assert.deepStrictEqual(actual, expected);
       break;
+
+    case 'uint64':
+    case 'int64': {
+      const ArrayType = type === 'int64' ? BigInt64Array : BigUint64Array;
+      assert(actual instanceof ArrayType);
+      assert(expected instanceof ArrayType);
+      // Mocha can format bigint values in arrays, but JSON serialization of BigInt typed arrays throws.
+      assert.deepStrictEqual([...actual], [...expected]);
+      break;
+    }
 
     default:
       throw new Error('type not implemented or not supported');
@@ -206,7 +228,7 @@ export function loadTensorFromFile(pbFile: string): Tensor {
     // string
     return new Tensor(
       'string',
-      tensorProto.stringData.map((i) => i.toString()),
+      tensorProto.stringData.map((bytes) => Buffer.from(bytes).toString('utf8')),
       dims,
     );
   } else {
