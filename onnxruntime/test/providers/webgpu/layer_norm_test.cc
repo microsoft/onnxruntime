@@ -127,7 +127,91 @@ TEST(LayerNorm_WebGPU, SimplifiedLayerNormFusionRejectsPromotedFp16) {
 TEST(LayerNorm_WebGPU, SimplifiedLayerNormFusionFloat16) {
   RunSimplifiedLayerNormFusionTest<MLFloat16>();
 }
+
+TEST(LayerNorm_WebGPU, SkipSimplifiedLayerNormResidualChain) {
+  auto ep = DefaultWebGpuExecutionProvider();
+  if (!ep) {
+    GTEST_SKIP() << "WebGPU execution provider is not available.";
+  }
+  const std::unordered_map<std::string, int> opsets{{kOnnxDomain, 17}, {kMSDomain, 1}};
+  Model model("SkipRMSNorm", false, ModelMetaData(), PathString(), IOnnxRuntimeOpSchemaRegistryList(),
+              opsets, {}, DefaultLoggingManager().DefaultLogger());
+  auto& graph = model.MainGraph();
+  ModelTestBuilder builder(graph);
+  // Widths 124 and 128 reuse the same vec4 pipelines with different row and skip sizes.
+  for (int64_t width : {7, 18, 124, 128, 960}) {
+    constexpr int64_t rows = 5;
+    std::vector<float> x(rows * width), skip(rows * width), scale(width), bias(width);
+    for (int64_t i = 0; i < rows * width; ++i) {
+      x[i] = 0.25f * static_cast<float>(i % 17 - 8);
+      skip[i] = 0.125f * static_cast<float>(i % 11 - 5);
+    }
+    for (int64_t j = 0; j < width; ++j) {
+      scale[j] = 0.5f * static_cast<float>(1 + j % 3);
+      bias[j] = 0.125f * static_cast<float>(j % 5 - 2);
+    }
+    auto* input = builder.MakeInput<float>({rows, width}, x);
+    auto* residual = builder.MakeInput<float>({rows, width}, skip);
+    auto* gamma = builder.MakeInitializer<float>({width}, scale);
+    auto* norm_bias = builder.MakeInitializer<float>({width}, bias);
+    auto* y = builder.MakeOutput();
+    auto* sum = builder.MakeOutput();
+    auto* unused = builder.MakeOptionalTensor();
+    builder.AddNode("SkipSimplifiedLayerNormalization", {input, residual, gamma, norm_bias},
+                    {y, unused, unused, sum}, kMSDomain);
+    builder.AddNode("SkipSimplifiedLayerNormalization", {y, sum, gamma}, {builder.MakeOutput()}, kMSDomain);
+  }
+  builder.SetGraphOutputs();
+  ASSERT_STATUS_OK(graph.Resolve());
+  std::string data;
+  ASSERT_TRUE(model.ToProto().SerializeToString(&data));
+  const gsl::span<const std::byte> bytes{reinterpret_cast<const std::byte*>(data.data()), data.size()};
+  EPVerificationParams params;
+  params.ep_node_assignment = ExpectedEPNodeAssignment::All;
+  RunAndVerifyOutputsWithEP(bytes, "SkipRMSNorm", std::move(ep), builder.feeds_, params);
+}
 #endif
+
+TEST(LayerNorm_WebGPU, SkipSimplifiedLayerNormLowWorkgroupLimits) {
+#if defined(ORT_USE_EP_API_ADAPTERS)
+  GTEST_SKIP() << "Workgroup limit test options require the native test factory.";
+#else
+  // Cap invocations for packed rows and X independently for a wide row.
+  for (int64_t width : {960, 3072, 4}) {
+    SCOPED_TRACE(width);
+    WebGpuExecutionProviderTestOptions options{};
+    if (width == 3072) {
+      options.max_compute_workgroup_size_x = 128;
+    } else {
+      options.max_compute_invocations_per_workgroup = 128;
+    }
+    auto provider = WebGpuExecutionProviderWithTestOptions(options);
+    if (!provider) {
+      GTEST_SKIP() << "WebGPU EP test options are not available";
+    }
+
+    // Leave a partial last group even when a single lane handles the entire row.
+    const int64_t rows = width == 4 ? 129 : 5;
+    const TensorShapeVector shape{rows, width};
+    std::vector<float> input(rows * width), skip(rows * width);
+    for (size_t i = 0; i < input.size(); ++i) {
+      input[i] = i % 3 == 0 ? -1.0f : 1.0f;
+      skip[i] = -0.5f * input[i];
+    }
+
+    SessionOptions session_options;
+    ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    OpTester test("SkipSimplifiedLayerNormalization", 1, kMSDomain);
+    // The residual has magnitude 0.5, so its mean square plus epsilon is exactly one.
+    test.AddAttribute("epsilon", 0.75f);
+    test.AddInput<float>("input", shape, input);
+    test.AddInput<float>("skip", shape, skip);
+    test.AddInput<float>("gamma", {width}, std::vector<float>(width, 2.0f));
+    test.AddOutput<float>("output", shape, input);
+    test.Config(session_options).ConfigEp(std::move(provider)).RunWithConfig();
+  }
+#endif
+}
 
 // `with_stats` adds Mean and InvStdDev, or only InvStdDev for SimplifiedLayerNormalization.
 template <typename T, typename V>

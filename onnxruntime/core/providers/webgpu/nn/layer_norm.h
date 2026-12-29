@@ -15,6 +15,8 @@ class LayerNormProgram final : public Program<LayerNormProgram> {
   // long row is latency bound, so it benefits from more threads than the default workgroup.
   static constexpr uint32_t kMultiRowWorkgroupSize = 256;
 
+  static uint32_t GetThreadsPerRow(uint32_t norm_size_vectorized);
+
   LayerNormProgram(bool has_bias, bool simplified, bool has_mean_output,
                    bool has_inv_std_dev_output, bool split_norm_dim = false,
                    bool fp32_normalization = false, uint32_t threads_per_row = uint32_t{WORKGROUP_SIZE})
