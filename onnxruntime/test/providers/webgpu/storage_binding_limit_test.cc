@@ -636,6 +636,51 @@ TEST_F(WebGpuStorageBindingTest, ConcatAndSplitCountStorageSegments) {
 }
 
 #ifndef DISABLE_CONTRIB_OPS
+TEST_F(WebGpuStorageBindingTest, QsaCaptureWithPackedKey) {
+  // At capacity 8, state_update spans six bindings. The packed key view
+  // needs its own offset alongside the operator's key_offset within a row.
+  for (int capacity : {1, 8}) {
+    SCOPED_TRACE(capacity);
+    OpTester test("PackedSparseAttentionIndexer", 1, kMSDomain);
+    test.AddAttribute("policy_mode", std::string("qsa"));
+    test.AddAttribute<int64_t>("compress_ratio", 1);
+    test.AddAttribute<int64_t>("state_capacity", 1);
+    test.AddAttribute<int64_t>("token_budget", 1);
+    test.AddAttribute<int64_t>("state_update_capacity", capacity);
+    const std::vector<float> ones(12, 1.f), zeros(48, 0.f);
+    test.AddInput<float>("query", {1, 12}, ones);
+    test.AddInput<float>("key", {1, 12}, std::vector<float>(12, 2.f));
+    test.AddInput<float>("query_norm_weight", {12}, ones);
+    test.AddInput<float>("key_norm_weight", {12}, ones);
+    test.AddInput<float>("cos_cache", {2, 2}, {1, 1, 1, 1});
+    test.AddInput<float>("sin_cache", {2, 2}, {0, 0, 0, 0});
+    test.AddInput<int32_t>("cumulative_sequence_lengths", {5}, {0, 1, 1, 1, 1});
+    test.AddInput<int32_t>("past_sequence_lengths", {4}, {0, 0, 0, 0});
+    test.AddOptionalInputEdge<float>();    // gate
+    test.AddOptionalInputEdge<float>();    // position_bias
+    test.AddOptionalInputEdge<float>();    // head_weights
+    test.AddOptionalInputEdge<int64_t>();  // position_ids
+    test.AddInput<float>("past_key_state", {4, 1, 12}, zeros);
+    test.AddInput<float>("past_kv_buffer", {4, 1, 12}, zeros);
+    test.AddOptionalInputEdge<float>();  // past_gate_buffer
+    test.AddInput<int32_t>("past_state_lengths", {4, 2}, std::vector<int32_t>(8, 0));
+    test.AddInput<int32_t>("state_update_capture_count", {4}, {1, 0, 0, 0});
+    test.AddInput<int32_t>("state_update_active", {1}, {1});
+    test.AddOutput<int32_t>("selected_indices", {1, 1}, {0});
+    test.AddOutput<int32_t>("selected_counts", {1}, {1});
+    auto expected_state = zeros;
+    std::fill_n(expected_state.begin(), 12, 1.f);
+    test.AddOutput<float>("present_key_state", {4, 1, 12}, expected_state, false, 0.f, 1e-4f);
+    test.AddOutput<float>("present_kv_buffer", {4, 1, 12}, zeros);
+    test.AddOptionalOutputEdge<float>();
+    test.AddOutput<int32_t>("present_state_lengths", {4, 2}, {1, 0, 0, 0, 0, 0, 0, 0});
+    std::vector<float> expected_update(48 * capacity, 0.f);
+    std::fill_n(expected_update.begin(), 12, 1.f);
+    test.AddOutput<float>("state_update", {4, capacity, 12}, expected_update, false, 0.f, 1e-4f);
+    Run(test, {}, 256);
+  }
+}
+
 TEST_F(WebGpuStorageBindingTest, NGramHashMappingWithSignedInputIndex) {
   // A second multiplier segment forces input_ids and eos_token_id to share a binding.
   for (int count : {3, 65}) {

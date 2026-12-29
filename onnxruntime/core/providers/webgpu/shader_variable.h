@@ -228,6 +228,9 @@ class ShaderVariableHelper : public ShaderIndicesHelper {
  private:
   ORT_DISALLOW_COPY_AND_ASSIGNMENT(ShaderVariableHelper);
 
+  // Reserve this suffix for generated views. Operators may already define <name>_offset.
+  static constexpr std::string_view kViewOffsetSuffix = "_view_offset";
+
   void Impl(OStringStream& ss) const;
 
   std::string GetByOffsetImpl(std::string_view offset, bool use_storage_type) const;

@@ -548,13 +548,15 @@ std::string ShaderVariableHelper::AtomicPointer(std::string_view word_offset) co
   }
   if (use_uniform_storage_offset_) {
     if (element_bytes == 4) {
-      return MakeStringWithClassicLocale("&", storage_name_, "[(", word_offset, ") + uniforms.", name_, "_offset]");
+      return MakeStringWithClassicLocale("&", storage_name_, "[(", word_offset, ") + uniforms.",
+                                         name_, kViewOffsetSuffix, "]");
     }
     if (element_bytes % 4 == 0) {
-      return MakeStringWithClassicLocale("&", storage_name_, "[(", word_offset, ") + uniforms.", name_, "_offset * ",
-                                         element_bytes / 4, "u]");
+      return MakeStringWithClassicLocale("&", storage_name_, "[(", word_offset, ") + uniforms.",
+                                         name_, kViewOffsetSuffix, " * ", element_bytes / 4, "u]");
     }
-    return MakeStringWithClassicLocale("&", storage_name_, "[(", word_offset, ") + uniforms.", name_, "_offset / 2u]");
+    return MakeStringWithClassicLocale("&", storage_name_, "[(", word_offset, ") + uniforms.",
+                                       name_, kViewOffsetSuffix, " / 2u]");
   }
   const uint64_t byte_offset = static_cast<uint64_t>(storage_offset_in_elements_) * element_bytes;
   ORT_ENFORCE(byte_offset % 4 == 0, "Atomic buffer view must be aligned to a 32-bit word: ", name_);
@@ -608,7 +610,7 @@ std::string ShaderVariableHelper::SubgroupMatrixStore(std::string_view layout, s
 std::string ShaderVariableHelper::StorageOffset(std::string_view offset) const {
   // WGSL accepts signed array indices, but adding a u32 view offset requires a u32 index.
   if (use_uniform_storage_offset_) {
-    return MakeString("u32(", offset, ") + uniforms.", name_, "_offset");
+    return MakeString("u32(", offset, ") + uniforms.", name_, kViewOffsetSuffix);
   }
   if (storage_offset_in_elements_ != 0) {
     return MakeString("u32(", offset, ") + ", storage_offset_in_elements_, "u");

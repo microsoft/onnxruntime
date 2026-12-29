@@ -690,13 +690,13 @@ Status ShaderHelper::GenerateSourceCode(std::string& code, std::vector<int>& sha
 
     for (size_t i = 0; i < input_vars_.size(); ++i) {
       if (program_.Inputs()[i].is_buffer_view) {
-        append_uniform(MakeString(input_vars_[i]->name_, "_offset"),
+        append_uniform(MakeString(input_vars_[i]->name_, ShaderVariableHelper::kViewOffsetSuffix),
                        ProgramUniformVariableDataType::Uint32, 1);
       }
     }
     for (size_t i = 0; i < output_vars_.size(); ++i) {
       if (program_.Outputs()[i].is_buffer_view) {
-        append_uniform(MakeString(output_vars_[i]->name_, "_offset"),
+        append_uniform(MakeString(output_vars_[i]->name_, ShaderVariableHelper::kViewOffsetSuffix),
                        ProgramUniformVariableDataType::Uint32, 1);
       }
     }
