@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <limits>
 #include <string>
+#include <utility>
 
 #include "core/common/inlined_containers.h"
 #include "core/framework/tensor.h"
@@ -109,13 +110,13 @@ bool TryPackSegmentedPair(const ProgramBase& program, const wgpu::Limits& limits
       continue;
     }
 
-    const auto& small = inputs[i];
-    const uint64_t bytes = NumberOfComponents(small.var_type) * small.tensor->DataType()->Size();
-    const uint64_t offset = AlignedOffset(StorageElements(small), small.var_type);
+    const auto& small_input = inputs[i];
+    const uint64_t bytes = NumberOfComponents(small_input.var_type) * small_input.tensor->DataType()->Size();
+    const uint64_t offset = AlignedOffset(StorageElements(small_input), small_input.var_type);
     for (size_t j = 0; j < inputs.size(); ++j) {
       const auto& large = inputs[j];
-      if (large.var_type != small.var_type || !CanPack(program, large) ||
-          large.tensor->DataType() != small.tensor->DataType() || large.tensor->SizeInBytes() <= segment_size) {
+      if (large.var_type != small_input.var_type || !CanPack(program, large) ||
+          large.tensor->DataType() != small_input.tensor->DataType() || large.tensor->SizeInBytes() <= segment_size) {
         continue;
       }
       const uint64_t segments = GetStorageBufferSegmentCount(large.tensor->SizeInBytes(), segment_size);
@@ -132,8 +133,43 @@ bool TryPackSegmentedPair(const ProgramBase& program, const wgpu::Limits& limits
   return false;
 }
 
-// Plan before dispatching any copies. Consider small parameters first so that a
-// compatible pair of small inputs wins over a large weight or cache tensor.
+uint64_t PackSingleSegmentInputs(const ProgramBase& program, const wgpu::Limits& limits, uint64_t bindings,
+                                 const InlinedVector<size_t>& candidates, bool largest_first,
+                                 InlinedVector<PackingGroup>& plan) {
+  const auto& inputs = program.Inputs();
+  const uint64_t limit = limits.maxStorageBuffersPerShaderStage;
+  const uint64_t max_bytes = std::min(limits.maxStorageBufferBindingSize, limits.maxBufferSize);
+  uint64_t remaining = bindings;
+  for (size_t i = 0; i < candidates.size(); ++i) {
+    const size_t index = candidates[largest_first ? candidates.size() - 1 - i : i];
+    const auto& input = inputs[index];
+    const uint64_t bytes = NumberOfComponents(input.var_type) * input.tensor->DataType()->Size();
+    const uint64_t capacity = std::min<uint64_t>(max_bytes / bytes, std::numeric_limits<uint32_t>::max());
+    const uint64_t size = StorageElements(input);
+    auto group = std::find_if(plan.begin(), plan.end(), [&](const PackingGroup& candidate) {
+      const auto& first = inputs[candidate.indices.front()];
+      return first.var_type == input.var_type && first.tensor->DataType() == input.tensor->DataType() &&
+             AlignedOffset(candidate.elements, input.var_type) + size <= capacity;
+    });
+    if (group == plan.end()) {
+      // In ascending order every remaining partner is at least this large.
+      if (plan.size() < limit && (largest_first || AlignedOffset(size, input.var_type) + size <= capacity)) {
+        plan.push_back({{index}, size});
+      }
+      continue;
+    }
+    group->indices.push_back(index);
+    group->elements = AlignedOffset(group->elements, input.var_type) + size;
+    if (--remaining <= limit) break;
+  }
+  plan.erase(std::remove_if(plan.begin(), plan.end(), [](const PackingGroup& group) {
+               return group.indices.size() < 2;
+             }),
+             plan.end());
+  return remaining;
+}
+
+// Plan before dispatching any copies. Prefer smaller inputs to minimize the bytes copied.
 Status PlanPacking(const ProgramBase& program, const wgpu::Limits& limits, uint64_t bindings,
                    InlinedVector<PackingGroup>& plan) {
   const auto& inputs = program.Inputs();
@@ -150,32 +186,16 @@ Status PlanPacking(const ProgramBase& program, const wgpu::Limits& limits, uint6
     return inputs[a].tensor->SizeInBytes() < inputs[b].tensor->SizeInBytes();
   });
 
-  uint64_t remaining = bindings;
-  for (size_t index : candidates) {
-    const auto& input = inputs[index];
-    const uint64_t bytes = NumberOfComponents(input.var_type) * input.tensor->DataType()->Size();
-    const uint64_t capacity = std::min<uint64_t>(max_bytes / bytes, std::numeric_limits<uint32_t>::max());
-    const uint64_t size = StorageElements(input);
-    auto group = std::find_if(plan.begin(), plan.end(), [&](const PackingGroup& candidate) {
-      const auto& first = inputs[candidate.indices.front()];
-      return first.var_type == input.var_type && first.tensor->DataType() == input.tensor->DataType() &&
-             AlignedOffset(candidate.elements, input.var_type) + size <= capacity;
-    });
-    if (group == plan.end()) {
-      // A new group must have room for another input at least this large.
-      if (plan.size() < limit && AlignedOffset(size, input.var_type) + size <= capacity) {
-        plan.push_back({{index}, size});
-      }
-      continue;
+  uint64_t remaining = PackSingleSegmentInputs(program, limits, bindings, candidates, false, plan);
+  if (remaining == limit + 1 && !plan.empty()) {
+    // Two small inputs may each fit alongside a larger one but leave no room
+    // for either when packed together. Retry once, keeping the original plan on failure.
+    InlinedVector<PackingGroup> retry;
+    if (PackSingleSegmentInputs(program, limits, bindings, candidates, true, retry) <= limit) {
+      plan = std::move(retry);
+      return Status::OK();
     }
-    group->indices.push_back(index);
-    group->elements = AlignedOffset(group->elements, input.var_type) + size;
-    if (--remaining <= limit) break;
   }
-  plan.erase(std::remove_if(plan.begin(), plan.end(), [](const PackingGroup& group) {
-               return group.indices.size() < 2;
-             }),
-             plan.end());
   if (remaining == limit + 1 && program.SupportsSegmentedInputPacking() &&
       TryPackSegmentedPair(program, limits, candidates, plan)) {
     --remaining;

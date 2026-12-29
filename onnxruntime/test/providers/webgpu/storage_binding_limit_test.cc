@@ -172,7 +172,9 @@ class WebGpuStorageBindingTest : public testing::Test {
       if (bits == 0) {
         for (int i = 0; i < 16; ++i) {
           EXPECT_NEAR(key_copy.Data<float>()[i], 1.f, 1e-5f);
-          if (run == 2) EXPECT_NEAR(key_copy.Data<float>()[16 + i], 2.f, 1e-5f);
+          if (run == 2) {
+            EXPECT_NEAR(key_copy.Data<float>()[16 + i], 2.f, 1e-5f);
+          }
         }
       } else {
         // Each quantized row starts with an fp32 scale. Doubling cosine doubles the new row's scale.
@@ -513,6 +515,27 @@ TEST_F(WebGpuStorageBindingTest, EinsumNumberedSegments) {
     std::vector<float> expected(rows * cols, 3.f);
     if (segmented) expected[64] = 15.f;
     test.AddOutput<float>("Y", {rows, cols}, expected);
+    Run(test, {}, 256);
+  }
+}
+
+TEST_F(WebGpuStorageBindingTest, EinsumMixedInputSizes) {
+  // At 16 rows both vectors and one matrix share a binding. At 20 rows
+  // each vector must pair with a different matrix to save two bindings.
+  for (int rows : {16, 20}) {
+    SCOPED_TRACE(rows);
+    OpTester test("Einsum", 12);
+    test.AddAttribute("equation", std::string("i,i,ij,ij,ij,ij,ij,ij,ij->i"));
+    test.AddInput<float>("X0", {rows}, std::vector<float>(rows, 2.f));
+    test.AddInput<float>("X1", {rows}, std::vector<float>(rows, 3.f));
+    std::vector<float> expected(rows, 12.f);
+    for (int i = 0; i < 7; ++i) {
+      std::vector<float> matrix(rows * 2, 1.f);
+      matrix[2 * i + 1] = static_cast<float>(i + 2);
+      expected[i] = 6.f * (1.f + matrix[2 * i + 1]);
+      test.AddInput<float>(("M" + std::to_string(i)).c_str(), {rows, 2}, matrix);
+    }
+    test.AddOutput<float>("Y", {rows}, expected);
     Run(test, {}, 256);
   }
 }

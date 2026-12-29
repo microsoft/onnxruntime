@@ -42,6 +42,11 @@ program.AddInput(ProgramInput::NoPack({input, ProgramTensorMetadataDependency::T
 return context.RunProgram(program);
 ```
 
+If packing the smallest inputs together leaves the dispatch one binding
+over budget, the planner retries once in descending size order. For example,
+two 80-byte inputs can each share a 256-byte binding with a 160-byte input.
+Packing the 80-byte inputs together would save only one binding instead of two.
+
 If the dispatch still needs one fewer binding, programs that support
 segmented views on every input can opt in with `SupportsSegmentedInputPacking`.
 Einsum uses this retry to combine one remaining small input with an already
