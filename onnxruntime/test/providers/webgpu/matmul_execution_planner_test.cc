@@ -752,6 +752,23 @@ TEST(MatMulExecutionPlanValidationTest, ForcedFailureDoesNotFallBackOrModifyOutp
   EXPECT_TRUE(std::holds_alternative<MatMulNaiveConfiguration>(plan.configuration));
 }
 
+TEST(MatMulExecutionPlanValidationTest, ForcedSmallKNRejectsIncompatibleInputs) {
+  MatMulExecutionPlanner planner;
+  MatMulAlgorithmSelectionParams params{};
+  params.m = params.packed_m = 64;
+  params.n = 20;
+  params.k = 17;
+  params.a_data_type = params.b_data_type = ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
+  params.can_run_small_kn = false;
+  MatMulExecutionPlan plan{MatMulAlgorithm::Naive, MatMulNaiveConfiguration{}};
+
+  const Status status = planner.CreateExecutionPlan(params, MatMulAlgorithm::SmallKN, plan);
+
+  EXPECT_FALSE(status.IsOK());
+  EXPECT_EQ(plan.algorithm, MatMulAlgorithm::Naive);
+  EXPECT_TRUE(std::holds_alternative<MatMulNaiveConfiguration>(plan.configuration));
+}
+
 TEST(MatMulExecutionPlanValidationTest, GemvRequiresCompatibleInputs) {
   MatMulExecutionPlanner planner;
   MatMulAlgorithmSelectionParams params{};
