@@ -49,6 +49,7 @@
 
 #include "contrib_ops/cuda/bert/gated_delta_net_impl.h"
 #include "contrib_ops/cuda/bert/gated_delta_net_mma.cuh"
+#include "contrib_ops/cuda/bert/gated_delta_net_reg16_impl.cuh"
 #include "core/providers/cuda/cuda_common.h"
 
 namespace onnxruntime {
@@ -297,13 +298,23 @@ __global__ __launch_bounds__(kChunkedThreads) void GatedDeltaNetPrepareKernel(
   int64_t tok_base, seq_len64;
   SequenceRange(pack.cu_seqlens, b, p.total_tokens, p.uniform_len, &tok_base, &seq_len64);
   const int seq_len = static_cast<int>(seq_len64);
+  if (p.state_update_tail_pass && pack.capture_count != nullptr && p.state_update_capacity > 0 &&
+      max(0, min(min(pack.capture_count[b], p.state_update_capacity), seq_len)) > 0) {
+    return;
+  }
+  if (p.short_row_tail_pass && seq_len < kChunkedMinTokens) {
+    return;
+  }
   const int chunk0 = (chunk_base + c_local) * BT;
   if (chunk0 >= seq_len) return;
   const int len = min(BT, seq_len - chunk0);
 
-  const int64_t q_stride = static_cast<int64_t>(p.num_heads_q) * DK;
-  const int64_t k_stride = static_cast<int64_t>(p.num_heads_k) * DK;
-  const int64_t v_stride = static_cast<int64_t>(p.num_heads_v) * DV;
+  const int64_t out_stride = static_cast<int64_t>(p.num_heads_v) * DV;
+  const int64_t packed_stride =
+      static_cast<int64_t>(p.num_heads_q) * DK + static_cast<int64_t>(p.num_heads_k) * DK + out_stride;
+  const int64_t q_stride = pack.packed_qkv ? packed_stride : static_cast<int64_t>(p.num_heads_q) * DK;
+  const int64_t k_stride = pack.packed_qkv ? packed_stride : static_cast<int64_t>(p.num_heads_k) * DK;
+  const int64_t v_stride = pack.packed_qkv ? packed_stride : out_stride;
 
   const bool needs_decay = pack.decay != nullptr &&
                            (p.update_rule == UpdateRule::kGated ||
@@ -469,8 +480,11 @@ __device__ __noinline__ void RunScanStepExactBf16Fallback(
     // chunk's BF16 preparation tiles from the original inputs before multiplying by the state.
     const int hq = hv * p.num_heads_q / p.num_heads_v;
     const int hk = hv * p.num_heads_k / p.num_heads_v;
-    const int64_t q_stride = static_cast<int64_t>(p.num_heads_q) * DK;
-    const int64_t k_stride = static_cast<int64_t>(p.num_heads_k) * DK;
+    const int64_t packed_stride = static_cast<int64_t>(p.num_heads_q) * DK +
+                                  static_cast<int64_t>(p.num_heads_k) * DK +
+                                  static_cast<int64_t>(p.num_heads_v) * DV;
+    const int64_t q_stride = pack.packed_qkv ? packed_stride : static_cast<int64_t>(p.num_heads_q) * DK;
+    const int64_t k_stride = pack.packed_qkv ? packed_stride : static_cast<int64_t>(p.num_heads_k) * DK;
     const bool needs_decay = pack.decay != nullptr &&
                              (p.update_rule == UpdateRule::kGated ||
                               p.update_rule == UpdateRule::kGatedDelta);
@@ -581,10 +595,12 @@ __device__ __noinline__ void RunScanStepExactBf16Fallback(
     __syncthreads();
 
     float* v_f = reinterpret_cast<float*>(s.wq_h);
+    // v_stride is the output row stride; with direct packed QKV the input V rows use the packed stride.
+    const int64_t v_in_stride = pack.packed_qkv ? packed_stride : v_stride;
     for (int idx = tid; idx < BT * DVB; idx += kChunkedThreads) {
       const int t = idx / DVB, c = idx % DVB;
       const int64_t tok = tok_base + chunk0 + t;
-      const T vv = (t < len) ? pack.value[tok * v_stride + hv * DV + v0 + c] : FloatToElem<T>(0.f);
+      const T vv = (t < len) ? pack.value[tok * v_in_stride + hv * DV + v0 + c] : FloatToElem<T>(0.f);
       v_f[t * L::kF2 + c] = ElemToFloat(vv) * beta[t];
     }
     const float saved_gc = (tid < BT) ? gc[tid] : 0.0f;
@@ -678,6 +694,13 @@ __global__ __launch_bounds__(kChunkedThreads) void GatedDeltaNetScanKernel(
   int64_t tok_base, seq_len64;
   SequenceRange(pack.cu_seqlens, b, p.total_tokens, p.uniform_len, &tok_base, &seq_len64);
   const int seq_len = static_cast<int>(seq_len64);
+  if (p.state_update_tail_pass && pack.capture_count != nullptr && p.state_update_capacity > 0 &&
+      max(0, min(min(pack.capture_count[b], p.state_update_capacity), seq_len)) > 0) {
+    return;
+  }
+  if (p.short_row_tail_pass && seq_len < kChunkedMinTokens) {
+    return;
+  }
   const int64_t v_stride = static_cast<int64_t>(p.num_heads_v) * DV;
   const int64_t st_off = (static_cast<int64_t>(b) * p.num_heads_v + hv) * DV * DK;
 
@@ -1585,15 +1608,10 @@ Status LaunchGatedDeltaNetKdaSplit(const Descriptor& desc, const Plan& plan,
   return Status::OK();
 }
 
-}  // namespace
-
-template <typename T>
-Status LaunchGatedDeltaNetSplit(const Descriptor& desc, const Plan& plan,
-                                const VariantPack<T>& pack, float scale, cudaStream_t stream) {
-  if (desc.decay_per_key_dim) {
-    return LaunchGatedDeltaNetKdaSplit<T>(desc, plan, pack, scale, stream);
-  }
-  constexpr int DK = 128, DV = 128, BT = 64;
+template <typename T, int BT>
+Status LaunchGatedDeltaNetSplitBT(const Descriptor& desc, const Plan& plan,
+                                  const VariantPack<T>& pack, float scale, cudaStream_t stream) {
+  constexpr int DK = 128, DV = 128;
   static_assert(DK == 128 && DV == 128, "the split engine is specialised for 128-wide heads");
 
   KernelParams p{};
@@ -1608,10 +1626,16 @@ Status LaunchGatedDeltaNetSplit(const Descriptor& desc, const Plan& plan,
   p.beta_activation = desc.beta_activation;
   p.update_rule = desc.update_rule;
   p.qk_l2_norm = desc.qk_l2_norm;
+  p.state_update_capacity = desc.state_update_capacity;
   p.decay_per_key_dim_flag = desc.decay_per_key_dim ? 1 : 0;
   p.bf16_precision = desc.bf16_precision;
+  p.state_update_tail_pass = plan.state_update_tail_pass;
+  p.short_row_tail_pass = plan.short_row_tail_pass;
 
-  const int64_t longest = desc.batch > 0 ? (desc.total_tokens + desc.batch - 1) / desc.batch : 0;
+  // Must match the non-KDA split sizing in SelectPlan (gated_delta_net_plan.h).
+  const int64_t longest =
+      desc.ragged ? desc.total_tokens
+                  : (desc.batch > 0 ? (desc.total_tokens + desc.batch - 1) / desc.batch : 0);
   const int total_chunks = static_cast<int>((longest + BT - 1) / BT);
   if (total_chunks <= 0) return Status::OK();
   const int chunks_per_pass =
@@ -1679,6 +1703,25 @@ Status LaunchGatedDeltaNetSplit(const Descriptor& desc, const Plan& plan,
     ORT_RETURN_IF_ERROR(launch_pass.template operator()<Bf16Precision::kFp32>(base, n, first, last));
   }
   return Status::OK();
+}
+
+}  // namespace
+
+template <typename T>
+Status LaunchGatedDeltaNetSplit(const Descriptor& desc, const Plan& plan,
+                                const VariantPack<T>& pack, float scale, cudaStream_t stream) {
+  if (desc.decay_per_key_dim) {
+    return LaunchGatedDeltaNetKdaSplit<T>(desc, plan, pack, scale, stream);
+  }
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    if (reg16::CanUseReg16Split(desc, plan, pack)) {
+      return reg16::LaunchGatedDeltaNetReg16Split(desc, plan, pack, scale, stream);
+    }
+  }
+  if (plan.chunk_size == 32) {
+    return LaunchGatedDeltaNetSplitBT<T, 32>(desc, plan, pack, scale, stream);
+  }
+  return LaunchGatedDeltaNetSplitBT<T, 64>(desc, plan, pack, scale, stream);
 }
 
 template Status LaunchGatedDeltaNetSplit<half>(const Descriptor&, const Plan&,

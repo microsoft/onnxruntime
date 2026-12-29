@@ -17,6 +17,7 @@ namespace {
 
 using matmul_nbits_fusion_utils::GetFloatAttr;
 using matmul_nbits_fusion_utils::GetIntAttr;
+using matmul_nbits_fusion_utils::HasFusedActivation;
 using matmul_nbits_fusion_utils::HasInput;
 using matmul_nbits_fusion_utils::HasProducedOutput;
 using matmul_nbits_fusion_utils::IsSupportedSimplifiedLayerNormalization;
@@ -83,7 +84,7 @@ bool IsMatMulNBitsWithoutZeroPointOrGroupIdx(const Node& node) {
            GetIntAttr(node, "lora_block_size", 32) == 32;
   }
   return graph_utils::IsSupportedOptypeVersionAndDomain(node, "MatMulNBits", {1}, kMSDomain) &&
-         !HasInput(node, 3) && !HasInput(node, 4);
+         !HasInput(node, 3) && !HasInput(node, 4) && !HasFusedActivation(node);
 }
 
 bool IsSupportedQuickGelu(const Node& node) {
@@ -440,18 +441,28 @@ Status MatMulNBitsMlpFusion::ApplyImpl(Graph& graph, bool& modified, int graph_l
 
     const std::string output_mul_name = node.Name();
 
-    graph_utils::RemoveNodeOutputEdges(graph, const_cast<Node&>(*norm));
-    graph.RemoveNode(norm->Index());
-    graph_utils::RemoveNodeOutputEdges(graph, const_cast<Node&>(*gate_matmul));
-    graph.RemoveNode(gate_matmul->Index());
-    graph_utils::RemoveNodeOutputEdges(graph, const_cast<Node&>(*up_matmul));
-    graph.RemoveNode(up_matmul->Index());
+    auto detach_and_remove_node = [&](Node& target) {
+      for (const NodeArg* input_arg : target.InputDefs()) {
+        if (input_arg != nullptr && input_arg->Exists()) {
+          graph.RemoveConsumerNode(input_arg->Name(), &target);
+        }
+      }
+      for (const NodeArg* output_arg : target.OutputDefs()) {
+        if (output_arg != nullptr && output_arg->Exists()) {
+          graph.RemoveProducerNode(output_arg->Name());
+        }
+      }
+      graph_utils::RemoveNodeOutputEdges(graph, target);
+      graph.RemoveNode(target.Index());
+    };
+
+    detach_and_remove_node(const_cast<Node&>(*norm));
+    detach_and_remove_node(const_cast<Node&>(*gate_matmul));
+    detach_and_remove_node(const_cast<Node&>(*up_matmul));
     for (const Node* intermediate : activation_intermediates) {
-      graph_utils::RemoveNodeOutputEdges(graph, const_cast<Node&>(*intermediate));
-      graph.RemoveNode(intermediate->Index());
+      detach_and_remove_node(const_cast<Node&>(*intermediate));
     }
-    graph_utils::RemoveNodeOutputEdges(graph, node);
-    graph.RemoveNode(node.Index());
+    detach_and_remove_node(node);
 
     const char* fused_op = is_qlora ? "MatMulNBitsQLoRAMlp" : "MatMulNBitsMlp";
     Node& fused_node = graph.AddNode(graph.GenerateNodeName(fused_op),
@@ -462,6 +473,18 @@ Status MatMulNBitsMlpFusion::ApplyImpl(Graph& graph, bool& modified, int graph_l
                                      &attrs,
                                      kMSDomain);
     fused_node.SetExecutionProviderType(kWebGpuExecutionProvider);
+    ORT_RETURN_IF_NOT(graph.SetOpSchemaFromRegistryForNode(fused_node),
+                      "Failed to set op schema for ", fused_node.Name());
+    for (const NodeArg* input_arg : fused_node.InputDefs()) {
+      if (input_arg != nullptr && input_arg->Exists()) {
+        graph.AddConsumerNode(input_arg->Name(), &fused_node);
+      }
+    }
+    for (const NodeArg* output_arg : fused_node.OutputDefs()) {
+      if (output_arg != nullptr && output_arg->Exists()) {
+        graph.UpdateProducerNode(output_arg->Name(), fused_node.Index());
+      }
+    }
 
     LOGS(logger, VERBOSE) << "MatMulNBitsMlpFusion: created fused node '" << fused_node.Name()
                           << "' from output_mul='" << output_mul_name << "'";

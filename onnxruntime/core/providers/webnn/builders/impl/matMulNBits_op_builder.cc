@@ -232,6 +232,12 @@ bool MatMulNBitsBuilder::IsOpSupportedImpl(const GraphViewer& graph_viewer,
     return false;
   }
 
+  // A fused activation (activation="swiglu", CUDA only) halves the output width; WebNN builds the plain projection.
+  if (!helper.Get("activation", std::string()).empty()) {
+    LOGS(logger, VERBOSE) << "The activation attribute of MatMulNBits [" << name << "] is not supported";
+    return false;
+  }
+
   return true;
 }
 

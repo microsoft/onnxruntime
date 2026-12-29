@@ -29,7 +29,11 @@ bool IsTileMemcpyForPlugin(const TensorShape& input_shape,
       if (input_shape.SizeToDimension(onnxruntime::narrow<size_t>(i)) == 1) {
         num_of_copies_per_batch = 1;
         for (int64_t j = 0; j <= i; ++j) {
-          num_of_copies_per_batch *= onnxruntime::narrow<size_t>(repeats[onnxruntime::narrow<size_t>(j)]);
+          const size_t repeat = onnxruntime::narrow<size_t>(repeats[onnxruntime::narrow<size_t>(j)]);
+          if (repeat != 0 && num_of_copies_per_batch > std::numeric_limits<size_t>::max() / repeat) {
+            return false;
+          }
+          num_of_copies_per_batch *= repeat;
         }
         is_batched_memcpy = false;
         return true;
@@ -163,6 +167,15 @@ Status Tile::ComputeInternal(OpKernelContext* ctx) const {
   }
 
   TensorShape output_shape(output_dims);
+  // The CUDA Tile kernels and fast_divmod use signed 32-bit element indices (CUDA_LONG).
+  // Keep headroom for the per-thread index increment (threads per block) in tile_impl.cu.
+  constexpr int64_t kMaxCudaTileElements = std::numeric_limits<int32_t>::max() - 256;
+  if (output_shape != input_shape && total_elements > kMaxCudaTileElements) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                           "CUDA Tile output exceeds the maximum number of elements supported by its kernels: ",
+                           kMaxCudaTileElements);
+  }
+
   auto& output_tensor = *ctx->Output(0, output_shape);
 
   void* output_data = output_tensor.MutableDataRaw();

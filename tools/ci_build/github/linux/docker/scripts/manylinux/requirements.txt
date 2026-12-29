@@ -10,3 +10,5 @@ flatbuffers
 neural-compressor>=2.2.1
 triton==3.5.0
 onnx==1.23.2
+# ml_dtypes 0.7.0 changed float->intN cast semantics, breaking the materialized ONNX Cast node-test outputs.
+ml_dtypes==0.6.0

@@ -4,8 +4,11 @@
 'use strict';
 
 it('Browser E2E testing - WebGPU backend with external data as Blob', async function () {
-  // supplying external data as a Blob. In JSPI builds, the Blob is read on demand during session initialization
-  // instead of being materialized in memory at once; in other builds it falls back to loading the whole content.
+  if (typeof __ort_arg_jspi === 'string') {
+    ort.env.wasm.jspi = __ort_arg_jspi === 'true';
+  }
+  // supplying external data as a Blob. In JSPI mode, the Blob is read on demand during session initialization
+  // instead of being materialized in memory at once; in Asyncify mode it falls back to loading the whole content.
   const blob = await (await fetch('./model_with_orig_ext_data.bin')).blob();
   const session = await ort.InferenceSession.create('./model_with_orig_ext_data.onnx', {
     executionProviders: ['webgpu'],

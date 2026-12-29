@@ -41,7 +41,7 @@ OrtStatus* CpuEpFactory::CreateIExecutionProvider(const OrtHardwareDevice* const
                                                   size_t num_devices,
                                                   const OrtSessionOptions* session_options,
                                                   const OrtLogger* session_logger,
-                                                  std::unique_ptr<IExecutionProvider>* ep) noexcept {
+                                                  std::unique_ptr<IExecutionProvider>* ep) {
   if (num_devices != 1) {
     return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT,
                                  "CPU EP factory currently only supports one device at a time.");

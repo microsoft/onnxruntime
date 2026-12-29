@@ -404,6 +404,9 @@ Check [FP16_Optimizer implementation](../orttraining/orttraining/python/training
 
 `ORTModule` provides a way to switch to OpenAI Triton for executing some Ops to further accelerate training.
 
+Generated Python kernel sources are kept in a private temporary directory and are not shared across training runs.
+If you set `TMPDIR`, use a private directory or a system-managed temporary directory with the sticky bit.
+
 ### 6.1 Environment Variables
 
 #### ORTMODULE_USE_TRITON

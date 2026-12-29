@@ -638,9 +638,11 @@ __device__ inline void SoftmaxSmallPacked(const int total_sequence_length,
 
   bool is_valid = threadIdx.x < end;
 
-  float input_data = HAS_BIAS ? float(input[index]) + float(attn_bias[bias_offset + threadIdx.x]) : float(input[index]);
+  float input_data = is_valid ? (HAS_BIAS ? float(input[index]) + float(attn_bias[bias_offset + threadIdx.x])
+                                          : float(input[index]))
+                              : float(-CUDART_INF_F);
 
-  float thread_data_max = is_valid ? input_data : float(-CUDART_INF_F);
+  float thread_data_max = input_data;
 
 #if CUDART_VERSION >= 12090
   const auto max = BlockReduce(tmp_storage).Reduce(thread_data_max, ::cuda::maximum(), end);

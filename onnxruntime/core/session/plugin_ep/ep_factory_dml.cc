@@ -77,7 +77,7 @@ OrtStatus* DmlEpFactory::CreateIExecutionProvider(const OrtHardwareDevice* const
                                                   size_t num_devices,
                                                   const OrtSessionOptions* session_options,
                                                   const OrtLogger* session_logger,
-                                                  std::unique_ptr<IExecutionProvider>* ep) noexcept {
+                                                  std::unique_ptr<IExecutionProvider>* ep) {
   *ep = nullptr;
 
   if (num_devices != 1) {

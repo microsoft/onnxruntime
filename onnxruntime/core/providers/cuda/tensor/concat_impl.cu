@@ -163,6 +163,11 @@ __global__ void _ConcatKernelInputMajor(const TArray<const void*, 32> input_data
                                         const TArray<int32_t, 32> output_offset,
                                         const TArray<fast_divmod, 32> input_pitch_div, const int outer_count,
                                         const int output_pitch, T* output_data) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  // Kernels launched after this one with programmatic dependent launch (for example the small-M MatMul) only read
+  // constant data before they wait for it, so they may start now.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
   const int block_id = static_cast<int>(blockIdx.x);
   int input_index = 0;
   while (block_id >= block_end[input_index]) ++input_index;

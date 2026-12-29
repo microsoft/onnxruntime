@@ -22,6 +22,7 @@
 #include "core/providers/cuda/cuda_common.h"
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/fpA_intB_gemv.h"
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/details.h"
+#include "contrib_ops/cuda/llm/fpA_intB_gemv/fp8_prefill.cuh"
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/int8_dequant.cuh"
 
 namespace onnxruntime::llm {
@@ -166,6 +167,159 @@ bool dequantize_int8_interleaved(KernelType type, const void* weight, const void
     dequant::DequantizeInt8InterleavedKernel<half><<<blocks, dequant::kThreads, 0, stream>>>(
         static_cast<const uint8_t*>(weight), static_cast<const half*>(scales), static_cast<half*>(out), n, k,
         chunk_group_shift);
+  }
+  return true;
+}
+
+template <typename Details>
+bool launch_dequantize_interleaved(const void* weight, const void* scales, void* out, int n_cols, int k,
+                                   int group_size, int scale_stride, cudaStream_t s,
+                                   const float* col_inv_scale);  // dispatcher.h
+
+bool dequantize_int4_interleaved(KernelType type, const void* weight, const void* scales, void* out, int n_cols,
+                                 int k, int group_size, int scale_stride, cudaStream_t stream) {
+  const auto aligned = [](const void* p, uintptr_t a) { return reinterpret_cast<uintptr_t>(p) % a == 0; };
+  if (!aligned(weight, 16) || !aligned(out, 16) || !aligned(scales, 2) || scale_stride < n_cols) {
+    return false;
+  }
+  if (type == KernelType::BF16Int4Groupwise) {
+    return launch_dequantize_interleaved<KernelDetails<BF16DetailsA, Int4DetailsW, ColumnMajorInterleaved, true, 64>>(
+        weight, scales, out, n_cols, k, group_size, scale_stride, stream, nullptr);
+  }
+  if (type == KernelType::FP16Int4Groupwise) {
+    return launch_dequantize_interleaved<KernelDetails<FP16DetailsA, Int4DetailsW, ColumnMajorInterleaved, true, 64>>(
+        weight, scales, out, n_cols, k, group_size, scale_stride, stream, nullptr);
+  }
+  return false;
+}
+
+bool int4_column_scales_to_fp8(KernelType type, const void* scales, float* col_scales, float* col_inv_scales,
+                               int n_cols, int k, int group_size, int scale_stride, cudaStream_t stream) {
+  const bool is_bf16 = type == KernelType::BF16Int4Groupwise;
+  if ((!is_bf16 && type != KernelType::FP16Int4Groupwise) || reinterpret_cast<uintptr_t>(scales) % 2 != 0 ||
+      scale_stride < n_cols || n_cols <= 0 || group_size <= 0 || k % group_size != 0) {
+    return false;
+  }
+  const int column_blocks = (n_cols + fp8::kColumnScaleThreads - 1) / fp8::kColumnScaleThreads;
+  if (is_bf16) {
+    fp8::Int4ColumnScalesToFp8Kernel<__nv_bfloat16><<<column_blocks, fp8::kColumnScaleThreads, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(scales), scale_stride, n_cols, k / group_size, col_scales, col_inv_scales);
+  } else {
+    fp8::Int4ColumnScalesToFp8Kernel<half><<<column_blocks, fp8::kColumnScaleThreads, 0, stream>>>(
+        static_cast<const half*>(scales), scale_stride, n_cols, k / group_size, col_scales, col_inv_scales);
+  }
+  return cudaGetLastError() == cudaSuccess;
+}
+
+bool dequantize_int4_interleaved_to_fp8(KernelType type, const void* weight, const void* scales, uint8_t* out,
+                                        float* col_scales, float* col_inv_scales, int n_cols, int k, int group_size,
+                                        int scale_stride, cudaStream_t stream) {
+  const auto aligned = [](const void* p, uintptr_t a) { return reinterpret_cast<uintptr_t>(p) % a == 0; };
+  if (!aligned(weight, 16) || !aligned(out, 16) ||
+      !int4_column_scales_to_fp8(type, scales, col_scales, col_inv_scales, n_cols, k, group_size, scale_stride,
+                                 stream)) {
+    return false;
+  }
+  if (type == KernelType::BF16Int4Groupwise) {
+    return launch_dequantize_interleaved<KernelDetails<BF16DetailsA, Int4DetailsW, ColumnMajorInterleaved, true, 64>>(
+        weight, scales, out, n_cols, k, group_size, scale_stride, stream, col_inv_scales);
+  }
+  return launch_dequantize_interleaved<KernelDetails<FP16DetailsA, Int4DetailsW, ColumnMajorInterleaved, true, 64>>(
+      weight, scales, out, n_cols, k, group_size, scale_stride, stream, col_inv_scales);
+}
+
+bool quantize_rows_to_fp8(KernelType type, const void* a, uint8_t* a8, float* a_scales, int m, int k,
+                          cudaStream_t stream) {
+  const bool is_bf16 = type == KernelType::BF16Int4Groupwise || type == KernelType::BF16Int8Groupwise;
+  const bool is_fp16 = type == KernelType::FP16Int4Groupwise || type == KernelType::FP16Int8Groupwise;
+  const auto aligned = [](const void* p, uintptr_t al) { return reinterpret_cast<uintptr_t>(p) % al == 0; };
+  if ((!is_bf16 && !is_fp16) || m <= 0 || k <= 0 || k % 8 != 0 || !aligned(a, 16) || !aligned(a8, 8)) {
+    return false;
+  }
+  if (is_bf16) {
+    fp8::QuantizeRowsToFp8Kernel<__nv_bfloat16><<<m, fp8::kQuantizeThreads, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(a), a8, a_scales, k);
+  } else {
+    fp8::QuantizeRowsToFp8Kernel<half><<<m, fp8::kQuantizeThreads, 0, stream>>>(static_cast<const half*>(a), a8,
+                                                                                a_scales, k);
+  }
+  return cudaGetLastError() == cudaSuccess;
+}
+
+int dequantize_int4_slice_columns() {
+  return 4 * KernelDetails<BF16DetailsA, Int4DetailsW, ColumnMajorInterleaved, true, 64>::kInterleave;
+}
+
+bool dequantize_int8_interleaved_to_row_int8(KernelType type, const void* weight, const void* scales,
+                                             int8_t* w_i8, float* w_scales, int n, int k, int group_size,
+                                             cudaStream_t stream) {
+  const bool is_bf16 = type == KernelType::BF16Int8Groupwise;
+  if (!is_bf16 && type != KernelType::FP16Int8Groupwise) {
+    return false;
+  }
+  const bool group_ok = group_size >= dequant::kChunkK && (group_size & (group_size - 1)) == 0 && k % group_size == 0;
+  const auto aligned = [](const void* p, uintptr_t a) { return reinterpret_cast<uintptr_t>(p) % a == 0; };
+  if (n <= 0 || n % 16 != 0 || k <= 0 || k % 64 != 0 || !group_ok || !aligned(weight, 16) || !aligned(w_i8, 16) ||
+      !aligned(scales, 4) || !aligned(w_scales, 16)) {
+    return false;
+  }
+  int chunk_group_shift = 0;
+  while ((dequant::kChunkK << chunk_group_shift) < group_size) {
+    ++chunk_group_shift;
+  }
+  const int blocks = n / 2;
+  if (is_bf16) {
+    dequant::DequantizeInt8InterleavedToRowInt8Kernel<__nv_bfloat16><<<blocks, 128, 0, stream>>>(
+        static_cast<const uint8_t*>(weight), static_cast<const __nv_bfloat16*>(scales), w_i8, w_scales, n, k,
+        chunk_group_shift);
+  } else {
+    dequant::DequantizeInt8InterleavedToRowInt8Kernel<half><<<blocks, 128, 0, stream>>>(
+        static_cast<const uint8_t*>(weight), static_cast<const half*>(scales), w_i8, w_scales, n, k,
+        chunk_group_shift);
+  }
+  return true;
+}
+
+bool quantize_rows_to_int8(KernelType type, const void* a, int8_t* a_i8, float* a_scales, int m, int k,
+                           cudaStream_t stream) {
+  const bool is_bf16 = type == KernelType::BF16Int8Groupwise;
+  if (!is_bf16 && type != KernelType::FP16Int8Groupwise) {
+    return false;
+  }
+  const auto aligned = [](const void* p, uintptr_t al) { return reinterpret_cast<uintptr_t>(p) % al == 0; };
+  if (m <= 0 || k <= 0 || k % 8 != 0 || !aligned(a, 16) || !aligned(a_i8, 8)) {
+    return false;
+  }
+  if (is_bf16) {
+    dequant::QuantizeRowsToInt8Kernel<__nv_bfloat16><<<m, 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(a), a_i8, a_scales, m, k);
+  } else {
+    dequant::QuantizeRowsToInt8Kernel<half><<<m, 256, 0, stream>>>(
+        static_cast<const half*>(a), a_i8, a_scales, m, k);
+  }
+  return true;
+}
+
+bool dequantize_int32_gemm_output(KernelType type, const int32_t* c_i32, const float* a_scales,
+                                  const float* w_scales, const void* a, const void* weight, const void* scales,
+                                  void* out, int m, int n, int k, int group_size, cudaStream_t stream) {
+  const bool is_bf16 = type == KernelType::BF16Int8Groupwise;
+  if (!is_bf16 && type != KernelType::FP16Int8Groupwise) {
+    return false;
+  }
+  if (m <= 0 || n <= 0 || n % 4 != 0 || reinterpret_cast<uintptr_t>(out) % 8 != 0) {
+    return false;
+  }
+  const int64_t total = static_cast<int64_t>(m) * (n / 4);
+  const int blocks = static_cast<int>((total + 255) / 256);
+  if (is_bf16) {
+    dequant::DequantizeInt32GemmOutputKernel<__nv_bfloat16><<<blocks, 256, 0, stream>>>(
+        c_i32, a_scales, w_scales, static_cast<const __nv_bfloat16*>(a), static_cast<const uint8_t*>(weight),
+        static_cast<const __nv_bfloat16*>(scales), static_cast<__nv_bfloat16*>(out), m, n, k, group_size);
+  } else {
+    dequant::DequantizeInt32GemmOutputKernel<half><<<blocks, 256, 0, stream>>>(
+        c_i32, a_scales, w_scales, static_cast<const half*>(a), static_cast<const uint8_t*>(weight),
+        static_cast<const half*>(scales), static_cast<half*>(out), m, n, k, group_size);
   }
   return true;
 }

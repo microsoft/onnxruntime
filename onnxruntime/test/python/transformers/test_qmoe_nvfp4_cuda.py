@@ -342,6 +342,7 @@ class TestQMoENVFP4(unittest.TestCase):
         global_scale=None,
         fc1_global_scale=None,
         fc2_global_scale=None,
+        check_active_rows=False,
     ):
         self._skip_if_no_fp4()
 
@@ -456,9 +457,22 @@ class TestQMoENVFP4(unittest.TestCase):
         iobinding.bind_input("router_probs", "cuda", 0, onnx_elem, router_logits.shape, router_logits.data_ptr())
         iobinding.bind_output("output", "cuda", 0, onnx_elem, output_tensor.shape, output_tensor.data_ptr())
 
+        run_options = None
+        if check_active_rows:
+            eager_options = onnxruntime.RunOptions()
+            eager_options.add_run_config_entry("gpu_graph_id", "-1")
+            torch.cuda.synchronize()
+            session.run_with_iobinding(iobinding, eager_options)
+            iobinding.synchronize_outputs()
+            eager_output = output_tensor.clone()
+            active_word = torch.zeros(1, device=device, dtype=torch.int64)
+            run_options = onnxruntime.RunOptions()
+            run_options.add_run_config_entry("ep.cuda.decode_active_rows_ptr", str(active_word.data_ptr()))
+            torch.cuda.synchronize()
+
         iobinding.synchronize_inputs()
         try:
-            session.run_with_iobinding(iobinding)
+            session.run_with_iobinding(iobinding, run_options)
         except Exception as e:
             msg = str(e)
             if "ENABLE_FP4" in msg or "requires USE_FP4_QMOE" in msg or "stubbed out" in msg:
@@ -468,10 +482,12 @@ class TestQMoENVFP4(unittest.TestCase):
 
         if enable_cuda_graph:
             captured_output = output_tensor.clone()
-            output_tensor.zero_()
-            torch.cuda.synchronize()
-            session.run_with_iobinding(iobinding)
-            iobinding.synchronize_outputs()
+            # The first call completes warmup and capture; replay with the full window.
+            for _ in range(3):
+                output_tensor.zero_()
+                torch.cuda.synchronize()
+                session.run_with_iobinding(iobinding, run_options)
+                iobinding.synchronize_outputs()
             self.assertTrue(torch.equal(captured_output, output_tensor), "NVFP4 CUDA graph replay differs from capture")
 
         ort_output = output_tensor.clone()
@@ -520,6 +536,29 @@ class TestQMoENVFP4(unittest.TestCase):
             f"NVFP4 MoE parity check failed: max_diff={max_diff:.6f} > tolerance={tolerance:.6f} "
             f"(atol={atol}, normwise rtol={rtol_override})",
         )
+
+        if check_active_rows:
+            full_input, full_logits = input_tensor.clone(), router_logits.clone()
+            for count, live in (
+                (2, 2),
+                (5, 5),
+                (1, 1),
+                (num_tokens, num_tokens),
+                (257, num_tokens),
+                (-255, num_tokens),
+            ):
+                with self.subTest(count=count):
+                    input_tensor[:live].copy_(full_input[:live])
+                    router_logits[:live].copy_(full_logits[:live])
+                    input_tensor[live:].fill_(float("nan"))
+                    router_logits[live:].fill_(float("nan"))
+                    output_tensor.fill_(float("nan"))
+                    active_word.fill_(count)
+                    torch.cuda.synchronize()
+                    session.run_with_iobinding(iobinding, run_options)
+                    iobinding.synchronize_outputs()
+                    torch.testing.assert_close(output_tensor[:live], eager_output[:live], rtol=2e-2, atol=2e-2)
+                    torch.testing.assert_close(output_tensor[live:], torch.zeros_like(output_tensor[live:]))
 
         return ort_output
 
@@ -1066,6 +1105,40 @@ class TestQMoENVFP4(unittest.TestCase):
             gemv_mode="1",
             offline_prepacked=True,
             enable_cuda_graph=True,
+        )
+
+    @parameterized.expand(
+        [
+            (256, 8, TensorProto.FLOAT16),
+            (256, 8, TensorProto.BFLOAT16),
+            (512, 10, TensorProto.FLOAT16),
+            (512, 10, TensorProto.BFLOAT16),
+        ]
+    )
+    def test_nvfp4_fused_routing_cuda_graph_active_rows(self, num_experts, top_k, onnx_dtype):
+        if _cuda_sm() < 90:
+            self.skipTest("Fused NVFP4 routing requires SM90+")
+        num_tokens = 6
+        logits = numpy.zeros((num_tokens, num_experts), dtype=numpy.float32)
+        ranks = numpy.arange(top_k)
+        for row in range(num_tokens):
+            # Vary the selected experts across rows, with overlap and no ties at the top-k boundary.
+            logits[row, (row * 11 + ranks * 11) % num_experts] = (ranks + 1) / 8.0
+        self._run_nvfp4_moe_test(
+            hidden_size=128,
+            inter_size=128,
+            num_experts=num_experts,
+            top_k=top_k,
+            num_tokens=num_tokens,
+            onnx_dtype=onnx_dtype,
+            use_swiglu=True,
+            gemv_mode="1",
+            offline_prepacked=True,
+            enable_cuda_graph=True,
+            input_scale=0.5,
+            global_scale=0.005,
+            check_active_rows=True,
+            router_logits_override=logits,
         )
 
     # Decode GEMV parity cases (row-major weights_prepacked=1, fused SwiGLU FC1) as

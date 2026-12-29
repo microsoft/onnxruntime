@@ -36,6 +36,10 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: write
     steps:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -52,7 +56,6 @@ jobs:
           exclude: |
             ./.git/*
             */package-lock.json
-            ./csharp/ApiDocs/_exported_templates/*
           reporter: github-pr-check
           level: info
           filter_mode: added

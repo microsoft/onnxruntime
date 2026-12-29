@@ -61,6 +61,24 @@ void RegisterNHWCSchemaWithActivation(const RegistrationFunc& f, ::ONNX_NAMESPAC
                   })
                   .SetDomain(onnxruntime::kMSInternalNHWCDomain)));
 }
+
+void RegisterNHWCSchemaConvWithActivationAndResidual(const RegistrationFunc& f,
+                                                     ::ONNX_NAMESPACE::OpSchema&& schema) {
+  auto onnx_inferencing_func = schema.GetTypeAndShapeInferenceFunction();
+  ::ONNX_NAMESPACE::OpSchema modified_schema(schema);
+  modified_schema
+      .Attr("activation", "", ONNX_NAMESPACE::AttributeProto::STRING, ONNX_NAMESPACE::OPTIONAL_VALUE)
+      .Attr("activation_params", "", ONNX_NAMESPACE::AttributeProto::FLOATS, ONNX_NAMESPACE::OPTIONAL_VALUE)
+      .Input(3, "Z", "Optional residual/add tensor in the same channels-last layout and shape as the output tensor.",
+             "T", ONNX_NAMESPACE::OpSchema::Optional)
+      .TypeAndShapeInferenceFunction([onnx_inferencing_func](ONNX_NAMESPACE::InferenceContext& ctx) {
+        NhwcInferenceContext nhwc_ctx(ctx);
+        onnx_inferencing_func(nhwc_ctx);
+        nhwc_ctx.PropagateOutputShape();
+      })
+      .SetDomain(onnxruntime::kMSInternalNHWCDomain);
+  f(std::move(modified_schema));
+}
 }  // namespace
 
 #define REGISTER_NHWC_SCHEMA_FROM_MSDOMAIN(RegistrationFn, Op, SinceVersion) \
@@ -80,6 +98,12 @@ void RegisterNHWCSchemaWithActivation(const RegistrationFunc& f, ::ONNX_NAMESPAC
       RegistrationFn,                                                          \
       ::ONNX_NAMESPACE::GetOpSchema<                                           \
           ::ONNX_NAMESPACE::ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Onnx, SinceVersion, Op)>())
+
+#define REGISTER_NHWC_CONV_SCHEMA(RegistrationFn, SinceVersion) \
+  RegisterNHWCSchemaConvWithActivationAndResidual(              \
+      RegistrationFn,                                           \
+      ::ONNX_NAMESPACE::GetOpSchema<                            \
+          ::ONNX_NAMESPACE::ONNX_OPERATOR_SET_SCHEMA_CLASS_NAME(Onnx, SinceVersion, Conv)>())
 
 #define REGISTER_NCHW_SCHEMA_WITH_NHWC_DOMAIN(RegistrationFn, Op, SinceVersion) \
   RegisterNCHWSchemaWithNHWCDomain(                                             \
@@ -113,8 +137,8 @@ void OpSet_Internal_NHWC_ONNX::ForEachSchema(const std::function<void(ONNX_NAMES
 
   REGISTER_NHWC_SCHEMA_WITH_ACTIVATION(fn, InstanceNormalization, 6);
 
-  REGISTER_NHWC_SCHEMA_WITH_ACTIVATION(fn, Conv, 1);
-  REGISTER_NHWC_SCHEMA_WITH_ACTIVATION(fn, Conv, 11);
+  REGISTER_NHWC_CONV_SCHEMA(fn, 1);
+  REGISTER_NHWC_CONV_SCHEMA(fn, 11);
 
   REGISTER_NHWC_SCHEMA_WITH_ACTIVATION(fn, ConvTranspose, 1);
   REGISTER_NHWC_SCHEMA_WITH_ACTIVATION(fn, ConvTranspose, 11);

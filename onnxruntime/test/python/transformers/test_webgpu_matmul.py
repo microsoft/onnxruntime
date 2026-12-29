@@ -86,7 +86,11 @@ def matmul_session(model, device, *, capture=False, robustness=True, fp32_accumu
     options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
     options.use_deterministic_compute = True
     options.log_severity_level = 1
-    provider_options = {"validationMode": "full", "enableRobustness": str(int(robustness))}
+    provider_options = {
+        "validationMode": "full",
+        "enableRobustness": str(int(robustness)),
+        "disableFeatures": "subgroupMatrix",
+    }
     if fp32_accumulation:
         provider_options["enableMatmulFp32Accumulation"] = "1"
     if capture:
@@ -248,7 +252,7 @@ class TestWebGpuMatMul(unittest.TestCase):
             *(
                 (1, k, 48, np.float16, accepted)
                 for k, accepted in [
-                    (2047, False),
+                    (2047, True),
                     (2048, True),
                     (2049, True),
                     (8191, True),
@@ -291,16 +295,14 @@ class TestWebGpuMatMul(unittest.TestCase):
                     gemv=False,
                 )
 
-    def test_pointwise_conv_bias_and_activation_exclude_gemv(self):
+    def test_pointwise_conv_bias_and_activation_use_gemv(self):
         rng = np.random.default_rng(49)
         a = rng.normal(0, 0.1, (1, 1, 1, 5120)).astype(np.float16)
         b = rng.normal(0, 0.1, (5120, 48)).astype(np.float16)
         for has_bias, relu in [(False, False), (True, False), (False, True), (True, True)]:
             with self.subTest(has_bias=has_bias, relu=relu):
                 bias = np.linspace(-1, 1, 48, dtype=np.float16) if has_bias else None
-                self.run_case(
-                    a, b, gemv=not (has_bias or relu), model=pointwise_conv_model(b, bias, relu), bias=bias, relu=relu
-                )
+                self.run_case(a, b, model=pointwise_conv_model(b, bias, relu), bias=bias, relu=relu)
 
     def test_robustness_off_decode_and_nonzero_tail(self):
         # Device robustness is immutable and a context can outlive an individual session.
@@ -368,11 +370,11 @@ class TestWebGpuMatMul(unittest.TestCase):
         rng = np.random.default_rng(45)
         cases = [
             ((2, 1, 2048), (2, 2048, 48), np.float16),
-            ((1, 1024), (1024, 48), np.float16),
+            ((2, 1024), (1024, 48), np.float16),
             ((1, 8193), (8193, 48), np.float16),
-            ((1, 2048), (2048, 12), np.float16),
+            ((1, 4096), (4096, 12), np.float16),
             ((1, 2048), (2048, 47), np.float16),
-            ((1, 2048), (2048, 68), np.float16),
+            ((1, 4096), (4096, 68), np.float16),
             ((1, 5120), (5120, 48), np.float32),
         ]
         for a_shape, b_shape, dtype in cases:

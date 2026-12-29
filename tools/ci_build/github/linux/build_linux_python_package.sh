@@ -133,7 +133,7 @@ IS_FIRST_PYTHON="true"
 MERGE_PYTHON_EXE=""
 
 FREE_THREADED_REQUIREMENTS=$(mktemp)
-grep -Ev '^(onnx|onnx-ir|onnxscript)==' \
+grep -Ev '^(onnx|onnx-ir|onnxscript|ml_dtypes)==' \
   /onnxruntime_src/tools/ci_build/github/linux/python/requirements.txt > "${FREE_THREADED_REQUIREMENTS}"
 trap 'rm -f "${FREE_THREADED_REQUIREMENTS}"' EXIT
 
@@ -151,7 +151,7 @@ do
   ls "$python3_dir"
   PIP_REQUIREMENTS=(-r /onnxruntime_src/tools/ci_build/github/linux/python/requirements.txt)
   if [[ "${PYTHON_EXE}" == */cp3??-cp3??t/* ]]; then
-    # ONNX-dependent tooling lacks wheels for some free-threaded versions; avoid unsupported source builds.
+    # ONNX and its test dependencies can lack wheels for free-threaded ABIs.
     PIP_REQUIREMENTS=(-r "${FREE_THREADED_REQUIREMENTS}")
   fi
   if [[ "${PYTHON_EXE}" == */cp313-cp313t/* ]]; then
