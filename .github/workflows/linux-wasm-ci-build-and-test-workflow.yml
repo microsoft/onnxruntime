@@ -232,9 +232,11 @@ jobs:
             fi
           done
           cp "$build_dir/Debug/CTestTestfile.cmake" "$inputs/node.cmake"
+          # The test runner's shared tool cache is read-only. Carry Emscripten's
+          # exact Node executable with the tests instead of installing it again.
           (
             source cmake/external/emsdk/emsdk_env.sh
-            "$EMSDK_NODE" -p process.versions.node > "$inputs/node.version"
+            cp "$EMSDK_NODE" "$inputs/emsdk-node"
           )
           node -p process.versions.node > "$inputs/browser.version"
           python ./tools/ci_build/build.py \
@@ -286,10 +288,11 @@ jobs:
           name: ${{ needs.compile-wasm.outputs.test_inputs == '' && format('{0}-test-inputs', inputs.job_name) || '' }}
           path: build/wasm_inferencing/Debug
 
-      - name: Set up the build's Node.js version
+      - name: Set up Node.js for browser tests
+        if: matrix.runtime == 'browser'
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version-file: build/wasm_inferencing/Debug/${{ matrix.runtime }}.version
+          node-version-file: build/wasm_inferencing/Debug/browser.version
 
       - name: Install browser test dependencies
         if: matrix.runtime == 'browser'
@@ -306,14 +309,19 @@ jobs:
             done
           done
           # CMake records absolute paths to emsdk's node or the producer's npm.
-          sed -E 's#"[^"]*/(node|npm)" #"\1" #g' ${{ matrix.runtime }}.cmake > CTestTestfile.cmake
+          if [[ "${{ matrix.runtime }}" == node ]]; then
+            chmod +x emsdk-node
+            sed 's#"[^"]*/node" #"./emsdk-node" #g' node.cmake > CTestTestfile.cmake
+          else
+            sed 's#"[^"]*/npm" #"npm" #g' browser.cmake > CTestTestfile.cmake
+          fi
           python "$GITHUB_WORKSPACE/tools/python/update_ctest_path.py" CTestTestfile.cmake "$PWD"
           # A stale CMake configuration must not run the Node.js suite twice.
           for target in onnxruntime_test_all onnxruntime_provider_test; do
             if [[ "${{ matrix.runtime }}" == browser ]]; then
               grep -Fq -- "\"--entry=$target\"" CTestTestfile.cmake
             else
-              grep -Fq -- "\"node\" \"$target.js\"" CTestTestfile.cmake
+              grep -Fq -- "\"./emsdk-node\" \"$target.js\"" CTestTestfile.cmake
             fi
           done
           ctest --build-config Debug --verbose --timeout 10800 --parallel 2 --output-on-failure --no-tests=error
