@@ -84,11 +84,9 @@ _ALLOWED_PROVIDER_OPTIONS = {
             "cudnn_conv_use_max_workspace",
             "device_id",
             "do_copy_in_default_stream",
-            "enable_cuda_graph",
             "enable_cudnn",
             "fuse_conv_bias",
             "gpu_mem_limit",
-            "min_num_runs_before_cuda_graph_capture",
             "prefer_nhwc",
             "sdpa_kernel",
             "tunable_op_enable",
@@ -198,6 +196,15 @@ def _validate_provider_options(provider_options):
                     raise ValueError(
                         "Provider option 'CPUExecutionProvider.use_arena' is not permitted via the backend API; "
                         "use the 'enable_cpu_mem_arena' session option instead."
+                    )
+                if ep_name == "CUDAExecutionProvider" and opt_key in (
+                    "enable_cuda_graph",
+                    "min_num_runs_before_cuda_graph_capture",
+                ):
+                    raise ValueError(
+                        f"Provider option 'CUDAExecutionProvider.{opt_key}' is not supported via the backend API "
+                        "because OnnxRuntimeBackendRep.run() does not yet manage persistent device buffers or I/O "
+                        "binding for CUDA graph replay."
                     )
                 raise ValueError(
                     f"Provider option '{opt_key}' is not permitted for '{ep_name}' via the backend API. "
@@ -340,8 +347,18 @@ class OnnxRuntimeBackend(Backend):
         validated_session_config = _validate_session_config(session_config) if session_config is not None else None
 
         if isinstance(model, OnnxRuntimeBackendRep):
+            if provider_options or session_config or any(k in _ALLOWED_SESSION_OPTIONS for k in kwargs):
+                raise ValueError(
+                    "Cannot apply provider_options, session_config, or session options to an existing "
+                    "OnnxRuntimeBackendRep."
+                )
             return model
         elif isinstance(model, InferenceSession):
+            if provider_options or session_config or any(k in _ALLOWED_SESSION_OPTIONS for k in kwargs):
+                raise ValueError(
+                    "Cannot apply provider_options, session_config, or session options to an existing "
+                    "InferenceSession."
+                )
             return OnnxRuntimeBackendRep(model)
         elif isinstance(model, (str, bytes)):
             options = SessionOptions()
@@ -367,7 +384,11 @@ class OnnxRuntimeBackend(Backend):
             if validated_provider_options is not None:
                 session_provider_options = [validated_provider_options.get(p, {}) for p in providers]
                 inf = InferenceSession(
-                    model, sess_options=options, providers=providers, provider_options=session_provider_options
+                    model,
+                    sess_options=options,
+                    providers=providers,
+                    provider_options=session_provider_options,
+                    enable_fallback=False,
                 )
             else:
                 inf = InferenceSession(model, sess_options=options, providers=providers)
@@ -376,7 +397,7 @@ class OnnxRuntimeBackend(Backend):
             inf.disable_fallback()
             if device is not None and not cls.supports_device(device):
                 raise RuntimeError(f"Incompatible device expected '{device}', got '{get_device()}'")
-            return cls.prepare(inf, device, **kwargs)
+            return cls.prepare(inf, device)
         else:
             # type: ModelProto
             # check_model serializes the model anyways, so serialize the model once here

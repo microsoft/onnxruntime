@@ -46,7 +46,7 @@ class TestBackendProviderOptionsAllowlist(unittest.TestCase):
             backend.prepare(
                 name,
                 provider_options={
-                    "CUDAExecutionProvider": {"enable_cuda_graph": True},
+                    "CUDAExecutionProvider": {"device_id": 0, "use_tf32": 1},
                     "TensorrtExecutionProvider": {"trt_cuda_graph_enable": True},
                 },
             )
@@ -58,8 +58,27 @@ class TestBackendProviderOptionsAllowlist(unittest.TestCase):
             )
             self.assertEqual(
                 call_kwargs["provider_options"],
-                [{"enable_cuda_graph": True}, {"trt_cuda_graph_enable": True}, {}],
+                [{"device_id": 0, "use_tf32": 1}, {"trt_cuda_graph_enable": True}, {}],
             )
+            self.assertFalse(call_kwargs["enable_fallback"])
+
+    def test_cuda_graph_options_rejected(self):
+        name = get_name("mul_1.onnx")
+        for key in ("enable_cuda_graph", "min_num_runs_before_cuda_graph_capture"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "CUDA graph replay"):
+                backend.prepare(name, provider_options={"CUDAExecutionProvider": {key: True}})
+
+    def test_prepare_rejects_config_on_existing_session_and_rep(self):
+        name = get_name("mul_1.onnx")
+        rep = backend.prepare(name)
+        existing_session = rep._session
+        for target_name, target in (("rep", rep), ("session", existing_session)):
+            with self.subTest(target=target_name, opt="session_config"), self.assertRaises(ValueError):
+                backend.prepare(target, session_config={"session.disable_prepacking": "1"})
+            with self.subTest(target=target_name, opt="provider_options"), self.assertRaises(ValueError):
+                backend.prepare(target, provider_options={"CUDAExecutionProvider": {"device_id": 0}})
+            with self.subTest(target=target_name, opt="session_option_kwarg"), self.assertRaises(ValueError):
+                backend.prepare(target, intra_op_num_threads=2)
 
     def test_cpu_provider_use_arena_rejected(self):
         name = get_name("mul_1.onnx")
@@ -103,10 +122,11 @@ class TestBackendProviderOptionsAllowlist(unittest.TestCase):
             ),
             patch("onnxruntime.backend.backend.InferenceSession", _FakeInferenceSession),
         ):
-            backend.prepare(model, provider_options={"CUDAExecutionProvider": {"enable_cuda_graph": True}})
+            backend.prepare(model, provider_options={"CUDAExecutionProvider": {"device_id": 0}})
             self.assertEqual(len(_FakeInferenceSession.instances), 1)
             call_kwargs = _FakeInferenceSession.instances[0].kwargs
-            self.assertEqual(call_kwargs["provider_options"], [{"enable_cuda_graph": True}, {}])
+            self.assertEqual(call_kwargs["provider_options"], [{"device_id": 0}, {}])
+            self.assertFalse(call_kwargs["enable_fallback"])
 
     def test_unknown_execution_provider_raises_value_error(self):
         name = get_name("mul_1.onnx")
