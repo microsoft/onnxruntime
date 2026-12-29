@@ -128,6 +128,28 @@ __global__ void __launch_bounds__(kThreads)
   reinterpret_cast<uint4*>(o1)[1] = make_uint4(hi1[0], hi1[1], hi1[2], hi1[3]);
 }
 
+// The 16 K values of chunk `chunk` (K / 16) of a column as INT8 codes (value + 128) in the byte order of the INT8 layout. A
+// row of either layout holds 2 k bytes: 2 columns of INT8 or 4 of INT4. INT4 stores value + 8 in a nibble, and two chunks
+// share a 16-byte vector.
+template <int Bits>
+__device__ __forceinline__ uint4 LoadInt8Codes(const uint8_t* weight, int k, int column, int chunk) {
+  static_assert(Bits == 8 || Bits == 4);
+  constexpr int kColumns = 16 / Bits;
+  const int t = chunk & 3;
+  const uint4 q = LoadWeights(weight + static_cast<int64_t>(column / kColumns) * 2 * k +
+                              column % kColumns * (128 / kColumns) + static_cast<int64_t>(chunk >> 2) * 128 +
+                              (Bits == 4 ? t >> 1 : t) * 16);
+  if constexpr (Bits == 8) {
+    return q;
+  } else {
+    const auto expand = [&](uint32_t word) {
+      word >>= (t & 1) * 8;
+      return ((word & 0x000F000Fu) | ((word & 0x00F000F0u) << 4)) + 0x78787878u;
+    };
+    return make_uint4(expand(q.x), expand(q.y), expand(q.z), expand(q.w));
+  }
+}
+
 __device__ __forceinline__ int8_t QuantizeFloatToInt8(float x) {
   const int v = __float2int_rn(x);
   return static_cast<int8_t>(v < -127 ? -127 : (v > 127 ? 127 : v));
@@ -165,8 +187,8 @@ __device__ __forceinline__ uint4 RequantChunkToInt8x16(const uint4& q, float fac
 }
 
 // One CTA (128 threads) unpacks a pair of rows (2 * pair, 2 * pair + 1) from SM80-interleaved
-// groupwise INT8 into per-row symmetric INT8 [n, k] + FP32 row scales [n] for W8A8 INT8 Tensor Core GEMM.
-template <typename T>
+// groupwise INT8 or INT4 into per-row symmetric INT8 [n, k] + FP32 row scales [n] for W8A8 INT8 Tensor Core GEMM.
+template <typename T, int Bits>
 __global__ void __launch_bounds__(128)
     DequantizeInt8InterleavedToRowInt8Kernel(const uint8_t* __restrict__ weight, const T* __restrict__ scales,
                                              int8_t* __restrict__ w_i8, float* __restrict__ w_scales,
@@ -174,7 +196,6 @@ __global__ void __launch_bounds__(128)
   const int pair = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
   const int chunks_per_row = k / kChunkK;
-  const uint8_t* pair_base = weight + static_cast<int64_t>(pair) * 2 * k;
 
   // Cache up to 2 chunks per thread in registers (covers K <= 4096 in a single DRAM read pass).
   uint4 reg_q0[2], reg_q1[2];
@@ -185,11 +206,8 @@ __global__ void __launch_bounds__(128)
   uint32_t local_max1 = 0;
   int reg_idx = 0;
   for (int chunk = tid; chunk < chunks_per_row; chunk += 128) {
-    const int tile = chunk >> 2;
-    const int t = chunk & 3;
-    const uint8_t* wp = pair_base + static_cast<int64_t>(tile) * 128 + t * 16;
-    const uint4 q0 = LoadWeights(wp);
-    const uint4 q1 = LoadWeights(wp + 64);
+    const uint4 q0 = LoadInt8Codes<Bits>(weight, k, 2 * pair, chunk);
+    const uint4 q1 = LoadInt8Codes<Bits>(weight, k, 2 * pair + 1, chunk);
     const uint32_t scale_pair =
         __ldg(reinterpret_cast<const uint32_t*>(scales + static_cast<int64_t>(chunk >> chunk_group_shift) * n + 2 * pair));
     const float s0 = Convert<T>::ToFloat(static_cast<uint16_t>(scale_pair & 0xFFFFu));
@@ -247,11 +265,8 @@ __global__ void __launch_bounds__(128)
       s1 = reg_s1[reg_idx];
       ++reg_idx;
     } else {
-      const int tile = chunk >> 2;
-      const int t = chunk & 3;
-      const uint8_t* wp = pair_base + static_cast<int64_t>(tile) * 128 + t * 16;
-      q0 = LoadWeights(wp);
-      q1 = LoadWeights(wp + 64);
+      q0 = LoadInt8Codes<Bits>(weight, k, 2 * pair, chunk);
+      q1 = LoadInt8Codes<Bits>(weight, k, 2 * pair + 1, chunk);
       const uint32_t scale_pair =
           __ldg(reinterpret_cast<const uint32_t*>(scales + static_cast<int64_t>(chunk >> chunk_group_shift) * n + 2 * pair));
       s0 = Convert<T>::ToFloat(static_cast<uint16_t>(scale_pair & 0xFFFFu));
@@ -332,15 +347,14 @@ __global__ void __launch_bounds__(256)
   }
 }
 
-template <typename T>
+template <typename T, int Bits>
 __device__ __noinline__ float ProjectNonFinite(const T* a, const uint8_t* weight, const T* scales,
                                                int col, int n, int k, int group_size) {
   const auto* a_bits = reinterpret_cast<const uint16_t*>(a);
   const auto* scale_bits = reinterpret_cast<const uint16_t*>(scales);
-  const uint8_t* column = weight + static_cast<int64_t>(col / 2) * 2 * k + (col & 1) * 64;
   float acc = 0.0f;
   for (int chunk = 0; chunk < k / kChunkK; ++chunk) {
-    const uint4 q = LoadWeights(column + static_cast<int64_t>(chunk >> 2) * 128 + (chunk & 3) * 16);
+    const uint4 q = LoadInt8Codes<Bits>(weight, k, col, chunk);
     const uint32_t words[4] = {q.x, q.y, q.z, q.w};
     const int base = chunk * kChunkK;
     const float scale = Convert<T>::ToFloat(scale_bits[static_cast<int64_t>(base / group_size) * n + col]);
@@ -359,7 +373,7 @@ __device__ __noinline__ float ProjectNonFinite(const T* a, const uint8_t* weight
 }
 
 // Vectorized epilogue for finite rows/columns, with a floating-point projection for exceptional outputs.
-template <typename T>
+template <typename T, int Bits>
 __global__ void __launch_bounds__(256)
     DequantizeInt32GemmOutputKernel(const int32_t* __restrict__ c_i32, const float* __restrict__ a_scales,
                                     const float* __restrict__ w_scales, const T* __restrict__ a,
@@ -378,7 +392,7 @@ __global__ void __launch_bounds__(256)
     if (isfinite(sa) && isfinite(s)) return static_cast<float>(sum) * sa * s;
     if (isnan(sa)) return sa;
     if (isnan(s)) return s;
-    return ProjectNonFinite(a + static_cast<int64_t>(row) * k, weight, scales, 4 * col4 + lane, n, k, group_size);
+    return ProjectNonFinite<T, Bits>(a + static_cast<int64_t>(row) * k, weight, scales, 4 * col4 + lane, n, k, group_size);
   };
   const uint32_t p0 = Convert<T>::Pack(project(0, acc.x, sw.x), project(1, acc.y, sw.y));
   const uint32_t p1 = Convert<T>::Pack(project(2, acc.z, sw.z), project(3, acc.w, sw.w));

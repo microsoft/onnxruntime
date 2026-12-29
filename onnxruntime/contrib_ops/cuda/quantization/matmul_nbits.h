@@ -145,12 +145,15 @@ inline int ComputeFpAIntBDequantGemmMinM(
 // SM12x/SM89 W8A8 INT8 Tensor Core prefill: quantize activation rows and weight columns to INT8 with one scale each.
 // The option kOrtSessionOptionsCudaMatMulNBitsW8A8Prefill (else this env var) opts accuracy_level 0 nodes in;
 // accuracy_level 4 nodes are always eligible, but 4-bit weights need the option value "2". kW8A8MinMEnvVar overrides
-// the minimum M (512 on SM 12.0 and SM 8.9, else disabled).
+// the minimum M (512 on SM 12.0 and SM 8.9, 1024 for 4-bit weights on SM 8.9, else disabled).
 constexpr const char* kW8A8PrefillEnvVar = "ORT_MATMUL_NBITS_W8A8_PREFILL";
 constexpr const char* kW8A8MinMEnvVar = "ORT_FPA_INTB_W8A8_MIN_M";
 constexpr int kW8A8DefaultMinM = 512;
 // Rows of an activation="swiglu" product that are staged at a time, so that the [rows, N] product stays in the L2 cache.
 constexpr int kW8A8SwiGluRows = 1024;
+// 4-bit weights on SM 8.9: smaller prompt chunks mean that the memory of a 24 GB card is short, and the CUTLASS route needs no
+// scratch.
+constexpr int kW8A8Int4Sm89MinM = 1024;
 constexpr int64_t kW8A8MaxCBytes = 128 * 1024 * 1024;
 
 inline bool IsValidW8A8PrefillOption(const std::string& option) {
@@ -158,7 +161,8 @@ inline bool IsValidW8A8PrefillOption(const std::string& option) {
 }
 
 // On SM 12.x the products and the scaling run as one kernel that keeps the INT32 sums in registers (w8a8_prefill.h),
-// with the result bits of the cuBLAS INT8 GEMM that "0" restores. 4-bit weights have no other W8A8 route.
+// with the result bits of the cuBLAS INT8 GEMM that "0" restores. 4-bit weights have no other W8A8 route there; SM 8.9
+// runs them through the cuBLAS route as well.
 constexpr const char* kW8A8FusedEnvVar = "ORT_FPA_INTB_W8A8_FUSED";
 // Not inline: the kernel only exists in builds with ORT_ENABLE_BLOCKQUANT_SM120, which not every target that includes this
 // header defines.
@@ -170,12 +174,13 @@ bool UseFusedW8A8(int device_sm, int64_t n, int64_t k, int64_t block_size);
 inline int ComputeMatMulNBitsW8A8MinM(int min_m_env, int device_sm, int packing_sm, int64_t n, int64_t k,
                                       int64_t nbits, int64_t accuracy_level, const std::string& w8a8_prefill,
                                       bool fused, bool has_zero_points, bool has_bias) {
-  const int min_m = min_m_env >= 0 ? min_m_env : ((device_sm == 120 || device_sm == 89) ? kW8A8DefaultMinM : 0);
+  const int default_min_m = device_sm == 120 || device_sm == 89 ? kW8A8DefaultMinM : 0;
+  const int min_m = min_m_env >= 0 ? min_m_env : (device_sm == 89 && nbits == 4 ? kW8A8Int4Sm89MinM : default_min_m);
   // With |a|, |w| <= 127 the INT32 accumulator cannot overflow while K <= (2^31 - 1) / 127^2.
   constexpr int64_t kMaxK = std::numeric_limits<int32_t>::max() / (127 * 127);
   const bool accuracy_ok =
       accuracy_level == 4 || (accuracy_level == 0 && (w8a8_prefill == "1" || w8a8_prefill == "2"));
-  const bool bits_ok = nbits == 8 || (nbits == 4 && fused && w8a8_prefill == "2");
+  const bool bits_ok = nbits == 8 || (nbits == 4 && (fused || device_sm == 89) && w8a8_prefill == "2");
   const bool supported = bits_ok && accuracy_ok && k <= kMaxK && !has_zero_points && !has_bias &&
                          packing_sm == 80 && n % 16 == 0 && k % 64 == 0 &&
                          n * k <= (fused ? 512LL : 128LL) * 1024 * 1024;

@@ -603,7 +603,56 @@ def _w8a8_fused_worker():
     print("DONE", flush=True)
 
 
+def _w8a8_int4_worker():
+    """On SM 8.9, 4-bit weights with the option value "2" give the bits of 8-bit weights with the same values."""
+    target = _cuda_target()
+    if target is None or not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 9):
+        print("SKIP", flush=True)
+        return
+    rng = np.random.default_rng(20261228)
+    # Weights that fit into the registers of a block and weights that are read twice (K = 8192), and a chunked output.
+    for n, k, all_rows in ((128, 8192, (64, 300)), (2048, 4096, (512,)), (12288, 2048, (512, 3000))):
+        blocks = k // BLOCK_SIZE
+        magnitudes = rng.uniform(0.002, 0.02, (n, blocks)) * rng.choice((-1.0, 1.0), (n, blocks))
+        nibbles = rng.integers(0, 16, (n, blocks, BLOCK_SIZE), dtype=np.uint8)
+        weights = nibbles[..., ::2] | (nibbles[..., 1::2] << 4)
+        for activation_type in (TensorProto.BFLOAT16, TensorProto.FLOAT16):
+            if activation_type == TensorProto.BFLOAT16:
+                scale_bits = _bf16_values(magnitudes)[1]
+            else:
+                scale_bits = magnitudes.astype(np.float16)
+            common = {"activation_type": activation_type}
+            int4 = _create_w8a8_session(target, n, k, weights, scale_bits, 0, "2", bits=4, **common)
+            int8 = _create_w8a8_session(target, n, k, nibbles + 120, scale_bits, 0, "1", **common)
+            for m in all_rows:
+                print(f"CASE {n}x{k} {activation_type} {m}", flush=True)
+                a = _bf16_values(rng.standard_normal((m, k)))[0]
+                a[m // 2] = 0
+                np.testing.assert_array_equal(int4.run(None, {"A": a})[0], int8.run(None, {"A": a})[0])
+    print("DONE", flush=True)
+
+
 class TestMatMulNBitsW8A8Prefill(unittest.TestCase):
+    def test_w8a8_int4_weights_match_int8_weights(self):
+        env = os.environ.copy()
+        env.update({"ORT_FPA_INTB_DEBUG": "1", "ORT_FPA_INTB_W8A8_MIN_M": str(W8A8_MIN_M)})
+        env.pop(W8A8_ENV, None)
+        package_root = str(Path(ort.__file__).resolve().parent.parent)
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, [package_root, env.get("PYTHONPATH")]))
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "--w8a8-int4-worker"],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout[-4000:] + result.stderr[-6000:])
+        if "SKIP" in result.stdout.splitlines():
+            self.skipTest("requires an SM 8.9 CUDA device")
+        self.assertIn("DONE", result.stdout)
+        for case in result.stdout.split("CASE ")[1:]:
+            self.assertEqual(case.count(W8A8_RECEIPT), 2, case)
+
     def test_w8a8_fused_kernel_matches_cublas(self):
         env = os.environ.copy()
         env.update({"ORT_FPA_INTB_DEBUG": "1", "ORT_FPA_INTB_W8A8_MIN_M": str(W8A8_MIN_M)})
@@ -685,5 +734,7 @@ if __name__ == "__main__":
         _w8a8_worker(W8A8_DEFAULT_MIN_M_CASES, default_min_m=True)
     elif sys.argv[1:] == ["--w8a8-fused-worker"]:
         _w8a8_fused_worker()
+    elif sys.argv[1:] == ["--w8a8-int4-worker"]:
+        _w8a8_int4_worker()
     else:
         unittest.main()
