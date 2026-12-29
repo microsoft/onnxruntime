@@ -19,6 +19,7 @@
 #include <type_traits>
 
 #include "core/common/common.h"
+#include "core/providers/cuda/cu_inc/pdl.cuh"
 #include "core/providers/cuda/cu_inc/programmatic_launch.cuh"
 #include "core/providers/cuda/cuda_common.h"
 #include "core/providers/cuda/cuda_per_device_flag.h"
@@ -138,8 +139,9 @@ __global__ void __launch_bounds__(kWarps * 32, 2) __cluster_dims__(Splits)
 #if __CUDA_ARCH__ >= 1200
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   constexpr int kRows = 8 * RowTiles;
-  __shared__ __align__(128) uint8_t ring[Stages][kStageBytes];
-  __shared__ __align__(128) uint8_t acts[2][kRows][kActRowBytes];
+  extern __shared__ __align__(128) uint8_t staging[];
+  auto* const ring = reinterpret_cast<uint8_t (*)[kStageBytes]>(staging);
+  auto* const acts = reinterpret_cast<uint8_t (*)[kRows][kActRowBytes]>(staging + Stages * kStageBytes);
   __shared__ __align__(16) float4 partial[RowTiles][kWarps][32];
   __shared__ uint64_t barrier[Stages];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
@@ -359,15 +361,23 @@ bool EncodeMap(CUtensorMap& map, const void* base, CUtensorMapDataType type, uin
 
 template <WeightFormat F, typename T, int RowTiles, int Splits>
 bool LaunchKernel(const Params& p, const CUtensorMap& weight_map, const CUtensorMap& scale_map, cudaStream_t stream) {
-  // Two blocks fit in the shared memory of an SM: the blocks of the next product start to load while this one runs.
   constexpr int kStages = 2;
+  constexpr int kStagingBytes = kStages * kStageBytes + 2 * 8 * RowTiles * kActRowBytes;
   constexpr auto kKernel = &TmaGemvKernel<F, T, RowTiles, Splits, kStages>;
-  // One block per SM, which computes several tiles.
   static onnxruntime::cuda::CudaPerDeviceFlag runs;
-  if (!runs.Get([](int /*device*/) { return onnxruntime::cuda::KernelImagesAtLeast(120, kKernel); })) return false;
+  if (!runs.Get([kKernel](int /*device*/) {
+        if (!onnxruntime::cuda::KernelImagesAtLeast(120, kKernel)) return false;
+        if (cudaFuncSetAttribute(kKernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kStagingBytes) == cudaSuccess) {
+          return true;
+        }
+        static_cast<void>(cudaGetLastError());
+        return false;
+      })) return false;
+  onnxruntime::cuda::PreferSharedMemory<kKernel>();
   cudaLaunchConfig_t config{};
   config.gridDim = dim3(Splits);
   config.blockDim = dim3(kWarps * 32);
+  config.dynamicSmemBytes = kStagingBytes;
   int max_clusters = 0;
   if (cudaOccupancyMaxActiveClusters(&max_clusters, kKernel, &config) != cudaSuccess || max_clusters <= 0) {
     static_cast<void>(cudaGetLastError());
@@ -376,10 +386,10 @@ bool LaunchKernel(const Params& p, const CUtensorMap& weight_map, const CUtensor
   const int tiles = (p.n + kColumns - 1) / kColumns;
   const int items = (tiles + max_clusters - 1) / max_clusters;
   const int clusters = (tiles + items - 1) / items;
-  onnxruntime::cuda::PreferSharedMemory<kKernel>();
   const KernelArgs args{p.act, p.out, p.global_scale, p.m, p.n, p.k, p.swiglu};
-  if (onnxruntime::cuda::LaunchKernel(kKernel, dim3(clusters * Splits), dim3(kWarps * 32), stream, true, weight_map,
-                                      scale_map, args) != cudaSuccess) {
+  static onnxruntime::cuda::CudaPerDeviceFlag image;
+  if (onnxruntime::cuda::LaunchKernelPdl(image, kKernel, dim3(clusters * Splits), dim3(kWarps * 32), kStagingBytes,
+                                         stream, weight_map, scale_map, args) != cudaSuccess) {
     static_cast<void>(cudaGetLastError());
     return false;
   }

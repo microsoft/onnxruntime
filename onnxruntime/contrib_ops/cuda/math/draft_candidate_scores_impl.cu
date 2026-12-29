@@ -15,6 +15,7 @@
 
 #include <type_traits>
 
+#include "core/providers/cuda/cu_inc/pdl.cuh"
 #include "core/providers/cuda/cu_inc/programmatic_launch.cuh"
 #include "core/providers/cuda/cuda_common.h"
 #include "core/providers/cuda/cuda_per_device_flag.h"
@@ -190,7 +191,9 @@ __global__ void __launch_bounds__(kThreads) DraftScoresKernel(Args<T> a) {
   constexpr int kHalf = kWarps / 2;
   constexpr int kRowTiles = kTopK / 16;
   constexpr int kColumnTiles = kTopK / 8;
-  __shared__ uint32_t lists[2][kMaxSlices * kTopK];  // of this draft and of the one before it
+  __shared__ uint32_t static_lists[kTopK == 16 ? 2 * kMaxSlices * kTopK : 1];
+  extern __shared__ uint32_t dynamic_lists[];
+  uint32_t* const lists = kTopK == 16 ? static_lists : dynamic_lists;
   __shared__ uint32_t merged[kThreads];
   __shared__ int64_t ids[2][kTopK];
   __shared__ float unary[kTopK];
@@ -214,7 +217,7 @@ __global__ void __launch_bounds__(kThreads) DraftScoresKernel(Args<T> a) {
     for (int i = tid; i < 2 * entries; i += kThreads) {
       const int which = i < entries ? 0 : 1;
       const int entry = i - which * entries;
-      lists[which][entry] = draft >= which ? a.partial[static_cast<int64_t>(row - which) * entries + entry] : 0u;
+      lists[i] = draft >= which ? a.partial[static_cast<int64_t>(row - which) * entries + entry] : 0u;
     }
     __syncthreads();
     // The first half of the warps merges the slices of this draft, the other half those of the draft before it. A key
@@ -224,13 +227,13 @@ __global__ void __launch_bounds__(kThreads) DraftScoresKernel(Args<T> a) {
 #pragma unroll 1
     for (int slice = warp % kHalf; slice < a.slices; slice += kHalf) {
       const int entry = slice * kTopK + lane;
-      const uint32_t value = lane < kTopK ? lists[which][entry] : 0u;
+      const uint32_t value = lane < kTopK ? lists[which * entries + entry] : 0u;
       best = MergeWarps(best, value != 0 ? ((value >> 12) << 16) | static_cast<uint32_t>(0xffff - entry) : 0u);
     }
     best = MergeBlock(best, merged, kHalf);
     if (warp % kHalf == 0 && lane < kTopK) {
       const int entry = min(static_cast<int>(0xffffu - (best & 0xffffu)), entries - 1);
-      const int in_slice = kSlice - 1 - static_cast<int>(lists[which][entry] & (kSlice - 1));
+      const int in_slice = kSlice - 1 - static_cast<int>(lists[which * entries + entry] & (kSlice - 1));
       const int64_t index = min(static_cast<int64_t>(entry / kTopK) * kSlice + in_slice, a.vocab - 1);
       int64_t id = which == 1 && draft == 0 ? anchor : a.token_ids != nullptr ? a.token_ids[index]
                                                                               : index;
@@ -319,9 +322,17 @@ Status Launch(cudaStream_t stream, const Args<T>& args) {
   onnxruntime::cuda::StreamLaunchOrder::NoteBarrier(stream);
   constexpr auto kScores16 = DraftScoresKernel<T, 16>;
   constexpr auto kScores32 = DraftScoresKernel<T, 32>;
-  CUDA_RETURN_IF_ERROR(args.top_k == 16 ? LaunchBlocks<kScores16>(stream, dim3(rows), args)
-                                        : LaunchBlocks<kScores32>(stream, dim3(rows), args));
-  return Status::OK();
+  if (args.top_k == 16) {
+    return CUDA_CALL(LaunchBlocks<kScores16>(stream, dim3(rows), args));
+  }
+  constexpr int kMaxListBytes = 2 * kMaxSlices * 32 * sizeof(uint32_t);
+  const size_t list_bytes = 2 * args.slices * 32 * sizeof(uint32_t);
+  CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(kScores32, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            kMaxListBytes));
+  onnxruntime::cuda::PreferSharedMemory<kScores32>();
+  static onnxruntime::cuda::CudaPerDeviceFlag image;
+  return CUDA_CALL(onnxruntime::cuda::LaunchKernelPdl(image, kScores32, dim3(rows), dim3(kThreads), list_bytes,
+                                                      stream, args));
 }
 
 template Status Launch<half>(cudaStream_t, const Args<half>&);

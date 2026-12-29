@@ -230,7 +230,7 @@ bool Launch(const Params& p, cudaStream_t stream) {
   if (p.k != S::kK || p.n % (S::kTiles * 16) != 0) return false;
   constexpr auto kKernel = &ClusterTcGemvKernel<S>;
   static onnxruntime::cuda::CudaPerDeviceFlag runs_clusters;
-  if (!runs_clusters.Get([](int device) {
+  if (!runs_clusters.Get([kKernel](int device) {
         cudaLaunchConfig_t config{};
         config.gridDim = dim3(S::kBlocks);
         config.blockDim = dim3(S::kThreads);

@@ -29,6 +29,7 @@ constexpr int kBlockTokens = 4;  // one warp each
 constexpr int kThreads = kBlockTokens * 32;
 constexpr int kUnitKeys = 128;
 constexpr int kUnitBytes = kUnitKeys * kHead;
+constexpr int kSharedBytes = 4 * kUnitBytes;
 
 // Conversions between integers and floats run at an eighth of the rate of an addition. The bits of 1.5 * 2^23 + i are those of
 // 1.5 * 2^23 plus i for |i| < 2^22. An integer product that starts from them is a float when it ends, and adding the
@@ -80,8 +81,9 @@ __global__ void __launch_bounds__(kThreads, 2) PagedGqaPrefillKernel(const Paged
   const int first = static_cast<int>(blockIdx.x) * kBlockTokens, q = first + warp, hk = static_cast<int>(blockIdx.y);
   const bool active = q < p.tokens;
   // Two units: one is computed, the next one arrives.
-  __shared__ __align__(16) uint8_t keys[2][kUnitBytes];
-  __shared__ __align__(16) uint8_t values[2][kUnitBytes];
+  extern __shared__ __align__(16) uint8_t cache[];
+  auto* keys = reinterpret_cast<uint8_t (*)[kUnitBytes]>(cache);
+  auto* values = keys + 2;
 
   onnxruntime::cuda::PdlWait();
   const RequestRange range = GetRange(p, active ? q : p.tokens - 1);
@@ -291,10 +293,12 @@ bool PagedGqaPrefillSupported(int batch, int tokens, int num_heads, int kv_heads
 }
 
 Status LaunchPagedGqaPrefill(const PagedGqaDecodeParams& params, cudaStream_t stream) {
+  CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(PagedGqaPrefillKernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            kSharedBytes));
   static onnxruntime::cuda::CudaPerDeviceFlag image;
   return CUDA_CALL(onnxruntime::cuda::LaunchKernelPdl(
       image, PagedGqaPrefillKernel, dim3((params.tokens + kBlockTokens - 1) / kBlockTokens, params.kv_heads),
-      dim3(kThreads), 0, stream, params));
+      dim3(kThreads), kSharedBytes, stream, params));
 }
 
 }  // namespace cuda

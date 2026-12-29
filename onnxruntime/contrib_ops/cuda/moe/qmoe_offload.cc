@@ -11073,10 +11073,12 @@ int QMoEOffload::RunColdExperts(CpuWork& work, int group_count, const ActT* host
 Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
   const auto* input = context->Input<Tensor>(0);
   const auto* router = context->Input<Tensor>(1);
-  const Tensor* bias = v3_compact_shared_ ? context->Input<Tensor>(3)
+  // Planned offload runs inside QMoE, whose slot 24 belongs to the fused shared-expert gate.
+  const Tensor* bias = v4_planned_mode_    ? context->Input<Tensor>(7)
+                       : v3_compact_shared_ ? context->Input<Tensor>(3)
                        : nvfp4_mode_      ? (context->Input<Tensor>(7) ? context->Input<Tensor>(7) : context->Input<Tensor>(24))
                                           : context->Input<Tensor>(24);
-  const Tensor* phase = v3_compact_shared_ ? context->Input<Tensor>(4) : context->Input<Tensor>(25);
+  const Tensor* phase = v4_planned_mode_ ? nullptr : context->Input<Tensor>(v3_compact_shared_ ? 4 : 25);
 
   const bool legacy_strict = shared_mode_ && !v3_compact_shared_ && !nvfp4_mode_ &&
                              ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_OPTIONAL_DIAGNOSTICS", 0) == 0;

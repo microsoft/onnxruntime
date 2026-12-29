@@ -18,6 +18,7 @@
 
 #include <algorithm>
 
+#include "core/providers/cuda/cu_inc/pdl.cuh"
 #include "core/providers/cuda/cu_inc/programmatic_launch.cuh"
 #include "core/providers/cuda/cuda_common.h"
 #include "core/providers/cuda/cuda_per_device_flag.h"
@@ -166,11 +167,15 @@ __global__ void __launch_bounds__(kThreads) QuantizeRowsKernel(const T* __restri
   }
 }
 
+constexpr int MultiplyStages(int terms) { return terms == 1 ? 3 : 2; }
+constexpr int MultiplyStageBytes(int terms) { return kWeightStageBytes + terms * kActStageBytes; }
+
 template <typename T, int Terms, bool SwiGlu>
 __global__ void __launch_bounds__(kThreads, 1) MultiplyKernel(const __grid_constant__ CUtensorMap weight_map, const KernelArgs p) {
-  constexpr int kStages = Terms == 1 ? 3 : 2;
-  constexpr int kStageBytes = kWeightStageBytes + Terms * kActStageBytes;
-  __shared__ __align__(128) uint8_t ring[kStages][kStageBytes];
+  constexpr int kStages = MultiplyStages(Terms);
+  constexpr int kStageBytes = MultiplyStageBytes(Terms);
+  extern __shared__ __align__(128) uint8_t staging[];
+  auto* const ring = reinterpret_cast<uint8_t (*)[kStageBytes]>(staging);
   __shared__ uint64_t full[kStages], empty[kStages];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
   // The blocks of consecutive row tiles read the same weights at the same time.
@@ -336,16 +341,18 @@ __global__ void __launch_bounds__(256, 8) EncodeTermsKernel(const T* __restrict_
 // it, so they may be two chunks apart. More than half of the shared memory also keeps a second block off the SM: one that
 // shares it is slow to its end and the whole launch waits for it.
 constexpr int TermStages(int row_tiles) { return row_tiles <= 4 ? 3 : 2; }
+constexpr int kTermActStages = 2;
 
 template <typename T, TermsMode Mode, int Terms, int RowTiles, int Splits>
 __global__ void __launch_bounds__(kThreads, 1) __cluster_dims__(Splits)
     TermsKernel(const __grid_constant__ CUtensorMap weight_map, const __grid_constant__ CUtensorMap scale_map, const TermsArgs p) {
   constexpr bool kGateUp = Mode == TermsMode::kGateUp, kDown = Mode == TermsMode::kDown;
   if constexpr (!kGateUp) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-  constexpr int kStages = TermStages(RowTiles), kActStages = 2, kRows = 8 * RowTiles;
+  constexpr int kStages = TermStages(RowTiles), kActStages = kTermActStages, kRows = 8 * RowTiles;
   constexpr int kActs = nvfp4_terms::ChunkBytes(kRows, Terms), kTermBytes = kActs / Terms, kSteps = nvfp4_terms::kSteps;
-  __shared__ __align__(128) uint8_t ring[kStages][kTermWeightBytes];
-  __shared__ __align__(128) uint8_t acts[kActStages][kActs];
+  extern __shared__ __align__(128) uint8_t staging[];
+  auto* const ring = reinterpret_cast<uint8_t (*)[kTermWeightBytes]>(staging);
+  auto* const acts = reinterpret_cast<uint8_t (*)[kActs]>(staging + kStages * kTermWeightBytes);
   __shared__ __align__(16) float4 partial[Splits > 1 ? RowTiles : 1][kWarps][32];
   __shared__ __align__(16) uint16_t product[kGateUp ? kRows : 1][kTileColumns / 2];
   __shared__ uint64_t barrier[kStages], act_barrier[kActStages], empty[kStages];
@@ -525,10 +532,11 @@ __global__ void __launch_bounds__(kThreads, 1) __cluster_dims__(Splits)
 int StageCount(int k) { return k / (kStepValues * kStageSteps); }
 
 template <typename... KernelArgsT, typename... Args>
-Status LaunchBlocks(void (*kernel)(KernelArgsT...), int blocks, cudaStream_t stream, const Args&... args) {
+Status LaunchBlocks(void (*kernel)(KernelArgsT...), int blocks, int shared_bytes, cudaStream_t stream, const Args&... args) {
   cudaLaunchConfig_t config{};
   config.gridDim = dim3(blocks);
   config.blockDim = dim3(kThreads);
+  config.dynamicSmemBytes = shared_bytes;
   config.stream = stream;
   return CUDA_CALL(cudaLaunchKernelEx(&config, kernel, static_cast<KernelArgsT>(args)...));
 }
@@ -536,11 +544,13 @@ Status LaunchBlocks(void (*kernel)(KernelArgsT...), int blocks, cudaStream_t str
 template <typename T, int Terms>
 Status LaunchTyped(const NvFp4PromptParams& p, const CUtensorMap& weight_map, const KernelArgs& args,
                    cudaStream_t stream) {
-  ORT_RETURN_IF_ERROR(LaunchBlocks(QuantizeRowsKernel<T, Terms>, p.m, stream, static_cast<const T*>(p.a), p.input_scale,
+  ORT_RETURN_IF_ERROR(LaunchBlocks(QuantizeRowsKernel<T, Terms>, p.m, 0, stream, static_cast<const T*>(p.a), p.input_scale,
                                    static_cast<uint8_t*>(p.rows), p.m, p.k));
   const int blocks = ((p.m + kTileRows - 1) / kTileRows) * ((p.n + kTileColumns - 1) / kTileColumns);
-  return p.swiglu ? LaunchBlocks(MultiplyKernel<T, Terms, true>, blocks, stream, weight_map, args)
-                  : LaunchBlocks(MultiplyKernel<T, Terms, false>, blocks, stream, weight_map, args);
+  constexpr int kSharedBytes = MultiplyStages(Terms) * MultiplyStageBytes(Terms);
+  const auto kernel = p.swiglu ? MultiplyKernel<T, Terms, true> : MultiplyKernel<T, Terms, false>;
+  CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSharedBytes));
+  return LaunchBlocks(kernel, blocks, kSharedBytes, stream, weight_map, args);
 }
 
 bool EncodeWeightMap(CUtensorMap& map, const void* base, uint64_t width, int rows, uint32_t box_width, bool swizzle) {
@@ -562,13 +572,17 @@ struct TermsMaps {
 template <typename T, TermsMode Mode, int Terms, int RowTiles, int Splits>
 Status LaunchTermsKernel(const TermsMaps& maps, const TermsArgs& args, int num_sms, cudaStream_t stream) {
   constexpr auto kKernel = &TermsKernel<T, Mode, Terms, RowTiles, Splits>;
+  constexpr int kSharedBytes = TermStages(RowTiles) * kTermWeightBytes +
+                               kTermActStages * nvfp4_terms::ChunkBytes(8 * RowTiles, Terms);
+  CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(kKernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSharedBytes));
   onnxruntime::cuda::PreferSharedMemory<kKernel>();
   const int tiles = (args.n + kTileColumns - 1) / kTileColumns;
   const int max_clusters = num_sms / Splits;
   const int items = (tiles + max_clusters - 1) / max_clusters;
   const int clusters = (tiles + items - 1) / items;
-  return CUDA_CALL(onnxruntime::cuda::LaunchKernel(kKernel, dim3(clusters * Splits), dim3(kThreads), stream, true,
-                                                   maps.weights, maps.scales, args));
+  static onnxruntime::cuda::CudaPerDeviceFlag image;
+  return CUDA_CALL(onnxruntime::cuda::LaunchKernelPdl(image, kKernel, dim3(clusters * Splits), dim3(kThreads), kSharedBytes,
+                                                      stream, maps.weights, maps.scales, args));
 }
 
 // Splits K where the column tiles alone would leave SMs without work.
@@ -576,7 +590,8 @@ template <typename T, TermsMode Mode, int Terms>
 Status LaunchTermsRows(const TermsMaps& maps, const TermsArgs& args, int num_sms, cudaStream_t stream) {
   // The gate and up projection is never split: its blocks write what they compute.
   constexpr int kSplits = Mode == TermsMode::kGateUp ? 1 : 2;
-  const bool split = kSplits > 1 && (args.n + kTileColumns - 1) / kTileColumns * kSplits <= num_sms;
+  const bool split = kSplits > 1 && args.k >= kSplits * kChunkValues &&
+                     (args.n + kTileColumns - 1) / kTileColumns * kSplits <= num_sms;
   if (args.m <= 16) {
     return split ? LaunchTermsKernel<T, Mode, Terms, 2, kSplits>(maps, args, num_sms, stream)
                  : LaunchTermsKernel<T, Mode, Terms, 2, 1>(maps, args, num_sms, stream);
