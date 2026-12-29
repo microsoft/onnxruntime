@@ -544,8 +544,11 @@ bool LaunchInt4TcGemvWide(const Params& p, KernelType type, cudaStream_t stream)
     // A drafter's q/k/v, N = 6144, K = 6656: 13.8 / 17.7.
     if (!three_tiles && LaunchTcGemvSplit<T, 4, 4, 4, 1, 2, 2>(p, stream)) return true;
   }
-  // A narrower drafter's q/k/v, N = 4096, K = 2048, with four row tiles: 6.7.
-  if (!three_tiles && p.k <= 4096 && p.n <= 4096) return LaunchTcGemv<T, 8, 4, 2, 1, 1>(p, stream);
+  if (!three_tiles && p.k <= 4096) {
+    if (p.n > 8192) return false;  // not measured against CUTLASS
+    // A narrower drafter's q/k/v, N = 4096, K = 2048: 6.7.
+    if (p.n <= 4096) return LaunchTcGemv<T, 8, 4, 2, 1, 1>(p, stream);
+  }
   // Down, K = 19968: 35.2 / 40.8. O, K = 4096: 9.9 / 11.0.
   return three_tiles ? LaunchTcGemv<T, 8, 3, 4, 1, 1>(p, stream) : LaunchTcGemv<T, 8, 4, 4, 1, 1>(p, stream);
 }
