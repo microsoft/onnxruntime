@@ -42,7 +42,7 @@ struct KV {
 #define BT GridDim::maxThreadsPerBlock
 #define ALIGN(N) static_cast<int64_t>(pow(2, ceil(log2(static_cast<double>(N)))))
 #define FROM(idx) (left_dim + (idx) * mid_dim + right_dim)
-#define TO(idx) (left_dim * K / dimension + (idx) * mid_dim + right_dim)
+#define TO(idx) (to_left_dim + (idx) * mid_dim + right_dim)
 #define TRIVIAL (1 == largest ? type_min : type_max)
 #define BIGGER(n, m) (n.key > m.key ? n : (n.key < m.key ? m : (n.val > m.val ? (1 == largest ? m : n) : (1 == largest ? n : m))))
 #define SMALLER(n, m) (n.key < m.key ? n : (n.key > m.key ? m : (n.val < m.val ? (1 == largest ? m : n) : (1 == largest ? n : m))))
@@ -58,6 +58,7 @@ __global__ void BitonicTopK(const T* X, T* V, int64_t* I, const TArray<int64_t> 
   auto S = (KV<T>*)(shared_mem);
   auto mid_dim = axis == size - 1 ? 1 : elem_nums[axis + 1];
   auto left_dim = bid / mid_dim * elem_nums[axis];
+  auto to_left_dim = left_dim * K / dimension;
   auto right_dim = axis == size - 1 ? 0 : bid % elem_nums[axis + 1];
   for (auto i = tid; i < aligned_dimension; i += bdim) {
     S[i].key = i < dimension ? X[FROM(i)] : TRIVIAL;
@@ -205,33 +206,45 @@ __device__ void SetByte(T* t, int64_t byte) {
 }
 
 template <typename T, int64_t THREADS, int64_t KPT>
-__global__ void RadixTopK(const T* X, T* V, int64_t* I, const TArray<int64_t> elem_nums, size_t size, int32_t axis, int64_t K, int64_t largest, int64_t sorted, int64_t dimension, int64_t XPT) {
+__global__ void RadixTopK(const T* X, T* V, int64_t* I, const TArray<int64_t> elem_nums, size_t size, int32_t axis, int64_t K, int64_t largest, int64_t sorted, int64_t dimension) {
   auto tid = threadIdx.x;
   auto bid = blockIdx.x;
   extern __shared__ char shared_mem[];
   auto H = (uint32_t*)shared_mem;
   auto mid_dim = axis == size - 1 ? 1 : elem_nums[axis + 1];
   auto left_dim = bid / mid_dim * elem_nums[axis];
+  auto to_left_dim = left_dim * K / dimension;
   auto right_dim = axis == size - 1 ? 0 : bid % elem_nums[axis + 1];
   using Key = RadixKeyType<T>;
   Key Kth = 0, flip = 0;
-  typedef BlockScan<uint32_t, THREADS> BlockScan;
   typedef BlockReduce<uint32_t, THREADS> BlockReduce;
   typedef cub::BlockRadixSort<Key, THREADS, KPT, int64_t> CubBlockRadixSort;
   __shared__ union {
-    typename BlockScan::TempStorage scan;
     typename BlockReduce::TempStorage reduce;
     typename CubBlockRadixSort::TempStorage sort;
   } temp_storage;
+  // Calls f with the key of each element that this thread counts.
+  const auto for_each_key = [&](auto f) {
+    if (1 == mid_dim) {
+      for (int64_t x_i = tid; x_i < dimension; x_i += THREADS) {
+        f(RadixKey(X[FROM(x_i)]));
+      }
+    } else {
+      // Not unrolled: with more loads in flight, the blocks of neighboring columns lose the cache lines that they share.
+#pragma unroll 1
+      for (int64_t x_i = tid; x_i < dimension; x_i += THREADS) {
+        f(RadixKey(X[FROM(x_i)]));
+      }
+    }
+  };
   uint32_t positive = 0, negative = 0;
-  for (int64_t x_i = tid; x_i < dimension; x_i += blockDim.x) {
-    Key x = RadixKey(X[FROM(x_i)]);
+  for_each_key([&](Key x) {
     if (x > 0) {
       ++positive;
     } else if (x < 0) {
       ++negative;
     }
-  }
+  });
   __syncthreads();
   positive = BlockReduce(temp_storage.reduce).Sum(positive);
   __syncthreads();
@@ -243,9 +256,13 @@ __global__ void RadixTopK(const T* X, T* V, int64_t* I, const TArray<int64_t> el
   __syncthreads();
   positive = H[0];
   negative = H[1];
+  __syncthreads();
+  // The number of elements equal to Kth that are selected, here for Kth == 0.
+  uint32_t equal_quota = K - (1 == largest ? positive : negative);
   if ((1 == largest && (K <= positive || dimension - K + 1 <= negative)) ||
       (0 == largest && (K <= negative || dimension - K + 1 <= positive))) {
-    auto KK = K;
+    const bool from_end = K > (1 == largest ? positive : negative);  // the rank KK of Kth is counted from the end
+    uint32_t KK = K;
     if (1 == largest) {
       if (KK > positive) {
         KK = dimension - KK + 1;
@@ -258,93 +275,89 @@ __global__ void RadixTopK(const T* X, T* V, int64_t* I, const TArray<int64_t> el
         flip = (Key)-1;
       }
     }
-    __syncthreads();
 #pragma unroll
     for (int64_t byte = sizeof(T) - 1; byte > -1; --byte) {
       if (tid < 256) H[tid] = 0;
       __syncthreads();
       auto skip = 8 * byte, prev_skip = 8 * (byte + 1);
-      for (int64_t x_i = tid; x_i < dimension; x_i += blockDim.x) {
+      for_each_key([&](Key key) {
         // Negative keys are searched as ~key, which unlike -key does not overflow for the lowest integer.
-        Key x = flip ^ RadixKey(X[FROM(x_i)]);
+        Key x = flip ^ key;
         if (x > flip && (byte == sizeof(T) - 1 || SamePrefix(&x, &Kth, prev_skip))) {
           atomicAdd(&H[Radix(&x, skip)], 1);
         }
-      }
+      });
       __syncthreads();
-      for (int64_t radix = 255; radix > 0; --radix) {
-        if (H[radix] < KK) {
-          KK -= H[radix];
-        } else {
-          SetByte(&Kth, radix << skip);
-          break;
-        }
+      int64_t radix = 255;
+      for (; radix > 0 && H[radix] < KK; --radix) {
+        KK -= H[radix];
       }
+      SetByte(&Kth, radix << skip);
+      // After the last byte, H[radix] elements are equal to Kth, and KK is the rank of Kth among them.
+      equal_quota = from_end ? H[radix] - KK + 1 : KK;
       __syncthreads();
     }
     Kth ^= flip;
   }
-  uint32_t superior = 0, equal = 0;
-  for (int64_t x_i = tid * XPT, x_end = min(dimension, x_i + XPT); x_i < x_end; ++x_i) {
-    Key x = RadixKey(X[FROM(x_i)]);
-    if ((1 == largest && x > Kth) || (0 == largest && x < Kth)) {
-      ++superior;
-    } else if (x == Kth) {
-      ++equal;
+  // The elements are selected in steps of one element per thread, which yields the outputs in index order. The value for
+  // the next step is loaded while the block synchronizes the counts of this step.
+  const uint32_t warp = tid / GPU_WARP_SIZE, lane = tid % GPU_WARP_SIZE, lower_lanes = (1U << lane) - 1;
+  uint32_t output_i = 0;
+  T next = X[FROM(tid)];  // in range because BitonicTopK handles dimensions up to THREADS
+  for (int64_t step_begin = 0; step_begin < dimension; step_begin += THREADS) {
+    const int64_t x_i = step_begin + tid;
+    const T value = next;
+    if (x_i + THREADS < dimension) {
+      next = X[FROM(x_i + THREADS)];
     }
-  }
-  __syncthreads();
-  auto all_superior = superior;
-  all_superior = BlockReduce(temp_storage.reduce).Sum(all_superior);
-  if (0 == tid) {
-    H[0] = all_superior;
-  }
-  __syncthreads();
-  all_superior = H[0];
-  BlockScan(temp_storage.scan).ExclusiveSum(superior, superior);
-  __syncthreads();
-  BlockScan(temp_storage.scan).ExclusiveSum(equal, equal);
-  __syncthreads();
-  auto equal_quota = K - all_superior - equal;
-  auto output_i = superior + LESS(K - all_superior, equal);
-  for (int64_t x_i = tid * XPT, x_end = min(dimension, x_i + XPT); x_i < x_end; ++x_i) {
-    Key x = RadixKey(X[FROM(x_i)]);
-    if ((1 == largest && x > Kth) || (0 == largest && x < Kth)) {
-      auto to_i = TO(output_i);
-      V[to_i] = X[FROM(x_i)];
-      I[to_i] = x_i;
-      ++output_i;
-    } else if (x == Kth && equal_quota > 0) {
-      auto to_i = TO(output_i);
-      V[to_i] = X[FROM(x_i)];
-      I[to_i] = x_i;
-      ++output_i;
-      --equal_quota;
+    const Key x = RadixKey(value);
+    const bool is_superior = x_i < dimension && ((1 == largest && x > Kth) || (0 == largest && x < Kth));
+    const bool is_equal = x_i < dimension && x == Kth;
+    // The low half of each count is for the superior elements, the high half for the equal ones.
+    const uint32_t superiors = __ballot_sync(~0U, is_superior), equals = __ballot_sync(~0U, is_equal);
+    if (0 == lane) {
+      H[warp] = __popc(superiors) | __popc(equals) << 16;
     }
+    if (0 == __syncthreads_or(superiors | equals)) {
+      continue;
+    }
+    uint32_t before = __popc(superiors & lower_lanes) | __popc(equals & lower_lanes) << 16, total = 0;
+    for (uint32_t i = 0; i < THREADS / GPU_WARP_SIZE; ++i) {
+      before += i < warp ? H[i] : 0;
+      total += H[i];
+    }
+    __syncthreads();
+    const uint32_t equal_rank = before >> 16;
+    if (is_superior || (is_equal && equal_rank < equal_quota)) {
+      auto to_i = TO(output_i + (before & 0xffff) + LESS(equal_rank, equal_quota));
+      V[to_i] = value;
+      I[to_i] = x_i;
+    }
+    const uint32_t equal_selected = LESS(total >> 16, equal_quota);
+    output_i += (total & 0xffff) + equal_selected;
+    equal_quota -= equal_selected;
   }
   __syncthreads();
   if (1 == sorted) {
+    const Key reverse = 1 == largest ? 0 : -1;  // ~key reverses the order
     Key keys[KPT];
     int64_t vals[KPT];
     for (int64_t k_i = tid * KPT, k_c = 0; k_c < KPT; ++k_i, ++k_c) {
       if (k_i < K) {
         auto to_i = TO(k_i);
-        keys[k_c] = RadixKey(V[to_i]);
+        keys[k_c] = reverse ^ RadixKey(V[to_i]);
         vals[k_c] = I[to_i];
       } else {
-        keys[k_c] = Kth;  // the sort is stable and no selected element ranks below Kth, so the padding stays last
+        // The padding stays last: the sort is stable, and no selected element ranks below Kth.
+        keys[k_c] = reverse ^ Kth;
       }
     }
     __syncthreads();
-    if (1 == largest) {
-      CubBlockRadixSort(temp_storage.sort).SortDescending(keys, vals);
-    } else {
-      CubBlockRadixSort(temp_storage.sort).Sort(keys, vals);
-    }
+    CubBlockRadixSort(temp_storage.sort).SortDescendingBlockedToStriped(keys, vals);
     __syncthreads();
 #pragma unroll
     for (int64_t k_c = 0; k_c < KPT; ++k_c) {
-      auto k_i = tid * KPT + k_c;
+      auto k_i = tid + k_c * THREADS;
       if (k_i < K) {
         auto to_i = TO(k_i);
         V[to_i] = X[FROM(vals[k_c])];  // the key does not keep the bits of a NaN or the sign of a zero
@@ -427,19 +440,18 @@ Status TopKImpl(const CudaKernel* kernel, bool use_deterministic_compute,
       });
     }
 
-    auto XPT = static_cast<int64_t>(ceil(static_cast<double>(dimension) / GridDim::maxThreadsPerBlock));
     if (BT * 2 >= K || 0 == sorted) {
       RadixTopK<CudaT, BT, 2><<<N, BT, 256 * sizeof(uint32_t), stream>>>(
-          input_x_ptr, output_v_ptr, output_i, elem_nums, size, axis, K, largest, sorted, dimension, XPT);
+          input_x_ptr, output_v_ptr, output_i, elem_nums, size, axis, K, largest, sorted, dimension);
     } else if (BT * 4 >= K) {
       RadixTopK<CudaT, BT, 4><<<N, BT, 256 * sizeof(uint32_t), stream>>>(
-          input_x_ptr, output_v_ptr, output_i, elem_nums, size, axis, K, largest, sorted, dimension, XPT);
+          input_x_ptr, output_v_ptr, output_i, elem_nums, size, axis, K, largest, sorted, dimension);
     } else if (BT * 8 >= K) {
       RadixTopK<CudaT, BT, 8><<<N, BT, 256 * sizeof(uint32_t), stream>>>(
-          input_x_ptr, output_v_ptr, output_i, elem_nums, size, axis, K, largest, sorted, dimension, XPT);
+          input_x_ptr, output_v_ptr, output_i, elem_nums, size, axis, K, largest, sorted, dimension);
     } else {
       RadixTopK<CudaT, BT, 16><<<N, BT, 256 * sizeof(uint32_t), stream>>>(
-          input_x_ptr, output_v_ptr, output_i, elem_nums, size, axis, K, largest, sorted, dimension, XPT);
+          input_x_ptr, output_v_ptr, output_i, elem_nums, size, axis, K, largest, sorted, dimension);
     }
   } else {
     auto input_key_buffer = kernel->GetScratchBuffer<CudaT>(dimension, alloc_stream);
