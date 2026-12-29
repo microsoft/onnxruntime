@@ -3,8 +3,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <mutex>
 #include <string_view>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 
 #include "core/session/onnxruntime_session_options_config_keys.h"
@@ -966,6 +968,217 @@ TEST(MatMulNBitsQLoRA, NarrowKParallelReduction) {
     eps.push_back(WebGpuExecutionProviderWithOptions(options));
     test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
   }
+}
+
+#if !defined(ORT_USE_EP_API_ADAPTERS)
+bool HasAdrenoWave128DP4A(int device_id) {
+  const auto& gpu = webgpu::WebGpuContextFactory::GetContext(device_id);
+  const auto& adapter = gpu.AdapterInfo();
+  return adapter.vendor == std::string_view{"qualcomm"} &&
+         gpu.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl) &&
+         adapter.subgroupMinSize <= 128 && adapter.subgroupMaxSize >= 128 &&
+         contrib::webgpu::HasDP4ADeviceSupport(device_id);
+}
+
+void RunAdrenoQLoRAWithDispatchCheck(OpTester& test, std::unique_ptr<IExecutionProvider> ep,
+                                     std::string_view program) {
+  ASSERT_NE(ep, nullptr);
+  struct DispatchLog {
+    std::mutex mutex;
+    std::vector<std::string> programs;
+  } log;
+  SessionOptions session_options;
+  session_options.session_log_severity_level = static_cast<int>(logging::Severity::kINFO);
+  session_options.user_logging_param = &log;
+  session_options.user_logging_function = [](void* param, OrtLoggingLevel, const char*, const char*, const char*,
+                                             const char* message) {
+    constexpr std::string_view prefix = "Starting program \"";
+    if (message != nullptr && std::string_view{message}.starts_with(prefix)) {
+      const auto key = std::string_view{message}.substr(prefix.size());
+      auto& log = *static_cast<DispatchLog*>(param);
+      std::lock_guard lock(log.mutex);
+      log.programs.emplace_back(key.substr(0, key.find_first_of("[:\"")));
+    }
+  };
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  std::vector<std::unique_ptr<IExecutionProvider>> eps;
+  eps.push_back(std::move(ep));
+  test.Run(session_options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+  if (!testing::Test::IsSkipped()) {
+    EXPECT_NE(std::find(log.programs.begin(), log.programs.end(), program), log.programs.end())
+        << testing::PrintToString(log.programs);
+  }
+}
+#endif
+
+template <typename T, bool segmented = false>
+void RunAdrenoTiledPrefillUpProjection(bool enable_fp32_accumulation) {
+#if defined(ORT_USE_EP_API_ADAPTERS)
+  ORT_UNUSED_PARAMETER(enable_fp32_accumulation);
+  GTEST_SKIP() << "Requires direct adapter capability inspection.";
+#else
+  constexpr uint64_t binding_size = 256 * 1024;
+  constexpr uint32_t binding_count = 12;
+  ConfigOptions options;
+  ASSERT_STATUS_OK(options.AddConfigEntry(webgpu::options::kEnableMatmulFp32Accumulation,
+                                          enable_fp32_accumulation
+                                              ? webgpu::options::kEnableMatmulFp32Accumulation_ON
+                                              : webgpu::options::kEnableMatmulFp32Accumulation_OFF));
+  if constexpr (segmented) {
+    auto ep = DefaultWebGpuExecutionProvider();
+    ASSERT_NE(ep, nullptr);
+    if (!HasAdrenoWave128DP4A(ep->GetDeviceId()) ||
+        webgpu::WebGpuContextFactory::GetContext(ep->GetDeviceId()).DeviceLimits().maxStorageBuffersPerShaderStage <
+            binding_count) {
+      GTEST_SKIP() << "Requires Qualcomm wave128 DP4A and at least 12 storage bindings.";
+    }
+    ASSERT_STATUS_OK(options.AddConfigEntry(webgpu::options::kMaxStorageBuffersPerShaderStage,
+                                            std::to_string(binding_count).c_str()));
+  }
+  auto ep = segmented
+                ? WebGpuExecutionProviderWithTestOptions(options, {.max_storage_buffer_binding_size = binding_size})
+                : WebGpuExecutionProviderWithOptions(options);
+  ASSERT_NE(ep, nullptr);
+  if constexpr (segmented) {
+    const auto& limits = webgpu::WebGpuContextFactory::GetContext(ep->GetDeviceId()).DeviceLimits();
+    ASSERT_EQ(limits.maxStorageBufferBindingSize, binding_size);
+    ASSERT_EQ(limits.maxStorageBuffersPerShaderStage, binding_count);
+  }
+  if (!HasAdrenoWave128DP4A(ep->GetDeviceId())) {
+    GTEST_SKIP() << "Requires the Qualcomm wave128 DP4A prefill path.";
+  }
+
+  // The segmented FP16 result takes five bindings at 256 KiB per segment.
+  // Binding it twice would need 13 bindings including the three adapter inputs.
+  constexpr int64_t m = segmented ? 1024 : 129;
+  constexpr int64_t n = segmented ? 624 : 48;
+  constexpr int64_t k = segmented ? 128 : 2048;
+  constexpr int64_t rank = 32, blocks = k / 32;
+  std::vector<T> x(m * k, T(0.0f)), base_scales(n * blocks), up_scales(n), expected(m * n);
+  std::vector<uint8_t> down_weights(rank * k), up_weights(n * rank);
+  constexpr float down_scale = 1.0f / 64.0f;
+  for (int64_t row = 0; row < m; ++row) {
+    for (int64_t block = 0; block < k / 128; ++block) {
+      // One nonzero per quantization block keeps the input on the DP4A grid.
+      const int64_t col = block * 128 + (row * 13 + block * 7) % 128;
+      const float magnitude = row % 2 == 0 ? 0.25f : 0.125f;
+      x[row * k + col] = T((row + block) % 5 == 0 ? -magnitude : magnitude);
+    }
+  }
+  for (int64_t r = 0; r < rank; ++r) {
+    for (int64_t col = 0; col < k; ++col) {
+      down_weights[r * k + col] = static_cast<uint8_t>(113 + (r * 17 + col * 13) % 31);
+    }
+  }
+  for (int64_t col = 0; col < n; ++col) {
+    std::fill_n(base_scales.begin() + col * blocks, blocks, T((1 + col % 7) / 64.0f));
+    up_scales[col] = T((1 + col % 4) / 64.0f);
+    for (int64_t r = 0; r < rank; ++r) {
+      up_weights[col * rank + r] = static_cast<uint8_t>(113 + (col * 17 + r * (7 + col % 5)) % 31);
+    }
+  }
+
+  // Dense CPU dot products with the storage-type rounding of the split projections.
+  for (int64_t row = 0; row < m; ++row) {
+    double input_sum = 0.0;
+    for (int64_t col = 0; col < k; ++col) {
+      input_sum += static_cast<double>(x[row * k + col]);
+    }
+    T down[rank];
+    for (int64_t r = 0; r < rank; ++r) {
+      double sum = 0.0;
+      for (int64_t col = 0; col < k; ++col) {
+        sum += static_cast<double>(x[row * k + col]) *
+               (static_cast<int>(down_weights[r * k + col]) - 128) * down_scale;
+      }
+      down[r] = T(static_cast<float>(sum));
+    }
+    for (int64_t col = 0; col < n; ++col) {
+      const T base = T(static_cast<float>(input_sum * static_cast<float>(base_scales[col * blocks])));
+      double sum = 0.0;
+      for (int64_t r = 0; r < rank; ++r) {
+        const int weight = static_cast<int>(up_weights[col * rank + r]) - 128;
+        sum += static_cast<double>(down[r]) * weight * static_cast<float>(up_scales[col]);
+      }
+      const T delta = T(static_cast<float>(sum));
+      expected[row * n + col] = T(static_cast<float>(base) + static_cast<float>(delta));
+    }
+  }
+
+  OpTester test("MatMulNBitsQLoRA", 1, kMSDomain);
+  test.AddAttribute<int64_t>("K", k);
+  test.AddAttribute<int64_t>("N", n);
+  test.AddAttribute<int64_t>("accuracy_level", 4);
+  test.AddInput<T>("X", {m, k}, x);
+  test.AddInput<uint8_t>("W", {n, blocks, 16}, std::vector<uint8_t>(n * blocks * 16, 0x99), true);
+  test.AddInput<T>("S", {n, blocks}, base_scales, true);
+  test.AddInput<uint8_t>("AQ", {rank, blocks, 32}, down_weights);
+  test.AddInput<T>("AS", {rank, blocks}, std::vector<T>(rank * blocks, T(down_scale)));
+  test.AddInput<uint8_t>("BQ", {n, 1, rank}, up_weights);
+  test.AddInput<T>("BS", {n, 1}, up_scales);
+  test.AddOutput<T>("Y", {m, n}, expected);
+  // The dense reference rounds at storage boundaries. Allow FP16 rounding
+  // within the up reduction as well when FP32 accumulation is disabled.
+  const float abs_error = std::is_same_v<T, MLFloat16> ? (enable_fp32_accumulation ? 0.0005f : 0.001f) : 0.00001f;
+  test.SetOutputAbsErr("Y", abs_error);
+  test.SetOutputRelErr("Y", std::is_same_v<T, MLFloat16> ? 0.001f : 0.00001f);
+  RunAdrenoQLoRAWithDispatchCheck(test, std::move(ep), "QLoRAOutputTiled");
+#endif
+}
+
+TEST(MatMulNBitsQLoRA, AdrenoTiledPrefillUpProjectionFp16) {
+  RunAdrenoTiledPrefillUpProjection<MLFloat16>(/*enable_fp32_accumulation=*/false);
+}
+
+TEST(MatMulNBitsQLoRA, AdrenoTiledPrefillUpProjectionFp16Fp32Accumulation) {
+  RunAdrenoTiledPrefillUpProjection<MLFloat16>(/*enable_fp32_accumulation=*/true);
+}
+
+TEST(MatMulNBitsQLoRA, AdrenoTiledPrefillUpProjectionFp32) {
+  RunAdrenoTiledPrefillUpProjection<float>(/*enable_fp32_accumulation=*/true);
+}
+
+TEST(MatMulNBitsQLoRA, AdrenoTiledPrefillUpProjectionSegmented) {
+  RunAdrenoTiledPrefillUpProjection<MLFloat16, /*segmented=*/true>(/*enable_fp32_accumulation=*/true);
+}
+
+TEST(MatMulNBitsQLoRA, AdrenoNarrowPrefillFp16UpCancellation) {
+#if defined(ORT_USE_EP_API_ADAPTERS)
+  GTEST_SKIP() << "Requires direct adapter capability inspection.";
+#else
+  ConfigOptions options;
+  ASSERT_STATUS_OK(options.AddConfigEntry(webgpu::options::kEnableMatmulFp32Accumulation,
+                                          webgpu::options::kEnableMatmulFp32Accumulation_OFF));
+  auto ep = WebGpuExecutionProviderWithOptions(options);
+  ASSERT_NE(ep, nullptr);
+  if (!HasAdrenoWave128DP4A(ep->GetDeviceId())) {
+    GTEST_SKIP() << "Requires the Qualcomm wave128 DP4A prefill path.";
+  }
+
+  constexpr int64_t m = 128, n = 16, k = 2048, rank = 32;
+  std::vector<uint8_t> bq(n * rank, 1);
+  for (int64_t col = 0; col < n; ++col) {
+    std::fill_n(bq.begin() + col * rank, rank / 2, uint8_t{255});
+  }
+
+  // The dense CPU reference gives a base of 1 and T of 4 for each rank.
+  // The two halves of the up projection cancel in FP32, but either overflows FP16.
+  constexpr float base = k * 0.125f / 256.0f;
+  OpTester test("MatMulNBitsQLoRA", 1, kMSDomain);
+  test.AddAttribute<int64_t>("K", k);
+  test.AddAttribute<int64_t>("N", n);
+  test.AddAttribute<int64_t>("accuracy_level", 4);
+  test.AddInput<MLFloat16>("X", {m, k}, std::vector<MLFloat16>(m * k, MLFloat16(0.125f)));
+  test.AddInput<uint8_t>("W", {n, k / 32, 16}, std::vector<uint8_t>(n * k / 2, 0x99), true);
+  test.AddInput<MLFloat16>("S", {n, k / 32}, std::vector<MLFloat16>(n * k / 32, MLFloat16(1.0f / 256)), true);
+  test.AddInput<uint8_t>("AQ", {rank, k / 32, 32}, std::vector<uint8_t>(rank * k, 129));
+  test.AddInput<MLFloat16>("AS", {rank, k / 32}, std::vector<MLFloat16>(rank * k / 32, MLFloat16(1.0f / 64)));
+  test.AddInput<uint8_t>("BQ", {n, 1, rank}, bq);
+  test.AddInput<MLFloat16>("BS", {n, 1}, std::vector<MLFloat16>(n, MLFloat16(256.0f)));
+  test.AddOutput<MLFloat16>("Y", {m, n}, std::vector<MLFloat16>(m * n, MLFloat16(base)));
+
+  RunAdrenoQLoRAWithDispatchCheck(test, std::move(ep), "DP4AMatMulNBitsQLoRAUpKParallel");
+#endif
 }
 
 TEST(MatMulNBitsQLoRA, DecodeSubgroupReduction) {

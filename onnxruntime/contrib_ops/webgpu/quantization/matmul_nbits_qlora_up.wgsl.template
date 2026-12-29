@@ -54,35 +54,47 @@ fn qlora_delta(row: u32, col: u32) -> output_element_t {
 }
 
 #if vector_output
+#if shared_b_up
+// Each up weight is reused by every row in the workgroup's output tile.
 #if per_vec4_output
-// Process four columns at a time without the workgroup up-weight cache.
+var<workgroup> qlora_b_tile: array<vec4<output_element_t>, 256>;
+fn qlora_b_tile_offset(col: u32, r4: u32) -> u32 {
+  return r4 * 32u + (col % 32u) / 4u + (col % 4u) * 8u;
+}
+#else
+var<workgroup> qlora_b_tile: array<vec4<output_element_t>, 512>;
+#endif
+#endif
+
+#if per_vec4_output
+fn qlora_weight4(col: u32, r4: u32) -> vec4<output_element_t> {
+#if shared_b_up
+  return qlora_b_tile[qlora_b_tile_offset(col, r4)];
+#else
+  return qlora_weight(col, r4);
+#endif
+}
+
+// Process four columns at a time to keep the live accumulator count small.
 fn qlora_delta4(row: u32, col: u32) -> vec4<output_element_t> {
   var delta = vec4<qlora_acc_t>(0);
   for (var r4 = 0u; r4 < 8u; r4 += 2u) {
     let a0 = vec4<qlora_acc_t>(lora_t.getByOffset(row * 8u + r4));
     let a1 = vec4<qlora_acc_t>(lora_t.getByOffset(row * 8u + r4 + 1u));
     delta += vec4<qlora_acc_t>(
-        dot(a0, vec4<qlora_acc_t>(qlora_weight(col, r4))),
-        dot(a0, vec4<qlora_acc_t>(qlora_weight(col + 1u, r4))),
-        dot(a0, vec4<qlora_acc_t>(qlora_weight(col + 2u, r4))),
-        dot(a0, vec4<qlora_acc_t>(qlora_weight(col + 3u, r4)))) +
+        dot(a0, vec4<qlora_acc_t>(qlora_weight4(col, r4))),
+        dot(a0, vec4<qlora_acc_t>(qlora_weight4(col + 1u, r4))),
+        dot(a0, vec4<qlora_acc_t>(qlora_weight4(col + 2u, r4))),
+        dot(a0, vec4<qlora_acc_t>(qlora_weight4(col + 3u, r4)))) +
         vec4<qlora_acc_t>(
-        dot(a1, vec4<qlora_acc_t>(qlora_weight(col, r4 + 1u))),
-        dot(a1, vec4<qlora_acc_t>(qlora_weight(col + 1u, r4 + 1u))),
-        dot(a1, vec4<qlora_acc_t>(qlora_weight(col + 2u, r4 + 1u))),
-        dot(a1, vec4<qlora_acc_t>(qlora_weight(col + 3u, r4 + 1u))));
+        dot(a1, vec4<qlora_acc_t>(qlora_weight4(col, r4 + 1u))),
+        dot(a1, vec4<qlora_acc_t>(qlora_weight4(col + 1u, r4 + 1u))),
+        dot(a1, vec4<qlora_acc_t>(qlora_weight4(col + 2u, r4 + 1u))),
+        dot(a1, vec4<qlora_acc_t>(qlora_weight4(col + 3u, r4 + 1u))));
   }
   return vec4<output_element_t>(delta);
 }
-#endif
-
-#if shared_b_up
-// The tiled DP4A workgroup uses each up weight for every activation row in its
-// 64x64 output tile. Dequantize it once per workgroup instead of once per row.
-var<workgroup> qlora_b_tile: array<vec4<output_element_t>, 512>;
-#endif
-
-
+#else
 fn qlora_weight_scaled(col: u32, r4: u32, scale: output_element_t) -> vec4<output_element_t> {
 #if shared_b_up
   return qlora_b_tile[(col % 64u) * 8u + r4];
@@ -163,4 +175,5 @@ fn qlora_delta16(row: u32, col: u32, tile_row: u32) -> array<vec4<output_element
                                            vec4<output_element_t>(d2),
                                            vec4<output_element_t>(d3));
 }
+#endif
 #endif
