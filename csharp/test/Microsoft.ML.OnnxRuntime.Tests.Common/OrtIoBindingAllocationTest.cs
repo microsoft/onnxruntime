@@ -276,6 +276,58 @@ namespace Microsoft.ML.OnnxRuntime.Tests
                 }
             }
         }
+
+        [Fact(DisplayName = "TestIOBindingBindByNameDoesNotAllocate")]
+        public void TestIOBindingBindByNameDoesNotAllocate()
+        {
+            using (var ioBinding = _session.CreateIoBinding())
+            using (var input = OrtValue.CreateTensorValueWithData(OrtMemoryInfo.DefaultInstance,
+                   TensorElementType.Float,
+                   _inputShape, _inputNativeAllocation.Handle, _inputSizeInBytes))
+            using (var output = OrtValue.CreateTensorValueWithData(OrtMemoryInfo.DefaultInstance,
+                   TensorElementType.Float,
+                   _outputShape, _outputNativeAllocation.Handle, _outputSizeInBytes))
+            {
+                // Longer than the stack buffer in BindInputOrOutput, so it takes the ArrayPool path.
+                var longName = new string('n', 1000);
+
+                // Warm up, including the ArrayPool bucket.
+                ioBinding.BindInput(_inputName, input);
+                ioBinding.BindOutput(_outputName, output);
+                ioBinding.BindOutput(longName, output);
+
+                var before = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 100; ++i)
+                {
+                    ioBinding.BindInput(_inputName, input);
+                    ioBinding.BindOutput(_outputName, output);
+                    ioBinding.BindOutput(longName, output);
+                }
+                Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+            }
+        }
+
+        [Theory(DisplayName = "TestIOBindingOutputNameRoundTrip")]
+        [InlineData(1)]
+        [InlineData(85)]    // 255 UTF-8 bytes: with the terminator, exactly fills the 256-byte stack buffer
+        [InlineData(86)]    // 258 UTF-8 bytes: smallest name that is rented from ArrayPool
+        [InlineData(1000)]
+        public void TestIOBindingOutputNameRoundTrip(int nameLength)
+        {
+            // The euro sign is 3 bytes in UTF-8, so the byte count differs from name.Length.
+            const char Euro = '\u20AC';
+            var name = new string(Euro, nameLength);
+            using (var ioBinding = _session.CreateIoBinding())
+            using (var output = OrtValue.CreateTensorValueWithData(OrtMemoryInfo.DefaultInstance,
+                   TensorElementType.Float,
+                   _outputShape, _outputNativeAllocation.Handle, _outputSizeInBytes))
+            {
+                ioBinding.BindOutput(name, output);
+                var outputNames = ioBinding.GetOutputNames();
+                Assert.Single(outputNames);
+                Assert.Equal(name, outputNames[0]);
+            }
+        }
     }
 
     [Collection("OrtBinding Tests")]

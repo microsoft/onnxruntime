@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 using System;
+using System.Buffers;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -250,16 +251,32 @@ namespace Microsoft.ML.OnnxRuntime
         /// <param name="name"></param>
         /// <param name="ortValue"></param>
         /// <param name="isInput"></param>
-        private void BindInputOrOutput(string name, IntPtr ortValue, bool isInput)
+        private unsafe void BindInputOrOutput(string name, IntPtr ortValue, bool isInput)
         {
-            var utf8 = NativeOnnxValueHelper.StringToZeroTerminatedUtf8(name);
-            if (isInput)
+            // Callers may rebind before every run, so the name is encoded without a managed allocation.
+            const int StackBufferSize = 256;
+            int utf8Size = Encoding.UTF8.GetByteCount(name) + 1;
+            byte[] rented = utf8Size > StackBufferSize ? ArrayPool<byte>.Shared.Rent(utf8Size) : null;
+            Span<byte> utf8 = rented == null ? stackalloc byte[StackBufferSize] : rented;
+            try
             {
-                NativeApiStatus.VerifySuccess(NativeMethods.OrtBindInput(handle, utf8, ortValue));
+                fixed (char* chars = name)
+                fixed (byte* bytes = utf8)
+                {
+                    int written = Encoding.UTF8.GetBytes(chars, name.Length, bytes, utf8Size - 1);
+                    bytes[written] = 0;
+                    IntPtr status = isInput
+                        ? NativeMethods.OrtBindInput(handle, (IntPtr)bytes, ortValue)
+                        : NativeMethods.OrtBindOutput(handle, (IntPtr)bytes, ortValue);
+                    NativeApiStatus.VerifySuccess(status);
+                }
             }
-            else
+            finally
             {
-                NativeApiStatus.VerifySuccess(NativeMethods.OrtBindOutput(handle, utf8, ortValue));
+                if (rented != null)
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
+                }
             }
         }
 
