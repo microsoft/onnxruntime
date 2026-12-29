@@ -17,6 +17,7 @@
 #include "test/util/include/default_providers.h"
 #include "test/util/include/test_environment.h"
 #if defined(USE_WEBGPU) && !defined(ORT_MINIMAL_BUILD) && !defined(ENABLE_TRAINING_CORE)
+#include "test/util/include/inference_session_wrapper.h"
 #include "test/util/include/test_utils.h"
 #include "test/unittest_util/graph_transform_test_builder.h"
 #endif
@@ -138,6 +139,7 @@ TEST(LayerNorm_WebGPU, SkipSimplifiedLayerNormResidualChain) {
               opsets, {}, DefaultLoggingManager().DefaultLogger());
   auto& graph = model.MainGraph();
   ModelTestBuilder builder(graph);
+  std::string skip_name, normalized_name;
   // Widths 124 and 128 share the same vec4 geometry with different row and skip sizes.
   for (int64_t width : {7, 18, 124, 128, 960, 1024, 3072}) {
     const int64_t rows = width == 1024 ? 1 : 5;
@@ -169,16 +171,48 @@ TEST(LayerNorm_WebGPU, SkipSimplifiedLayerNormResidualChain) {
     auto* last_sum = builder.MakeIntermediate();
     builder.AddNode("SkipSimplifiedLayerNormalization", {next_y, next_sum, gamma, norm_bias},
                     {last_y, unused, unused, last_sum}, kMSDomain);
-    builder.AddNode("SkipSimplifiedLayerNormalization", {last_y, last_sum, gamma}, {builder.MakeOutput()}, kMSDomain);
+    // Graph outputs cannot reuse skip. Keep the single-row result intermediate so the same
+    // buffer holds the rounded sum and then the normalized value when output 3 is absent.
+    auto* normalized = rows == 1 ? builder.MakeIntermediate() : builder.MakeOutput();
+    builder.AddNode("SkipSimplifiedLayerNormalization", {last_y, last_sum, gamma}, {normalized}, kMSDomain);
+    if (rows == 1) {
+      skip_name = last_sum->Name();
+      normalized_name = normalized->Name();
+      builder.AddNode("Neg", {normalized}, {builder.MakeOutput()});
+    }
   }
   builder.SetGraphOutputs();
   ASSERT_STATUS_OK(graph.Resolve());
   std::string data;
   ASSERT_TRUE(model.ToProto().SerializeToString(&data));
-  const gsl::span<const std::byte> bytes{reinterpret_cast<const std::byte*>(data.data()), data.size()};
-  EPVerificationParams params;
-  params.ep_node_assignment = ExpectedEPNodeAssignment::All;
-  RunAndVerifyOutputsWithEP(bytes, "SkipRMSNorm", std::move(ep), builder.feeds_, params);
+  SessionOptions options;
+  InferenceSessionWrapper cpu(options, GetEnvironment());
+  InferenceSessionWrapper webgpu(options, GetEnvironment());
+  ASSERT_STATUS_OK(webgpu.RegisterExecutionProvider(std::move(ep)));
+  for (auto* session : {&cpu, &webgpu}) {
+    ASSERT_STATUS_OK(session->Load(data.data(), static_cast<int>(data.size())));
+    ASSERT_STATUS_OK(session->Initialize());
+  }
+  VerifyEPNodeAssignment(webgpu.GetGraph(), kWebGpuExecutionProvider, ExpectedEPNodeAssignment::All);
+
+  const auto& state = webgpu.GetSessionState();
+  OrtValueIndex skip_idx, normalized_idx;
+  ASSERT_STATUS_OK(state.GetOrtValueNameIdxMap().GetIdx(skip_name, skip_idx));
+  ASSERT_STATUS_OK(state.GetOrtValueNameIdxMap().GetIdx(normalized_name, normalized_idx));
+  const auto& plan = state.GetExecutionPlan()->GetAllocationPlan();
+  // The skip input may itself reuse an earlier intermediate in the chain.
+  const auto& skip_plan = plan[skip_idx];
+  ASSERT_EQ(plan[normalized_idx].alloc_kind, AllocKind::kReuse);
+  EXPECT_EQ(plan[normalized_idx].reused_buffer,
+            skip_plan.alloc_kind == AllocKind::kReuse ? skip_plan.reused_buffer : skip_idx);
+
+  std::vector<OrtValue> expected, actual;
+  ASSERT_STATUS_OK(cpu.Run(builder.feeds_, builder.output_names_, &expected));
+  ASSERT_STATUS_OK(webgpu.Run(builder.feeds_, builder.output_names_, &actual));
+  ASSERT_EQ(actual.size(), expected.size());
+  for (size_t i = 0; i < expected.size(); ++i) {
+    VerifyOutput(builder.output_names_[i], expected[i].Get<Tensor>(), actual[i].Get<Tensor>(), 1e-5f);
+  }
 }
 #endif
 
