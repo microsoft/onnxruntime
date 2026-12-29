@@ -1930,6 +1930,65 @@ TEST_F(GraphTransformationTests, LayerNormFusionZeroNormalizedDimension) {
   }
 }
 
+TEST_F(GraphTransformationTests, LayerNormFusionInputAndScaleTypes) {
+  constexpr int64_t kInt64 = ONNX_NAMESPACE::TensorProto_DataType_INT64;
+  constexpr int64_t kFloat = ONNX_NAMESPACE::TensorProto_DataType_FLOAT;
+  constexpr int64_t kDouble = ONNX_NAMESPACE::TensorProto_DataType_DOUBLE;
+  // A Cast is added after the input and after Div if the type changes there.
+  struct TestCase {
+    int64_t input_type, compute_type, scale_type;
+    int opset, layer_norm_count, cast_count;
+  };
+  for (const TestCase& test : std::vector<TestCase>{
+           {kInt64, kFloat, kFloat, 17, 1, 1},   // LayerNormalization does not support the input type.
+           {kDouble, kFloat, kFloat, 13, 1, 1},  // The input type differs from the scale type.
+           {kDouble, kFloat, kFloat, 17, 1, 1},
+           {kFloat, kFloat, kDouble, 17, 0, 1},  // The types differ without a leading Cast.
+           {kFloat, kDouble, kFloat, 17, 1, 0},  // Both Casts can be folded.
+       }) {
+    SCOPED_TRACE(MakeString("input=", test.input_type, " compute=", test.compute_type, " scale=", test.scale_type,
+                            " opset=", test.opset));
+    auto build_test_case = [&](ModelTestBuilder& builder) {
+      auto make_initializer = [&](int64_t type, const std::vector<int64_t>& shape, float value) {
+        return type == kDouble ? builder.MakeInitializer<double>(shape, value, value)
+                               : builder.MakeInitializer<float>(shape, value, value);
+      };
+      auto add_node = [&](const std::string& op_type, const std::vector<NodeArg*>& inputs) {
+        auto* output = builder.MakeIntermediate();
+        Node& node = builder.AddNode(op_type, inputs, {output});
+        if (op_type == "ReduceMean") node.AddAttribute("axes", std::vector<int64_t>{-1});
+        return output;
+      };
+      auto add_cast = [&](NodeArg* input, int64_t from, int64_t to) {
+        if (from == to) return input;
+        auto* output = builder.MakeIntermediate();
+        builder.AddNode("Cast", {input}, {output}).AddAttribute("to", to);
+        return output;
+      };
+      const std::vector<int64_t> shape{2, 3, 4};
+      auto* input = test.input_type == kInt64    ? builder.MakeInput<int64_t>(shape, -10, 10)
+                    : test.input_type == kDouble ? builder.MakeInput<double>(shape, -1.0, 1.0)
+                                                 : builder.MakeInput<float>(shape, -1.0f, 1.0f);
+      auto* x = add_cast(input, test.input_type, test.compute_type);
+      auto* centered = add_node("Sub", {x, add_node("ReduceMean", {x})});
+      auto* squared = add_node("Pow", {centered, make_initializer(test.compute_type, {}, 2.0f)});
+      auto* epsilon = make_initializer(test.compute_type, {}, 1e-5f);
+      auto* stddev = add_node("Sqrt", {add_node("Add", {add_node("ReduceMean", {squared}), epsilon})});
+      auto* normalized = add_cast(add_node("Div", {centered, stddev}), test.compute_type, test.scale_type);
+      auto* scaled = add_node("Mul", {normalized, make_initializer(test.scale_type, {4}, 2.0f)});
+      builder.AddNode("Add", {scaled, make_initializer(test.scale_type, {4}, 0.5f)}, {builder.MakeOutput()});
+    };
+    auto check_session = [&](InferenceSessionWrapper& session) {
+      auto op_to_count = CountOpsInGraph(session.GetGraph());
+      EXPECT_EQ(op_to_count["LayerNormalization"], test.layer_norm_count);
+      EXPECT_EQ(op_to_count["Cast"], test.cast_count);
+    };
+    const auto level = test.opset >= 17 ? TransformerLevel::Level1 : TransformerLevel::Level2;
+    TransformerTester(build_test_case, check_session, TransformerLevel::Default, level, test.opset, 1e-4, 1e-4,
+                      std::make_unique<LayerNormFusion>(InlinedHashSet<std::string_view>{}, level));
+  }
+}
+
 // Current-opset regression tests for LayerNorm and SkipLayerNorm fusions.
 // These construct minimal graphs at the current ONNX opset and verify the optimizer fires.
 

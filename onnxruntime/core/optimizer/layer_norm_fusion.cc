@@ -220,6 +220,15 @@ static bool PreservesRank(const Graph& graph, const NodeArg& constant, const Nod
   return constant_shape != nullptr && x_rank > 0 && constant_shape->dim_size() <= x_rank;
 }
 
+// X and Scale/Bias share one type in the ONNX operator. The contrib operator used before opset 17 allows them to
+// differ, but kernels only mix float and float16.
+static bool AreLayerNormTypesCompatible(const NodeArg& x, const NodeArg& scale, bool is_onnx_layernorm) {
+  const auto is_float_or_float16 = [](const NodeArg& arg) {
+    return *arg.Type() == "tensor(float)" || *arg.Type() == "tensor(float16)";
+  };
+  return *x.Type() == *scale.Type() || (!is_onnx_layernorm && is_float_or_float16(x) && is_float_or_float16(scale));
+}
+
 /**
 Layer Normalization will fuse LayerNormalization into one node :
 +---------------------+
@@ -279,6 +288,7 @@ X --> Cast --> ReduceMean --> Sub --> Pow --> ReduceMean --> Add --> Sqrt --> Di
 Logically since LayerNormalization supports input and scale/bias in different data types, and during the kernel execution,
 data are casted to float/double to calculate for precision, so if there is any Cast Ops in the sub-graph, we can remove it.
 Such Cast Op can be the input of the sub-graph, or an Cast Op between the Div and Mul nodes.
+The input Cast is kept if LayerNormalization does not accept the Cast input type together with the scale type.
 */
 Status LayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_level, const logging::Logger& logger) const {
   const auto& version_map = graph.DomainToVersionMap();
@@ -612,8 +622,19 @@ Status LayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_level,
     if (!same_dim)
       continue;
 
-    NodeArg* x_input = has_leading_cast ? graph.GetNode(p_reduce_mean_input_node->Index())->MutableInputDefs()[0]
-                                        : reduce_mean_node.MutableInputDefs()[0];
+    NodeArg* x_input = reduce_mean_node.MutableInputDefs()[0];
+    if (has_leading_cast) {
+      NodeArg* cast_input = graph.GetNode(p_reduce_mean_input_node->Index())->MutableInputDefs()[0];
+      if (AreLayerNormTypesCompatible(*cast_input, *scale, onnx_layernorm_available)) {
+        x_input = cast_input;
+      } else {
+        // Keep the Cast and fuse the nodes after it.
+        nodes_to_remove.erase(nodes_to_remove.begin());
+      }
+    }
+    if (!AreLayerNormTypesCompatible(*x_input, *scale, onnx_layernorm_available)) {
+      continue;
+    }
 
     // CPU doesn't support fp16
     if (reduce_mean_node.GetExecutionProviderType() == kCpuExecutionProvider &&
