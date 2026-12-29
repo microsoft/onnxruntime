@@ -47,7 +47,7 @@ def _reference(feeds, elem_type, block):
 
 @unittest.skipUnless(_has_cuda(), "CUDA execution provider is not available")
 class TestShiftMixTransition(unittest.TestCase):
-    def _run(self, feeds, elem_type, block, constant_weights):
+    def _run(self, feeds, elem_type, block, constant_weights, rows_per_block=None):
         names = ["block_output", "finish_mix", "residual", "norm_weight", "mix_weight", "base_mix"]
         while names[-1] not in feeds:
             names.pop()
@@ -68,10 +68,15 @@ class TestShiftMixTransition(unittest.TestCase):
                 inputs.append(helper.make_tensor_value_info(name + "_f32", TensorProto.FLOAT, value.shape))
                 nodes.append(helper.make_node("Cast", [name + "_f32"], [name], to=elem_type))
                 run_feeds[name + "_f32"] = value
+        op_inputs = [name if name in feeds else "" for name in names]
+        if rows_per_block is not None:
+            op_inputs += [""] * (6 - len(op_inputs)) + ["rows_per_block"]
+            inputs.append(helper.make_tensor_value_info("rows_per_block", TensorProto.INT64, [1]))
+            run_feeds["rows_per_block"] = np.array([rows_per_block], dtype=np.int64)
         nodes.append(
             helper.make_node(
                 "ShiftMixTransition",
-                [name if name in feeds else "" for name in names],
+                op_inputs,
                 outputs,
                 domain="com.microsoft",
                 block_length=block,
@@ -128,6 +133,23 @@ class TestShiftMixTransition(unittest.TestCase):
                     for index, name in enumerate(("output", "residual_out", "finish_mix_out")[: len(got)]):
                         atol = ulp * np.abs(want[index]).max()
                         np.testing.assert_allclose(got[index], want[index], rtol=0, atol=atol, err_msg=name)
+
+    def test_rows_per_block_overrides_the_attribute(self):
+        rng = np.random.default_rng(2)
+        hidden, groups, elem_type = 512, 8, TensorProto.BFLOAT16
+
+        def value(*shape, scale=1.0):
+            return _round((rng.standard_normal(shape) * scale).astype(np.float32), elem_type)
+
+        shared = {"norm_weight": value(hidden)}
+        middle = {"mix_weight": value(hidden, 4 * groups, scale=0.02), "base_mix": value(1, 1, 4, groups, hidden // groups)}
+        for weights in (shared | middle, shared):  # the last transition of a graph has no mix
+            feeds = {"residual": value(8, hidden), "block_output": value(8, hidden), "finish_mix": value(8, 2, hidden)}
+            feeds |= weights
+            got = self._run(feeds, elem_type, 16, constant_weights=True, rows_per_block=4)
+            want = self._run(feeds, elem_type, 4, constant_weights=True)
+            for x, y in zip(got, want, strict=True):
+                np.testing.assert_array_equal(x, y)
 
     def test_large_norm_weights(self):
         # The normalized row times these weights fits in bfloat16; the row times the weights would overflow float32.

@@ -25,6 +25,7 @@ namespace cuda {
       T,                                                          \
       kCudaExecutionProvider,                                     \
       (*KernelDefBuilder::Create())                               \
+          .InputMemoryType(OrtMemTypeCPUInput, 6)                 \
           .TypeConstraint("T", DataTypeImpl::GetTensorType<T>()), \
       ShiftMixTransition<T>);
 
@@ -54,6 +55,13 @@ Status ShiftMixTransition<T>::ComputeInternal(OpKernelContext* context) const {
   const Tensor* norm_weight = context->Input<Tensor>(3);
   const Tensor* mix_weight = context->InputCount() > 4 ? context->Input<Tensor>(4) : nullptr;
   const Tensor* base_mix = context->InputCount() > 5 ? context->Input<Tensor>(5) : nullptr;
+  const Tensor* rows_per_block = context->InputCount() > 6 ? context->Input<Tensor>(6) : nullptr;
+  int64_t block_length = block_length_;
+  if (rows_per_block != nullptr) {
+    ORT_RETURN_IF_NOT(rows_per_block->Shape().Size() == 1, "rows_per_block must have one value");
+    block_length = *rows_per_block->Data<int64_t>();
+    ORT_RETURN_IF_NOT(block_length > 0, "rows_per_block must be positive");
+  }
 
   const TensorShape& shape = residual->Shape();
   ORT_RETURN_IF_NOT(shape.NumDimensions() == 2, "residual must have rank 2");
@@ -61,7 +69,7 @@ Status ShiftMixTransition<T>::ComputeInternal(OpKernelContext* context) const {
   const int64_t hidden = shape[1];
   ORT_RETURN_IF_NOT(hidden > 0 && hidden % shift_mix::kVector == 0 && hidden <= shift_mix::kMaxHidden,
                     "ShiftMixTransition supports widths that are a multiple of 8 up to ", shift_mix::kMaxHidden);
-  ORT_RETURN_IF_NOT(rows % block_length_ == 0, "The rows must form whole blocks of ", block_length_);
+  ORT_RETURN_IF_NOT(rows % block_length == 0, "The rows must form whole blocks of ", block_length);
   ORT_RETURN_IF_NOT(norm_weight->Shape().Size() == hidden, "norm_weight must have one value per column");
   ORT_RETURN_IF_NOT((block_output == nullptr) == (finish_mix == nullptr),
                     "block_output and finish_mix must be given together");
@@ -92,7 +100,7 @@ Status ShiftMixTransition<T>::ComputeInternal(OpKernelContext* context) const {
   const cudaStream_t stream = Stream(context);
   const int m = narrow<int>(rows);
   const int h = narrow<int>(hidden);
-  const int block = narrow<int>(block_length_);
+  const int block = narrow<int>(block_length);
 
   IAllocatorUniquePtr<T> scratch;
   CudaT* normed = mutable_data(output);
