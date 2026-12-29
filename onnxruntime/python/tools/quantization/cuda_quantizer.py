@@ -470,6 +470,23 @@ class CudaQuantizer:
         return qweight, scales
 
     @staticmethod
+    def prepack_matmulnbits_weight(qweight: np.ndarray, n: int, k: int, bits: int, force_arch: int = 80) -> np.ndarray:
+        """CUDA-prepack existing MatMulNBits codes, for example GPTQ ones, without quantizing them again.
+
+        ``qweight`` holds unsigned 4- or 8-bit codes in the raw MatMulNBits order: ``[N, K/block_size, blob_size]`` or
+        ``[N, K*bits/8]``. Returns uint8 codes of the same shape in the layout that
+        ``matmulnbits_prepacked_blockwise_quantize`` writes for ``force_arch`` (80: ``weight_prepacked=1``, 90:
+        ``weight_prepacked=2``). Scales do not depend on the layout.
+        """
+        qweight = np.ascontiguousarray(qweight, dtype=np.uint8)
+        if qweight.size * 8 != int(n) * int(k) * int(bits):
+            raise ValueError(
+                f"qweight has {qweight.size} bytes, but N={n}, K={k} and bits={bits} need {n * k * bits // 8}."
+            )
+        packed = _pack_weights_for_cuda_mixed_gemm(qweight.reshape(n, -1), n, k, bits, force_arch)
+        return np.ascontiguousarray(np.asarray(packed).view(np.uint8).reshape(qweight.shape))
+
+    @staticmethod
     def matmulnbits_prepacked_blockwise_quantize(
         weights: torch.Tensor,
         bits: int,
