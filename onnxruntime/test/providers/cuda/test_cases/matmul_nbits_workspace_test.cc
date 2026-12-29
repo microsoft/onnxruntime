@@ -377,6 +377,13 @@ TEST(MatMulNBitsWorkspace, TacticProfilerScratchIncludesAllAlignedBuffers) {
   ASSERT_TRUE(scratch.has_value());
   EXPECT_EQ(*scratch, size_t{170496});
 
+  // A staged SwiGLU also writes activated rows of half C's width.
+  EXPECT_EQ(ComputeWeightOnlyGemmProfilerScratchSize(
+                /*max_m=*/2, /*packed_n=*/64, /*k=*/1024, /*quant_bits=*/4,
+                /*group_size=*/32, /*runner_workspace_bytes=*/1000,
+                /*streaming_l2_bytes=*/0, /*swiglu=*/true),
+            *scratch + 512);
+
   EXPECT_FALSE(ComputeWeightOnlyGemmProfilerScratchSize(
                    /*max_m=*/2, /*packed_n=*/64, /*k=*/1024, /*quant_bits=*/3,
                    /*group_size=*/32, /*runner_workspace_bytes=*/1000)

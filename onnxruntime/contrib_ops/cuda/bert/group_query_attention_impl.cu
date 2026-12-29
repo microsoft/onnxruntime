@@ -521,7 +521,7 @@ Status LaunchUngroup(const GroupQueryAttentionParameters& parameters,
                                                 kv_num_heads,
                                                 is_bsnh, valid_seq_lens, query_seqlens);
   } else {
-    int steps = int(ceil(float(H * num_heads) / 256.0));
+    int steps = CeilDiv(H * num_heads, 256);
     const dim3 grid(steps, buff_seqlen, batch_size);
     const dim3 block(256, 1, 1);
     UngroupLarge<float2><<<grid, block, 0, stream>>>(k_og,

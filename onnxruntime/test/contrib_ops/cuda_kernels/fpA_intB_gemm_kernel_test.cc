@@ -10,6 +10,7 @@
 
 #include "cutlass/numeric_types.h"
 #include "contrib_ops/cuda/llm/common/cuda_runtime_utils.h"
+#include "contrib_ops/cuda/llm/common/workspace.h"
 #include "contrib_ops/cuda/llm/fpA_intB_gemm/fpA_intB_gemm.h"
 #include "contrib_ops/cuda/llm/fpA_intB_gemm_profiler.h"
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/fpA_intB_gemv.h"
@@ -977,6 +978,54 @@ TEST(Int4DecodeTileTest, ProfilerEligibilityAndFallback) {
   }
 }
 
+// A 16-token speculative verify step runs MatMulNBits at M = 16, which the scalar GEMV does not support but the BF16 /
+// FP16 INT4 tensor-core GEMV does on SM 9.x, so the profiler admits the CUDA kernel tactic there only in that case.
+TEST(Int4DecodeTileTest, ProfilerAdmitsTensorCoreGemvAtSixteenRows) {
+  struct Profiler : wo_profile::WeightOnlyGroupwiseQuantGemmPluginProfiler {
+    explicit Profiler(WeightOnlyGemmRunnerPtr runner) { mRunner = std::move(runner); }
+    using WeightOnlyGroupwiseQuantGemmPluginProfiler::checkTactic;
+  };
+  using Runner = onnxruntime::llm::kernels::cutlass_kernels::CutlassFpAIntBGemmRunner<
+      half, cutlass::uint4b_t, cutlass::WeightOnlyQuantOp::FINEGRAINED_SCALE_ONLY>;  // checkTactic does not run it
+  auto runner = std::make_shared<Runner>();
+  runner->setArch(80);
+  Profiler profiler(runner);
+  profiler.setQuant(4, false, false);
+  profiler.setGroupSize(32);
+  profiler.setCudaKernelType(wo::KernelType::BF16Int4Groupwise, 80);
+  profiler.setDeviceInfo(90, 132);
+  profiler.setTensorCoreGemv(true);
+  CutlassGemmConfig tactic;
+  tactic.enableCudaKernel = true;
+  tactic.cudaKernelVariant = 0;
+  // n is the packed width in 16-bit elements: 2176 -> 8704 INT4 output columns.
+  constexpr int kPackedN = 2176;
+  constexpr int kK = 6656;
+  EXPECT_TRUE(profiler.checkTactic(15, kPackedN, kK, tactic));
+  EXPECT_TRUE(profiler.checkTactic(16, kPackedN, kK, tactic));
+  EXPECT_FALSE(profiler.checkTactic(17, kPackedN, kK, tactic));
+  EXPECT_FALSE(profiler.checkTactic(16, kPackedN, 6656 + 32, tactic));  // K must be a multiple of 128
+
+  profiler.setTensorCoreGemv(false);
+  EXPECT_FALSE(profiler.checkTactic(16, kPackedN, kK, tactic));
+  profiler.setTensorCoreGemv(true);
+  for (int device_sm : {80, 89, 100, 120}) {
+    profiler.setDeviceInfo(device_sm, 132);
+    EXPECT_FALSE(profiler.checkTactic(16, kPackedN, kK, tactic)) << device_sm;
+  }
+  profiler.setDeviceInfo(90, 132);
+  profiler.setCudaKernelType(wo::KernelType::BF16Int4Groupwise, 90);  // Hopper-native weight layout
+  EXPECT_FALSE(profiler.checkTactic(16, kPackedN, kK, tactic));
+  profiler.setCudaKernelType(wo::KernelType::FP16Int4Groupwise, 80);
+  EXPECT_TRUE(profiler.checkTactic(16, kPackedN, kK, tactic));
+  profiler.setCudaKernelType(wo::KernelType::BF16Int4Groupwise, 80);
+  profiler.setGroupSize(64);
+  EXPECT_FALSE(profiler.checkTactic(16, kPackedN, kK, tactic));
+  profiler.setGroupSize(32);
+  profiler.setQuant(4, false, true);
+  EXPECT_FALSE(profiler.checkTactic(16, kPackedN, kK, tactic));
+}
+
 TEST(FpAIntBGemvTest, A100M8DispatchUsesMeasuredWindows) {
   for (int group_size : {32, 64, 128}) {
     for (int k : {1024, 2048, 3072, 4096, 8192}) {
@@ -1304,6 +1353,87 @@ TEST(FpAIntBGemvTest, PairedTacticsFollowMRangeAndMode) {
       }
     }
   }
+}
+
+// A node with activation="swiglu" runs the GEMV with its fused epilogue, or a CUTLASS kernel and then the staged
+// activation. The profiler must time those launches, so both have to leave activated rows of half the width behind.
+TEST(FpAIntBGemvTest, ProfilerRunsTacticsWithSwiGlu) {
+  if (onnxruntime::llm::common::getSMVersion() < kMinSupportedSm) {
+    GTEST_SKIP() << "fp16 int4 groupwise GEMV requires SM " << kMinSupportedSm << " or later";
+  }
+
+  class TestProfiler : public wo_profile::WeightOnlyGroupwiseQuantGemmPluginProfiler {
+   public:
+    explicit TestProfiler(WeightOnlyGemmRunnerPtr const& runner) {
+      mRunner = runner;
+    }
+    using wo_profile::WeightOnlyGroupwiseQuantGemmPluginProfiler::computeTmpSize;
+    using wo_profile::WeightOnlyGroupwiseQuantGemmPluginProfiler::getTactics;
+    using wo_profile::WeightOnlyGroupwiseQuantGemmPluginProfiler::runTactic;
+  };
+  using Runner = onnxruntime::llm::kernels::cutlass_kernels::CutlassFpAIntBGemmRunner<
+      half, cutlass::uint4b_t, cutlass::WeightOnlyQuantOp::FINEGRAINED_SCALE_ONLY>;
+  auto runner = std::make_shared<Runner>();
+  runner->setArch(80);
+  TestProfiler profiler(runner);
+  constexpr int kM = 8, kN = 256, kK = 256, kGroup = 32, kPackedN = kN / 4;
+  profiler.setQuant(4, false, false);
+  profiler.setGroupSize(kGroup);
+  profiler.setDecodeInterleave(4);
+  profiler.setCudaKernelType(wo::KernelType::FP16Int4Groupwise, 80);
+  profiler.setSwiGlu(true);
+
+  // The buffers in runTactic's order; without zero points and bias, only these five are used.
+  const auto sizes = *wo_profile::ComputeWeightOnlyGemmProfilerBufferSizes(kM, kPackedN, kK, 4, kGroup, 0, 0, true);
+  CudaBuffer workspace(profiler.computeTmpSize(kM, kPackedN, kK));
+  int8_t* buffers[7] = {workspace.data<int8_t>()};
+  const size_t ordered_sizes[6] = {sizes[0], sizes[1], sizes[2], sizes[3], sizes[4], sizes[5]};
+  for (int i = 0; i < 6; ++i) buffers[i + 1] = onnxruntime::llm::common::nextWorkspacePtr(buffers[i], ordered_sizes[i]);
+  int8_t* const output = buffers[5];
+  int8_t* const activated = buffers[6];
+
+  std::mt19937 rng(20261228u);
+  std::vector<half> a(kM * kK), scales(kN * kK / kGroup);
+  std::vector<uint8_t> weights(kN * kK / 2);
+  for (auto& v : a) v = half(static_cast<float>(static_cast<int>(rng() % 33) - 16) * 0.125f);
+  for (auto& v : scales) v = half(0.004f + 0.001f * static_cast<float>(rng() % 8));
+  for (auto& v : weights) v = static_cast<uint8_t>(rng());
+  ASSERT_EQ(cudaMemcpy(buffers[0], a.data(), a.size() * sizeof(half), cudaMemcpyHostToDevice), cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(buffers[1], weights.data(), weights.size(), cudaMemcpyHostToDevice), cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(buffers[2], scales.data(), scales.size() * sizeof(half), cudaMemcpyHostToDevice), cudaSuccess);
+
+  const auto run = [&](bool cuda_kernel, const int8_t* source, size_t elements) {
+    std::vector<half> rows(elements, half(0.f));
+    for (const auto& tactic : profiler.getTactics(kM, kPackedN, kK)) {
+      if (tactic.enableCudaKernel != cuda_kernel) continue;
+      try {
+        profiler.runTactic(kM, kPackedN, kK, tactic, workspace.data<char>(), nullptr);
+      } catch (const std::exception&) {
+        continue;  // not every CUTLASS tactic supports this shape
+      }
+      EXPECT_EQ(cudaMemcpy(rows.data(), source, elements * sizeof(half), cudaMemcpyDeviceToHost), cudaSuccess);
+      return rows;
+    }
+    ADD_FAILURE() << "No tactic ran";
+    return rows;
+  };
+  const std::vector<half> fused = run(/*cuda_kernel=*/true, output, kM * kN / 2);
+  const std::vector<half> staged = run(/*cuda_kernel=*/false, activated, kM * kN / 2);
+  const std::vector<half> projected = run(/*cuda_kernel=*/false, output, kM * kN);
+  float largest = 0.f;
+  for (int row = 0; row < kM; ++row) {
+    for (int c = 0; c < kN / 2; ++c) {
+      const float gate = __half2float(projected[row * kN + 8 * (c / 4) + c % 4]);
+      const float up = __half2float(projected[row * kN + 8 * (c / 4) + 4 + c % 4]);
+      const float expected = gate / (1.f + std::exp(-gate)) * up;
+      largest = std::max(largest, std::abs(expected));
+      ASSERT_NEAR(__half2float(staged[row * kN / 2 + c]), expected, 1e-4f + 2e-3f * std::abs(expected))
+          << "row " << row << ", column " << c;
+      ASSERT_NEAR(__half2float(fused[row * kN / 2 + c]), expected, 1e-2f + 1e-2f * std::abs(expected))
+          << "row " << row << ", column " << c;
+    }
+  }
+  EXPECT_GT(largest, 0.5f);
 }
 
 TEST_F(Fp16Int8GroupwiseTest, Fp16_Int8_Gemm_CudaKernel) {

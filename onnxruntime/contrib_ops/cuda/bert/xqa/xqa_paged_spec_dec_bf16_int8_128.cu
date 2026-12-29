@@ -10,7 +10,7 @@
 #define XQA_PAGED_QUERY_T __nv_bfloat16
 #define XQA_PAGED_FAMILY spec_dec_bf16_int8_h128
 #define XQA_PAGED_LAUNCH_FN LaunchXQAPagedSpecDecInt8KernelBF16
-#define XQA_PAGED_GROUP6_ONLY 1
+#define XQA_PAGED_GROUP6_AND_16 1
 #define XQA_PAGED_SPEC_DEC 1
 
 #ifdef _MSC_VER

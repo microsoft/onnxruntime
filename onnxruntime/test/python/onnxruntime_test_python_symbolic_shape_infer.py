@@ -347,6 +347,40 @@ class TestSymbolicShapeInferenceForOperators(unittest.TestCase):
             for dimension in value_info.type.tensor_type.shape.dim
         ]
 
+    def test_paged_attention_packed_output_gate(self):
+        # Packed QKV with output_gate_packed=1 carries num_heads gate heads after V: the query width is
+        # (num_heads + 2 * kv_num_heads + num_heads) * head_size and the output is num_heads * head_size.
+        num_heads, kv_num_heads, head_size = 4, 2, 8
+        for gate_packed, query_width in ((0, (num_heads + 2 * kv_num_heads) * head_size), (1, 12 * head_size)):
+            with self.subTest(output_gate_packed=gate_packed):
+                node = helper.make_node(
+                    "PagedAttention",
+                    ["query", "", "", "key_cache", "value_cache"],
+                    ["output", "key_cache_out", "value_cache_out"],
+                    domain="com.microsoft",
+                    num_heads=num_heads,
+                    kv_num_heads=kv_num_heads,
+                    output_gate_packed=gate_packed,
+                )
+                inputs = [
+                    helper.make_tensor_value_info("query", TensorProto.FLOAT16, ["tokens", query_width]),
+                    helper.make_tensor_value_info(
+                        "key_cache", TensorProto.FLOAT16, ["blocks", 16, kv_num_heads * head_size]
+                    ),
+                    helper.make_tensor_value_info(
+                        "value_cache", TensorProto.FLOAT16, ["blocks", 16, kv_num_heads * head_size]
+                    ),
+                ]
+                outputs = [helper.make_tensor_value_info(name, TensorProto.UNDEFINED, None) for name in node.output]
+                graph = helper.make_graph([node], "PagedAttention_Test", inputs, outputs)
+                model = helper.make_model(
+                    graph,
+                    opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.microsoft", 1)],
+                )
+                inferred = SymbolicShapeInference.infer_shapes(model, auto_merge=True)
+                inferred_outputs = {output.name: output for output in inferred.graph.output}
+                self.assertEqual(self._tensor_shape(inferred_outputs["output"]), ["tokens", num_heads * head_size])
+
     def test_sparse_attention_indexer_qsa(self):
         node = helper.make_node(
             "SparseAttentionIndexer",
@@ -1545,6 +1579,34 @@ class TestSymbolicShapeInferenceForOperators(unittest.TestCase):
         expected_shapes = [
             helper.make_tensor_value_info("output_f32", TensorProto.FLOAT, ["x", 2, 3, 4]),
         ]
+        self._check_shapes(graph, inferred.graph, expected_shapes)
+
+    def test_matmulnbits_swiglu(self):
+        """
+        Test ORT MatMulNBits op with activation="swiglu", whose output has N / 2 columns.
+        """
+        initializers = [
+            numpy_helper.from_array(numpy.zeros((16, 1, 8), numpy.uint8), name="b"),
+            numpy_helper.from_array(numpy.ones(16, numpy.float32), name="scale"),
+        ]
+        nodes = [
+            helper.make_node(
+                "MatMulNBits",
+                inputs=["input_f32", "b", "scale"],
+                outputs=["output_f32"],
+                K=10,
+                N=16,
+                block_size=16,
+                activation="swiglu",
+            ),
+        ]
+        inputs = [helper.make_tensor_value_info("input_f32", TensorProto.FLOAT, ["x", 2, 10])]
+        outputs = [helper.make_tensor_value_info("output_f32", TensorProto.UNDEFINED, None)]
+        graph = helper.make_graph(nodes, "MatMulNBits_SwiGLU_Test", inputs, outputs, initializers)
+
+        inferred = SymbolicShapeInference.infer_shapes(helper.make_model(graph), auto_merge=True)
+
+        expected_shapes = [helper.make_tensor_value_info("output_f32", TensorProto.FLOAT, ["x", 2, 8])]
         self._check_shapes(graph, inferred.graph, expected_shapes)
 
     def test_qlinear_binary(self):

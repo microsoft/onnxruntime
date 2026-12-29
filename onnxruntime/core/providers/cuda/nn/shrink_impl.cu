@@ -57,7 +57,7 @@ void ShrinkImpl(
     const float lambda,
     T* output_data,
     size_t N) {
-  int blocksPerGrid = (int)(ceil(static_cast<float>(N) / GridDim::maxThreadsPerBlock));
+  int blocksPerGrid = static_cast<int>(CeilDiv(N, GridDim::maxThreadsPerBlock));
   _ShrinkKernel<T><<<blocksPerGrid, GridDim::maxThreadsPerBlock, 0, stream>>>(
       input_data, bias, lambda, output_data, (CUDA_LONG)N);
 }

@@ -879,7 +879,7 @@ void ResizeTrilinearUpsample(
   int blocksPerDimsMappingGrid =
       static_cast<int>(ceil((output_depth + output_height + output_width) / 32.0));
 
-  int blocksPerGrid = static_cast<int>(ceil(static_cast<float>(N) / GridDim::maxThreadsPerBlock));
+  int blocksPerGrid = static_cast<int>(CeilDiv(N, GridDim::maxThreadsPerBlock));
 
   constexpr float support_value = antialias_constants::kSupportSize;
   float z_scale, h_scale, w_scale;

@@ -118,6 +118,9 @@ Status MatMulNBitsOpBuilder::IsOpSupported(QnnModelWrapper& qnn_model_wrapper,
 
   ORT_RETURN_IF_NOT(bits == 4, "Invalid bits. Qnn Gpu Only Supports MatMulNBits with bits == 4");
   ORT_RETURN_IF_NOT(block_size == 32, "Invalid block_size. Qnn Gpu Only Supports MatMulNBits with block_size == 32");
+  // A fused activation (activation="swiglu", CUDA only) halves the output width; QNN builds the plain projection.
+  ORT_RETURN_IF_NOT(node_helper.Get("activation", std::string()).empty(),
+                    "MatMulNBits with a fused activation is not supported");
   ORT_RETURN_IF_NOT((K % block_size) == 0, "K must be divisible by block_size");
   ORT_RETURN_IF_NOT(((N * K) % (2 * block_size)) == 0,
                     "Invalid configuration. N * K must be divisible by 2 * block_size");

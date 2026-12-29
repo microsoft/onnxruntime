@@ -153,6 +153,7 @@ TEST(MatMulAlgorithmNameTest, ReturnsEveryAlgorithmName) {
       {"subgroup", MatMulAlgorithm::Subgroup},
       {"packed", MatMulAlgorithm::Packed},
       {"packed_split_k", MatMulAlgorithm::PackedSplitK},
+      {"small_kn", MatMulAlgorithm::SmallKN},
   };
 
   for (const auto& test_case : test_cases) {
@@ -495,6 +496,116 @@ TEST(MatMulExecutionPlannerTest, GemvAutomaticSelectionIsIndependentOfEpilogue) 
   EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
 }
 
+TEST(MatMulExecutionPlannerTest, IntelSmallKNSelectionUsesMeasuredShapeRanges) {
+  intel::IntelMatMulExecutionPlanner planner;
+  MatMulAlgorithmSelectionParams params{};
+  params.a_data_type = ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
+  params.can_run_small_kn = true;
+  params.packed_m = params.m = 144;
+  params.k = 32;
+  params.n = 128;
+
+  params.adapter_architecture = "xe-2lpg";
+  const auto plan = CreatePlan(planner, params);
+  ASSERT_EQ(plan.algorithm, MatMulAlgorithm::SmallKN);
+  EXPECT_TRUE(std::holds_alternative<MatMulSmallKNConfiguration>(plan.configuration));
+  params.can_use_subgroup_matrix = true;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::SubgroupMatrix);
+  params.can_use_subgroup_matrix = false;
+  params.can_run_small_kn = false;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.can_run_small_kn = true;
+  params.packed_m = params.m = 9216;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.k = params.n = 16;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::SmallKN);
+  params.a_data_type = ONNX_NAMESPACE::TensorProto_DataType_FLOAT;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.a_data_type = ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
+  params.adapter_architecture = "gen-12lp";
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.adapter_architecture = "xe-3lpg";
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+}
+
+TEST(MatMulExecutionPlannerTest, IntelSmallKNPreservesSplitKAndWideOutputPaths) {
+  intel::IntelMatMulExecutionPlanner planner{intel::CreateSplitKConfig("xe-2lpg")};
+  MatMulAlgorithmSelectionParams params{};
+  params.adapter_architecture = "xe-2lpg";
+  params.a_data_type = params.b_data_type = ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
+  params.can_run_small_kn = true;
+  params.has_subgroup_capability = true;
+  params.subgroup_size = 16;
+  params.is_vec4 = true;
+
+  struct TestCase {
+    int64_t m;
+    int64_t k;
+    int64_t n;
+    MatMulAlgorithm expected;
+  };
+  constexpr TestCase cases[]{
+      {64, 1024, 24, MatMulAlgorithm::PackedSplitK},
+      {576, 128, 128, MatMulAlgorithm::SmallKN},
+      {576, 132, 128, MatMulAlgorithm::Packed},
+      {576, 128, 132, MatMulAlgorithm::Packed},
+      {576, 256, 256, MatMulAlgorithm::Packed},
+      {577, 256, 256, MatMulAlgorithm::Packed},
+      {576, 32, 512, MatMulAlgorithm::Subgroup},
+  };
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(::testing::Message() << test_case.m << 'x' << test_case.k << 'x' << test_case.n);
+    params.m = params.packed_m = test_case.m;
+    params.k = test_case.k;
+    params.n = test_case.n;
+    EXPECT_EQ(CreatePlan(planner, params).algorithm, test_case.expected);
+  }
+}
+
+TEST(MatMulExecutionPlannerTest, CommonSmallKNSelectionUsesMeasuredShapeRanges) {
+  MatMulExecutionPlanner planner;
+  MatMulAlgorithmSelectionParams params{};
+  params.a_data_type = ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
+  params.can_run_small_kn = true;
+  params.packed_m = params.m = 576;
+  params.k = params.n = 24;
+
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::SmallKN);
+  params.a_data_type = ONNX_NAMESPACE::TensorProto_DataType_FLOAT;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  const auto forced_plan = CreatePlan(planner, params, MatMulAlgorithm::SmallKN);
+  EXPECT_EQ(forced_plan.algorithm, MatMulAlgorithm::SmallKN);
+  params.a_data_type = ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
+  params.can_use_subgroup_matrix = true;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::SubgroupMatrix);
+  params.can_use_subgroup_matrix = false;
+  params.can_run_small_kn = false;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.can_run_small_kn = true;
+
+  params.packed_m = params.m = 577;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.packed_m = params.m = 576;
+  params.k = 12;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.k = 28;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.k = 16;
+  params.n = 16;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.n = 28;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+
+  params.packed_m = params.m = 64;
+  params.n = 20;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::SmallKN);
+  params.packed_m = params.m = 63;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Packed);
+  params.packed_m = params.m = 1;
+  params.can_run_gemv = true;
+  EXPECT_EQ(planner.SelectAlgorithm(params), MatMulAlgorithm::Gemv);
+}
+
 TEST(MatMulAlgorithmConfigurationTest, GemvUsesTypedEmptyConfiguration) {
   MatMulExecutionPlanner planner;
   MatMulAlgorithmSelectionParams params{};
@@ -635,6 +746,23 @@ TEST(MatMulExecutionPlanValidationTest, ForcedFailureDoesNotFallBackOrModifyOutp
   MatMulExecutionPlan plan{MatMulAlgorithm::Naive, MatMulNaiveConfiguration{}};
 
   const Status status = planner.CreateExecutionPlan(params, MatMulAlgorithm::Gemv, plan);
+
+  EXPECT_FALSE(status.IsOK());
+  EXPECT_EQ(plan.algorithm, MatMulAlgorithm::Naive);
+  EXPECT_TRUE(std::holds_alternative<MatMulNaiveConfiguration>(plan.configuration));
+}
+
+TEST(MatMulExecutionPlanValidationTest, ForcedSmallKNRejectsIncompatibleInputs) {
+  MatMulExecutionPlanner planner;
+  MatMulAlgorithmSelectionParams params{};
+  params.m = params.packed_m = 64;
+  params.n = 20;
+  params.k = 17;
+  params.a_data_type = params.b_data_type = ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
+  params.can_run_small_kn = false;
+  MatMulExecutionPlan plan{MatMulAlgorithm::Naive, MatMulNaiveConfiguration{}};
+
+  const Status status = planner.CreateExecutionPlan(params, MatMulAlgorithm::SmallKN, plan);
 
   EXPECT_FALSE(status.IsOK());
   EXPECT_EQ(plan.algorithm, MatMulAlgorithm::Naive);

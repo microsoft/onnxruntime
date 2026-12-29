@@ -35,6 +35,7 @@
 #include "test/util/include/asserts.h"
 
 #if !defined(DISABLE_CONTRIB_OPS)
+#include "contrib_ops/webgpu/bert/gated_delta_net.h"
 #include "contrib_ops/webgpu/bert/linear_attention.h"
 #include "contrib_ops/webgpu/quantization/dp4a_matmul_nbits.h"
 #include "contrib_ops/webgpu/quantization/matmul_nbits.h"
@@ -560,7 +561,7 @@ class SubgroupLayoutTestProgram final : public Program<SubgroupLayoutTestProgram
  public:
   template <typename... Args>
   SubgroupLayoutTestProgram(bool partial, Args&&... args)
-      : Program<SubgroupLayoutTestProgram<Inner>>{"LinearAttentionSubgroupLayoutTest"},
+      : Program<SubgroupLayoutTestProgram<Inner>>{"SubgroupLayoutTest"},
         partial_{partial},
         inner_{std::forward<Args>(args)...} {}
 
@@ -605,6 +606,79 @@ bool SupportsLinearAttentionSubgroupTest(const WebGpuContext& context) {
          ((adapter.subgroupMinSize == 32 && adapter.subgroupMaxSize == 32) ||
           (adapter.subgroupMinSize <= 32 && adapter.subgroupMaxSize >= 32 &&
            context.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl)));
+}
+
+TEST_F(WebGpuDispatchExecutionTest, GatedDeltaNetUsesActualSubgroupLayout) {
+  const auto& context = WebGpuContextFactory::GetContext(0);
+  if (!SupportsLinearAttentionSubgroupTest(context)) {
+    GTEST_SKIP() << "Requires 32-lane subgroups";
+  }
+  const bool has_subgroup_id = context.Instance().HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName::SubgroupId);
+  constexpr uint32_t tokens = 2, dim = 128;
+  std::vector<float> q_data(tokens * dim), k_data(tokens * dim), v_data(tokens * dim);
+  std::vector<float> initial_data(dim * dim), expected_state(dim * dim), actual_state(dim * dim);
+  std::vector<float> params_data{-0.3f, 0.6f, -0.5f, 0.4f}, expected_output(tokens * dim), actual_output(tokens * dim);
+  for (size_t i = 0; i < q_data.size(); ++i) {
+    q_data[i] = static_cast<float>(i % 31) / 37.0f;
+    k_data[i] = static_cast<float>(i % 17) / 23.0f;
+    v_data[i] = static_cast<float>(i % 13) / 19.0f;
+  }
+  for (size_t i = 0; i < initial_data.size(); ++i) {
+    initial_data[i] = static_cast<float>(i % 11) / 211.0f;
+  }
+  auto q_buffer = CreateStorageBuffer(Ep(), q_data);
+  auto k_buffer = CreateStorageBuffer(Ep(), k_data);
+  auto v_buffer = CreateStorageBuffer(Ep(), v_data);
+  auto initial_buffer = CreateStorageBuffer(Ep(), initial_data);
+  auto params_buffer = CreateStorageBuffer(Ep(), params_data);
+  auto output_buffer = CreateStorageBuffer(Ep(), actual_output);
+  auto state_buffer = CreateStorageBuffer(Ep(), actual_state);
+  const OrtMemoryInfo info(WEBGPU_BUFFER, OrtDeviceAllocator, webgpu::WebGpuDevice(0), OrtMemTypeDefault);
+  const auto* fp32 = DataTypeImpl::GetType<float>();
+  const TensorShape qkv_shape{tokens, 1, dim}, state_shape{1, 1, dim, dim};
+  Tensor q(fp32, qkv_shape, q_buffer.Get(), info);
+  Tensor k(fp32, qkv_shape, k_buffer.Get(), info);
+  Tensor v(fp32, qkv_shape, v_buffer.Get(), info);
+  Tensor initial(fp32, state_shape, initial_buffer.Get(), info);
+  Tensor params(fp32, {tokens, 1, 2}, params_buffer.Get(), info);
+  Tensor output(fp32, qkv_shape, output_buffer.Get(), info);
+  Tensor state(fp32, state_shape, state_buffer.Get(), info);
+  for (int variant : {0, 1, 2}) {
+    const bool tree = variant == 0;
+    const bool single = variant == 1;
+    const bool general = variant == 2;
+    if (general && !has_subgroup_id) continue;
+    SCOPED_TRACE(variant);
+    SubgroupLayoutTestProgram<contrib::webgpu::GatedDeltaNetProgram> program(
+        /*partial=*/false, contrib::webgpu::GatedDeltaNetUpdateRule::GatedDelta,
+        /*has_cu_seqlens=*/false, /*has_initial_state=*/true, /*initial_state_in_final_state=*/false,
+        /*output_final_state=*/true, /*qwen_gate=*/true, /*kda_gate=*/false, /*decay_per_key_dim=*/false,
+        /*dt_bias_per_key_dim=*/false, /*sigmoid_beta=*/true, /*qk_l2_norm=*/true, /*use_packed_params=*/true,
+        /*capture_state_updates=*/false, /*vectorized_value_io=*/true, general, single);
+    program.SetWorkgroupSize(single ? 32u : dim)
+        .SetUseSubgroupId(general)
+        .SetDispatchGroupSize(dim / 4u)
+        .CacheHint("gdn", variant)
+        .AddInputs({{&q, ProgramTensorMetadataDependency::Type},
+                    {&k, ProgramTensorMetadataDependency::Type},
+                    {&v, ProgramTensorMetadataDependency::Type, 4},
+                    {&initial, ProgramTensorMetadataDependency::None},
+                    {&params, ProgramTensorMetadataDependency::None}})
+        .AddOutputs({{&output, ProgramTensorMetadataDependency::Type, 4},
+                     {&state, ProgramTensorMetadataDependency::None}})
+        .AddUniformVariables({{tokens}, {1u}, {1u}, {1u}, {dim}, {dim}, {0u}, {1.0f}, {-5.0f}});
+    if (!tree && context.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl)) program.SetSubgroupSize(32);
+    ASSERT_NO_FATAL_FAILURE(RunAndReadProgram(Ep(), program, output_buffer.Get(), actual_output));
+    ASSERT_STATUS_OK(Ep().BufferManager().Download(Ep().Recording(), state_buffer.Get(),
+                                                   actual_state.data(), actual_state.size() * sizeof(float)));
+    if (tree) {
+      expected_output = actual_output;
+      expected_state = actual_state;
+    } else {
+      for (size_t i = 0; i < actual_output.size(); ++i) EXPECT_NEAR(actual_output[i], expected_output[i], 1e-5f);
+      for (size_t i = 0; i < actual_state.size(); ++i) EXPECT_NEAR(actual_state[i], expected_state[i], 1e-5f);
+    }
+  }
 }
 
 TEST_F(WebGpuDispatchExecutionTest, LinearAttentionPrepareIgnoresLocalLaneMapping) {

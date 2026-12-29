@@ -1,6 +1,10 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
+#include <bit>
+
+#include "core/providers/webgpu/nn/layer_norm.h"
 #include "core/providers/webgpu/shader_helper.h"
 #include "core/providers/webgpu/string_macros.h"
 #include "core/providers/webgpu/webgpu_utils.h"
@@ -84,6 +88,47 @@ Status SkipLayerNormProgram::GenerateShaderCode(ShaderHelper& shader) const {
         << "  let output_value = (cur_input_skip_bias_sum " << simpl2 << ") * x_element_t(inv_std_dev) * " << gamma.GetByOffset("offset")
         << (hasBeta_ ? " + " + beta->GetByOffset("offset") : "") << ";\n"
         << "  " << output.SetByOffset("offset", "output_value") << "\n";
+  } else if (simplified_) {
+    // Each lane rereads its own rounded sums. Use the residual output when present to avoid
+    // writing the same values to both outputs before normalization.
+    const auto& sums = input_skip_bias_sum ? *input_skip_bias_sum : output;
+    const int components = x.NumComponents();
+
+    // Each workgroup row reduces independently. Inactive rows in the last workgroup or a
+    // normalized dispatch must participate in barriers without accessing storage.
+    shader.AdditionalImplementation()
+        << "alias f32_val_t = " << (components == 4 ? "vec4<f32>" : (components == 2 ? "vec2<f32>" : "f32")) << ";\n"
+        << "var<workgroup> squares : array<f32, workgroup_size_x * workgroup_size_y>;\n";
+    shader.MainFunctionBody()
+        << "let lane = local_idx % workgroup_size_x;\n"
+        << "let row = workgroup_idx * workgroup_size_y + local_idx / workgroup_size_x;\n"
+        << "let width = uniforms.hidden_size / uniforms.components;\n"
+        << "let offset = row * width;\n"
+        << "var sum_squared = f32_val_t(0);\n"
+        << "if (row < uniforms.norm_count) {\n"
+        << "  for (var i = lane; i < width; i += workgroup_size_x) {\n"
+        << "    let skip_offset = (offset + i) % (uniforms.skip_size / uniforms.components);\n"
+        << "    let value = " << x.GetByOffset("offset + i") << " + " << skip.GetByOffset("skip_offset")
+        << (hasBias_ ? " + " + bias->GetByOffset("i") : "") << ";\n"
+        << "    " << sums.SetByOffset("offset + i", "value") << "\n"
+        << "    let v = f32_val_t(value);\n"
+        << "    sum_squared += v * v;\n"
+        << "  }\n"
+        << "}\n"
+        << "squares[local_idx] = " << SumVector("sum_squared", components) << ";\n"
+        << "workgroupBarrier();\n"
+        << "for (var step = workgroup_size_x >> 1; step > 0; step >>= 1) {\n"
+        << "  if (lane < step) { squares[local_idx] += squares[local_idx + step]; }\n"
+        << "  workgroupBarrier();\n"
+        << "}\n"
+        << "if (row < uniforms.norm_count) {\n"
+        << "  let inv_rms = inverseSqrt(squares[local_idx - lane] / f32(uniforms.hidden_size) + uniforms.epsilon);\n"
+        << "  for (var i = lane; i < width; i += workgroup_size_x) {\n"
+        << "    let result = " << sums.GetByOffset("offset + i") << " * x_element_t(inv_rms) * "
+        << gamma.GetByOffset("i") << ";\n"
+        << "    " << output.SetByOffset("offset + i", "result") << "\n"
+        << "  }\n"
+        << "}\n";
   } else {
     int components = x.NumComponents();
     std::string bias_value = (hasBias_) ? " + " + bias->GetByOffset("offset1d + i") : "";
@@ -189,18 +234,12 @@ Status RunSkipLayerNormProgram(ComputeContext& context,
       .AddInputs({{skip, ProgramTensorMetadataDependency::Type, components}})
       .AddInputs({{gamma, ProgramTensorMetadataDependency::Type, components}})
       .AddOutputs({{output, ProgramTensorMetadataDependency::None, components}})
-      .SetDispatchGroupSize(onnxruntime::narrow<uint32_t>(ceil(1.0 * x_shape.Size() / hidden_size)))
       .AddUniformVariables({
           {static_cast<uint32_t>(components)},
-      })
-      .AddUniformVariables({
-          {static_cast<uint32_t>(hidden_size)},
-      })
-      .AddUniformVariables({
-          {static_cast<float>(epsilon)},
-      })
-      .AddUniformVariables({
-          {static_cast<uint32_t>(skip_size)},
+          {hidden_size},
+          {epsilon},
+          {skip_size},
+          {norm_count},
       });
 
   if (split_hidden_dim) {
@@ -208,6 +247,21 @@ Status RunSkipLayerNormProgram(ComputeContext& context,
     const uint32_t dispatch_size_x = (has_input_skip_bias_sum ? 2 : 1) * hidden_size / (workgroup_size_x * components);
     program.SetDispatchGroupSize(dispatch_size_x, 1, 1)
         .SetWorkgroupSize(workgroup_size_x);
+  } else if (simplified) {
+    // A short row fits in one pass with one vector per lane. Wider rows amortize the reduction
+    // over several vectors per lane, as in standalone RMSNorm.
+    const uint32_t width = hidden_size / components;
+    const uint32_t preferred_threads =
+        width <= WORKGROUP_SIZE ? std::bit_ceil(width) : LayerNormProgram::GetThreadsPerRow(width);
+    // Compatibility devices can limit each dimension and the total independently.
+    // The tree reduction requires a power-of-two lane count, but rows are independent.
+    const auto& limits = context.DeviceLimits();
+    const uint32_t budget = std::min(LayerNormProgram::kMultiRowWorkgroupSize, limits.maxComputeInvocationsPerWorkgroup);
+    const uint32_t threads = std::bit_floor(std::min({preferred_threads, limits.maxComputeWorkgroupSizeX, budget}));
+    const uint32_t rows = std::min(budget / threads, limits.maxComputeWorkgroupSizeY);
+    program.SetDispatchGroupSize(CeilDiv(norm_count, rows)).SetWorkgroupSize(threads, rows);
+  } else {
+    program.SetDispatchGroupSize(norm_count);
   }
 
   if (beta != nullptr) {

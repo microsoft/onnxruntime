@@ -1,0 +1,89 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+#use loop .getByOffset .setByOffset
+
+#param constant_n_vec
+#param full_rows
+#param guard_workgroups
+#param has_activation
+#param has_bias
+#param unroll_groups
+#param use_f32_accumulation
+
+#if use_f32_accumulation
+alias acc_value_t = vec4<f32>;
+#else
+alias acc_value_t = output_value_t;
+#endif
+
+fn accumulate_four(row_offset: u32, col: u32, columns: u32, k_vec: u32, partial: acc_value_t) -> acc_value_t {
+  let av = a.getByOffset(row_offset + k_vec);
+  let weight_offset = k_vec * 4u * columns + col;
+  var sum = partial;
+  loop(i, 0, 4) {
+    {
+      let weights = b.getByOffset(weight_offset + u32(i) * columns);
+#if use_f32_accumulation
+      sum += vec4<f32>(weights) * f32(av[i]);
+#else
+      sum = fma(weights, output_value_t(av[i]), sum);
+#endif
+    }
+  }
+  return sum;
+}
+
+$MAIN {
+#if guard_workgroups
+  if (workgroup_idx >= uniforms.workgroup_count) {
+    return;
+  }
+#endif
+#if constant_n_vec
+  const n_vec = u32(constant_n_vec);
+  const column_tile = min(n_vec, 8u);
+  const groups_n = (n_vec + column_tile - 1u) / column_tile;
+  const row_threads = workgroup_size_x / column_tile;
+#else
+  let n_vec = uniforms.N / 4u;
+  let column_tile = min(n_vec, 8u);
+  let groups_n = (n_vec + column_tile - 1u) / column_tile;
+  let row_threads = workgroup_size_x / column_tile;
+#endif
+  let col = workgroup_idx % groups_n * column_tile + local_idx % column_tile;
+  if (local_idx >= row_threads * column_tile || col >= n_vec) {
+    return;
+  }
+  let row = workgroup_idx / groups_n * row_threads + local_idx / column_tile;
+#if !full_rows
+  if (row >= uniforms.M) {
+    return;
+  }
+#endif
+
+#if unroll_groups
+  const k_vectors = u32(unroll_groups);
+#else
+  let k_vectors = uniforms.K / 4u;
+#endif
+  let row_offset = row * k_vectors;
+  var sum = acc_value_t(0);
+#if unroll_groups
+  loop(k_vec, 0, unroll_groups) {
+    sum = accumulate_four(row_offset, col, n_vec, u32(k_vec), sum);
+  }
+#else
+  for (var k_vec = 0u; k_vec < k_vectors; k_vec++) {
+    sum = accumulate_four(row_offset, col, n_vec, k_vec, sum);
+  }
+#endif
+
+#if has_bias
+  sum += acc_value_t(bias.getByOffset(col));
+#endif
+#if has_activation
+  sum = small_kn_activate(sum);
+#endif
+  output.setByOffset(row * n_vec + col, output_value_t(sum));
+}
