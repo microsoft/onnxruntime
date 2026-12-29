@@ -141,10 +141,10 @@ TEST(MatMulNBitsQLoRA, BatchedSubgroupMatrixDownRowTails) {
       {configs.configs, configs.configCount}, adapter.subgroupMinSize, adapter.subgroupMaxSize,
       gpu.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl),
       {{kF16, kF32, 8, 8, 8, 32, false}});
-  if (!gpu.DeviceHasFeature(wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix) || !config.has_value() ||
-      gpu.DeviceLimits().maxStorageBuffersPerShaderStage < 7) {
+  if (!gpu.DeviceHasFeature(wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix) || !config.has_value()) {
     GTEST_SKIP() << "Requires the FP16 batched subgroup-matrix down configuration.";
   }
+  probe.reset();
 
   constexpr int64_t n = 16;
   for (const auto& [batch, m, k] : {std::tuple<int64_t, int64_t, int64_t>{1, 1, 32},
@@ -157,6 +157,9 @@ TEST(MatMulNBitsQLoRA, BatchedSubgroupMatrixDownRowTails) {
                                     {1, 33, 2048},
                                     {1, 128, 2048}}) {
     SCOPED_TRACE(MakeString("batch=", batch, ", M=", m, ", K=", k));
+    // The two-batch case packs the down-projection scales. Distinct values expose a missing view offset.
+    const bool force_packing = batch == 2;
+    const float up_scale = force_packing ? 2.0f : 1.0f;
     OpTester test("MatMulNBitsQLoRAMlp", 1, kMSDomain);
     test.AddAttribute<int64_t>("K", k);
     test.AddAttribute<int64_t>("N", n);
@@ -180,21 +183,28 @@ TEST(MatMulNBitsQLoRA, BatchedSubgroupMatrixDownRowTails) {
       test.AddInput<uint8_t>(MakeString("lora_A_", projection).c_str(), {32, k / 32, 32},
                              std::vector<uint8_t>(32 * k, 129));
       test.AddInput<MLFloat16>(MakeString("lora_A_scales_", projection).c_str(), {32, k / 32},
-                               std::vector<MLFloat16>(k, MLFloat16(1.0f / 32.0f)));
+                               std::vector<MLFloat16>(k, MLFloat16((projection == 0 ? 1.0f : up_scale) / 32.0f)));
       test.AddInput<uint8_t>(MakeString("lora_B_", projection).c_str(), {n, 1, 32},
                              std::vector<uint8_t>(n * 32, 129));
       test.AddInput<MLFloat16>(MakeString("lora_B_scales_", projection).c_str(), {n, 1},
                                std::vector<MLFloat16>(n, MLFloat16(1.0f / 32.0f)));
     }
     const float up = static_cast<float>(k / 32);
-    const float expected = up * up / (1.0f + std::exp(-up));
+    const float expected = up_scale * up * up / (1.0f + std::exp(-up));
     test.AddOutput<MLFloat16>("Y", {batch, m, n}, std::vector<MLFloat16>(batch * m * n, MLFloat16(expected)));
     test.SetOutputAbsErr("Y", 0.1f);
 
     SessionOptions options;
     options.session_log_severity_level = static_cast<int>(logging::Severity::kINFO);
-    auto ep = DefaultWebGpuExecutionProvider();
+    ConfigOptions config_options;
+    if (force_packing) {
+      ASSERT_STATUS_OK(config_options.AddConfigEntry(webgpu::options::kMaxStorageBuffersPerShaderStage, "6"));
+    }
+    auto ep = force_packing ? WebGpuExecutionProviderWithOptions(config_options) : DefaultWebGpuExecutionProvider();
     ASSERT_NE(ep, nullptr);
+    if (force_packing) {
+      ASSERT_EQ(webgpu::WebGpuContextFactory::GetContext(ep->GetDeviceId()).DeviceLimits().maxStorageBuffersPerShaderStage, 6u);
+    }
     std::vector<std::unique_ptr<IExecutionProvider>> eps;
     eps.push_back(std::move(ep));
     testing::internal::CaptureStderr();

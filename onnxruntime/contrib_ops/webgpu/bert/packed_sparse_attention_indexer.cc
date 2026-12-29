@@ -49,40 +49,11 @@ namespace {
 
 constexpr uint32_t kWorkgroupSize = 64;
 
-uint32_t StorageBindingSegments(const Tensor* tensor, uint64_t max_binding_size) {
-  if (tensor == nullptr) {
-    return 0;
-  }
-  const uint64_t bytes = tensor->SizeInBytes();
-  if (max_binding_size == 0 || bytes <= max_binding_size) {
-    return 1;
-  }
-  return static_cast<uint32_t>((bytes + max_binding_size - 1) / max_binding_size);
-}
-
 Status CheckShape(const Tensor* tensor, const char* name, std::initializer_list<int64_t> expected) {
   ORT_RETURN_IF(tensor == nullptr, "PackedSparseAttentionIndexer: ", name, " is required");
   const TensorShape expected_shape(expected);
   ORT_RETURN_IF_NOT(tensor->Shape() == expected_shape, "PackedSparseAttentionIndexer: ", name, " must have shape ",
                     expected_shape.ToString(), ", got ", tensor->Shape().ToString());
-  return Status::OK();
-}
-
-Status CheckStorageBindingLimit(const onnxruntime::webgpu::ComputeContext& context,
-                                const char* program_name,
-                                std::initializer_list<const Tensor*> tensors) {
-  const auto& limits = context.DeviceLimits();
-  uint32_t binding_count = 0;
-  for (const Tensor* tensor : tensors) {
-    ORT_RETURN_IF(tensor == nullptr, "PackedSparseAttentionIndexer: missing tensor for ", program_name);
-    binding_count += StorageBindingSegments(tensor, limits.maxStorageBufferBindingSize);
-  }
-  if (binding_count > limits.maxStorageBuffersPerShaderStage) {
-    return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
-                           "PackedSparseAttentionIndexer (WebGPU): ", program_name, " requires ", binding_count,
-                           " storage-buffer bindings after segmentation, but this adapter supports only ",
-                           limits.maxStorageBuffersPerShaderStage, " per shader stage.");
-  }
   return Status::OK();
 }
 
@@ -1087,10 +1058,6 @@ Status PackedSparseAttentionIndexer::ComputeQsa(onnxruntime::webgpu::ComputeCont
 
   if (batch_size > 0) {
     const Tensor* key_source = has_separate_key ? key : query;
-    ORT_RETURN_IF_ERROR(CheckStorageBindingLimit(
-        context, "QSA update",
-        {key_source, norm, &rotary_cache, &sequence_metadata, present_key_state, present_kv_buffer,
-         present_state_lengths, &overflow_flags}));
     PackedSparseAttentionIndexerQsaUpdateProgram update{rotary.batched, false, false};
     update.CacheHint(rotary.batched, false, false)
         .SetWorkgroupSize(kWorkgroupSize)
@@ -1145,10 +1112,6 @@ Status PackedSparseAttentionIndexer::ComputeQsa(onnxruntime::webgpu::ComputeCont
     }
   }
 
-  ORT_RETURN_IF_ERROR(CheckStorageBindingLimit(
-      context, "QSA selection",
-      {&query_metadata, present_key_state, &rotary_cache, &sequence_metadata, present_state_lengths, &overflow_flags,
-       selected_indices, selected_counts}));
   PackedSparseAttentionIndexerQsaSelectProgram select{rotary.batched};
   select.CacheHint(rotary.batched)
       .SetWorkgroupSize(kWorkgroupSize)
@@ -1301,10 +1264,6 @@ Status PackedSparseAttentionIndexer::ComputeCsa(onnxruntime::webgpu::ComputeCont
   ORT_RETURN_IF_ERROR(PackTensors(context, {query, query_norm, head_weights}, query_metadata));
 
   if (batch_size > 0) {
-    ORT_RETURN_IF_ERROR(CheckStorageBindingLimit(
-        context, "CSA update",
-        {&key_gate, &norm_bias, &rotary_cache, &sequence_metadata, present_key_state, present_kv_buffer,
-         present_gate_buffer, present_state_lengths}));
     PackedSparseAttentionIndexerCsaUpdateProgram update{rotary.batched};
     update.CacheHint(rotary.batched)
         .SetWorkgroupSize(kWorkgroupSize)
@@ -1329,10 +1288,6 @@ Status PackedSparseAttentionIndexer::ComputeCsa(onnxruntime::webgpu::ComputeCont
     ORT_RETURN_IF_ERROR(context.RunProgram(update));
   }
 
-  ORT_RETURN_IF_ERROR(CheckStorageBindingLimit(
-      context, "CSA selection",
-      {&query_metadata, present_key_state, position_ids, &rotary_cache, &sequence_metadata, present_state_lengths,
-       selected_indices, selected_counts}));
   PackedSparseAttentionIndexerCsaSelectProgram select{rotary.batched};
   select.CacheHint(rotary.batched)
       .SetWorkgroupSize(kWorkgroupSize)
