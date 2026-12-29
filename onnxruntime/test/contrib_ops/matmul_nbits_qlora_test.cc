@@ -1017,6 +1017,8 @@ void RunAdrenoTiledPrefillUpProjection(bool enable_fp32_accumulation) {
   ORT_UNUSED_PARAMETER(enable_fp32_accumulation);
   GTEST_SKIP() << "Requires direct adapter capability inspection.";
 #else
+  constexpr uint64_t binding_size = 256 * 1024;
+  constexpr uint32_t binding_count = 12;
   ConfigOptions options;
   ASSERT_STATUS_OK(options.AddConfigEntry(webgpu::options::kEnableMatmulFp32Accumulation,
                                           enable_fp32_accumulation
@@ -1026,15 +1028,22 @@ void RunAdrenoTiledPrefillUpProjection(bool enable_fp32_accumulation) {
     auto ep = DefaultWebGpuExecutionProvider();
     ASSERT_NE(ep, nullptr);
     if (!HasAdrenoWave128DP4A(ep->GetDeviceId()) ||
-        webgpu::WebGpuContextFactory::GetContext(ep->GetDeviceId()).DeviceLimits().maxStorageBuffersPerShaderStage < 12) {
+        webgpu::WebGpuContextFactory::GetContext(ep->GetDeviceId()).DeviceLimits().maxStorageBuffersPerShaderStage <
+            binding_count) {
       GTEST_SKIP() << "Requires Qualcomm wave128 DP4A and at least 12 storage bindings.";
     }
-    ASSERT_STATUS_OK(options.AddConfigEntry(webgpu::options::kMaxStorageBuffersPerShaderStage, "12"));
+    ASSERT_STATUS_OK(options.AddConfigEntry(webgpu::options::kMaxStorageBuffersPerShaderStage,
+                                            std::to_string(binding_count).c_str()));
   }
   auto ep = segmented
-                ? WebGpuExecutionProviderWithTestOptions(options, {.max_storage_buffer_binding_size = 256 * 1024})
+                ? WebGpuExecutionProviderWithTestOptions(options, {.max_storage_buffer_binding_size = binding_size})
                 : WebGpuExecutionProviderWithOptions(options);
   ASSERT_NE(ep, nullptr);
+  if constexpr (segmented) {
+    const auto& limits = webgpu::WebGpuContextFactory::GetContext(ep->GetDeviceId()).DeviceLimits();
+    ASSERT_EQ(limits.maxStorageBufferBindingSize, binding_size);
+    ASSERT_EQ(limits.maxStorageBuffersPerShaderStage, binding_count);
+  }
   if (!HasAdrenoWave128DP4A(ep->GetDeviceId())) {
     GTEST_SKIP() << "Requires the Qualcomm wave128 DP4A prefill path.";
   }
