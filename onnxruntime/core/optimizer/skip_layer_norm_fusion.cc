@@ -199,16 +199,14 @@ Status SkipLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_le
 
     ProviderType provider_type = ln_node.GetExecutionProviderType();
     if (is_simplified) {
-      // JSEP's SkipLayerNormalization shader cache key omits `simplified`, so regular and simplified skip norms can
-      // alias each other's compiled shader.
-      if (provider_type == kJsExecutionProvider) {
-        continue;
-      }
-      // The CPU SkipLayerNorm kernel widens narrow floats (fp16/bf16) to fp32 before adding input + skip,
-      // dropping the intermediate narrow-float rounding of the standalone Add.
+      // Provider-specific guards for SimplifiedLayerNormalization:
+      // - JSEP: its SkipLayerNormalization shader cache key omits `simplified`.
+      // - CPU: widens fp16/bf16 to fp32 before input + skip, dropping intermediate standalone Add rounding.
+      // - CUDA: computes (gamma * x) * rsigma, which can overflow fp32 for extreme scales in float/bfloat16.
       const std::string& input_type = *ln_node.InputDefs()[0]->Type();
-      if (provider_type == kCpuExecutionProvider &&
-          (input_type == "tensor(float16)" || input_type == "tensor(bfloat16)")) {
+      if (provider_type == kJsExecutionProvider ||
+          (provider_type == kCpuExecutionProvider && input_type != "tensor(float)") ||
+          (provider_type == kCudaExecutionProvider && input_type != "tensor(float16)")) {
         continue;
       }
       // SkipSimplifiedLayerNormalization uses one type for its inputs and outputs, and only the normalized output

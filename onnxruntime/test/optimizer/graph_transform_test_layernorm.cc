@@ -2131,44 +2131,47 @@ TEST_F(GraphTransformationTests, SkipSimplifiedLayerNormFusionTest) {
 }
 
 // When only SimplifiedLayerNormalization consumes the Add, the fused node has a single output (no residual output 3).
-// Also verifies that epsilon == 0 remains eligible for fusion.
+// Also verifies that epsilon == 0 and CUDA FP16 remain eligible for fusion.
 TEST_F(GraphTransformationTests, SkipSimplifiedLayerNormFusionSingleConsumer) {
-  auto build_test_case = [](ModelTestBuilder& builder) {
-    constexpr int64_t hidden_size = 8;
-    auto* input = builder.MakeInput<MLFloat16>({{1, 4, hidden_size}});
-    auto* skip = builder.MakeInput<MLFloat16>({{1, 4, hidden_size}});
-    auto* gamma =
-        builder.MakeInitializer<MLFloat16>({hidden_size}, std::vector<MLFloat16>(hidden_size, MLFloat16(1.0f)));
-    auto* residual = builder.MakeIntermediate();
-    builder.AddNode("Add", {input, skip}, {residual});
-    builder.AddNode("SimplifiedLayerNormalization", {residual, gamma}, {builder.MakeOutput()})
-        .AddAttribute("epsilon", 0.0f);
-  };
+  for (const char* ep : {kWebGpuExecutionProvider, kCudaExecutionProvider}) {
+    SCOPED_TRACE(MakeString("ep=", ep));
+    auto build_test_case = [](ModelTestBuilder& builder) {
+      constexpr int64_t hidden_size = 8;
+      auto* input = builder.MakeInput<MLFloat16>({{1, 4, hidden_size}});
+      auto* skip = builder.MakeInput<MLFloat16>({{1, 4, hidden_size}});
+      auto* gamma =
+          builder.MakeInitializer<MLFloat16>({hidden_size}, std::vector<MLFloat16>(hidden_size, MLFloat16(1.0f)));
+      auto* residual = builder.MakeIntermediate();
+      builder.AddNode("Add", {input, skip}, {residual});
+      builder.AddNode("SimplifiedLayerNormalization", {residual, gamma}, {builder.MakeOutput()})
+          .AddAttribute("epsilon", 0.0f);
+    };
 
-  auto pre_graph_checker = [](Graph& graph) {
-    for (Node& node : graph.Nodes()) {
-      node.SetExecutionProviderType(kWebGpuExecutionProvider);
-    }
-    return Status::OK();
-  };
-
-  auto post_graph_checker = [](Graph& graph) {
-    auto op_to_count = CountOpsInGraph(graph);
-    TEST_RETURN_IF_NOT(op_to_count["com.microsoft.SkipSimplifiedLayerNormalization"] == 1);
-    TEST_RETURN_IF_NOT(op_to_count["SimplifiedLayerNormalization"] == 0);
-    TEST_RETURN_IF_NOT(op_to_count["Add"] == 0);
-    for (const Node& node : graph.Nodes()) {
-      if (node.OpType() == "SkipSimplifiedLayerNormalization") {
-        TEST_RETURN_IF_NOT(node.InputDefs().size() == 3);
-        TEST_RETURN_IF_NOT(node.OutputDefs().size() == 1);
-        TEST_RETURN_IF_NOT(node.GetAttributes().at("epsilon").f() == 0.0f);
+    auto pre_graph_checker = [ep](Graph& graph) {
+      for (Node& node : graph.Nodes()) {
+        node.SetExecutionProviderType(ep);
       }
-    }
-    return Status::OK();
-  };
+      return Status::OK();
+    };
 
-  ASSERT_STATUS_OK(TestGraphTransformer(build_test_case, 21, *logger_, std::make_unique<SkipLayerNormFusion>(),
-                                        TransformerLevel::Level2, 1, pre_graph_checker, post_graph_checker));
+    auto post_graph_checker = [](Graph& graph) {
+      auto op_to_count = CountOpsInGraph(graph);
+      TEST_RETURN_IF_NOT(op_to_count["com.microsoft.SkipSimplifiedLayerNormalization"] == 1);
+      TEST_RETURN_IF_NOT(op_to_count["SimplifiedLayerNormalization"] == 0);
+      TEST_RETURN_IF_NOT(op_to_count["Add"] == 0);
+      for (const Node& node : graph.Nodes()) {
+        if (node.OpType() == "SkipSimplifiedLayerNormalization") {
+          TEST_RETURN_IF_NOT(node.InputDefs().size() == 3);
+          TEST_RETURN_IF_NOT(node.OutputDefs().size() == 1);
+          TEST_RETURN_IF_NOT(node.GetAttributes().at("epsilon").f() == 0.0f);
+        }
+      }
+      return Status::OK();
+    };
+
+    ASSERT_STATUS_OK(TestGraphTransformer(build_test_case, 21, *logger_, std::make_unique<SkipLayerNormFusion>(),
+                                          TransformerLevel::Level2, 1, pre_graph_checker, post_graph_checker));
+  }
 }
 
 // SimplifiedLayerNormalization forms that SkipSimplifiedLayerNormalization cannot express, providers/types left
@@ -2183,25 +2186,43 @@ TEST_F(GraphTransformationTests, SkipSimplifiedLayerNormFusionUnsupportedNormNoF
     bool gamma_from_sum;
     float epsilon;
     const char* provider;
+    TensorProto_DataType data_type;
   };
+  constexpr auto kFp16 = TensorProto_DataType_FLOAT16;
+  constexpr auto kFp32 = TensorProto_DataType_FLOAT;
+  constexpr auto kBf16 = TensorProto_DataType_BFLOAT16;
   for (const TestCase& tc : {
-           TestCase{4, 1, -1, false, false, false, 1e-5f, kWebGpuExecutionProvider},   // broadcast gamma
-           TestCase{4, 4, 1, false, false, false, 1e-5f, kWebGpuExecutionProvider},    // axis is not the last one
-           TestCase{4, 4, -1, true, false, false, 1e-5f, kWebGpuExecutionProvider},    // output type differs
-           TestCase{4, 4, -1, false, true, false, 1e-5f, kWebGpuExecutionProvider},    // inv_std_var output is used
-           TestCase{0, 0, -1, false, false, false, 1e-5f, kWebGpuExecutionProvider},   // zero hidden size
-           TestCase{4, 4, -1, false, false, true, 1e-5f, kWebGpuExecutionProvider},    // gamma computed from sum
-           TestCase{4, 4, -1, false, false, false, -0.01f, kWebGpuExecutionProvider},  // negative epsilon
-           TestCase{4, 4, -1, false, false, false, 1e-5f, kJsExecutionProvider},       // JSEP excluded
-           TestCase{4, 4, -1, false, false, false, 1e-5f, kCpuExecutionProvider},      // CPU fp16 excluded
+           TestCase{4, 1, -1, false, false, false, 1e-5f, kWebGpuExecutionProvider, kFp16},   // broadcast gamma
+           TestCase{4, 4, 1, false, false, false, 1e-5f, kWebGpuExecutionProvider, kFp16},    // axis is not last
+           TestCase{4, 4, -1, true, false, false, 1e-5f, kWebGpuExecutionProvider, kFp16},    // output type differs
+           TestCase{4, 4, -1, false, true, false, 1e-5f, kWebGpuExecutionProvider, kFp16},    // inv_std_var used
+           TestCase{0, 0, -1, false, false, false, 1e-5f, kWebGpuExecutionProvider, kFp16},   // zero hidden size
+           TestCase{4, 4, -1, false, false, true, 1e-5f, kWebGpuExecutionProvider, kFp16},    // gamma from sum
+           TestCase{4, 4, -1, false, false, false, -0.01f, kWebGpuExecutionProvider, kFp16},  // negative epsilon
+           TestCase{4, 4, -1, false, false, false, 1e-5f, kJsExecutionProvider, kFp16},       // JSEP excluded
+           TestCase{4, 4, -1, false, false, false, 1e-5f, kCpuExecutionProvider, kFp16},      // CPU fp16 excluded
+           TestCase{4, 4, -1, false, false, false, 1e-5f, kCpuExecutionProvider, kBf16},      // CPU bf16 excluded
+           TestCase{4, 4, -1, false, false, false, 1e-5f, kCudaExecutionProvider, kFp32},     // CUDA fp32 excluded
+           TestCase{4, 4, -1, false, false, false, 1e-5f, kCudaExecutionProvider, kBf16},     // CUDA bf16 excluded
        }) {
-    SCOPED_TRACE(MakeString("hidden=", tc.hidden_size, ", gamma=", tc.gamma_size, ", axis=", tc.axis,
-                            ", float_gamma=", tc.float_gamma, ", inv_std_var=", tc.use_inv_std_var,
-                            ", gamma_from_sum=", tc.gamma_from_sum, ", eps=", tc.epsilon, ", ep=", tc.provider));
+    SCOPED_TRACE(::onnxruntime::MakeString("hidden=", tc.hidden_size, ", gamma=", tc.gamma_size, ", axis=", tc.axis,
+                                           ", float_gamma=", tc.float_gamma, ", inv_std_var=", tc.use_inv_std_var,
+                                           ", gamma_from_sum=", tc.gamma_from_sum, ", eps=", tc.epsilon,
+                                           ", ep=", tc.provider, ", type=", tc.data_type));
     auto build_test_case = [&tc](ModelTestBuilder& builder) {
       // The sequence length is 4 so that, with a hidden size of 4, gamma also matches in the axis=1 case.
-      auto* input = builder.MakeInput<MLFloat16>({{1, 4, tc.hidden_size}});
-      auto* skip = builder.MakeInput<MLFloat16>({{1, 4, tc.hidden_size}});
+      NodeArg* input = nullptr;
+      NodeArg* skip = nullptr;
+      if (tc.data_type == TensorProto_DataType_FLOAT) {
+        input = builder.MakeInput<float>({{1, 4, tc.hidden_size}});
+        skip = builder.MakeInput<float>({{1, 4, tc.hidden_size}});
+      } else if (tc.data_type == TensorProto_DataType_BFLOAT16) {
+        input = builder.MakeInput<BFloat16>({{1, 4, tc.hidden_size}});
+        skip = builder.MakeInput<BFloat16>({{1, 4, tc.hidden_size}});
+      } else {
+        input = builder.MakeInput<MLFloat16>({{1, 4, tc.hidden_size}});
+        skip = builder.MakeInput<MLFloat16>({{1, 4, tc.hidden_size}});
+      }
       auto* add_out = builder.MakeIntermediate();
       builder.AddNode("Add", {input, skip}, {add_out});
       NodeArg* gamma = nullptr;
@@ -2209,8 +2230,11 @@ TEST_F(GraphTransformationTests, SkipSimplifiedLayerNormFusionUnsupportedNormNoF
         gamma = builder.MakeIntermediate();
         builder.AddNode("ReduceMean", {add_out, builder.Make1DInitializer<int64_t>({0, 1})}, {gamma})
             .AddAttribute("keepdims", static_cast<int64_t>(0));
-      } else if (tc.float_gamma) {
+      } else if (tc.float_gamma || tc.data_type == TensorProto_DataType_FLOAT) {
         gamma = builder.MakeInitializer<float>({tc.gamma_size}, std::vector<float>(tc.gamma_size, 1.0f));
+      } else if (tc.data_type == TensorProto_DataType_BFLOAT16) {
+        gamma = builder.MakeInitializer<BFloat16>({tc.gamma_size},
+                                                  std::vector<BFloat16>(tc.gamma_size, BFloat16(1.0f)));
       } else {
         gamma = builder.MakeInitializer<MLFloat16>({tc.gamma_size},
                                                    std::vector<MLFloat16>(tc.gamma_size, MLFloat16(1.0f)));
