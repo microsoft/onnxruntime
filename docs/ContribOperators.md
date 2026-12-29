@@ -4575,7 +4575,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>block_size</tt> : int</dt>
 <dd>Number of consecutive K values that share one E4M3 weight scale. Default 16.</dd>
 <dt><tt>weight_prepacked</tt> : int</dt>
-<dd>Order of the codes in B. 0 (default): row by row, low nibble first. 1: the order that the CUDA decode kernels read fastest; needs block_size 16, N a multiple of 16 and K of 128. B then is a [N / 4, K / 128, 4, 64] byte array reshaped to [N, K / 2]: for 4 rows and 128 K values the 64 bytes of each row. In each of their little-endian 32-bit words the 2-bit fields of the two halves alternate: fields 2 i and 2 i + 1 are fields i and i + 8 of the word in the default order. weight_scale keeps its order.</dd>
+<dd>Order of the codes in B. 0 (default): row by row, low nibble first. 1: the order that the CUDA decode kernels read fastest; needs block_size 16, N a multiple of 16 and K of 128. B then is a [N / 4, K / 128, 4, 64] byte array reshaped to [N, K / 2]: for 4 rows and 128 K values the 64 bytes of each row. In each of their little-endian 32-bit words the 2-bit fields of the two halves alternate: fields 2 i and 2 i + 1 are fields i and i + 8 of the word in the default order. weight_scale keeps its order and must not have negative values.</dd>
 </dl>
 
 #### Inputs (4 - 6)

@@ -83,8 +83,8 @@ native SM120 paths additionally require `block_size == 16` and `K % 32 == 0`.
 
 With `weight_prepacked = 1` the bytes of `B` are stored in another order, chosen for the decode kernel
 ([matmul_block_scaled_fp4_decode.cuh](../../../onnxruntime/contrib_ops/cuda/math/matmul_block_scaled_fp4_decode.cuh)).
-The size, the shape `[N, K / 2]` and the scales do not change. It needs `block_size == 16`, `N % 16 == 0` and
-`K % 128 == 0`.
+The size, the shape `[N, K / 2]` and the scales do not change. It needs `block_size == 16`, `N % 16 == 0`,
+`K % 128 == 0` and scales that are not negative (flip the signs of a block's codes instead).
 
 1. **Four columns are interleaved.** The array is `[N / 4, K / 128, 4, 64]` bytes: for four output columns and 128 `K`
    values, the 64 bytes of each column. A thread block then reads 256 consecutive bytes instead of 64.
@@ -112,7 +112,8 @@ H200, a layer of a 6656-wide model (weights streamed from DRAM), all projections
 | 8 | 103 us | 86 us | 85 us |
 | 16 | 122 us | 103 us | 104 us |
 
-The results are bit-identical. Devices with less memory bandwidth per compute read as many bytes in both orders. Prepacked
+The decoded weights are identical, and the sums are rounded in another order. Devices with less memory bandwidth per compute
+read as many bytes in both orders. Prepacked
 weights with FP16 activations, or with more than 32 rows, are dequantized as in the default order. The general GEMV of
 section 4 and the native SM120 path do not support them.
 

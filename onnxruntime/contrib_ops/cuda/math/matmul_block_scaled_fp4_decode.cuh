@@ -114,8 +114,8 @@ struct Ops<half> {
 // then stands for the number kBase + 12 + v, and fma(kBase + 12 + v, s, -(kBase + 12) s) is exactly v s. The offset is exact
 // too: s has 4 significant bits, 44 has 4 and 268 has 7.
 //
-// The byte of an E4M3 scale, shifted, has the exponent and significand of an activation type number that is the scale times
-// 2^-120 (BF16) or 2^-8 (FP16), subnormal scales included.
+// The low seven bits of an E4M3 scale, shifted, are the exponent and significand of an activation type number that is the scale
+// times 2^-120 (BF16) or 2^-8 (FP16), subnormal scales included. The sign bit moves farther up.
 template <typename T>
 struct PlainCodes {
   static constexpr bool kBf16 = std::is_same_v<T, nv_bfloat16>;
@@ -132,10 +132,10 @@ struct PlainCodes {
 
   static __device__ __forceinline__ Scale DecodeScale(uint32_t byte) {
     if constexpr (kBf16) {
-      const uint32_t s = byte * 0x00100010u;
+      const uint32_t s = byte * 0x00100010u + (byte & 0x80u) * 0x00F000F0u;
       return {Ops<T>::Fma(s, 0x7B807B80u, 0x80008000u), Ops<T>::Fma(s, 0xFE30FE30u, 0x80008000u)};  // 2^120 and -44 2^120
     } else {
-      const uint32_t s = byte * 0x00800080u;
+      const uint32_t s = byte * 0x00800080u + (byte & 0x80u) * 0x00800080u;
       return {Ops<T>::Fma(s, 0x4C004C00u, 0x80008000u), Ops<T>::Fma(s, 0xEC30EC30u, 0x80008000u)};  // 16 and -268 * 16
     }
   }
@@ -158,7 +158,7 @@ struct PlainCodes {
   }
 };
 
-// weight_prepacked = 1 (fp4_prepacked_codes.cuh), BF16 activations only.
+// weight_prepacked = 1 (fp4_prepacked_codes.cuh), BF16 activations only. This order requires scales without a sign.
 struct PrepackedCodes {
   using T = nv_bfloat16;
   using Scale = uint32_t;  // the block scale, times what brings the values back, twice

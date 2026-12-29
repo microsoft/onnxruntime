@@ -621,13 +621,16 @@ namespace {
 
 // Every code, and scales of every size including subnormal ones. The products are summed in double precision.
 void MakeRandomCase(int64_t m, int64_t n, int64_t k, std::vector<uint8_t>& b, std::vector<uint8_t>& weight_scale,
-                    std::vector<float>& a, std::vector<double>& product, float global_scale) {
+                    std::vector<float>& a, std::vector<double>& product, float global_scale, bool negative_scales = false) {
   constexpr float kMagnitudes[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
   std::mt19937 rng(static_cast<uint32_t>(m * 131 + n * 7 + k));
   b.resize(n * k / 2);
   for (uint8_t& codes : b) codes = static_cast<uint8_t>(rng());
   weight_scale.resize(n * k / 16);
   for (uint8_t& scale : weight_scale) scale = static_cast<uint8_t>(rng() % 0x48);  // up to 4
+  if (negative_scales) {
+    for (size_t i = 0; i < weight_scale.size(); i += 3) weight_scale[i] |= 0x80;
+  }
   a.resize(m * k);
   std::normal_distribution<float> normal;
   for (float& x : a) x = BFloat16(normal(rng)).ToFloat();
@@ -636,9 +639,10 @@ void MakeRandomCase(int64_t m, int64_t n, int64_t k, std::vector<uint8_t>& b, st
     for (int64_t kk = 0; kk < k; ++kk) {
       const int code = (b[(col * k + kk) / 2] >> (4 * (kk & 1))) & 15;
       const int scale = weight_scale[(col * k + kk) / 16];
-      const double s = (scale >> 3) != 0 ? std::ldexp(1.0 + (scale & 7) / 8.0, (scale >> 3) - 7)
-                                         : std::ldexp((scale & 7) / 8.0, -6);
-      weights[col * k + kk] = (code & 8 ? -s : s) * kMagnitudes[code & 7] * global_scale;
+      const int exponent = (scale >> 3) & 15;
+      const double s = exponent != 0 ? std::ldexp(1.0 + (scale & 7) / 8.0, exponent - 7) : std::ldexp((scale & 7) / 8.0, -6);
+      weights[col * k + kk] = ((code & 8) != 0) != ((scale & 0x80) != 0) ? -s : s;
+      weights[col * k + kk] *= kMagnitudes[code & 7] * global_scale;
     }
   }
   product.assign(m * n, 0.0);
@@ -669,29 +673,37 @@ std::vector<uint8_t> PrepackCodes(const std::vector<uint8_t>& b, int64_t n, int6
 
 }  // namespace
 
-// The BF16 kernel for up to 16 rows, for each of its tile configurations: narrow columns, wide tiles, K split over a thread
-// block cluster for a deep K and for a mid-sized N.
-TEST(MatMulBlockQuantizedFp4WeightOpTest, DecodeRowsBf16) {
+// The kernel for up to 16 rows, for each of its tile configurations: narrow columns, wide tiles, K split over a thread block
+// cluster for a deep K and for a mid-sized N. Scales of both signs.
+TEST(MatMulBlockQuantizedFp4WeightOpTest, DecodeRows) {
   if (!HasCudaEnvironment(800)) {
     GTEST_SKIP() << "CUDA device is required for MatMulBlockQuantizedFp4Weight.";
   }
   constexpr float kGlobalScale = 0.0123f;
   for (const auto& [n, k] : std::vector<std::pair<int64_t, int64_t>>{{48, 384}, {96, 1280}, {128, 16384}, {8192, 4224}, {32768, 128}, {65536, 128}}) {
-    for (int64_t m : {1, 7, 8, 9, 16}) {
+    for (const auto& [m, fp16] : std::vector<std::pair<int64_t, bool>>{{1, false}, {7, false}, {8, false}, {9, false}, {16, false}, {9, true}}) {
       if (n * k > 10'000'000 && m != 9) continue;
-      SCOPED_TRACE("N = " + std::to_string(n) + ", K = " + std::to_string(k) + ", M = " + std::to_string(m));
+      SCOPED_TRACE("N = " + std::to_string(n) + ", K = " + std::to_string(k) + ", M = " + std::to_string(m) + (fp16 ? ", FP16" : ""));
       std::vector<uint8_t> b, weight_scale;
       std::vector<float> a;
       std::vector<double> product;
-      MakeRandomCase(m, n, k, b, weight_scale, a, product, kGlobalScale);
+      MakeRandomCase(m, n, k, b, weight_scale, a, product, kGlobalScale, /*negative_scales=*/true);
       const std::vector<float> expected(product.begin(), product.end());
 
       OpTester test("MatMulBlockQuantizedFp4Weight", 1, onnxruntime::kMSDomain);
-      test.AddInput<BFloat16>("A", {m, k}, FloatsToBFloat16s(a));
+      if (fp16) {
+        test.AddInput<MLFloat16>("A", {m, k}, FloatsToMLFloat16s(a));
+      } else {
+        test.AddInput<BFloat16>("A", {m, k}, FloatsToBFloat16s(a));
+      }
       test.AddInput<uint8_t>("B", {n, k / 2}, b, /*is_initializer=*/true);
       test.AddInput<uint8_t>("weight_scale", {n, k / 16}, weight_scale, /*is_initializer=*/true);
       test.AddInput<float>("weight_scale_2", {1}, {kGlobalScale}, /*is_initializer=*/true);
-      test.AddOutput<BFloat16>("Y", {m, n}, FloatsToBFloat16s(expected));
+      if (fp16) {
+        test.AddOutput<MLFloat16>("Y", {m, n}, FloatsToMLFloat16s(expected));
+      } else {
+        test.AddOutput<BFloat16>("Y", {m, n}, FloatsToBFloat16s(expected));
+      }
       test.SetOutputTolerance(1e-5f, 1.0f / 128);
 
       std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
@@ -713,8 +725,9 @@ TEST(MatMulBlockQuantizedFp4WeightOpTest, PrepackedWeights) {
                  kFp16 };
   for (const auto& [n, k] : std::vector<std::pair<int64_t, int64_t>>{{48, 384}, {96, 1280}, {128, 16384}, {8192, 4224}, {32768, 128}}) {
     for (const auto& [m, variant] : std::vector<std::pair<int64_t, Variant>>{
-             {1, kBf16}, {8, kBf16}, {9, kBf16}, {16, kBf16}, {19, kBf16}, {24, kBf16}, {25, kBf16}, {32, kBf16}, {40, kBf16}, {3, kBf16Bias}, {3, kFp16}}) {
+             {1, kBf16}, {8, kBf16}, {9, kBf16}, {16, kBf16}, {19, kBf16}, {24, kBf16}, {25, kBf16}, {32, kBf16}, {40, kBf16}, {130, kBf16}, {3, kBf16Bias}, {3, kFp16}}) {
       if (n * k > 10'000'000 && m != 9 && m != 19 && m != 25) continue;
+      if (k == 16384 && m > 128) continue;  // a BF16 GEMM, whose sums over so many products round more than the tolerance
       SCOPED_TRACE("N = " + std::to_string(n) + ", K = " + std::to_string(k) + ", M = " + std::to_string(m) +
                    ", variant " + std::to_string(variant));
       std::vector<uint8_t> b, weight_scale;
@@ -764,7 +777,7 @@ TEST(MatMulBlockQuantizedFp4WeightOpTest, SwiGluActivationBf16) {
   constexpr int64_t n = 192, k = 256;
   constexpr float kGlobalScale = 0.0625f;
   for (const auto& [m, prepacked] : std::vector<std::pair<int64_t, bool>>{
-           {5, false}, {16, false}, {20, false}, {70, false}, {5, true}, {16, true}, {20, true}, {30, true}, {70, true}}) {
+           {5, false}, {16, false}, {20, false}, {70, false}, {5, true}, {16, true}, {20, true}, {30, true}, {70, true}, {130, true}}) {
     SCOPED_TRACE("M = " + std::to_string(m) + (prepacked ? ", prepacked" : ""));
     std::vector<uint8_t> b, weight_scale;
     std::vector<float> a;

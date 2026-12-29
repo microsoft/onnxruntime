@@ -4077,7 +4077,7 @@ The output columns `N` and the contraction dimension `K` are derived from the we
               "fastest; needs block_size 16, N a multiple of 16 and K of 128. B then is a [N / 4, K / 128, 4, 64] byte array "
               "reshaped to [N, K / 2]: for 4 rows and 128 K values the 64 bytes of each row. In each of their little-endian 32-bit "
               "words the 2-bit fields of the two halves alternate: fields 2 i and 2 i + 1 are fields i and i + 8 of the word in the "
-              "default order. weight_scale keeps its order.",
+              "default order. weight_scale keeps its order and must not have negative values.",
               AttributeProto::INT, static_cast<int64_t>(0))
         .Input(0, "A", "Row-major FP16/BF16 activation of shape [..., K].", "T")
         .Input(1, "B",
