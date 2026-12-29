@@ -7,6 +7,7 @@
 
 #include "core/framework/op_kernel.h"
 #include "core/optimizer/initializer.h"
+#include "core/providers/common.h"
 #include "core/providers/cpu/math/softmax_shared.h"
 #include "core/providers/xnnpack/xnnpack_init.h"
 
@@ -81,17 +82,22 @@ bool Softmax::IsOnnxNodeSupported(const NodeUnit& node_unit,
     // axis could be any dim, but we want it to be the last one right now.
     // otherwise, just leave it to CPU_EP
     int64_t axis = 1;
-    info.GetAttrOrDefault<int64_t>("axis", &axis, -1);  // Opset 13 has default value -1
-    if (node_unit.SinceVersion() <= 12 && axis == -1) {
-      axis = 1;  // default 1 for op-version less than 12
-    }
+    // the default is 1 up to opset 12 and -1 from opset 13 on
+    info.GetAttrOrDefault<int64_t>("axis", &axis, node_unit.SinceVersion() <= 12 ? 1 : -1);
 
     const auto* x_shape = x_arg.Shape();
     if (!x_shape || x_shape->dim_size() == 0) {
       break;
     }
 
-    if (axis != -1 && axis != x_shape->dim_size() - 1 && node_unit.SinceVersion() >= 13) {
+    if (!IsAxisInRange(axis, x_shape->dim_size())) {
+      break;
+    }
+
+    // the axis can be negative in all opsets from 11 on
+    axis = HandleNegativeAxis(axis, x_shape->dim_size());
+
+    if (axis != x_shape->dim_size() - 1 && node_unit.SinceVersion() >= 13) {
       break;
     }
 
