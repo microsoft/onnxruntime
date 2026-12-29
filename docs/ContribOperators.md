@@ -4574,6 +4574,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Activation applied to the product. "swiglu": the N rows of B alternate blocks of 4 gate and 4 up projections and the output is SiLU(gate) * up with shape [..., N / 2] (no bias; N a multiple of 8). Empty (default): none.</dd>
 <dt><tt>block_size</tt> : int</dt>
 <dd>Number of consecutive K values that share one E4M3 weight scale. Default 16.</dd>
+<dt><tt>weight_prepacked</tt> : int</dt>
+<dd>Order of the codes in B. 0 (default): row by row, low nibble first. 1: the order that the CUDA decode kernels read fastest; needs block_size 16, N a multiple of 16 and K of 128. B then is a [N / 4, K / 128, 4, 64] byte array reshaped to [N, K / 2]: for 4 rows and 128 K values the 64 bytes of each row. In each of their little-endian 32-bit words the 2-bit fields of the two halves alternate: fields 2 i and 2 i + 1 are fields i and i + 8 of the word in the default order. weight_scale keeps its order.</dd>
 </dl>
 
 #### Inputs (4 - 6)
@@ -4582,7 +4584,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>A</tt> : T</dt>
 <dd>Row-major FP16/BF16 activation of shape [..., K].</dd>
 <dt><tt>B</tt> : T1</dt>
-<dd>Packed NVFP4 weight of shape [N, K/2] stored as uint8 (two E2M1 values per byte, low nibble first).</dd>
+<dd>Packed NVFP4 weight of shape [N, K/2] stored as uint8 (two E2M1 values per byte, low nibble first; see weight_prepacked).</dd>
 <dt><tt>weight_scale</tt> : T2</dt>
 <dd>Per-block E4M3 weight scales of shape [N, ceil(K / block_size)] stored as raw uint8 bytes.</dd>
 <dt><tt>weight_scale_2</tt> : T3</dt>

@@ -56,6 +56,10 @@ MatMulBlockQuantizedFp4Weight::MatMulBlockQuantizedFp4Weight(const OpKernelInfo&
   const std::string activation = info.GetAttrOrDefault<std::string>("activation", "");
   ORT_ENFORCE(activation.empty() || activation == "swiglu", "unsupported activation '", activation, "'");
   swiglu_ = !activation.empty();
+  const int64_t weight_prepacked = info.GetAttrOrDefault<int64_t>("weight_prepacked", 0);
+  ORT_ENFORCE(weight_prepacked == 0 || weight_prepacked == 1, "weight_prepacked must be 0 or 1, got ", weight_prepacked);
+  weight_prepacked_ = weight_prepacked == 1;
+  ORT_ENFORCE(!weight_prepacked_ || block_size_ == 16, "weight_prepacked needs block_size 16, got ", block_size_);
   const Tensor* constant_input = nullptr;
   weights_are_constant_ = info.TryGetConstantInput(1, &constant_input) && info.TryGetConstantInput(2, &constant_input) &&
                           info.TryGetConstantInput(3, &constant_input);
@@ -67,7 +71,7 @@ Status MatMulBlockQuantizedFp4Weight::PrePack(const Tensor& tensor, int input_id
 
 #if defined(ORT_ENABLE_BLOCKQUANT_SM120)
   if (input_idx != kWeightScaleInputIndex || !IsNativeSm120Fp4Enabled() || sm_ < 120 || sm_ >= 130 ||
-      block_size_ != 16) {
+      block_size_ != 16 || weight_prepacked_) {
     return Status::OK();
   }
 
@@ -145,6 +149,9 @@ Status MatMulBlockQuantizedFp4Weight::ComputeImpl(OpKernelContext* context) cons
               "A's last dimension (", a_shape[a_shape.NumDimensions() - 1],
               ") must equal K (", k, ") derived from B's shape ", b_shape.ToString(), ".");
 
+  ORT_ENFORCE(!weight_prepacked_ || (n % 16 == 0 && k % 128 == 0),
+              "weight_prepacked needs N to be a multiple of 16 and K of 128, got N = ", n, ", K = ", k, ".");
+
   const int64_t k_blocks = (k + block_size_ - 1) / block_size_;
   const auto& weight_scale_shape = weight_scale->Shape();
   ORT_ENFORCE(weight_scale_shape.NumDimensions() == 2 && weight_scale_shape[0] == n &&
@@ -198,7 +205,8 @@ Status MatMulBlockQuantizedFp4Weight::ComputeImpl(OpKernelContext* context) cons
     return Status::OK();
   }
 
-  if (bias == nullptr && block_size_ == 16 && m_i <= 16 && IsFp4DecodeGemvEnabled()) {
+  // Prepacked weights have no other kernel for few rows, so the switch does not apply to them.
+  if (bias == nullptr && block_size_ == 16 && m_i <= 32 && (weight_prepacked_ || IsFp4DecodeGemvEnabled())) {
     fp4_decode::Params params;
     params.act = a->DataRaw();
     params.weight = b->Data<uint8_t>();
@@ -211,6 +219,7 @@ Status MatMulBlockQuantizedFp4Weight::ComputeImpl(OpKernelContext* context) cons
     params.k = k_i;
     params.swiglu = swiglu_;
     params.constant_weights = weights_are_constant_;
+    params.prepacked = weight_prepacked_;
     params.device_sm = sm_;
     if (fp4_decode::LaunchDecodeGemv(params, Stream(context))) return Status::OK();
   }
@@ -231,7 +240,7 @@ Status MatMulBlockQuantizedFp4Weight::ComputeImpl(OpKernelContext* context) cons
   // [N, K] dequant scratch buffer and the cuBLAS GEMM (which is underutilized at M == 1). The
   // bound covers a speculative step, which packs several tokens per request into one M.
   const int gemv_max_m = MatMulBlockQuantizedFp4WeightGemvMaxM(k_i, GetDeviceProp());
-  if (m_i > 0 && m_i <= gemv_max_m && block_size_ == 16 && (k_i % 32 == 0)) {
+  if (m_i > 0 && m_i <= gemv_max_m && block_size_ == 16 && (k_i % 32 == 0) && !weight_prepacked_) {
     ORT_RETURN_IF_ERROR(LaunchMatMulBlockQuantizedFp4WeightGemv(
         swiglu_ ? stage(n) : Y->MutableDataRaw(),
         a->DataRaw(),
@@ -251,7 +260,7 @@ Status MatMulBlockQuantizedFp4Weight::ComputeImpl(OpKernelContext* context) cons
 
 #if defined(ORT_ENABLE_BLOCKQUANT_SM120)
   if (IsNativeSm120Fp4Enabled() && sm_ >= 120 && sm_ < 130 && block_size_ == 16 &&
-      (k_i % 32 == 0) && (n_i % 32 == 0)) {
+      (k_i % 32 == 0) && (n_i % 32 == 0) && !weight_prepacked_) {
     constexpr int64_t kScaleVectorSize = 16;
     const int64_t k_scale_blocks = RoundUp(k_i / kScaleVectorSize, 4);
     const int64_t rounded_m = RoundUp(m_i, 128);
@@ -326,6 +335,7 @@ Status MatMulBlockQuantizedFp4Weight::ComputeImpl(OpKernelContext* context) cons
         k_i,
         SafeInt<int>(block_size_),
         std::is_same<T, BFloat16>::value,
+        weight_prepacked_,
         Stream(context)));
     CUBLAS_RETURN_IF_ERROR(cublasGemmHelper(
         GetCublasHandle(context),

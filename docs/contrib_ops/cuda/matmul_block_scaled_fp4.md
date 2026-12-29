@@ -41,6 +41,8 @@ Source files:
 | Attribute | Meaning |
 |-----------|---------|
 | `block_size` | Quantization group size along `K`. Current CUDA paths are optimized for `16`; default is `16`. |
+| `activation` | `"swiglu"` applies the SwiGLU of interleaved gate and up columns to the product; default is none. |
+| `weight_prepacked` | `1`: the codes of `B` are in the order of [2.1](#21-prepacked-weights); default is `0`. |
 
 `N` and `K` are not attributes. They are derived from the weight shape:
 `N = B.shape[0]` and `K = 2 * B.shape[1]`.
@@ -77,11 +79,51 @@ B_dequant[n, k] = fp4_e2m1(B[n, k]) * e4m3(weight_scale[n, k / block_size]) * we
 `K` must be even because two FP4 values are packed per byte. The decode and
 native SM120 paths additionally require `block_size == 16` and `K % 32 == 0`.
 
+### 2.1 Prepacked weights
+
+With `weight_prepacked = 1` the bytes of `B` are stored in another order, chosen for the decode kernel
+([matmul_block_scaled_fp4_decode.cuh](../../../onnxruntime/contrib_ops/cuda/math/matmul_block_scaled_fp4_decode.cuh)).
+The size, the shape `[N, K / 2]` and the scales do not change. It needs `block_size == 16`, `N % 16 == 0` and
+`K % 128 == 0`.
+
+1. **Four columns are interleaved.** The array is `[N / 4, K / 128, 4, 64]` bytes: for four output columns and 128 `K`
+   values, the 64 bytes of each column. A thread block then reads 256 consecutive bytes instead of 64.
+2. **The 2-bit fields of the two halves of every little-endian 32-bit word alternate.** Field `2 i` is field `i` of the
+   word in the default order, and field `2 i + 1` is field `i + 8`. One E2M1 code is two such fields, sign with high
+   exponent bit and low exponent bit with significand bit. With this order two mask operations and three shifts per word give the
+   selectors of four `prmt` instructions, each of which builds two complete BF16 numbers
+   ([fp4_prepacked_codes.cuh](../../../onnxruntime/contrib_ops/cuda/math/fp4_prepacked_codes.cuh)): 13
+   instructions for eight weights including the scaling, against 17 in the default order and 12 for INT4.
+
+```python
+def spread(half):  # eight 2-bit fields to every other field of a word
+    half = (half | half << 8) & 0x00FF00FF
+    half = (half | half << 4) & 0x0F0F0F0F
+    return (half | half << 2) & 0x33333333
+
+words = codes.view("<u4").reshape(N // 4, 4, K // 128, 16).transpose(0, 2, 1, 3)
+prepacked = (spread(words & 0xFFFF) | spread(words >> 16) << 2).reshape(N, K // 8).view("u1")
+```
+
+H200, a layer of a 6656-wide model (weights streamed from DRAM), all projections together:
+
+| Rows | default order | prepacked | INT4, blocks of 32 |
+| ---: | ---: | ---: | ---: |
+| 8 | 103 us | 86 us | 85 us |
+| 16 | 122 us | 103 us | 104 us |
+
+The results are bit-identical. Devices with less memory bandwidth per compute read as many bytes in both orders. Prepacked
+weights with FP16 activations, or with more than 32 rows, are dequantized as in the default order. The general GEMV of
+section 4 and the native SM120 path do not support them.
+
 ---
 
 ## 3. Dispatch Chain
 
-`MatMulBlockQuantizedFp4Weight::ComputeImpl` tries the cheapest applicable path first:
+`MatMulBlockQuantizedFp4Weight::ComputeImpl` tries the cheapest applicable path first. Before all of them comes the
+tensor-core decode kernel (matmul_block_scaled_fp4_decode.cuh) for `M <= 16`, or `M <= 32` with prepacked weights and BF16
+activations, on SM80 and later with `K % 128 == 0`, `N % 16 == 0` and no bias; `ORT_FP4_DECODE_GEMV=0` turns it off for
+weights in the default order. Then:
 
 ```mermaid
 flowchart TD
@@ -314,6 +356,7 @@ GEMM and the original scale tensor for the other paths.
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `ORT_MATMUL_BLOCK_SCALED_FP4_NATIVE_SM120` | `0` | Enables the opt-in native SM120 NVFP4 x NVFP4 GEMM path when the shape and device guards pass. |
+| `ORT_FP4_DECODE_GEMV` | `1` | Set to `0` to skip the tensor-core decode kernel for up to 16 rows (weights in the default order only). |
 | `ORT_FP4_GEMV_MMA` | `1` | Set to `0` to disable the decode GEMV tensor-core sub-path (`mma.m16n8k16`, SM80+, `K % 128 == 0`) and use the scalar warp-reduction path. |
 | `ORT_FP4_GEMV_ROW_TILING` | `1` | Set to `0` to force `RowsPerBlock == 1` in the scalar decode GEMV. |
 | `ORT_FP4_GEMV_KSPLIT` | `0` | Benchmark override for the tensor-core GEMV K-split value (`1, 2, 4, 8, or 16`). |

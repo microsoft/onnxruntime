@@ -651,6 +651,22 @@ void MakeRandomCase(int64_t m, int64_t n, int64_t k, std::vector<uint8_t>& b, st
   }
 }
 
+// The codes of B in the order of weight_prepacked = 1, field by field as the operator schema describes it.
+std::vector<uint8_t> PrepackCodes(const std::vector<uint8_t>& b, int64_t n, int64_t k) {
+  std::vector<uint8_t> packed(b.size(), 0);
+  for (int64_t row = 0; row < n; ++row) {
+    for (int64_t word = 0; word < k / 8; ++word) {
+      const int64_t source = row * k / 2 + word * 4;
+      const int64_t target = row / 4 * (2 * k) + word / 16 * 256 + row % 4 * 64 + word % 16 * 4;
+      for (int field = 0; field < 16; ++field) {
+        const int from = field % 2 == 0 ? field / 2 : field / 2 + 8;
+        packed[target + field / 4] |= static_cast<uint8_t>(((b[source + from / 4] >> (2 * (from % 4))) & 3) << (2 * (field % 4)));
+      }
+    }
+  }
+  return packed;
+}
+
 }  // namespace
 
 // The BF16 kernel for up to 16 rows, for each of its tile configurations: narrow columns, wide tiles, K split over a thread
@@ -685,19 +701,76 @@ TEST(MatMulBlockQuantizedFp4WeightOpTest, DecodeRowsBf16) {
   }
 }
 
-// Rows for the decode kernel (16), the older GEMV (20) and the dequantized GEMM (70).
+// Prepacked codes in the decode kernel for up to 32 rows, with the tile configurations of narrow columns, wide tiles, a deep K and
+// a mid-sized N, and in the dequantized GEMM: more rows, a bias or FP16 activations.
+TEST(MatMulBlockQuantizedFp4WeightOpTest, PrepackedWeights) {
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "CUDA device is required for MatMulBlockQuantizedFp4Weight.";
+  }
+  constexpr float kGlobalScale = 0.0123f;
+  enum Variant { kBf16,
+                 kBf16Bias,
+                 kFp16 };
+  for (const auto& [n, k] : std::vector<std::pair<int64_t, int64_t>>{{48, 384}, {96, 1280}, {128, 16384}, {8192, 4224}, {32768, 128}}) {
+    for (const auto& [m, variant] : std::vector<std::pair<int64_t, Variant>>{
+             {1, kBf16}, {8, kBf16}, {9, kBf16}, {16, kBf16}, {19, kBf16}, {24, kBf16}, {25, kBf16}, {32, kBf16}, {40, kBf16}, {3, kBf16Bias}, {3, kFp16}}) {
+      if (n * k > 10'000'000 && m != 9 && m != 19 && m != 25) continue;
+      SCOPED_TRACE("N = " + std::to_string(n) + ", K = " + std::to_string(k) + ", M = " + std::to_string(m) +
+                   ", variant " + std::to_string(variant));
+      std::vector<uint8_t> b, weight_scale;
+      std::vector<float> a;
+      std::vector<double> product;
+      MakeRandomCase(m, n, k, b, weight_scale, a, product, kGlobalScale);
+      std::vector<float> expected(product.begin(), product.end());
+      const std::vector<float> bias(n, 1.5f);
+      if (variant == kBf16Bias) {
+        for (float& y : expected) y += 1.5f;
+      }
+
+      OpTester test("MatMulBlockQuantizedFp4Weight", 1, onnxruntime::kMSDomain);
+      test.AddAttribute<int64_t>("weight_prepacked", 1);
+      if (variant == kFp16) {
+        test.AddInput<MLFloat16>("A", {m, k}, FloatsToMLFloat16s(a));
+      } else {
+        test.AddInput<BFloat16>("A", {m, k}, FloatsToBFloat16s(a));
+      }
+      test.AddInput<uint8_t>("B", {n, k / 2}, PrepackCodes(b, n, k), /*is_initializer=*/true);
+      test.AddInput<uint8_t>("weight_scale", {n, k / 16}, weight_scale, /*is_initializer=*/true);
+      test.AddInput<float>("weight_scale_2", {1}, {kGlobalScale}, /*is_initializer=*/true);
+      if (variant == kBf16Bias) {
+        test.AddOptionalInputEdge<float>();  // input_scale
+        test.AddInput<BFloat16>("bias", {n}, FloatsToBFloat16s(bias));
+      }
+      if (variant == kFp16) {
+        test.AddOutput<MLFloat16>("Y", {m, n}, FloatsToMLFloat16s(expected));
+      } else {
+        test.AddOutput<BFloat16>("Y", {m, n}, FloatsToBFloat16s(expected));
+      }
+      // The dequantized weights are rounded to the activation type.
+      test.SetOutputTolerance(m > 32 || variant != kBf16 ? 0.02f : 1e-5f, 1.0f / 128);
+
+      std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+      execution_providers.push_back(DefaultCudaExecutionProvider());
+      test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+    }
+  }
+}
+
+// Rows for the decode kernel (16), the older GEMV (20) and the dequantized GEMM (70), and all of them with prepacked weights.
 TEST(MatMulBlockQuantizedFp4WeightOpTest, SwiGluActivationBf16) {
   if (!HasCudaEnvironment(800)) {
     GTEST_SKIP() << "CUDA device is required for MatMulBlockQuantizedFp4Weight.";
   }
   constexpr int64_t n = 192, k = 256;
   constexpr float kGlobalScale = 0.0625f;
-  for (int64_t m : {5, 16, 20, 70}) {
-    SCOPED_TRACE("M = " + std::to_string(m));
+  for (const auto& [m, prepacked] : std::vector<std::pair<int64_t, bool>>{
+           {5, false}, {16, false}, {20, false}, {70, false}, {5, true}, {16, true}, {20, true}, {30, true}, {70, true}}) {
+    SCOPED_TRACE("M = " + std::to_string(m) + (prepacked ? ", prepacked" : ""));
     std::vector<uint8_t> b, weight_scale;
     std::vector<float> a;
     std::vector<double> product;
     MakeRandomCase(m, n, k, b, weight_scale, a, product, kGlobalScale);
+    if (prepacked) b = PrepackCodes(b, n, k);
     std::vector<float> expected(m * n / 2);
     for (int64_t row = 0; row < m; ++row) {
       for (int64_t col = 0; col < n / 2; ++col) {
@@ -708,6 +781,7 @@ TEST(MatMulBlockQuantizedFp4WeightOpTest, SwiGluActivationBf16) {
 
     OpTester test("MatMulBlockQuantizedFp4Weight", 1, onnxruntime::kMSDomain);
     test.AddAttribute<std::string>("activation", "swiglu");
+    test.AddAttribute<int64_t>("weight_prepacked", prepacked ? 1 : 0);
     test.AddInput<BFloat16>("A", {m, k}, FloatsToBFloat16s(a));
     test.AddInput<uint8_t>("B", {n, k / 2}, b, /*is_initializer=*/true);
     test.AddInput<uint8_t>("weight_scale", {n, k / 16}, weight_scale, /*is_initializer=*/true);
