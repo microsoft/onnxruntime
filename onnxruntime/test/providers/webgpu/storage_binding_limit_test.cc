@@ -5,9 +5,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <numeric>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -27,6 +29,7 @@ namespace {
 class StorageBindingOpTester : public OpTester {
  public:
   using OpTester::GetInputData;
+  using OpTester::GetOutputData;
   using OpTester::OpTester;
   void MarkExecuted() { SetTestFunctionCalled(); }
 };
@@ -192,6 +195,85 @@ class WebGpuStorageBindingTest : public testing::Test {
     EXPECT_TRUE(ep->IsGraphCaptured(0));
   }
 
+#ifndef DISABLE_CONTRIB_OPS
+  void CheckAliasedState(StorageBindingOpTester& test,
+                         const std::unordered_map<std::string, std::string>& aliases,
+                         std::string_view expected_error) {
+    test.MarkExecuted();
+    auto& model = test.BuildModel();
+    ASSERT_STATUS_OK(model.MainGraph().Resolve());
+    const auto bytes = model.ToProto().SerializeAsString();
+    SessionOptions options;
+    ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    InferenceSession session(options, GetEnvironment());
+    ConfigOptions config;
+    // Submit every dispatch so a failed Run cannot hide an unsubmitted state update.
+    ASSERT_STATUS_OK(config.AddConfigEntry(webgpu::options::kMaxNumPendingDispatches, "1"));
+    auto provider = CreateEp(config, 256);
+    auto* ep = provider.get();
+    ASSERT_STATUS_OK(session.RegisterExecutionProvider(std::move(provider)));
+    ASSERT_STATUS_OK(session.Load(bytes.data(), static_cast<int>(bytes.size())));
+    ASSERT_STATUS_OK(session.Initialize());
+    auto allocator = session.GetAllocator(OrtMemoryInfo(WEBGPU_BUFFER, OrtDeviceAllocator, ep->GetDevice()));
+    ASSERT_NE(allocator, nullptr);
+    auto transfer = ep->GetDataTransfer();
+    std::unique_ptr<IOBinding> binding;
+    ASSERT_STATUS_OK(session.NewIOBinding(&binding));
+    std::unordered_map<std::string, OrtValue> state;
+    for (const auto& input : test.GetInputData()) {
+      if (!input.def.Exists()) continue;
+      const auto& name = input.def.Name();
+      auto alias = aliases.find(name);
+      if (alias == aliases.end()) {
+        ASSERT_STATUS_OK(binding->BindInput(name, input.data));
+        continue;
+      }
+      const auto& cpu = input.data.Get<Tensor>();
+      Tensor gpu(cpu.DataType(), cpu.Shape(), allocator);
+      ASSERT_STATUS_OK(transfer->CopyTensor(cpu, gpu));
+      auto& value = state[alias->second];
+      Tensor::InitOrtValue(std::move(gpu), value);
+      ASSERT_STATUS_OK(binding->BindInput(name, value));
+    }
+    ASSERT_EQ(state.size(), aliases.size());
+    for (const auto& output : test.GetOutputData()) {
+      if (!output.def.Exists()) continue;
+      const auto& name = output.def.Name();
+      auto it = state.find(name);
+      if (it == state.end()) {
+        ASSERT_STATUS_OK(binding->BindOutput(name, ep->GetDevice()));
+      } else {
+        ASSERT_STATUS_OK(binding->BindOutput(name, it->second));
+      }
+    }
+    ASSERT_STATUS_OK(binding->SynchronizeInputs());
+    const auto status = session.Run(RunOptions{}, *binding);
+    if (expected_error.empty()) {
+      ASSERT_STATUS_OK(status);
+    } else {
+      ASSERT_EQ(status.Code(), common::StatusCode::NOT_IMPLEMENTED) << status.ErrorMessage();
+      ASSERT_NE(status.ErrorMessage().find(expected_error), std::string::npos) << status.ErrorMessage();
+    }
+
+    // On failure compare with the original inputs, on success with the expected outputs.
+    size_t checked = 0;
+    for (const auto& expected : expected_error.empty() ? test.GetOutputData() : test.GetInputData()) {
+      if (!expected.def.Exists()) continue;
+      const auto& name = expected.def.Name();
+      if (!expected_error.empty() && !aliases.contains(name)) continue;
+      auto it = state.find(expected_error.empty() ? name : aliases.at(name));
+      if (it == state.end()) continue;
+      SCOPED_TRACE(name);
+      const auto& cpu = expected.data.Get<Tensor>();
+      Tensor result(cpu.DataType(), cpu.Shape(), std::make_shared<CPUAllocator>());
+      ASSERT_STATUS_OK(transfer->CopyTensor(it->second.Get<Tensor>(), result));
+      EXPECT_EQ(std::memcmp(cpu.DataRaw(), result.DataRaw(), cpu.SizeInBytes()), 0);
+      ++checked;
+    }
+    EXPECT_EQ(checked, aliases.size());
+  }
+#endif
+
   bool HasFP16() const { return device_.HasFeature(wgpu::FeatureName::ShaderF16); }
 
  private:
@@ -200,13 +282,109 @@ class WebGpuStorageBindingTest : public testing::Test {
 };
 
 #ifndef DISABLE_CONTRIB_OPS
+TEST_F(WebGpuStorageBindingTest, PackedIndexerPreflightPreservesAliasedState) {
+  // A segmented key state makes the update pack nine bindings into eight.
+  // Selection alone needs nine output bindings. Also exercise a QSA capture
+  // whose output consumes all eight bindings while selection still fits.
+  for (const std::string_view stage : {"QsaSelect", "CsaSelect", "QsaCapture"}) {
+    SCOPED_TRACE(stage);
+    const bool csa = stage == "CsaSelect";
+    const bool capture = stage == "QsaCapture";
+    const int head_size = capture ? 64 : 12;
+    const int width = csa ? 2 * head_size : head_size;
+    const int capacity = capture ? 1 : 6;
+    const int selected = capture ? 1 : 512;
+    const std::vector<float> ones(head_size, 1.f), state(capacity * head_size, -7.f), buffer(width, -9.f);
+    StorageBindingOpTester test("PackedSparseAttentionIndexer", 1, kMSDomain);
+    test.AddAttribute("policy_mode", std::string(csa ? "csa" : "qsa"));
+    test.AddAttribute<int64_t>("compress_ratio", 1);
+    test.AddAttribute<int64_t>("state_capacity", capacity);
+    test.AddAttribute<int64_t>(csa ? "index_topk" : "token_budget", selected);
+    test.AddInput<float>("query", {1, head_size}, ones);
+    test.AddInput<float>("key", {1, width}, std::vector<float>(width, 2.f));
+    test.AddInput<float>("query_norm_weight", {head_size}, ones);
+    test.AddInput<float>("key_norm_weight", {head_size}, ones);
+    test.AddInput<float>("cos_cache", {2, 2}, {1, 1, 1, 1});
+    test.AddInput<float>("sin_cache", {2, 2}, {0, 0, 0, 0});
+    test.AddInput<int32_t>("cumulative_sequence_lengths", {2}, {0, 1});
+    test.AddInput<int32_t>("past_sequence_lengths", {1}, {0});
+    if (csa) {
+      test.AddInput<float>("gate", {1, width}, std::vector<float>(width, 0.f));
+      test.AddInput<float>("position_bias", {1, width}, std::vector<float>(width, 0.f));
+      test.AddInput<float>("head_weights", {1, 1}, {1.f});
+      test.AddInput<int64_t>("position_ids", {1}, {0});
+    } else {
+      test.AddOptionalInputEdge<float>();
+      test.AddOptionalInputEdge<float>();
+      test.AddOptionalInputEdge<float>();
+      test.AddOptionalInputEdge<int64_t>();
+    }
+    test.AddInput<float>("past_key_state", {1, capacity, head_size}, state);
+    test.AddInput<float>("past_kv_buffer", {1, 1, width}, buffer);
+    if (csa) {
+      test.AddInput<float>("past_gate_buffer", {1, 1, width}, buffer);
+    } else {
+      test.AddOptionalInputEdge<float>();
+    }
+    test.AddInput<int32_t>("past_state_lengths", {1, 2}, {0, 0});
+    if (capture) {
+      test.AddAttribute<int64_t>("state_update_capacity", 8);
+      test.AddInput<int32_t>("state_update_capture_count", {1}, {1});
+    }
+    test.AddOutput<int32_t>("selected_indices", {1, selected}, std::vector<int32_t>(selected, 0));
+    test.AddOutput<int32_t>("selected_counts", {1}, {0});
+    test.AddOutput<float>("present_key_state", {1, capacity, head_size}, state);
+    test.AddOutput<float>("present_kv_buffer", {1, 1, width}, buffer);
+    if (csa) {
+      test.AddOutput<float>("present_gate_buffer", {1, 1, width}, buffer);
+    } else {
+      test.AddOptionalOutputEdge<float>();
+    }
+    test.AddOutput<int32_t>("present_state_lengths", {1, 2}, {0, 0});
+    if (capture) {
+      test.AddOutput<float>("state_update", {1, 8, head_size}, std::vector<float>(8 * head_size, 0.f));
+    }
+
+    std::unordered_map<std::string, std::string> aliases{{"past_key_state", "present_key_state"},
+                                                         {"past_kv_buffer", "present_kv_buffer"},
+                                                         {"past_state_lengths", "present_state_lengths"}};
+    if (csa) aliases.emplace("past_gate_buffer", "present_gate_buffer");
+    CheckAliasedState(test, aliases, stage);
+  }
+}
+
+TEST_F(WebGpuStorageBindingTest, SparsePagedAttentionPreflightPreservesAliasedCaches) {
+  if (!HasFP16()) GTEST_SKIP() << "Requires shader-f16";
+  // Three bindings per cache leave two for scatter after packing K and V.
+  // Main attention still needs at least three for query, metadata and output.
+  StorageBindingOpTester test("SparsePagedAttention", 1, kMSDomain);
+  test.AddAttribute<int64_t>("num_heads", 1);
+  test.AddAttribute<int64_t>("kv_num_heads", 1);
+  const std::vector<MLFloat16> cache(3 * 16 * 8, MLFloat16(-7.f));
+  test.AddInput<MLFloat16>("query", {1, 8}, std::vector<MLFloat16>(8, MLFloat16(0.f)));
+  test.AddInput<MLFloat16>("key", {1, 8}, std::vector<MLFloat16>(8, MLFloat16(2.f)));
+  test.AddInput<MLFloat16>("value", {1, 8}, std::vector<MLFloat16>(8, MLFloat16(3.f)));
+  test.AddInput<MLFloat16>("key_cache", {3, 16, 1, 8}, cache);
+  test.AddInput<MLFloat16>("value_cache", {3, 16, 1, 8}, cache);
+  test.AddInput<int32_t>("cumulative_sequence_length", {2}, {0, 1});
+  test.AddInput<int32_t>("past_seqlens", {1}, {0});
+  test.AddInput<int32_t>("block_table", {1, 1}, {0});
+  test.AddInput<int32_t>("slot_mapping", {1}, {0});
+  test.AddInput<int32_t>("selected_indices", {1, 1}, {0});
+  test.AddInput<int32_t>("selected_counts", {1}, {1});
+  test.AddOutput<MLFloat16>("output", {1, 8}, std::vector<MLFloat16>(8, MLFloat16(3.f)));
+  test.AddOutput<MLFloat16>("key_cache_out", {3, 16, 1, 8}, cache);
+  test.AddOutput<MLFloat16>("value_cache_out", {3, 16, 1, 8}, cache);
+  CheckAliasedState(test, {{"key_cache", "key_cache_out"}, {"value_cache", "value_cache_out"}},
+                    "SparsePagedAttentionMain");
+}
+
 TEST_F(WebGpuStorageBindingTest, AttentionPreflightPreservesAliasedCaches) {
   // All full-size floats occupy one binding each. Only the three int32
   // inputs can share a binding, and only when (max_selected + 2) * 4 fits.
   for (int width : {64, 62}) {
     SCOPED_TRACE(width);
     StorageBindingOpTester test("DynamicSparseAttention", 1, kMSDomain);
-    test.MarkExecuted();
     test.AddAttribute<int64_t>("num_heads", 1);
     test.AddAttribute<int64_t>("kv_num_heads", 1);
     test.AddAttribute<int64_t>("local_window_size", 1);
@@ -234,58 +412,8 @@ TEST_F(WebGpuStorageBindingTest, AttentionPreflightPreservesAliasedCaches) {
     test.AddOutput<float>("present_key", {1, 1, 1, 64}, std::vector<float>(64, 2.f));
     test.AddOutput<float>("present_value", {1, 1, 1, 64}, std::vector<float>(64, 3.f));
 
-    auto& model = test.BuildModel();
-    ASSERT_STATUS_OK(model.MainGraph().Resolve());
-    const std::string bytes = model.ToProto().SerializeAsString();
-    SessionOptions options;
-    ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
-    InferenceSession session(options, GetEnvironment());
-    auto provider = CreateEp({}, 256);
-    auto* ep = provider.get();
-    ASSERT_STATUS_OK(session.RegisterExecutionProvider(std::move(provider)));
-    ASSERT_STATUS_OK(session.Load(bytes.data(), static_cast<int>(bytes.size())));
-    ASSERT_STATUS_OK(session.Initialize());
-    auto allocator = session.GetAllocator(OrtMemoryInfo(WEBGPU_BUFFER, OrtDeviceAllocator, ep->GetDevice()));
-    ASSERT_NE(allocator, nullptr);
-    auto transfer = ep->GetDataTransfer();
-    std::unique_ptr<IOBinding> binding;
-    ASSERT_STATUS_OK(session.NewIOBinding(&binding));
-    OrtValue caches[2];
-    for (const auto& input : test.GetInputData()) {
-      if (!input.def.Exists()) continue;
-      const auto& name = input.def.Name();
-      if (name == "past_key" || name == "past_value") {
-        const auto& cpu = input.data.Get<Tensor>();
-        Tensor gpu(cpu.DataType(), cpu.Shape(), allocator);
-        ASSERT_STATUS_OK(transfer->CopyTensor(cpu, gpu));
-        auto& cache = caches[name == "past_key" ? 0 : 1];
-        Tensor::InitOrtValue(std::move(gpu), cache);
-        ASSERT_STATUS_OK(binding->BindInput(name, cache));
-      } else {
-        ASSERT_STATUS_OK(binding->BindInput(name, input.data));
-      }
-    }
-    ASSERT_STATUS_OK(binding->BindOutput("output", ep->GetDevice()));
-    ASSERT_STATUS_OK(binding->BindOutput("present_key", caches[0]));
-    ASSERT_STATUS_OK(binding->BindOutput("present_value", caches[1]));
-    ASSERT_STATUS_OK(binding->SynchronizeInputs());
-    const auto status = session.Run(RunOptions{}, *binding);
-    if (width == 64) {
-      EXPECT_EQ(status.Code(), common::StatusCode::NOT_IMPLEMENTED) << status.ErrorMessage();
-      EXPECT_NE(status.ErrorMessage().find("9 after eligible input packing"), std::string::npos);
-    } else {
-      ASSERT_STATUS_OK(status);
-    }
-    for (int i = 0; i < 2; ++i) {
-      const auto& gpu = caches[i].Get<Tensor>();
-      Tensor result(gpu.DataType(), gpu.Shape(), std::make_shared<CPUAllocator>());
-      ASSERT_STATUS_OK(transfer->CopyTensor(gpu, result));
-      const float expected = width == 64 ? (i == 0 ? -7.f : -9.f) : (i == 0 ? 2.f : 3.f);
-      SCOPED_TRACE(i);
-      for (float value : result.DataAsSpan<float>()) {
-        ASSERT_EQ(value, expected);
-      }
-    }
+    CheckAliasedState(test, {{"past_key", "present_key"}, {"past_value", "present_value"}},
+                      width == 64 ? "9 after eligible input packing" : "");
   }
 }
 #endif
