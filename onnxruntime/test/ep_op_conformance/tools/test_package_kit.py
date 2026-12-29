@@ -75,7 +75,7 @@ class KitTest(unittest.TestCase):
             for definitions in (ROOT / "definitions").glob("*.json")
             for case in json.loads(definitions.read_text(encoding="utf-8"))["cases"]
         }
-        self.assertEqual({path.name for path in (output / "cases").iterdir()}, expected_cases)
+        self.assertEqual({path.name for path in (output / "cases").iterdir()}, expected_cases | {"cases.json"})
         self.assertFalse(list(output.rglob("*.py")))
         self.assertFalse(list(output.rglob("*.dll")))
 
