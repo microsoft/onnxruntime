@@ -162,8 +162,9 @@ Builds that don't run the unit tests have two options:
 
 - Packaging builds don't need the unit tests, and set `onnxruntime_BUILD_UNIT_TESTS=OFF`.
 - Builds that compile the unit tests without running them can set
-  `onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES=OFF`. The full and training Android AAR builds do this, because
-  they publish test executables.
+  `onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES=OFF`. The full and training Android AAR builds do this. They keep
+  the unit tests on so that they can publish `onnxruntime_perf_test` and `onnx_test_runner`, but they don't publish or
+  run `onnxruntime_provider_test`.
 
 Some Azure packaging builds still build the unit tests without onnx installed, and need one of these changes (or the
 packages) once they run with this default: the Linux C API packaging (including `c-api-linux-cpu.yml`), Node.js
