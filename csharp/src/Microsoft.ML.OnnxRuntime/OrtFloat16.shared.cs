@@ -428,9 +428,9 @@ namespace Microsoft.ML.OnnxRuntime
         }
 
         /// <summary>
-        /// Compares values of two Float16 for binary equality.
+        /// Compares values of two Float16 for equality.
         /// If either of the values is NaN, this will return false.
-        ///
+        /// Positive and negative zero are equal.
         /// </summary>
         /// <param name="left">left hand side</param>
         /// <param name="right">right hand side</param>
@@ -443,7 +443,7 @@ namespace Microsoft.ML.OnnxRuntime
                 return false;
             }
 
-            return left.value == right.value;
+            return left.value == right.value || AreZero(left, right);
         }
 
         /// <summary>
@@ -1053,9 +1053,9 @@ namespace Microsoft.ML.OnnxRuntime
         }
 
         /// <summary>
-        /// Compares values of two BFloat16 for binary equality.
+        /// Compares values of two BFloat16 for equality.
         /// If either of the values is NaN, this will return false.
-        ///
+        /// Positive and negative zero are equal.
         /// </summary>
         /// <param name="left">left hand side</param>
         /// <param name="right">right hand side</param>
@@ -1068,7 +1068,7 @@ namespace Microsoft.ML.OnnxRuntime
                 return false;
             }
 
-            return left.value == right.value;
+            return left.value == right.value || AreZero(left, right);
         }
 
         /// <summary>
