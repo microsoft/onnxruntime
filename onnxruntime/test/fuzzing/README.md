@@ -65,4 +65,8 @@ over that. To reproduce one crash, pass its input file to the fuzzer:
 onnxruntime_libfuzzer_fuzz.exe crash-<sha1>
 ```
 
+`onnxruntime_single_op_libfuzzer` decodes its inputs with the operator table in `single_op_libfuzzer.cc`, so a crash
+input builds the same graph only with the version of that file that found it. Set the `ORT_FUZZ_PRINT_GRAPH`
+environment variable to print the graph that an input builds.
+
 The `win-ci-fuzz-testing.yml` Azure Pipelines pipeline runs each target nightly and keeps the corpora between runs.

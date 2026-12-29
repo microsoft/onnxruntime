@@ -242,9 +242,12 @@ if (onnxruntime_FUZZ_ENABLED)
         target_link_libraries(onnxruntime_proto_libfuzzer PRIVATE
             onnx_proto protobuf-mutator protobuf-mutator-libfuzzer ${PROTOBUF_LIB})
 
-        # Single-operator graphs built with the Model Editor API, as WebNN builds them -> one inference run.
-        message(STATUS "Building libFuzzer-based single operator fuzzer")
-        onnxruntime_add_libfuzzer_executable(onnxruntime_single_op_libfuzzer
-            ${LIBFUZZER_COMMON_SRC} "${SEC_FUZZ_ROOT}/ort_libfuzzer/single_op_libfuzzer.cc")
+        # Single-operator graphs built with the Model Editor API, as WebNN builds them -> one inference run. Minimal
+        # builds do not include the Model Editor API.
+        if (NOT onnxruntime_MINIMAL_BUILD)
+            message(STATUS "Building libFuzzer-based single operator fuzzer")
+            onnxruntime_add_libfuzzer_executable(onnxruntime_single_op_libfuzzer
+                ${LIBFUZZER_COMMON_SRC} "${SEC_FUZZ_ROOT}/ort_libfuzzer/single_op_libfuzzer.cc")
+        endif()
     endif()
 endif()
