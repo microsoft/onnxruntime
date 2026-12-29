@@ -573,6 +573,21 @@ TEST(CausalConvWithStateTest, CpuRejectsStateLengthAboveIntMax) {
   test.Run(OpTester::ExpectResult::kExpectFailure, "state length must be <= INT_MAX", {}, nullptr, &providers);
 }
 
+TEST(CausalConvWithStateTest, CpuRejectsBatchSizeAboveIntMax) {
+  // A batch of 2^32 + 1 would wrap to 1 if narrowed to int; L = 0 keeps the input empty.
+  constexpr int64_t batch_size = (int64_t{1} << 32) + 1;
+  OpTester test("CausalConvWithState", 1, kMSDomain);
+  test.AddShapeToTensorData(false);
+  test.AddInput<float>("input", {batch_size, 1, 0}, {});
+  test.AddInput<float>("weight", {1, 1, 2}, {1.0f, 1.0f});
+  test.AddOutput<float>("output", {batch_size, 1, 0}, {});
+  test.AddOutput<float>("present", {1, 1, 1}, {0.0f});
+  std::vector<std::unique_ptr<IExecutionProvider>> providers;
+  providers.push_back(DefaultCpuExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectFailure, "batch size and channels must be <= INT_MAX", {}, nullptr,
+           &providers);
+}
+
 TEST(CausalConvWithStateTest, EmptyTrailingStateUpdateOutputIsOmitted) {
   OpTester test("CausalConvWithState", 1, kMSDomain);
   test.AddAttribute<std::string>("activation", "none");

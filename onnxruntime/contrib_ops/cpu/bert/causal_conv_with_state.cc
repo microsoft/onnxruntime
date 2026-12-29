@@ -289,6 +289,9 @@ Status CausalConvWithState<T>::Compute(OpKernelContext* context) const {
           state_window_, input_shape, pad, past_state_tensor, state_shape,
           "CausalConvWithState"));
     } else {
+      ORT_RETURN_IF_NOT(batch_size <= std::numeric_limits<int>::max() &&
+                            channels <= std::numeric_limits<int>::max(),
+                        "CausalConvWithState batch size and channels must be <= INT_MAX");
       ORT_RETURN_IF_ERROR(causal_conv_with_state_helper::CheckInputs(
           state_window_, static_cast<int>(batch_size), static_cast<int>(channels),
           pad, past_state_tensor, state_shape, "CausalConvWithState"));
