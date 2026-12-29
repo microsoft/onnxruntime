@@ -3,8 +3,10 @@
 
 #ifdef USE_WEBGPU
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -200,7 +202,26 @@ void RunNormalCases(gsl::span<const NormalCase> cases) {
   }
 }
 
-void RunUniformCases(gsl::span<const UniformCase> cases) {
+void ProbeFp16SubnormalSupport(bool& preserved) {
+  preserved = false;
+  // Check provider availability before constructing OpTester because ~BaseTester() traps in Debug builds if unrun.
+  auto provider = CreateWebGpuProvider(/*enable_int64=*/false);
+  if (!provider) {
+    GTEST_SKIP() << "WebGPU execution provider is not available.";
+  }
+  OpTester test("Cast", 21);
+  test.AddAttribute<int64_t>("to", static_cast<int64_t>(TensorProto::FLOAT16));
+  test.AddInput<float>("X", {1}, {-std::ldexp(1.0f, -20)});
+  test.AddOutput<MLFloat16>("Y", {1}, {MLFloat16(0.0f)});
+  test.SetCustomOutputVerifier([&preserved](const std::vector<OrtValue>& fetches, const std::string& provider_type) {
+    ASSERT_EQ(provider_type, kWebGpuExecutionProvider);
+    ASSERT_EQ(fetches.size(), 1u);
+    preserved = fetches[0].Get<Tensor>().Data<MLFloat16>()[0].ToFloat() != 0.0f;
+  });
+  RunOnWebGpu(test, std::move(provider));
+}
+
+void RunUniformCases(gsl::span<const UniformCase> cases, bool fp16_subnormals_preserved = true) {
   for (const auto& tc : cases) {
     SCOPED_TRACE(tc.name);
     // Check provider availability before constructing OpTester because ~BaseTester() traps in Debug builds if unrun.
@@ -240,7 +261,51 @@ void RunUniformCases(gsl::span<const UniformCase> cases) {
         ASSERT_LT(v, tc.high);
       }
 
-      if (expected_size >= 1024 && (tc.high - tc.low) >= 0.1f) {
+      const double low_d = static_cast<double>(tc.low);
+      const double high_d = static_cast<double>(tc.high);
+      const double span = high_d - low_d;
+      const double max_abs = std::max(std::abs(low_d), std::abs(high_d));
+      const double approx_ulp =
+          (tc.expected_dtype == TensorProto::FLOAT16)
+              ? std::max(std::ldexp(1.0, -24), std::ldexp(max_abs, -10))
+              : std::max(static_cast<double>(std::numeric_limits<float>::denorm_min()), std::ldexp(max_abs, -23));
+      const bool is_fp16_subnormal_only =
+          (tc.expected_dtype == TensorProto::FLOAT16) && (max_abs <= std::ldexp(1.0, -14));
+
+      if (is_fp16_subnormal_only && fp16_subnormals_preserved && expected_size >= 1024) {
+        const float min_normal = std::ldexp(1.0f, -14);
+        size_t subnormal_count = 0;
+        for (float v : values) {
+          const float av = std::abs(v);
+          if (av > 0.0f && av < min_normal) {
+            ++subnormal_count;
+          }
+        }
+        EXPECT_GT(subnormal_count, 0u);
+
+        std::vector<float> sorted = values;
+        std::sort(sorted.begin(), sorted.end());
+        const size_t distinct_count = static_cast<size_t>(std::unique(sorted.begin(), sorted.end()) - sorted.begin());
+        EXPECT_GT(distinct_count, 64u);
+      }
+
+      if (tc.low < 0.0f && tc.high > 0.0f && expected_size >= 128 &&
+          -low_d >= 0.05 * span && high_d >= 0.05 * span && span >= 16.0 * approx_ulp) {
+        size_t neg_count = 0;
+        size_t pos_count = 0;
+        for (float v : values) {
+          if (v < 0.0f) {
+            ++neg_count;
+          } else if (v > 0.0f) {
+            ++pos_count;
+          }
+        }
+        EXPECT_GT(neg_count, 0u);
+        EXPECT_GT(pos_count, 0u);
+      }
+
+      if (expected_size >= 1024 && span >= 16.0 * approx_ulp &&
+          (!is_fp16_subnormal_only || fp16_subnormals_preserved)) {
         double sum = 0.0;
         for (float v : values) {
           sum += static_cast<double>(v);
@@ -254,12 +319,11 @@ void RunUniformCases(gsl::span<const UniformCase> cases) {
         }
         const double sample_std = std::sqrt(sq_diff_sum / static_cast<double>(expected_size));
 
-        const double expected_mean = 0.5 * (static_cast<double>(tc.low) + static_cast<double>(tc.high));
-        const double expected_std = (static_cast<double>(tc.high) - static_cast<double>(tc.low)) / std::sqrt(12.0);
-        const double mean_tol = 5.0 * expected_std / std::sqrt(static_cast<double>(expected_size)) +
-                                (tc.expected_dtype == TensorProto::FLOAT16 ? 0.02 : 0.0);
-        const double std_tol = 5.0 * expected_std / std::sqrt(2.0 * static_cast<double>(expected_size)) +
-                               (tc.expected_dtype == TensorProto::FLOAT16 ? 0.02 : 0.0);
+        const double expected_mean = 0.5 * (low_d + high_d);
+        const double expected_std = span / std::sqrt(12.0);
+        const double mean_tol = 5.0 * expected_std / std::sqrt(static_cast<double>(expected_size)) + 2.0 * approx_ulp;
+        const double std_tol =
+            5.0 * expected_std / std::sqrt(2.0 * static_cast<double>(expected_size)) + 2.0 * approx_ulp;
         EXPECT_NEAR(sample_mean, expected_mean, mean_tol);
         EXPECT_NEAR(sample_std, expected_std, std_tol);
       }
@@ -321,12 +385,20 @@ TEST(WebGpuRandomTest, RandomUniformAndLike) {
       {"UniformLike_Empty", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {2, 0}, 0.0f, 1.0f, 104.0f},
       // Endpoint regression ensuring scaled/rounded results never hit the excluded upper bound `high`.
       {"Uniform_FP32_AdjacentBounds", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {4096}, 1.0f, std::nextafter(1.0f, 2.0f), 105.0f},
+      // Overflow-span regressions where `high - low` exceeds FLT_MAX while both bounds are finite.
+      {"Uniform_FP32_OverflowSpan", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {4096}, -2e38f, 2e38f, 107.0f},
+      {"UniformLike_FP32_OverflowSpan_Unaligned", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {4095}, -2e38f, 2e38f, 107.0f},
   };
   RunUniformCases(cases);
 }
 
 // Separate FP16 cases so non-ShaderF16 adapters that unwind on skip still run all FP32 cases above.
 TEST(WebGpuRandomTest, RandomUniformAndLikeFP16) {
+  bool fp16_subnormals_preserved = false;
+  ProbeFp16SubnormalSupport(fp16_subnormals_preserved);
+  if (::testing::Test::IsSkipped()) {
+    return;
+  }
   const std::vector<UniformCase> cases = {
       {"Uniform_FP16_Vectorized_Opset7", 7, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {256, 256}, -5.0f, 5.0f, 312.0f},
       {"Uniform_FP16_Vectorized_Opset22", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {256, 256}, 0.0f, 8.0f, 789.0f},
@@ -338,8 +410,17 @@ TEST(WebGpuRandomTest, RandomUniformAndLikeFP16) {
       {"Uniform_FP16_AdjacentBounds", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {4096}, 1.0f, 1.0f + 1.0f / 1024.0f, 107.0f},
       {"Uniform_FP16_NegativeToZero", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {256, 256}, -1.0f, 0.0f, 108.0f},
       {"UniformLike_FP16_UnitInterval_Unaligned", 22, LikeInputType::kFloat16, std::nullopt, TensorProto::FLOAT16, {255, 255}, 0.0f, 1.0f, 109.0f},
+      // Lower-bound rounding regressions ensuring FP16 casts never round below `low`.
+      {"Uniform_FP16_NarrowAboveOne", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {16}, 1.0001f, 1.001f, 107.0f},
+      {"UniformLike_FP16_NarrowAboveOne_Unaligned", 22, LikeInputType::kFloat16, std::nullopt, TensorProto::FLOAT16, {15}, 1.0001f, 1.001f, 107.0f},
+      {"Uniform_FP16_NonExactDecimalBounds", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {256, 256}, 0.1f, 0.2f, 107.0f},
+      {"UniformLike_FP16_NonExactDecimalBounds_Unaligned", 22, LikeInputType::kFloat16, std::nullopt, TensorProto::FLOAT16, {255, 255}, 0.1f, 0.2f, 107.0f},
+      // Subnormal-preservation and FTZ-safe zero-exclusion regressions.
+      {"Uniform_FP16_SubnormalToZero", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {4096}, -std::ldexp(1.0f, -14), 0.0f, 107.0f},
+      {"UniformLike_FP16_SubnormalToZero_Unaligned", 22, LikeInputType::kFloat16, std::nullopt, TensorProto::FLOAT16, {4095}, -std::ldexp(1.0f, -14), 0.0f, 107.0f},
+      {"Uniform_FP16_PositiveSubnormalLower", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {4096}, std::ldexp(1.0f, -20), 1.0f, 107.0f},
   };
-  RunUniformCases(cases);
+  RunUniformCases(cases, fp16_subnormals_preserved);
 }
 
 TEST(WebGpuRandomTest, SeedDeterminismVectorScalarEquivalenceAndRunProgression) {

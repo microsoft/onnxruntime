@@ -37,25 +37,23 @@ TensorShape ParseShapeAttribute(const OpKernelInfo& info) {
   return TensorShape(shape_dims);
 }
 
-float StepDownFloat16(MLFloat16 value, float low) noexcept {
+float StepDownFloat16(MLFloat16 value) noexcept {
   constexpr uint16_t kSignMask = 0x8000u;
   constexpr uint16_t kPosInfBits = 0x7C00u;
-  constexpr uint16_t kMaxFiniteBits = 0x7BFFu;     // +65504.0
-  constexpr uint16_t kMinFiniteBits = 0xFBFFu;     // -65504.0
-  constexpr uint16_t kNegMinNormalBits = 0x8400u;  // -2^-14
-  constexpr uint16_t kNegMinSubnormalBits = 0x8001u;
+  constexpr uint16_t kMaxFiniteBits = 0x7BFFu;        // +65504.0
+  constexpr uint16_t kMinFiniteBits = 0xFBFFu;        // -65504.0
+  constexpr uint16_t kNegMinSubnormalBits = 0x8001u;  // -2^-24
 
   const uint16_t bits = value.val;
   if (bits == kPosInfBits) {
     return MLFloat16::FromBits(kMaxFiniteBits).ToFloat();
   }
   if ((bits & static_cast<uint16_t>(~kSignMask)) == 0u) {
-    // Prefer the largest negative normal when it is within [low, 0) so FTZ GPUs do not flush it back to 0.
-    const float neg_min_normal = MLFloat16::FromBits(kNegMinNormalBits).ToFloat();
-    return (low <= neg_min_normal) ? neg_min_normal : MLFloat16::FromBits(kNegMinSubnormalBits).ToFloat();
+    return MLFloat16::FromBits(kNegMinSubnormalBits).ToFloat();
   }
   if ((bits & kSignMask) == 0u) {
-    return MLFloat16::FromBits(static_cast<uint16_t>(bits - 1u)).ToFloat();
+    const uint16_t prev_bits = static_cast<uint16_t>(bits - 1u);
+    return (prev_bits == 0u) ? 0.0f : MLFloat16::FromBits(prev_bits).ToFloat();
   }
   if (bits >= kMinFiniteBits) {
     return MLFloat16::FromBits(kMinFiniteBits).ToFloat();
@@ -63,17 +61,96 @@ float StepDownFloat16(MLFloat16 value, float low) noexcept {
   return MLFloat16::FromBits(static_cast<uint16_t>(bits + 1u)).ToFloat();
 }
 
-float ComputeUniformMaxValue(float low, float high, int32_t dtype) noexcept {
+float StepUpFloat16(MLFloat16 value) noexcept {
+  constexpr uint16_t kSignMask = 0x8000u;
+  constexpr uint16_t kNegInfBits = 0xFC00u;
+  constexpr uint16_t kMaxFiniteBits = 0x7BFFu;        // +65504.0
+  constexpr uint16_t kMinFiniteBits = 0xFBFFu;        // -65504.0
+  constexpr uint16_t kPosMinSubnormalBits = 0x0001u;  // +2^-24
+
+  const uint16_t bits = value.val;
+  if (bits == kNegInfBits) {
+    return MLFloat16::FromBits(kMinFiniteBits).ToFloat();
+  }
+  if ((bits & static_cast<uint16_t>(~kSignMask)) == 0u) {
+    return MLFloat16::FromBits(kPosMinSubnormalBits).ToFloat();
+  }
+  if ((bits & kSignMask) != 0u) {
+    const uint16_t next_bits = static_cast<uint16_t>(bits - 1u);
+    return (next_bits == kSignMask) ? 0.0f : MLFloat16::FromBits(next_bits).ToFloat();
+  }
+  if (bits >= kMaxFiniteBits) {
+    return MLFloat16::FromBits(kMaxFiniteBits).ToFloat();
+  }
+  return MLFloat16::FromBits(static_cast<uint16_t>(bits + 1u)).ToFloat();
+}
+
+struct UniformParams {
+  float scale;
+  float bias;
+  float min_val;
+  float max_val;
+  float zero_replacement;
+  bool use_lerp;
+};
+
+UniformParams ComputeUniformParams(float low, float high, int32_t dtype) noexcept {
+  UniformParams params{
+      /*scale=*/high - low,
+      /*bias=*/low,
+      /*min_val=*/-std::numeric_limits<float>::infinity(),
+      /*max_val=*/std::numeric_limits<float>::infinity(),
+      /*zero_replacement=*/0.0f,
+      /*use_lerp=*/false,
+  };
   if (!std::isfinite(low) || !std::isfinite(high) || !(low < high)) {
-    return std::numeric_limits<float>::infinity();
+    return params;
   }
+
+  const float span = high - low;
+  if (std::isfinite(span)) {
+    params.use_lerp = false;
+    params.scale = span;
+    params.bias = low;
+  } else {
+    params.use_lerp = true;
+    params.scale = high;
+    params.bias = low;
+  }
+
+  float min_normal = std::numeric_limits<float>::min();
   if (dtype == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16) {
-    const MLFloat16 high_f16(high);
-    const float max_below_high = (high_f16.ToFloat() < high) ? high_f16.ToFloat() : StepDownFloat16(high_f16, low);
-    const float low_f16 = MLFloat16(low).ToFloat();
-    return std::max(max_below_high, low_f16);
+    constexpr float kMaxF16 = 65504.0f;
+    constexpr float kMinF16 = -65504.0f;
+    min_normal = MLFloat16::FromBits(0x0400u).ToFloat();  // 2^-14
+    if (low <= kMaxF16 && high > kMinF16) {
+      const MLFloat16 low_f16(low);
+      const float cand_min = (low_f16.IsFinite() && low_f16.ToFloat() >= low)
+                                 ? ((low_f16.ToFloat() == 0.0f) ? 0.0f : low_f16.ToFloat())
+                                 : StepUpFloat16(low_f16);
+      const MLFloat16 high_f16(high);
+      const float cand_max = (high_f16.IsFinite() && high_f16.ToFloat() < high)
+                                 ? ((high_f16.ToFloat() == 0.0f) ? 0.0f : high_f16.ToFloat())
+                                 : StepDownFloat16(high_f16);
+      if (cand_min <= cand_max) {
+        params.min_val = cand_min;
+        params.max_val = cand_max;
+      }
+    }
+  } else {
+    params.min_val = (low == 0.0f) ? 0.0f : low;
+    params.max_val = std::nextafter(high, low);
   }
-  return std::nextafter(high, low);
+
+  // Only replace values that flush to zero on FTZ GPUs when 0 is excluded from [low, high)
+  // and a normal representable replacement exists within [low, high).
+  if (high <= 0.0f && params.max_val > -min_normal && low <= -min_normal && -min_normal < high) {
+    params.zero_replacement = -min_normal;
+  } else if (low > 0.0f && params.min_val < min_normal && low <= min_normal && min_normal < high) {
+    params.zero_replacement = min_normal;
+  }
+
+  return params;
 }
 
 }  // namespace
@@ -155,7 +232,7 @@ ONNX_OPERATOR_KERNEL_EX(
     RandomUniformLike);
 
 Status RandomProgram::GenerateShaderCode(ShaderHelper& sh) const {
-  const auto& output = sh.AddOutput("output", ShaderUsage::UseValueTypeAlias);
+  const auto& output = sh.AddOutput("output", ShaderUsage::UseElementTypeAlias);
   const bool vectorized = NumberOfComponents(Outputs()[0].var_type) == 4;
 
   // WGSL lacks a 64-bit integer type, so compute the 32x32->64-bit unsigned product for
@@ -212,25 +289,37 @@ fn philox4x32_10(counter: vec4<u32>, key_in: vec2<u32>) -> vec4<u32> {
          << "                    radius1 * sin(theta1),\n"
          << "                    radius2 * cos(theta2),\n"
          << "                    radius2 * sin(theta2));\n"
-         << "  let values = z * uniforms.scale + uniforms.bias;\n";
+         << "  let out_values = vec4<output_element_t>(z * uniforms.scale + uniforms.bias);\n";
   } else {
-    body << "  let u = vec4<f32>(r >> vec4<u32>(8u)) * (1.0 / 16777216.0);\n"
-         << "  let values = min(u * uniforms.scale + uniforms.bias, vec4<f32>(uniforms.max_val));\n";
+    body << "  let u = vec4<f32>(r >> vec4<u32>(8u)) * (1.0 / 16777216.0);\n";
+    if (use_lerp_) {
+      body << "  let raw = (vec4<f32>(1.0) - u) * uniforms.bias + u * uniforms.scale;\n";
+    } else {
+      body << "  let raw = u * uniforms.scale + uniforms.bias;\n";
+    }
+    body << "  let clamped = min(max(raw, vec4<f32>(uniforms.min_val)), vec4<f32>(uniforms.max_val));\n";
+    if (has_zero_replacement_) {
+      body << "  let converted = vec4<output_element_t>(clamped);\n"
+           << "  let out_values = select(converted, vec4<output_element_t>(output_element_t(uniforms.zero_replacement)),\n"
+           << "                          vec4<f32>(converted) == vec4<f32>(0.0));\n";
+    } else {
+      body << "  let out_values = vec4<output_element_t>(clamped);\n";
+    }
   }
 
   if (vectorized) {
-    body << "  " << output.SetByOffset("global_idx", "output_value_t(values)") << "\n";
+    body << "  " << output.SetByOffset("global_idx", "out_values") << "\n";
   } else {
     body << "  let base = global_idx * 4u;\n"
-         << "  " << output.SetByOffset("base", "output_value_t(values.x)") << "\n"
+         << "  " << output.SetByOffset("base", "out_values.x") << "\n"
          << "  if (base + 1u < uniforms.output_size) {\n"
-         << "    " << output.SetByOffset("base + 1u", "output_value_t(values.y)") << "\n"
+         << "    " << output.SetByOffset("base + 1u", "out_values.y") << "\n"
          << "  }\n"
          << "  if (base + 2u < uniforms.output_size) {\n"
-         << "    " << output.SetByOffset("base + 2u", "output_value_t(values.z)") << "\n"
+         << "    " << output.SetByOffset("base + 2u", "out_values.z") << "\n"
          << "  }\n"
          << "  if (base + 3u < uniforms.output_size) {\n"
-         << "    " << output.SetByOffset("base + 3u", "output_value_t(values.w)") << "\n"
+         << "    " << output.SetByOffset("base + 3u", "out_values.w") << "\n"
          << "  }\n";
   }
 
@@ -260,7 +349,10 @@ Status RandomBase::ComputeRandom(ComputeContext& context,
                                  RandomDistribution distribution,
                                  float scale,
                                  float bias,
-                                 float max_val) const {
+                                 float min_val,
+                                 float max_val,
+                                 float zero_replacement,
+                                 bool use_lerp) const {
   ORT_RETURN_IF_NOT(dtype == ONNX_NAMESPACE::TensorProto_DataType_FLOAT ||
                         dtype == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16,
                     "WebGPU Random operators only support FLOAT and FLOAT16 output types, got: ", dtype);
@@ -290,7 +382,11 @@ Status RandomBase::ComputeRandom(ComputeContext& context,
   const uint32_t offset_lo = static_cast<uint32_t>(offset);
   const uint32_t offset_hi = static_cast<uint32_t>(offset >> 32);
 
-  RandomProgram program{distribution};
+  const bool has_zero_replacement = (distribution == RandomDistribution::Uniform) && (zero_replacement != 0.0f);
+  RandomProgram program{distribution, use_lerp, has_zero_replacement};
+  if (distribution == RandomDistribution::Uniform) {
+    program.CacheHint(use_lerp ? 1 : 0, has_zero_replacement ? 1 : 0);
+  }
   if (output_size % 4u == 0u) {
     program.AddOutput({output_tensor,
                        ProgramTensorMetadataDependency::Type,
@@ -310,9 +406,22 @@ Status RandomBase::ComputeRandom(ComputeContext& context,
                             {offset_hi},
                             {scale},
                             {bias},
-                            {max_val}});
+                            {min_val},
+                            {max_val},
+                            {zero_replacement}});
 
   return context.RunProgram(program);
+}
+
+Status RandomBase::ComputeUniform(ComputeContext& context,
+                                  const TensorShape& shape,
+                                  int32_t dtype,
+                                  float low,
+                                  float high) const {
+  const UniformParams params = ComputeUniformParams(low, high, dtype);
+  return ComputeRandom(context, shape, dtype, RandomDistribution::Uniform,
+                       params.scale, params.bias, params.min_val, params.max_val,
+                       params.zero_replacement, params.use_lerp);
 }
 
 RandomNormal::RandomNormal(const OpKernelInfo& info)
@@ -356,9 +465,7 @@ RandomUniform::RandomUniform(const OpKernelInfo& info)
 }
 
 Status RandomUniform::ComputeInternal(ComputeContext& context) const {
-  const int32_t dtype = GetDType();
-  const float max_val = ComputeUniformMaxValue(low_, high_, dtype);
-  return ComputeRandom(context, shape_, dtype, RandomDistribution::Uniform, high_ - low_, low_, max_val);
+  return ComputeUniform(context, shape_, GetDType(), low_, high_);
 }
 
 RandomUniformLike::RandomUniformLike(const OpKernelInfo& info)
@@ -376,8 +483,7 @@ Status RandomUniformLike::ComputeInternal(ComputeContext& context) const {
     dtype = input_tensor->GetElementType();
   }
 
-  const float max_val = ComputeUniformMaxValue(low_, high_, dtype);
-  return ComputeRandom(context, input_tensor->Shape(), dtype, RandomDistribution::Uniform, high_ - low_, low_, max_val);
+  return ComputeUniform(context, input_tensor->Shape(), dtype, low_, high_);
 }
 
 }  // namespace webgpu
