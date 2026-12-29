@@ -139,7 +139,13 @@ class TestShiftMixTransition(unittest.TestCase):
         # inputs take the separate kernels of a mix_weight that is not constant; both have to agree.
         rng = np.random.default_rng(3)
         elem_type = TensorProto.BFLOAT16
-        for rows, block, hidden, groups in ((16, 16, 2048, 128), (32, 16, 2048, 128), (16, 4, 1536, 96), (20, 4, 2048, 128), (48, 24, 512, 64)):
+        for rows, block, hidden, groups in (
+            (16, 16, 2048, 128),
+            (32, 16, 2048, 128),
+            (16, 4, 1536, 96),
+            (20, 4, 2048, 128),
+            (48, 24, 512, 64),
+        ):
             with self.subTest(rows=rows, block=block, hidden=hidden, groups=groups):
 
                 def value(*shape, scale=1.0):
@@ -169,7 +175,10 @@ class TestShiftMixTransition(unittest.TestCase):
             return _round((rng.standard_normal(shape) * scale).astype(np.float32), elem_type)
 
         shared = {"norm_weight": value(hidden)}
-        middle = {"mix_weight": value(hidden, 4 * groups, scale=0.02), "base_mix": value(1, 1, 4, groups, hidden // groups)}
+        middle = {
+            "mix_weight": value(hidden, 4 * groups, scale=0.02),
+            "base_mix": value(1, 1, 4, groups, hidden // groups),
+        }
         for weights in (shared | middle, shared):  # the last transition of a graph has no mix
             feeds = {"residual": value(8, hidden), "block_output": value(8, hidden), "finish_mix": value(8, 2, hidden)}
             feeds |= weights
