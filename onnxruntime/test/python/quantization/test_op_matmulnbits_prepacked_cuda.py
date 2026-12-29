@@ -19,7 +19,7 @@ from onnx import ModelProto, TensorProto, helper, numpy_helper
 
 import onnxruntime as ort
 from onnxruntime.capi import _pybind_state as _pybind
-from onnxruntime.quantization.cuda_quantizer import _pack_weights_for_cuda_mixed_gemm
+from onnxruntime.quantization.cuda_quantizer import CudaQuantizer, _pack_weights_for_cuda_mixed_gemm
 
 try:
     from onnxruntime.capi import onnxruntime_cuda_quant_preprocess as _cuda_quant
@@ -214,6 +214,27 @@ class TestMatMulNBitsCompactContract(unittest.TestCase):
                     self.assertRaises(expected_exception),
                 ):
                     case._check_prepacked_parity(bits=4, block_size=block_size, m=1)
+
+
+@unittest.skipUnless(hasattr(_pybind, "quantize_matmul_4bits"), "MatMulNBits quantizers are unavailable")
+class TestPrepackMatMulNBitsWeight(unittest.TestCase):
+    def test_existing_codes_get_the_layout_of_the_prepacking_quantizer(self):
+        import torch  # noqa: PLC0415
+
+        n, k = 64, 128
+        weight = torch.from_numpy(np.random.default_rng(0).standard_normal((n, k), dtype=np.float32))
+        for bits, block_size, arch in ((4, 32, 80), (8, 32, 80), (4, 64, 90)):
+            with self.subTest(bits=bits, block_size=block_size, arch=arch):
+                codes, _ = CudaQuantizer.matmulnbits_blockwise_quantize(weight, bits, block_size)
+                expected, _ = CudaQuantizer.matmulnbits_prepacked_blockwise_quantize(weight, bits, block_size, arch)
+                raw = codes.numpy().reshape(expected.shape)
+                packed = CudaQuantizer.prepack_matmulnbits_weight(raw, n, k, bits, arch)
+                np.testing.assert_array_equal(packed, expected.numpy())
+                self.assertFalse(np.array_equal(packed, raw))
+
+    def test_codes_of_another_size_are_rejected(self):
+        with self.assertRaisesRegex(ValueError, "need 4096"):
+            CudaQuantizer.prepack_matmulnbits_weight(np.zeros((64, 2, 16), np.uint8), 64, 128, 4)
 
 
 @unittest.skipIf("CUDAExecutionProvider" not in ort.get_available_providers(), "CUDA is not available")
