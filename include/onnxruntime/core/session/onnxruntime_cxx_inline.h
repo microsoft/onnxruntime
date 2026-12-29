@@ -160,7 +160,8 @@ inline bool BFloat16_t::operator==(const BFloat16_t& rhs) const noexcept {
     // IEEE defines that NaN is not equal to anything, including itself.
     return false;
   }
-  return val == rhs.val;
+  // IEEE defines that positive and negative zero are equal.
+  return val == rhs.val || AreZero(*this, rhs);
 }
 
 inline bool BFloat16_t::operator<(const BFloat16_t& rhs) const noexcept {
