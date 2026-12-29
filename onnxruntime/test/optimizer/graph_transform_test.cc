@@ -6244,6 +6244,51 @@ TEST_F(GraphTransformationTests, TransposeCastMatmulFusion) {
   }
 }
 
+// The graph has to stay unchanged if a batch dimension is transposed and the ranks of the MatMul inputs are different
+// or unknown.
+TEST_F(GraphTransformationTests, TransposeCastMatmulTransBatchNoFusion) {
+  for (const bool transpose_on_left : {true, false}) {
+    for (const bool has_input_shape : {true, false}) {
+      SCOPED_TRACE(MakeString("transpose_on_left=", transpose_on_left, " has_input_shape=", has_input_shape));
+      auto build_test_case = [&](ModelTestBuilder& builder) {
+        std::optional<std::vector<int64_t>> input_shape;
+        if (has_input_shape) {
+          input_shape = {transpose_on_left ? 2 : 4, 3, transpose_on_left ? 4 : 2};
+        }
+        auto* input = builder.MakeInput<MLFloat16>(input_shape);
+        auto* transposed = builder.MakeIntermediate();
+        auto* casted = builder.MakeIntermediate();
+        auto* weight = builder.MakeInitializer<float>({4, 4}, -1.0f, 1.0f);
+        auto* output = builder.MakeOutput();
+
+        builder.AddNode("Transpose", {input}, {transposed}).AddAttribute("perm", std::vector<int64_t>{1, 0, 2});
+        builder.AddNode("Cast", {transposed}, {casted})
+            .AddAttribute("to", static_cast<int64_t>(ONNX_NAMESPACE::TensorProto_DataType_FLOAT));
+        if (transpose_on_left) {
+          builder.AddNode("MatMul", {casted, weight}, {output});
+        } else {
+          builder.AddNode("MatMul", {weight, casted}, {output});
+        }
+      };
+      auto check_graph = [&](Graph& graph) {
+        TEST_RETURN_IF_NOT(graph.NumberOfNodes() == 3);
+        for (const Node& node : graph.Nodes()) {
+          if (node.OpType() == "MatMul") {
+            const Node* cast = graph_utils::GetInputNode(node, transpose_on_left ? 0 : 1);
+            TEST_RETURN_IF_NOT(cast != nullptr && cast->OpType() == "Cast");
+            const Node* transpose = graph_utils::GetInputNode(*cast, 0);
+            TEST_RETURN_IF_NOT(transpose != nullptr && transpose->OpType() == "Transpose");
+            return Status::OK();
+          }
+        }
+        return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "MatMul not found");
+      };
+      ASSERT_STATUS_OK(TestGraphTransformer(build_test_case, 13, *logger_, std::make_unique<MatmulTransposeFusion>(),
+                                            TransformerLevel::Level2, 1, nullptr, check_graph));
+    }
+  }
+}
+
 TEST_F(GraphTransformationTests, TransposeMatmulFusionOnTwoTranspose) {
   constexpr const ORTCHAR_T* model_uri = MODEL_FOLDER "fusion/transpose_matmul_4d_fusion_2_transpose.onnx";
   std::shared_ptr<Model> p_model;
