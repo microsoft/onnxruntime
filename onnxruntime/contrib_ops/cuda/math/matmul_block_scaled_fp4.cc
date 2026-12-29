@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 
 #include "contrib_ops/cuda/math/matmul_block_scaled_fp4.h"
+#include "contrib_ops/cuda/math/matmul_block_scaled_fp4_decode.h"
+#include "contrib_ops/cuda/math/swiglu_impl.h"
 
 #include <algorithm>
 #include <type_traits>
@@ -45,6 +47,12 @@ MatMulBlockQuantizedFp4Weight::MatMulBlockQuantizedFp4Weight(const OpKernelInfo&
   block_size_ = info.GetAttrOrDefault<int64_t>("block_size", static_cast<int64_t>(16));
   ORT_ENFORCE(block_size_ > 0, "block_size must be positive, got ", block_size_);
   sm_ = GetDeviceProp().major * 10 + GetDeviceProp().minor;
+  const std::string activation = info.GetAttrOrDefault<std::string>("activation", "");
+  ORT_ENFORCE(activation.empty() || activation == "swiglu", "unsupported activation '", activation, "'");
+  swiglu_ = !activation.empty();
+  const Tensor* constant_input = nullptr;
+  weights_are_constant_ = info.TryGetConstantInput(1, &constant_input) && info.TryGetConstantInput(2, &constant_input) &&
+                          info.TryGetConstantInput(3, &constant_input);
 }
 
 Status MatMulBlockQuantizedFp4Weight::PrePack(const Tensor& tensor, int input_idx, AllocatorPtr alloc,
@@ -154,7 +162,12 @@ Status MatMulBlockQuantizedFp4Weight::ComputeImpl(OpKernelContext* context) cons
   TensorShape b_logical_shape({n, k});
   ORT_RETURN_IF_ERROR(helper.Compute(a_shape, b_logical_shape, transa, transb));
 
-  Tensor* Y = context->Output(0, helper.OutputShape());
+  TensorShape output_shape = helper.OutputShape();
+  if (swiglu_) {
+    ORT_ENFORCE(n % 8 == 0 && bias == nullptr, "activation='swiglu' needs N in whole blocks of 8 columns and no bias.");
+    output_shape[output_shape.NumDimensions() - 1] = n / 2;
+  }
+  Tensor* Y = context->Output(0, output_shape);
   if (Y->Shape().Size() == 0) {
     return Status::OK();
   }
@@ -179,14 +192,42 @@ Status MatMulBlockQuantizedFp4Weight::ComputeImpl(OpKernelContext* context) cons
     return Status::OK();
   }
 
+  if (bias == nullptr && block_size_ == 16 && m_i <= 16) {
+    fp4_decode::Params params;
+    params.act = a->DataRaw();
+    params.weight = b->Data<uint8_t>();
+    params.scales = weight_scale->Data<uint8_t>();
+    params.global_scale = weight_scale_2->Data<float>();
+    params.out = Y->MutableDataRaw();
+    params.is_bf16 = std::is_same_v<T, BFloat16>;
+    params.m = m_i;
+    params.n = n_i;
+    params.k = k_i;
+    params.swiglu = swiglu_;
+    params.constant_weights = weights_are_constant_;
+    params.device_sm = sm_;
+    if (fp4_decode::LaunchDecodeGemv(params, Stream(context))) return Status::OK();
+  }
+
+  // The other routes compute the product of all columns, or with `swiglu` of a slice of them, before the activation.
+  IAllocatorUniquePtr<CudaT> staging;
+  const auto stage = [&](int64_t columns) {
+    staging = GetScratchBuffer<CudaT>(SafeInt<size_t>(m_i) * SafeInt<size_t>(columns), GetComputeStream(context));
+    return staging.get();
+  };
+  const auto activate = [&](int first_column, int columns) {
+    return LaunchSwiGLUBlock4<T>(Stream(context), m_i, columns, reinterpret_cast<const T*>(staging.get()), columns,
+                                 Y->MutableData<T>() + first_column / 2, n / 2);
+  };
+
   // Decode fast path: for small M (autoregressive generation) this is a memory-bound GEMV.
   // A fused warp-per-column kernel reads the packed NVFP4 weight directly, avoiding both the
   // [N, K] dequant scratch buffer and the cuBLAS GEMM (which is underutilized at M == 1). The
   // bound covers a speculative step, which packs several tokens per request into one M.
   const int gemv_max_m = MatMulBlockQuantizedFp4WeightGemvMaxM(k_i, GetDeviceProp());
   if (m_i > 0 && m_i <= gemv_max_m && block_size_ == 16 && (k_i % 32 == 0)) {
-    return LaunchMatMulBlockQuantizedFp4WeightGemv(
-        Y->MutableDataRaw(),
+    ORT_RETURN_IF_ERROR(LaunchMatMulBlockQuantizedFp4WeightGemv(
+        swiglu_ ? stage(n) : Y->MutableDataRaw(),
         a->DataRaw(),
         b->DataRaw(),
         weight_scale->DataRaw(),
@@ -198,7 +239,8 @@ Status MatMulBlockQuantizedFp4Weight::ComputeImpl(OpKernelContext* context) cons
         SafeInt<int>(block_size_),
         std::is_same<T, BFloat16>::value,
         GetDeviceProp(),
-        Stream(context));
+        Stream(context)));
+    return swiglu_ ? activate(0, n_i) : Status::OK();
   }
 
 #if defined(ORT_ENABLE_BLOCKQUANT_SM120)
@@ -226,7 +268,7 @@ Status MatMulBlockQuantizedFp4Weight::ComputeImpl(OpKernelContext* context) cons
     auto workspace = GetScratchBuffer<uint8_t>(workspace_size, stream);
 
     ORT_RETURN_IF_ERROR(LaunchMatMulBlockQuantizedFp4WeightNativeSm120(
-        Y->MutableDataRaw(),
+        swiglu_ ? stage(n) : Y->MutableDataRaw(),
         a->DataRaw(),
         b->DataRaw(),
         weight_scale_2->Data<float>(),
@@ -254,44 +296,50 @@ Status MatMulBlockQuantizedFp4Weight::ComputeImpl(OpKernelContext* context) cons
           Stream(context)));
     }
 
-    return Status::OK();
+    return swiglu_ ? activate(0, n_i) : Status::OK();
   }
 #endif
 
-  // Dequantize the packed NVFP4 weight into a scratch [N, K] buffer of the activation type.
-  IAllocatorUniquePtr<CudaT> b_dequant = GetScratchBuffer<CudaT>(SafeInt<size_t>(n) * SafeInt<size_t>(k),
+  // Dequantize the weights of a slice of columns into a scratch buffer of the activation type and multiply. Wide matrices take
+  // several slices, which bounds the scratch (a [39936, 6656] matrix has 532 MB).
+  constexpr int64_t kSliceElements = int64_t{64} << 20;
+  const int slice = static_cast<int>(std::min<int64_t>(n, std::max<int64_t>(kSliceElements / k / 128, 1) * 128));
+  IAllocatorUniquePtr<CudaT> b_dequant = GetScratchBuffer<CudaT>(SafeInt<size_t>(slice) * SafeInt<size_t>(k),
                                                                  GetComputeStream(context));
-  ORT_RETURN_IF_ERROR(LaunchDequantizeNvFp4(
-      b_dequant.get(),
-      b->DataRaw(),
-      weight_scale->DataRaw(),
-      weight_scale_2->Data<float>(),
-      SafeInt<int>(n),
-      SafeInt<int>(k),
-      SafeInt<int>(block_size_),
-      std::is_same<T, BFloat16>::value,
-      Stream(context)));
-
+  if (swiglu_) stage(slice);
   const CudaT alpha = ToCudaType<T>::FromFloat(1.f);
   const CudaT zero = ToCudaType<T>::FromFloat(0.f);
-
-  CUBLAS_RETURN_IF_ERROR(cublasGemmHelper(
-      GetCublasHandle(context),
-      CUBLAS_OP_T,  // transB: dequantized weight is [N, K] row-major == K-major [K, N]
-      CUBLAS_OP_N,  // transA
-      n_i,
-      m_i,
-      k_i,
-      &alpha,
-      b_dequant.get(),
-      helper.Ldb(transb),
-      reinterpret_cast<const CudaT*>(a->DataRaw()),
-      helper.Lda(transa),
-      &zero,
-      reinterpret_cast<CudaT*>(Y->MutableDataRaw()),
-      helper.Ldc(),
-      GetDeviceProp(),
-      UseTF32()));
+  for (int first = 0; first < n_i; first += slice) {
+    const int columns = std::min(slice, n_i - first);
+    ORT_RETURN_IF_ERROR(LaunchDequantizeNvFp4(
+        b_dequant.get(),
+        b->Data<uint8_t>() + static_cast<int64_t>(first) * (k / 2),
+        weight_scale->Data<uint8_t>() + static_cast<int64_t>(first) * k_blocks,
+        weight_scale_2->Data<float>(),
+        columns,
+        k_i,
+        SafeInt<int>(block_size_),
+        std::is_same<T, BFloat16>::value,
+        Stream(context)));
+    CUBLAS_RETURN_IF_ERROR(cublasGemmHelper(
+        GetCublasHandle(context),
+        CUBLAS_OP_T,  // transB: dequantized weight is [columns, K] row-major == K-major [K, columns]
+        CUBLAS_OP_N,  // transA
+        columns,
+        m_i,
+        k_i,
+        &alpha,
+        b_dequant.get(),
+        k_i,
+        reinterpret_cast<const CudaT*>(a->DataRaw()),
+        k_i,
+        &zero,
+        swiglu_ ? staging.get() : reinterpret_cast<CudaT*>(Y->MutableDataRaw()) + first,
+        swiglu_ ? columns : n_i,
+        GetDeviceProp(),
+        UseTF32()));
+    if (swiglu_) ORT_RETURN_IF_ERROR(activate(first, columns));
+  }
 
   if (bias != nullptr) {
     ORT_RETURN_IF_ERROR(LaunchAddBiasNvFp4(

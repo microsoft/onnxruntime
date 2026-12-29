@@ -30,6 +30,9 @@ class MatMulBlockQuantizedFp4Weight final : public onnxruntime::cuda::CudaKernel
 
   int64_t block_size_;
   int sm_{0};
+  // activation = "swiglu": the N columns alternate blocks of 4 gate and 4 up columns and the output is [M, N / 2].
+  bool swiglu_{false};
+  bool weights_are_constant_{false};
   IAllocatorUniquePtr<uint8_t> b_scale_prepacked_;
 };
 
