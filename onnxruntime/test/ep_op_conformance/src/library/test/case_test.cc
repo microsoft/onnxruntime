@@ -11,6 +11,8 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "library/onnx_proto.h"
 #include "library/test/test_util.h"
@@ -96,6 +98,15 @@ class CaseTest : public ::testing::Test {
 
   void SaveManifest(const std::string& name, const Json& manifest) {
     EXPECT_TRUE(WriteFile(root_ / ("case-" + name) / "case.json", manifest.dump()));
+  }
+
+  // Writes root_'s cases manifest, listing the IDs test::TestCaseId(name) of names.
+  void WriteCasesManifest(const std::vector<std::string>& names) {
+    Json ids = Json::array();
+    for (const auto& name : names) {
+      ids.push_back(test::TestCaseId(name));
+    }
+    EXPECT_TRUE(WriteFile(root_ / "cases.json", Json{{"schema_version", 1}, {"case_ids", ids}}.dump()));
   }
 
   std::string LoadError(const std::string& name) {
@@ -208,6 +219,7 @@ TEST_F(CaseTest, RejectsTensorNamesWithNul) {
 TEST_F(CaseTest, LoadsDirectoriesOfCases) {
   WriteCase("b");
   WriteCase("a");
+  WriteCasesManifest({"a", "b"});
   auto loaded = LoadCases(root_);
   ASSERT_TRUE(loaded.IsOK()) << loaded.GetStatus().Message();
   ASSERT_EQ(loaded.Value().size(), 2U);
@@ -224,13 +236,64 @@ TEST_F(CaseTest, LoadsDirectoriesOfCases) {
   EXPECT_NE(message.find("case-c: Duplicate case ID: " + test::TestCaseId("a")), std::string::npos) << message;
 
   fs::create_directories(root_ / "empty");
-  EXPECT_EQ(LoadCases(root_ / "empty").GetStatus().Message(), "No cases selected");
+  const auto empty = LoadCases(root_ / "empty").GetStatus().Message();
+  EXPECT_EQ(empty.rfind("Neither case.json nor cases.json found in ", 0), 0U) << empty;
   EXPECT_FALSE(LoadCases(root_ / "missing").IsOK());
+}
+
+TEST_F(CaseTest, ChecksCasesManifest) {
+  WriteCase("a");
+  WriteCase("b");
+  WriteCase("c");
+  WriteCasesManifest({"a", "b", "c"});
+  ASSERT_TRUE(LoadCases(root_).IsOK());
+
+  fs::remove_all(root_ / "case-b");
+  auto message = LoadCases(root_).GetStatus().Message();
+  EXPECT_TRUE(message.ends_with("cases.json: Cases don't match the cases manifest; missing: " + test::TestCaseId("b")))
+      << message;
+
+  WriteCasesManifest({"a"});
+  message = LoadCases(root_).GetStatus().Message();
+  EXPECT_TRUE(message.ends_with("; unexpected: " + test::TestCaseId("c"))) << message;
+
+  EXPECT_TRUE(fs::copy_file(root_ / "case-a" / "case.json", root_ / "case.json"));
+  message = LoadCases(root_).GetStatus().Message();
+  EXPECT_EQ(message.rfind("Directory has both case.json and cases.json: ", 0), 0U) << message;
+}
+
+TEST_F(CaseTest, RejectsInvalidCasesManifests) {
+  WriteCase("a");
+  const auto error = [this](const std::string& manifest) {
+    EXPECT_TRUE(WriteFile(root_ / "cases.json", manifest));
+    return LoadCases(root_).GetStatus().Message();
+  };
+  const auto id = test::TestCaseId("a");
+  const Json valid{{"schema_version", 1}, {"case_ids", Json::array({id})}};
+  const auto with = [&valid](const char* field, const Json& value) {
+    auto manifest = valid;
+    manifest[field] = value;
+    return manifest.dump();
+  };
+  auto without_ids = valid;
+  without_ids.erase("case_ids");
+  for (const auto& [manifest, expected] : std::vector<std::pair<std::string, std::string>>{
+           {with("schema_version", 2), "Unsupported cases manifest version"},
+           {with("extra", 1), "Unsupported field: extra"},
+           {without_ids.dump(), "Missing field: case_ids"},
+           {with("case_ids", Json::array()), "Cases manifest lists no cases"},
+           {with("case_ids", Json::array({"a"})), "Invalid case ID: a"},
+           {with("case_ids", Json::array({id, id})), "Duplicate case ID: " + id}}) {
+    const auto message = error(manifest);
+    EXPECT_TRUE(message.ends_with("cases.json: " + expected)) << message;
+  }
+  EXPECT_NE(error("{").find("cases.json: Invalid JSON"), std::string::npos);
 }
 
 TEST_F(CaseTest, LoadErrorsNameTheCase) {
   WriteCase("a");
   auto manifest = WriteCase("b");
+  WriteCasesManifest({"a", "b"});
   manifest["required_nodes"] = Json::array({"missing"});
   SaveManifest("b", manifest);
   const auto message = LoadCases(root_).GetStatus().Message();
@@ -279,6 +342,7 @@ TEST(CaseCreateTest, ValidatesCaseIds) {
 
 TEST_F(CaseTest, RejectsCaseDirectoryWithoutManifest) {
   WriteCase("a");
+  WriteCasesManifest({"a", "b"});
   fs::create_directories(root_ / "case-b");
   const auto message = LoadCases(root_).GetStatus().Message();
   EXPECT_EQ(message.rfind("Case directory has no case.json: ", 0), 0U) << message;

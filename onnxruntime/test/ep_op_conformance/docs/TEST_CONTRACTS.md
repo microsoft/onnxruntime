@@ -27,20 +27,45 @@ removing a case leaves their skips for it unmatched.
 
 ## Runnable Case Artifacts
 
-A case directory contains `case.json`, an ONNX model, and named TensorProto input/expected-output files. The
-generator uses this layout; other relative paths recorded in the manifest are also valid:
+A case directory contains `case.json`, an ONNX model, and named TensorProto input/expected-output files. A cases
+directory contains `cases.json`, which lists its cases, and one case directory per case. The runner accepts either. The
+generator writes a cases directory and uses this case layout; other relative paths recorded in a case manifest are also
+valid:
 
 ```text
-case-ai.onnx.Mul.opset14.float32_scalar/
-  case.json
-  model.onnx
-  test_data_set_0/
-    input_0.pb
-    input_1.pb
-    output_0.pb
+cases/
+  cases.json
+  case-ai.onnx.Mul.opset14.float32_initializer/
+    ...
+  case-ai.onnx.Mul.opset14.float32_scalar/
+    case.json
+    model.onnx
+    test_data_set_0/
+      input_0.pb
+      input_1.pb
+      output_0.pb
 ```
 
-### Manifest
+### Cases Manifest
+
+`cases.json`, in a cases directory, lists the IDs of the cases in that directory:
+
+```json
+{"schema_version": 1, "case_ids": ["ai.onnx.Mul.opset14.float32_initializer", "ai.onnx.Mul.opset14.float32_scalar"]}
+```
+
+| Field | Contract |
+| --- | --- |
+| `schema_version` | Integer `1` |
+| `case_ids` | Nonempty array of unique [case IDs](#case-ids) |
+
+Both fields are required. The case directories directly inside the cases directory must hold exactly the listed cases: a
+listed case without a case directory, or a case directory whose case isn't listed, is an error. This detects a cases
+directory that was copied incompletely or contains stale cases.
+
+### Case Manifest
+
+`case.json`, in a case directory, describes that case's model, datasets, and comparisons:
 
 ```json
 {
@@ -222,31 +247,35 @@ ep_op_conformance_test_runner --runtime PATH --ep-library PATH --profile PATH --
 `--runtime`, `--ep-library`, `--profile`, and `--cases` are required, and `--ep-device-indices` and `--report` are
 optional; each may be given once, in any order.
 
-`--ep-device-indices` selects the EP devices (`OrtEpDevice`) to use, by their indices among the EP's EP devices, in
-the order that ORT lists them. The indices are distinct nonnegative integers, separated by commas. Without it, the EP
-gets all of its EP devices. An index out of range is a setup error. EP device indices can differ between machines, so
-they are a runner argument rather than a profile field.
+`--runtime` is the ORT shared library to load. It must support the ORT API version of the ORT headers the runner is
+built against. `--ep-library` is the plugin EP library to register. The native dependencies of both must be loadable.
 
-`--list-ep-devices` registers the library as a run does, writes the EP's EP devices to stdout as a JSON array, and
-exits with code `0` without running cases. It cannot be combined with `--cases`, `--ep-device-indices`, or `--report`.
-Each entry contains `index`, the index that `--ep-device-indices` uses; `ep_name`, `ep_vendor`, and `ep_metadata`
-from the `OrtEpDevice`; and `device`, with `type` (`CPU`, `GPU`, or `NPU`), `vendor_id`, `device_id`, `vendor`, and
-`metadata` from its `OrtHardwareDevice`. Metadata are objects of string keys and values.
-`--help` (or `-h`) prints usage, the options, and the exit codes. Invalid arguments are reported with the usage line
-and exit code `2`.
+`--profile` is a [plugin EP profile](#plugin-ep-profiles).
 
-`--cases` selects either a directory containing `case.json` or all of its immediate child directories, each of which
-must contain a manifest; selection is not recursive. Case directories are sorted before loading. A child directory
-without a manifest, empty selection, and duplicate case IDs are errors. The report's parent directory must already
-exist. The supplied runtime must support the ORT API version of the ORT headers the runner is built against; runtime
-and provider native dependencies must also be loadable.
+`--cases` selects either a case directory, containing `case.json`, or a [cases directory](#runnable-case-artifacts),
+containing `cases.json`, whose immediate child directories are loaded; selection is not recursive. A directory
+containing both or neither is an error. A child directory without a case manifest, duplicate case IDs, and cases that
+don't match the cases manifest are errors.
 
-For a completed run, the runner writes the JSON report to the `--report` file, or to stdout if `--report` is not
-given. Diagnostics and a one-line summary go to stderr. Libraries the runner loads, such as plugin EPs, may also write
-to stdout; use `--report` when the report must be parsed. The report contains `schema_version: 1`,
-`runtime_version`, the supplied `profile`, overall `status`, `passed`/`failed`/`skipped` counts, `unmatched_skips` (the
-sorted IDs of case entries that selected no case; always present, possibly empty), and a `results` array.
-Each result contains `id`, `source`, `status`, and `duration_ms`:
+`--ep-device-indices` selects the EP devices (`OrtEpDevice`) to use, by their indices among the EP's EP devices, in the
+order that ORT lists them. The indices are distinct nonnegative integers, separated by commas. Without it, the EP gets
+all of its EP devices. An index out of range is a setup error. EP device indices can differ between machines, so they
+are a runner argument rather than a profile field.
+
+`--list-ep-devices` registers the library as a run does, writes the EP's EP devices to stdout as a JSON array, and exits
+with code `0` without running cases. It cannot be combined with `--cases`, `--ep-device-indices`, or `--report`. Each
+entry contains `index`, the index that `--ep-device-indices` uses; `ep_name`, `ep_vendor`, and `ep_metadata` from the
+`OrtEpDevice`; and `device`, with `type` (`CPU`, `GPU`, or `NPU`), `vendor_id`, `device_id`, `vendor`, and `metadata`
+from its `OrtHardwareDevice`. Metadata are objects of string keys and values.
+
+`--help` (or `-h`) prints usage, the options, and the exit codes.
+
+For a completed run, the runner writes the JSON report to the `--report` file, whose parent directory must already
+exist, or to stdout if `--report` is not given. Diagnostics and a one-line summary go to stderr. Libraries the runner
+loads, such as plugin EPs, may also write to stdout; use `--report` when the report must be parsed. The report contains
+`schema_version: 1`, `runtime_version`, the supplied `profile`, overall `status`, `passed`/`failed`/`skipped` counts,
+`unmatched_skips` (the sorted IDs of case entries that selected no case; always present, possibly empty), and a
+`results` array. Each result contains `id`, `source`, `status`, and `duration_ms`:
 
 | Case status | Meaning and additional fields |
 | --- | --- |
@@ -259,9 +288,9 @@ assigned. Overall status is `PASS` only with at least one passing case and no fa
 
 | Exit code | Meaning |
 | --- | --- |
-| `0` | At least one case passed and none failed |
+| `0` | At least one case passed and none failed; with `--list-ep-devices`, the EP devices were listed |
 | `1` | A case failed, or no case passed, including an all-skipped run |
-| `2` | CLI, setup, artifact validation, or report-writing error |
+| `2` | Invalid arguments, profile, or cases, or another setup or report-writing error |
 
 For exit `2`, the runner prints a plain-text diagnostic to stderr and does not generate a structured error report.
 A valid report file is not guaranteed. Check the exit code before reading a report. A passing run establishes

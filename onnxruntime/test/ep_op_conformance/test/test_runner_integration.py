@@ -121,6 +121,19 @@ class RunnerIntegrationTest(unittest.TestCase):
         self.assertEqual(report["status"], "FAIL")
         self.assertEqual(report["results"][0]["status"], "SKIP")
 
+    def test_cases_must_match_cases_manifest(self):
+        cases = self.cases(mul_case(), mul_case(initializer=True))
+        kept, removed = sorted(cases.glob("case-*"))
+        shutil.rmtree(removed)
+        result, report = self.run_runner(cases, self.profile(), 2)
+        self.assertIsNone(report)
+        self.assertIn(
+            "Cases don't match the cases manifest; missing: " + removed.name.removeprefix("case-"), result.stderr
+        )
+        # A single case directory needs no cases manifest.
+        _, report = self.run_runner(kept, self.profile(), 0)
+        self.assertEqual(report["passed"], 1)
+
     def test_ep_library_in_non_ascii_directory(self):
         library = Path(shutil.copy2(SETTINGS.plugin_library, self.root))
         _, report = self.run_runner(self.cases(mul_case()), self.profile(), 0, ep_library=library)

@@ -51,9 +51,10 @@ If you already have a compatible runner executable, use it and skip the build. O
 
 ### The cases
 
-The kit's `cases/` directory contains the complete set of cases for the kit's ORT version, one directory per case;
-your profile specifies any skips. To run a subset, pass a single case directory to `--cases` instead. Keep each case's
-model, tensor, and manifest files together.
+The kit's `cases/` directory contains the complete set of cases for the kit's ORT version, one directory per case, and
+`cases.json`, which lists them so that the runner can check that none is missing.
+
+Keep each case's model, tensor, and manifest files together.
 
 ### Configure your plugin
 
@@ -72,8 +73,9 @@ An EP profile such as `profile.json` identifies the EP your library exposes and 
 A profile contains nothing specific to a platform or machine, so one profile can be used everywhere; the library
 itself is given to the runner with `--ep-library`. `registration_name` is a name of your choice under which the runner
 registers the library with ORT; `ep_name` must match the name of the EP that your library exposes. `options` contains
-provider-specific string keys and values. A missing library or EP fails the run rather than substituting CPU. See the
-[profile contract](docs/TEST_CONTRACTS.md#ep-profiles) for all fields.
+provider-specific string keys and values. `skips` specifies the EP-specific case exclusions.
+
+See the [profile contract](docs/TEST_CONTRACTS.md#ep-profiles) for all fields.
 
 ### Run the cases
 
@@ -110,18 +112,16 @@ The runtime is supplied separately; building the standalone runner does not buil
 
 ## Case selection and exclusions
 
-`--cases` selects either one directory containing `case.json` or the immediate case-directory children of a
-directory. Selection is not recursive. Choose the case set for your validation run without changing its expected
-outputs or comparison policies. For shared-suite validation, run the complete case set and declare provider exclusions
-in the profile rather than removing case directories.
+`--cases` selects either one case directory, containing `case.json`, or a cases directory, containing `cases.json` and
+the case directories it lists; see [runnable case artifacts](docs/TEST_CONTRACTS.md#runnable-case-artifacts). Selection
+is not recursive.
 
-The profile can include `skips`, an array of entries that each skip one case (`{"case": ..., "reason": ...}`) or
-every case of an operator (`{"domain": ..., "operator": ..., "reason": ...}`); see
-[skips](docs/TEST_CONTRACTS.md#skips). A case entry that selects no case, for example after a case is renamed or when
-you run a subset, has no effect and is listed in the report's
-`unmatched_skips`, so you can clean it up; skipped artifacts are still validated, and an all-skipped run cannot pass.
-Exclusions do not modify comparisons or allow fallback. Keep exclusions explicit and review them as your provider's
-coverage changes.
+The profile can include `skips`, an array of entries that each skip one case (`{"case": ..., "reason": ...}`) or every
+case of an operator (`{"domain": ..., "operator": ..., "reason": ...}`); see [skips](docs/TEST_CONTRACTS.md#skips). A
+case entry that selects no case, for example after a case is renamed or when you run a single case, has no effect and is
+listed in the report's `unmatched_skips`; after a rename, that shows which entries to update. Skipped artifacts are
+still validated, and an all-skipped run cannot pass. Exclusions do not modify comparisons or allow fallback. Keep
+exclusions explicit and review them as your provider's coverage changes.
 
 ## How cases run
 
@@ -144,9 +144,9 @@ comparison; an assignment failure names every node that was not on your EP.
 
 | Exit code | Meaning |
 | --- | --- |
-| `0` | At least one case passed and none failed |
-| `1` | A case failed, or all selected cases were skipped |
-| `2` | CLI, setup, artifact validation, or report-writing error |
+| `0` | At least one case passed and none failed; with `--list-ep-devices`, the EP devices were listed |
+| `1` | A case failed, or no case passed, including an all-skipped run |
+| `2` | Invalid arguments, profile, or cases, or another setup or report-writing error |
 
 Exit `2` prints a plain-text diagnostic to stderr, and a valid report is not guaranteed. In CI, check the exit code
 and retain the report with the tested plugin build identity, case version, and profile. The same native invocation can

@@ -154,9 +154,11 @@ whenever a definition or the generator changes, so the existing test-data delive
 
 There is one test per [supported built-in EP](../providers/ep_op_conformance_test.cc) in the build and case, named
 `<EP label>_<case ID>` with non-alphanumeric characters replaced by `_`. The EP label is the EP name, or
-`CUDANHWCExecutionProvider` and `CoreMLExecutionProvider_MLProgram` for those `OpTester` variants. A build without
-generated cases reports a single skipped test; a build that generated them fails if they are missing at run time. An EP
-whose factory returns no provider in the current environment is skipped.
+`CUDANHWCExecutionProvider` and `CoreMLExecutionProvider_MLProgram` for those `OpTester` variants.
+
+A build without generated cases reports a single skipped test. A build that generated cases fails at run time if a case
+listed in the generated [`cases.json`](docs/TEST_CONTRACTS.md#cases-manifest) is missing. An EP whose factory
+returns no provider in the current environment has its tests skipped.
 
 Exclusions for built-in EPs live in [built-in EP profiles](docs/TEST_CONTRACTS.md#built-in-ep-profiles) in
 [`profiles/`](profiles/README.md). Plugin EPs are tested with the standalone runner and

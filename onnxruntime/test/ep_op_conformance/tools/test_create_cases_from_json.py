@@ -287,6 +287,13 @@ class GenerationTest(unittest.TestCase):
             self.assertEqual(path.parent.name, f"case-{manifest['id']}")
         self.assertEqual(list(self.destination.parent.iterdir()), [self.destination])
 
+    def test_cases_manifest_lists_generated_ids(self):
+        generate(self.definitions, self.destination)
+        ids = sorted(json.loads(path.read_text())["id"] for path in self.destination.glob("*/case.json"))
+        self.assertEqual(
+            json.loads((self.destination / "cases.json").read_text()), {"schema_version": 1, "case_ids": ids}
+        )
+
     def test_case_insensitive_collision_rejected(self):
         document = json.loads(self.definitions.read_text())
         document["cases"][1]["id"] = document["cases"][0]["id"].replace("Mul", "mul")

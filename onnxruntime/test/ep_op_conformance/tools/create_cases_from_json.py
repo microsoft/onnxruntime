@@ -140,7 +140,9 @@ def attributes(case: dict[str, Any]) -> list[onnx.AttributeProto]:
     return result
 
 
-def write_cases(cases: list[Any], definitions: Path, destination: Path, identities: set[str]) -> None:
+def write_cases(cases: list[Any], definitions: Path, destination: Path, identities: set[str]) -> list[str]:
+    """Writes the case directories of a definition file's cases, and returns their IDs."""
+    written: list[str] = []
     for case in cases:
         validate_fields(
             case,
@@ -237,6 +239,8 @@ def write_cases(cases: list[Any], definitions: Path, destination: Path, identiti
             target = destination / directory / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(contents)
+        written.append(identity)
+    return written
 
 
 def definition_files(inputs: Iterable[Path]) -> list[Path]:
@@ -271,8 +275,12 @@ def generate(definitions: Path | Iterable[Path], destination: Path) -> None:
         staging = Path(temporary) / "cases"
         staging.mkdir()
         identities: set[str] = set()
+        case_ids: list[str] = []
         for path, cases in documents:
-            write_cases(cases, path, staging, identities)
+            case_ids.extend(write_cases(cases, path, staging, identities))
+        # The cases manifest lets consumers check that every generated case arrived.
+        cases_manifest = {"schema_version": 1, "case_ids": sorted(case_ids)}
+        (staging / "cases.json").write_text(json.dumps(cases_manifest, indent=2) + "\n", encoding="utf-8")
         staging.rename(destination)
 
 

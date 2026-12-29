@@ -4,8 +4,10 @@
 #include "ort_ep_op_conformance/case.h"
 
 #include <algorithm>
+#include <iterator>
 #include <map>
 #include <set>
+#include <string_view>
 #include <system_error>
 #include <utility>
 
@@ -20,6 +22,9 @@ namespace ort_ep_op_conformance {
 namespace fs = std::filesystem;
 
 namespace {
+
+constexpr const char* kCaseManifestName = "case.json";
+constexpr const char* kCasesManifestName = "cases.json";
 
 Result<fs::path> CasePath(const fs::path& root, const Json& value) {
   if (!value.is_string()) {
@@ -230,6 +235,52 @@ Result<Dataset> ReadDataset(const fs::path& directory, const Json& dataset) {
   return result;
 }
 
+// Reads the cases manifest, cases.json, of a cases directory, and returns the case IDs it lists.
+Result<std::set<std::string>> ReadCasesManifest(const fs::path& cases_directory) {
+  auto text = ReadFile(cases_directory / kCasesManifestName);
+  if (!text.IsOK()) {
+    return Status::Error(std::string("Cannot read ") + kCasesManifestName);
+  }
+  auto parsed = ParseJson(text.Value(), kCasesManifestName);
+  if (!parsed.IsOK()) {
+    return parsed.GetStatus();
+  }
+  const auto& manifest = parsed.Value();
+  const std::set<std::string> fields{"schema_version", "case_ids"};
+  EP_OP_CONFORMANCE_RETURN_IF_ERROR(CheckFields(manifest, fields));
+  EP_OP_CONFORMANCE_RETURN_IF_ERROR(RequireFields(manifest, fields));
+  const auto& version = *Field(manifest, "schema_version");
+  if (!version.is_number_integer() || version.get<int64_t>() != 1) {
+    return Status::Error("Unsupported cases manifest version");
+  }
+  auto listed = StringArray(*Field(manifest, "case_ids"), "Case IDs");
+  if (!listed.IsOK()) {
+    return listed.GetStatus();
+  }
+  if (listed.Value().empty()) {
+    return Status::Error("Cases manifest lists no cases");
+  }
+  std::set<std::string> ids;
+  for (const auto& id : listed.Value()) {
+    if (!ParseCaseId(id)) {
+      return Status::Error("Invalid case ID: " + id);
+    }
+    if (!ids.insert(id).second) {
+      return Status::Error("Duplicate case ID: " + id);
+    }
+  }
+  return ids;
+}
+
+// Joins strings with ", ".
+std::string Join(const std::vector<std::string>& strings) {
+  std::string joined;
+  for (const auto& string : strings) {
+    joined += (joined.empty() ? "" : ", ") + string;
+  }
+  return joined;
+}
+
 }  // namespace
 
 Result<Case> Case::Create(std::string id, std::string model, std::vector<std::string> required_nodes,
@@ -296,11 +347,11 @@ Result<Case> Case::Create(std::string id, std::string model, std::vector<std::st
 }
 
 Result<Case> LoadCase(const fs::path& directory) {
-  auto text = ReadCaseFile(directory / "case.json", "case.json");
+  auto text = ReadCaseFile(directory / kCaseManifestName, kCaseManifestName);
   if (!text.IsOK()) {
     return text.GetStatus();
   }
-  auto parsed = ParseJson(text.Value(), "case.json");
+  auto parsed = ParseJson(text.Value(), kCaseManifestName);
   if (!parsed.IsOK()) {
     return parsed.GetStatus();
   }
@@ -367,46 +418,65 @@ Result<Case> LoadCase(const fs::path& directory) {
 Result<std::vector<Case>> LoadCases(const fs::path& root) {
   // Any filesystem error fails discovery, so that an unreadable case is never silently left out of a run.
   std::error_code error;
-  const auto unreadable = [](const fs::path& path) { return Status::Error("Cannot read case directory " + PathToUtf8(path)); };
-  std::vector<fs::path> directories;
-  const bool single_case = fs::exists(root / "case.json", error);
+  const auto unreadable = [](std::string_view kind, const fs::path& path) {
+    return Status::Error("Cannot read " + std::string(kind) + " " + PathToUtf8(path));
+  };
+  const bool is_case_directory = fs::exists(root / kCaseManifestName, error);
   if (error) {
-    return unreadable(root);
+    return unreadable("directory", root);
   }
-  if (single_case) {
+  const auto manifest_path = root / kCasesManifestName;
+  const bool is_cases_directory = fs::exists(manifest_path, error);
+  if (error) {
+    return unreadable("directory", root);
+  }
+  if (is_case_directory && is_cases_directory) {
+    return Status::Error(std::string("Directory has both ") + kCaseManifestName + " and " + kCasesManifestName + ": " +
+                         PathToUtf8(root));
+  }
+  if (!is_case_directory && !is_cases_directory) {
+    return Status::Error(std::string("Neither ") + kCaseManifestName + " nor " + kCasesManifestName + " found in " +
+                         PathToUtf8(root));
+  }
+
+  std::vector<fs::path> directories;
+  std::set<std::string> expected_ids;
+  if (is_case_directory) {
     directories.push_back(root);
   } else {
+    auto manifest_ids = ReadCasesManifest(root);
+    if (!manifest_ids.IsOK()) {
+      return Status::Error(PathToUtf8(manifest_path) + ": " + manifest_ids.GetStatus().Message());
+    }
+    expected_ids = std::move(manifest_ids.Value());
     fs::directory_iterator entries(root, error);
     if (error) {
-      return unreadable(root);
+      return unreadable("cases directory", root);
     }
     while (entries != fs::directory_iterator()) {
       const auto path = entries->path();
       const bool is_directory = entries->is_directory(error);
       if (error) {
-        return unreadable(path);
+        return unreadable("directory entry", path);
       }
       if (is_directory) {
-        const bool has_manifest = fs::exists(path / "case.json", error);
+        const bool has_manifest = fs::exists(path / kCaseManifestName, error);
         if (error) {
-          return unreadable(path);
+          return unreadable("case directory", path);
         }
         // A case directory without its manifest is an incomplete copy, not something to skip.
         if (!has_manifest) {
-          return Status::Error("Case directory has no case.json: " + PathToUtf8(path));
+          return Status::Error(std::string("Case directory has no ") + kCaseManifestName + ": " + PathToUtf8(path));
         }
         directories.push_back(path);
       }
       entries.increment(error);
       if (error) {
-        return unreadable(root);
+        return unreadable("cases directory", root);
       }
     }
   }
   std::sort(directories.begin(), directories.end());
-  if (directories.empty()) {
-    return Status::Error("No cases selected");
-  }
 
   std::vector<Case> cases;
   std::set<std::string> ids;
@@ -419,6 +489,24 @@ Result<std::vector<Case>> LoadCases(const fs::path& root) {
       return Status::Error(PathToUtf8(directory) + ": Duplicate case ID: " + loaded.Value().Id());
     }
     cases.push_back(std::move(loaded.Value()));
+  }
+
+  if (is_cases_directory) {
+    std::vector<std::string> missing;
+    std::vector<std::string> unexpected;
+    std::set_difference(expected_ids.begin(), expected_ids.end(), ids.begin(), ids.end(), std::back_inserter(missing));
+    std::set_difference(ids.begin(), ids.end(), expected_ids.begin(), expected_ids.end(),
+                        std::back_inserter(unexpected));
+    if (!missing.empty() || !unexpected.empty()) {
+      std::string message = PathToUtf8(manifest_path) + ": Cases don't match the cases manifest";
+      if (!missing.empty()) {
+        message += "; missing: " + Join(missing);
+      }
+      if (!unexpected.empty()) {
+        message += "; unexpected: " + Join(unexpected);
+      }
+      return Status::Error(message);
+    }
   }
   return cases;
 }
