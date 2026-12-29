@@ -480,20 +480,22 @@ TEST_F(WebGpuStorageBindingTest, StepwiseRecurrentStates) {
 }
 
 TEST_F(WebGpuStorageBindingTest, StepwiseLstmWithSegmentedSequence) {
-  // X and Y each need two segments. Packing the two states alone cannot
-  // reduce ten bindings to eight, so the cell must write Y separately.
+  // X and Y each need two segments. Neither 16-byte weight fits beside a
+  // 244-byte state, so packing W and R still leaves nine bindings with Y.
+  constexpr int steps = 2;
+  constexpr int batch_size = 61;
   OpTester test("LSTM", 14);
   test.AddAttribute<int64_t>("hidden_size", 1);
-  test.AddInput<float>("X", {3, 22, 1}, std::vector<float>(66, 1.f));
+  test.AddInput<float>("X", {steps, batch_size, 1}, std::vector<float>(steps * batch_size, 1.f));
   test.AddInput<float>("W", {1, 4, 1}, {0, 0, 0, 1});
   test.AddInput<float>("R", {1, 4, 1}, {0, 0, 0, 0});
   std::vector<float> expected;
   float cell = 0.f;
-  for (int t = 0; t < 3; ++t) {
+  for (int t = 0; t < steps; ++t) {
     cell = .5f * (cell + std::tanh(1.f));
-    expected.insert(expected.end(), 22, .5f * std::tanh(cell));
+    expected.insert(expected.end(), batch_size, .5f * std::tanh(cell));
   }
-  test.AddOutput<float>("Y", {3, 1, 22, 1}, expected);
+  test.AddOutput<float>("Y", {steps, 1, batch_size, 1}, expected);
   Run(test, {}, 256);
 }
 

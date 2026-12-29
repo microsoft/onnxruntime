@@ -4463,7 +4463,8 @@ TEST(DynamicSparseAttentionTest, PacksSelectionInputsAtStorageBufferLimit_WebGPU
   c.past_key.assign(8, 0.0f);
   c.past_value.assign(8, 0.0f);
   c.auxiliary_key.assign(16, 4.0f);
-  c.selected_indices = {1};
+  // Reading the count at offset zero would select no auxiliary rows.
+  c.selected_indices = {0};
   c.selected_counts = {1};
   c.seqlens_k = {0};
   c.head_sink = {0.0f};
@@ -4477,6 +4478,7 @@ TEST(DynamicSparseAttentionTest, PacksSelectionInputsAtStorageBufferLimit_WebGPU
   // A distinct value adds a tenth binding, requiring all three metadata tensors to share storage.
   c.auxiliary_kv_shared = 0;
   c.auxiliary_value.assign(16, 7.0f);
+  c.selected_indices = {1};  // Keep the index distinct from seqlens_k.
   c.expected_output.assign(8, 3.0f);
   RunDynamicSparseAttentionCase(c, WebGpuExecutionProviderWithOptions(config_options));
 }
