@@ -398,10 +398,11 @@ Status GroupQueryAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext&
 
   // When present_key/present_value outputs are not requested (nullptr), this is a
   // KV-shared layer. Flash attention will create internal GPU buffers as needed.
-  parameters.past_present_share_buffer_ = present_key != nullptr && present_value != nullptr &&
-                                          past_key != nullptr && past_value != nullptr &&
-                                          past_key->DataRaw() == present_key->DataRaw() &&
-                                          past_value->DataRaw() == present_value->DataRaw();
+  const bool share_key_buffer = present_key != nullptr && past_key != nullptr &&
+                                past_key->DataRaw() == present_key->DataRaw();
+  const bool share_value_buffer = present_value != nullptr && past_value != nullptr &&
+                                  past_value->DataRaw() == present_value->DataRaw();
+  parameters.past_present_share_buffer_ = share_key_buffer && share_value_buffer;
 
   ORT_ENFORCE(parameters.total_sequence_length_ <= parameters.seqlen_present_kv_cache_, "Total sequence length cannot be greater than the existing KV cache length.");
   // kv_sequence_length==0 fast path: K/V inputs are empty (shared KV layer).
@@ -431,6 +432,15 @@ Status GroupQueryAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext&
   }
 
   if (parameters.batch_size_ > 1 && parameters.is_subsequent_prompt_) {
+    // A symbolic packed width bypasses shape inference. Check it before relying on the truncated head size.
+    const int64_t head_count = parameters.num_heads_ + (parameters.is_packed_qkv_ ? 2LL * parameters.kv_num_heads_ : 0);
+    const int64_t width = query->Shape()[2];
+    if (width % head_count != 0) {
+      const char* divisor = parameters.is_packed_qkv_ ? "num_heads + 2 * kv_num_heads" : "num_heads";
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "WebGPU batched subsequent prompts: ",
+                             parameters.is_packed_qkv_ ? "packed QKV" : "unpacked query",
+                             " width must be divisible by ", divisor, " (", head_count, "), got ", width, ".");
+    }
     // WebGPU's cache copy and rotary shaders use the query element type for both cache tensors.
     if ((past_key && past_key->DataType() != query->DataType()) ||
         (past_value && past_value->DataType() != query->DataType())) {
@@ -460,6 +470,12 @@ Status GroupQueryAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext&
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                              "WebGPU batched subsequent prompts: "
                              "shared KV requires present outputs to alias the past buffers.");
+    }
+    // WebGPU cache updates bind both past buffers as read-only inputs unless both outputs reuse them.
+    if (!kv_empty && share_key_buffer != share_value_buffer) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "WebGPU batched subsequent prompts require present_key and present_value to either "
+                             "both reuse their past buffers or neither.");
     }
   }
 

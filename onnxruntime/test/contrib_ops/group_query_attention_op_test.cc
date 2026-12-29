@@ -40,6 +40,7 @@
 #endif
 #ifdef USE_WEBGPU
 #include "contrib_ops/webgpu/bert/kv_cache_quantization.h"
+#include "core/framework/sequential_execution_plan.h"
 #include "core/framework/session_options.h"
 #if !defined(ORT_USE_EP_API_ADAPTERS)
 #include "core/providers/webgpu/webgpu_context.h"
@@ -1127,7 +1128,7 @@ struct GqaQuerySeqlensCase {
   int total_sequence_length = 32;         // X: input 6, only an upper bound when query_seqlens is given
   std::vector<int32_t> seqlens_k;         // T - 1 per batch entry
   std::vector<int32_t> query_seqlens;     // Q per batch entry
-  bool omit_query_seqlens = false;        // All rows of the query chunk are valid without input 16.
+  bool omit_query_seqlens = false;        // Without input 16, each row has min(S, seqlens_k[b] + 1) valid tokens.
   std::optional<std::vector<int64_t>> query_seqlens_shape;
   std::optional<int> kv_sequence_length;  // length of the new key/value when it differs from S
   bool omit_present_key = false;
@@ -1167,7 +1168,9 @@ static void RunGQAQuerySeqlensTest(GqaTargetEp target_ep,
   std::vector<int> valid_length(batch_size, 0);
   if (expect == OpTester::ExpectResult::kExpectSuccess) {
     for (int b = 0; b < batch_size; ++b) {
-      valid_length[b] = test_case.omit_query_seqlens ? sequence_length : test_case.query_seqlens[b];
+      valid_length[b] = test_case.omit_query_seqlens
+                            ? std::min(sequence_length, test_case.seqlens_k[b] + 1)
+                            : test_case.query_seqlens[b];
       past_length[b] = test_case.seqlens_k[b] + 1 - valid_length[b];
     }
   }
@@ -1702,6 +1705,65 @@ TEST(GroupQueryAttentionTest, BatchedSubsequentPrompt_WebGPU) {
   }
 }
 
+TEST(GroupQueryAttentionTest, BatchedSubsequentPromptShortRow_WebGPU) {
+  GqaQuerySeqlensCase chunk;
+  chunk.batch_size = 2;
+  chunk.sequence_length = 2;
+  chunk.past_buffer_length = 3;
+  chunk.cache_capacity = 5;
+  chunk.total_sequence_length = 5;
+  chunk.seqlens_k = {4, 0};  // The second row has no past and only one valid query token.
+  chunk.omit_query_seqlens = true;
+  RunGQAQuerySeqlensTest<float>(GqaTargetEp::kWebGpu, chunk);
+  RunGQAQuerySeqlensTest<MLFloat16>(GqaTargetEp::kWebGpu, chunk);
+}
+
+TEST(GroupQueryAttentionTest, BatchedSubsequentPromptQueryWidth_WebGPU) {
+  // All widths below give a head size of 8 after integer division.
+  const auto run = [](bool packed, int width, const char* expected_error = nullptr) {
+    SCOPED_TRACE(testing::Message() << "packed=" << packed << " width=" << width);
+    auto ep = DefaultWebGpuExecutionProvider();
+    if (!ep) {
+      GTEST_SKIP() << "WebGPU EP not available";
+    }
+    OpTester test("GroupQueryAttention", 1, kMSDomain);
+    test.AddAttribute<int64_t>("num_heads", 8);
+    test.AddAttribute<int64_t>("kv_num_heads", 1);
+    if (packed) {
+      // A static packed width would be checked by shape inference before reaching the kernel.
+      test.AddShapeToTensorData(true, /*symbolic_dim=*/2);
+      std::vector<float> qkv(4 * width);
+      for (int row = 0; row < 4; ++row) {
+        std::fill_n(qkv.begin() + row * width + 72, 8, 1.0f);
+      }
+      test.AddInput<float>("query", {2, 2, width}, qkv);
+      test.AddShapeToTensorData();
+      test.AddOptionalInputEdge<float>();
+      test.AddOptionalInputEdge<float>();
+    } else {
+      test.AddInput<float>("query", {2, 2, width}, std::vector<float>(4 * width));
+      test.AddInput<float>("key", {2, 2, 8}, std::vector<float>(32));
+      test.AddInput<float>("value", {2, 2, 8}, std::vector<float>(32, 1.0f));
+    }
+    test.AddInput<float>("past_key", {2, 1, 12, 8}, std::vector<float>(192));
+    test.AddInput<float>("past_value", {2, 1, 12, 8}, std::vector<float>(192, 1.0f));
+    test.AddInput<int32_t>("seqlens_k", {2}, {4, 2});
+    test.AddInput<int32_t>("total_sequence_length", {1}, {5});
+    const int output_width = packed ? 64 : width;
+    test.AddOutput<float>("output", {2, 2, output_width}, std::vector<float>(4 * output_width, 1.0f));
+    std::vector<std::unique_ptr<IExecutionProvider>> providers;
+    providers.push_back(std::move(ep));
+    test.Run(expected_error ? OpTester::ExpectResult::kExpectFailure : OpTester::ExpectResult::kExpectSuccess,
+             expected_error ? expected_error : "", {}, nullptr, &providers);
+  };
+  run(/*packed=*/false, 64);
+  run(/*packed=*/false, 68, "unpacked query width must be divisible by num_heads");
+  run(/*packed=*/true, 80);
+  const char* packed_error = "packed QKV width must be divisible by num_heads + 2 * kv_num_heads";
+  run(/*packed=*/true, 84, packed_error);
+  run(/*packed=*/true, 88, packed_error);  // Divisible by num_heads alone.
+}
+
 TEST(GroupQueryAttentionTest, BatchedSubsequentPromptCacheOutputs_WebGPU) {
   for (int seq : {2, 32}) {
     SCOPED_TRACE(seq);
@@ -1724,6 +1786,216 @@ TEST(GroupQueryAttentionTest, BatchedSubsequentPromptCacheOutputs_WebGPU) {
       }
     }
   }
+}
+
+enum class GqaCacheBinding { Separate,
+                             InPlace,
+                             Omitted };
+
+static void RunBatchedGqaCacheReuse(GqaCacheBinding key, GqaCacheBinding value, bool automatic = false) {
+  using Binding = GqaCacheBinding;
+  SCOPED_TRACE(testing::Message() << "key=" << static_cast<int>(key) << " value=" << static_cast<int>(value)
+                                  << " automatic=" << automatic);
+  const bool expect_reject = (key == Binding::InPlace) != (value == Binding::InPlace);
+  constexpr int batch = 2, seq = 2, heads = 2, dim = 16, capacity = 12;
+  constexpr std::array<int32_t, batch> lengths{4, 2};
+  const std::array<Binding, 2> modes{key, value};
+  const std::vector<std::string> names{"query", "key", "value", "past_key", "past_value", "seqlens_k", "total"};
+  std::vector<std::string> outputs{"output"};
+
+  Model model("gqa_cache_reuse", true, ModelMetaData(), PathString(), IOnnxRuntimeOpSchemaRegistryList(),
+              {{kOnnxDomain, 17}, {kMSDomain, 1}}, {}, DefaultLoggingManager().DefaultLogger(), ModelOptions(true, true));
+  auto& graph = model.MainGraph();
+  ONNX_NAMESPACE::TypeProto fp32, int32, cache;
+  fp32.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+  int32.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT32);
+  cache = fp32;
+  for (int size : {batch, 1, capacity, dim}) {
+    cache.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(size);
+  }
+  std::vector<NodeArg*> inputs;
+  for (const auto& name : names) {
+    inputs.push_back(&graph.GetOrCreateNodeArg(name, inputs.size() < 5 ? &fp32 : &int32));
+  }
+  std::vector<NodeArg*> results{&graph.GetOrCreateNodeArg("output", &fp32)};
+  for (size_t i = 0; i < modes.size(); ++i) {
+    if (modes[i] == Binding::Omitted) {
+      results.push_back(&graph.GetOrCreateNodeArg("", nullptr));
+      continue;
+    }
+    const std::string suffix = i == 0 ? "key" : "value";
+    outputs.push_back("present_" + suffix);
+    auto* out = &graph.GetOrCreateNodeArg(outputs.back(), &cache);
+    if (automatic) {
+      // Make both caches intermediates. Add keeps one past tensor live across GQA,
+      // so only the other can be reused by the memory planner.
+      auto* past = &graph.GetOrCreateNodeArg("abs_" + suffix, &cache);
+      auto* present = &graph.GetOrCreateNodeArg("new_" + suffix, &cache);
+      graph.AddNode("before_" + suffix, "Abs", "", {inputs[3 + i]}, {past});
+      inputs[3 + i] = past;
+      if (modes[i] == Binding::InPlace) {
+        graph.AddNode("after_" + suffix, "Abs", "", {present}, {out});
+      } else {
+        graph.AddNode("after_" + suffix, "Add", "", {present, past}, {out});
+      }
+      out = present;
+    }
+    results.push_back(out);
+  }
+  auto& gqa = graph.AddNode("gqa", "GroupQueryAttention", "", inputs, results, nullptr, kMSDomain);
+  gqa.AddAttribute("num_heads", int64_t{heads});
+  gqa.AddAttribute("kv_num_heads", int64_t{1});
+  ASSERT_STATUS_OK(graph.Resolve());
+
+  ConfigOptions config;
+  ASSERT_STATUS_OK(config.AddConfigEntry(webgpu::options::kValidationMode, webgpu::options::kValidationMode_full));
+  auto provider = WebGpuExecutionProviderWithOptions(config);
+  if (!provider) {
+    GTEST_SKIP() << "WebGPU EP not available";
+  }
+#if !defined(ORT_USE_EP_API_ADAPTERS)
+  ASSERT_EQ(GetWebGpuTestContext(*provider).ValidationMode(), webgpu::ValidationMode::Full);
+#endif
+  SessionOptions options;
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  InferenceSession session{options, GetEnvironment()};
+  auto* ep = provider.get();
+  ASSERT_STATUS_OK(session.RegisterExecutionProvider(std::move(provider)));
+  std::istringstream stream(model.ToProto().SerializeAsString());
+  ASSERT_STATUS_OK(session.Load(stream));
+  ASSERT_STATUS_OK(session.Initialize());
+
+  // Q = 1/4 in all 16 channels makes each scaled dot product equal to the key's row value.
+  auto row = [](size_t side, int b, int t) {
+    return side == 0 ? (b + t + 1) * 0.25f : static_cast<float>(10 * b + t + 1);
+  };
+  auto cpu = TestCPUExecutionProvider()->CreatePreferredAllocators()[0];
+  std::vector<OrtValue> feeds(names.size()), fetches;
+  const InlinedVector<float> query(batch * seq * heads * dim, 0.25f);
+  CreateMLValue<float>(cpu, {batch, seq, heads * dim}, query, &feeds[0]);
+  for (size_t i = 0; i < modes.size(); ++i) {
+    InlinedVector<float> chunk(batch * seq * dim), past(batch * capacity * dim, 32.0f);
+    for (int b = 0; b < batch; ++b) {
+      const int prefix = lengths[b] + 1 - seq;
+      for (int t = 0; t < prefix; ++t) {
+        std::fill_n(past.begin() + (b * capacity + t) * dim, dim, row(i, b, t));
+      }
+      for (int t = 0; t < seq; ++t) {
+        std::fill_n(chunk.begin() + (b * seq + t) * dim, dim, row(i, b, prefix + t));
+      }
+    }
+    CreateMLValue<float>(cpu, {batch, seq, dim}, chunk, &feeds[1 + i]);
+    CreateMLValue<float>(cpu, {batch, 1, capacity, dim}, past, &feeds[3 + i]);
+  }
+  CreateMLValue<int32_t>(cpu, {batch}, lengths, &feeds[5]);
+  CreateMLValue<int32_t>(cpu, {1}, {5}, &feeds[6]);
+
+  if (automatic) {
+    const auto& state = session.GetSessionState();
+    const auto& plan = state.GetExecutionPlan()->allocation_plan;
+    for (size_t i = 0; i < modes.size(); ++i) {
+      int past, present;
+      ASSERT_STATUS_OK(state.GetOrtValueNameIdxMap().GetIdx(inputs[3 + i]->Name(), past));
+      ASSERT_STATUS_OK(state.GetOrtValueNameIdxMap().GetIdx(results[1 + i]->Name(), present));
+      const auto& allocation = plan.at(present);
+      ASSERT_EQ(allocation.alloc_kind == AllocKind::kReuse && allocation.reused_buffer == past,
+                modes[i] == Binding::InPlace);
+    }
+    const Status status = session.Run(RunOptions{}, names, feeds, outputs, &fetches);
+    if (expect_reject) {
+      EXPECT_EQ(status.Code(), common::StatusCode::INVALID_ARGUMENT) << status.ToString();
+      EXPECT_NE(status.ErrorMessage().find("both reuse their past buffers or neither"), std::string::npos)
+          << status.ErrorMessage();
+      return;
+    }
+    ASSERT_STATUS_OK(status);
+  } else {
+    std::unique_ptr<IOBinding> binding;
+    ASSERT_STATUS_OK(session.NewIOBinding(&binding));
+    for (size_t i = 0; i < feeds.size(); ++i) {
+      ASSERT_STATUS_OK(binding->BindInput(names[i], feeds[i]));
+    }
+    ASSERT_STATUS_OK(binding->BindOutput("output"));
+    for (size_t i = 0; i < modes.size(); ++i) {
+      if (modes[i] == Binding::Omitted) continue;
+      const auto& past = binding->GetInputs()[3 + i];
+      const auto& tensor = past.Get<Tensor>();
+      ASSERT_EQ(tensor.Location().device.Type(), OrtDevice::GPU);
+      const auto& name = outputs[binding->GetOutputNames().size()];
+      if (modes[i] == Binding::InPlace) {
+        ASSERT_STATUS_OK(binding->BindOutput(name, past));
+      } else {
+        ASSERT_STATUS_OK(binding->BindOutput(name, tensor.Location().device));
+      }
+    }
+    const Status status = session.Run(RunOptions{}, *binding);
+    if (expect_reject) {
+      EXPECT_EQ(status.Code(), common::StatusCode::INVALID_ARGUMENT) << status.ToString();
+      EXPECT_NE(status.ErrorMessage().find("both reuse their past buffers or neither"), std::string::npos)
+          << status.ErrorMessage();
+      return;
+    }
+    ASSERT_STATUS_OK(status);
+    fetches = binding->GetOutputs();
+    for (size_t i = 0; i < modes.size(); ++i) {
+      const auto& past = binding->GetInputs()[3 + i].Get<Tensor>();
+      if (modes[i] != Binding::InPlace) {
+        Tensor original(past.DataType(), past.Shape(), cpu);
+        ASSERT_STATUS_OK(ep->GetDataTransfer()->CopyTensor(past, original));
+        EXPECT_EQ(0, std::memcmp(original.DataRaw(), feeds[3 + i].Get<Tensor>().DataRaw(), original.SizeInBytes()));
+      }
+    }
+    for (size_t i = 1; i < fetches.size(); ++i) {
+      const auto& gpu = fetches[i].Get<Tensor>();
+      Tensor host(gpu.DataType(), gpu.Shape(), cpu);
+      ASSERT_STATUS_OK(ep->GetDataTransfer()->CopyTensor(gpu, host));
+      Tensor::InitOrtValue(std::move(host), fetches[i]);
+    }
+  }
+
+  ASSERT_EQ(fetches.size(), outputs.size());
+  const auto y = fetches[0].Get<Tensor>().DataAsSpan<float>();
+  ASSERT_EQ(y.size(), query.size());
+  for (int b = 0; b < batch; ++b) {
+    const int prefix = lengths[b] + 1 - seq;
+    for (int s = 0; s < seq; ++s) {
+      double sum = 0, weighted = 0;
+      for (int t = 0; t <= prefix + s; ++t) {
+        const double weight = std::exp(static_cast<double>(row(0, b, t)));
+        sum += weight;
+        weighted += weight * row(1, b, t);
+      }
+      for (int d = 0; d < heads * dim; ++d) {
+        ASSERT_NEAR(y[(b * seq + s) * heads * dim + d], weighted / sum, 1e-4) << "batch=" << b << " token=" << s;
+      }
+    }
+    for (size_t i = 1; i < fetches.size(); ++i) {
+      const size_t side = outputs[i] == "present_key" ? 0 : 1;
+      const auto data = fetches[i].Get<Tensor>().DataAsSpan<float>();
+      ASSERT_EQ(data.size(), batch * capacity * dim);
+      for (int t = 0; t <= lengths[b]; ++t) {
+        const float expected = row(side, b, t);
+        for (int d = 0; d < dim; ++d) {
+          ASSERT_EQ(data[(b * capacity + t) * dim + d], expected) << outputs[i] << " batch=" << b << " token=" << t;
+        }
+      }
+    }
+  }
+}
+
+TEST(GroupQueryAttentionTest, BatchedSubsequentPromptIOBinding_WebGPU) {
+  using Binding = GqaCacheBinding;
+  for (auto key : {Binding::Separate, Binding::InPlace, Binding::Omitted}) {
+    for (auto value : {Binding::Separate, Binding::InPlace, Binding::Omitted}) {
+      RunBatchedGqaCacheReuse(key, value);
+    }
+  }
+}
+
+TEST(GroupQueryAttentionTest, BatchedSubsequentPromptMemoryReuse_WebGPU) {
+  using Binding = GqaCacheBinding;
+  RunBatchedGqaCacheReuse(Binding::InPlace, Binding::Separate, /*automatic=*/true);
+  RunBatchedGqaCacheReuse(Binding::Separate, Binding::InPlace, /*automatic=*/true);
 }
 
 TEST(GroupQueryAttentionTest, BatchedSubsequentPromptRestrictions_WebGPU) {
