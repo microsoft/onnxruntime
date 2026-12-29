@@ -79,6 +79,7 @@ struct MemoryEfficientAttentionParams {
 
 void run_memory_efficient_attention(const MemoryEfficientAttentionParams& params);
 
+// The shared memory of the device needs no check: LaunchCutlassFmha asserts that every kernel fits.
 inline bool has_memory_efficient_attention(int32_t sm, bool is_half, bool is_bf16, int qk_head_size, int v_head_size) {
   if (is_bf16 && sm < 80) return false;
   return sm >= (is_half ? 53 : 50) &&

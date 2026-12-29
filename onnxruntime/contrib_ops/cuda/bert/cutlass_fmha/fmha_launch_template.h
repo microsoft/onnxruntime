@@ -250,6 +250,13 @@ void LaunchCutlassFmha(const MemoryEfficientAttentionParams& params) {
     p.window_size = params.local_window_size;
   }
 
+  // has_memory_efficient_attention does not check the shared memory of the device, so every kernel must fit the smallest
+  // per-block limit of the devices that run it: 99 KiB from SM 8.0 on (SM 8.6, 8.9 and 12.x), 64 KiB on SM 7.x (SM 7.5)
+  // and 48 KiB on older devices.
+  constexpr size_t kMinDeviceSharedMemory =
+      (ArchTag::kMinComputeCapability >= 80 ? 99 : (ArchTag::kMinComputeCapability >= 70 ? 64 : 48)) * size_t{1024};
+  static_assert(sizeof(typename Attention::SharedStorage) <= kMinDeviceSharedMemory,
+                "This kernel does not fit the shared memory of every device that can run it.");
   int smem_bytes = sizeof(typename Attention::SharedStorage);
   if (smem_bytes > 0xc000) {
     ORT_ENFORCE(params.sm >= 70, "This kernel requires too much shared memory on this machine!");
