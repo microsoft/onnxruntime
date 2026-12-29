@@ -186,21 +186,23 @@ Status PlanPacking(const ProgramBase& program, const wgpu::Limits& limits, uint6
     return inputs[a].tensor->SizeInBytes() < inputs[b].tensor->SizeInBytes();
   });
 
-  uint64_t remaining = PackSingleSegmentInputs(program, limits, bindings, candidates, false, plan);
+  const auto try_finish_plan = [&](uint64_t count, InlinedVector<PackingGroup>& groups) {
+    return count <= limit || (count == limit + 1 && program.SupportsSegmentedInputPacking() &&
+                              TryPackSegmentedPair(program, limits, candidates, groups));
+  };
+
+  const uint64_t remaining = PackSingleSegmentInputs(program, limits, bindings, candidates, false, plan);
   if (remaining > limit && !plan.empty()) {
     // Pairing small inputs with larger ones can recover several bindings.
     // Retry once, keeping the original plan on failure.
     InlinedVector<PackingGroup> retry;
-    if (PackSingleSegmentInputs(program, limits, bindings, candidates, true, retry) <= limit) {
+    const uint64_t retry_remaining = PackSingleSegmentInputs(program, limits, bindings, candidates, true, retry);
+    if (try_finish_plan(retry_remaining, retry)) {
       plan = std::move(retry);
       return Status::OK();
     }
   }
-  if (remaining == limit + 1 && program.SupportsSegmentedInputPacking() &&
-      TryPackSegmentedPair(program, limits, candidates, plan)) {
-    --remaining;
-  }
-  if (remaining > limit) {
+  if (!try_finish_plan(remaining, plan)) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED, "Program ", program.Name(), " needs ", bindings,
                            " storage bindings (", remaining, " after eligible input packing), exceeding ",
                            "maxStorageBuffersPerShaderStage (", limit, ").");

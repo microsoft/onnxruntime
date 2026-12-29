@@ -197,6 +197,7 @@ class WebGpuStorageBindingTest : public testing::Test {
   wgpu::Device device_;
 };
 
+#ifndef DISABLE_CONTRIB_OPS
 TEST_F(WebGpuStorageBindingTest, AttentionPreflightPreservesAliasedCaches) {
   // All full-size floats occupy one binding each. Only the three int32
   // inputs can share a binding, and only when (max_selected + 2) * 4 fits.
@@ -285,6 +286,7 @@ TEST_F(WebGpuStorageBindingTest, AttentionPreflightPreservesAliasedCaches) {
     }
   }
 }
+#endif
 
 TEST_F(WebGpuStorageBindingTest, EinsumManyInputs) {
   for (int count : {7, 8, 9, 17, 33}) {
@@ -545,6 +547,28 @@ TEST_F(WebGpuStorageBindingTest, EinsumMixedInputSizes) {
     test.AddOutput<float>("Y", {rows}, expected);
     Run(test, {}, 256);
   }
+}
+
+TEST_F(WebGpuStorageBindingTest, EinsumDescendingAndSegmentedPacking) {
+  // Five 80+160 byte pairs leave nine bindings. The last vector fits
+  // alongside the 320-byte matrix without adding a third segment.
+  OpTester test("Einsum", 12);
+  test.AddAttribute("equation", std::string("i,i,i,i,i,i,ij,ij,ij,ij,ij,ik->i"));
+  for (int i = 0; i < 6; ++i) {
+    test.AddInput<float>(("V" + std::to_string(i)).c_str(), {20}, std::vector<float>(20, 1.f));
+  }
+  for (int i = 0; i < 5; ++i) {
+    test.AddInput<float>(("M" + std::to_string(i)).c_str(), {20, 2}, std::vector<float>(40, 1.f));
+  }
+  std::vector<float> matrix(80, 1.f);
+  matrix[44] = 3.f;  // First element of the second packed segment.
+  matrix[64] = 5.f;  // First element of the second source segment.
+  test.AddInput<float>("K", {20, 4}, matrix);
+  std::vector<float> expected(20, 8.f);
+  expected[11] = 12.f;
+  expected[16] = 16.f;
+  test.AddOutput<float>("Y", {20}, expected);
+  Run(test, {}, 256);
 }
 
 TEST_F(WebGpuStorageBindingTest, EinsumMixedSegmentPair) {

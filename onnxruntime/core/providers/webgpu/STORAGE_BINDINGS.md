@@ -48,11 +48,12 @@ limit, the planner retries once in descending size order. For example, six
 With a 256-byte binding size, packing the vectors in groups of three leaves
 10 bindings. Pairing each vector with a different matrix brings the count to 8.
 
-If the dispatch still needs one fewer binding, programs that support
-segmented views on every input can opt in with `SupportsSegmentedInputPacking`.
-Einsum uses this retry to combine one remaining small input with an already
-segmented input when their combined storage needs no extra segments. The copy
-must fit all source and destination segments in a single dispatch.
+Programs that support segmented views on every input can opt in with
+`SupportsSegmentedInputPacking`. If either plan is one binding over budget,
+Einsum can combine one remaining small input with an already segmented input
+without adding segments. The planner tries this on the descending plan first
+and keeps the original plan as a fallback. The copy must fit all source and
+destination segments in a single dispatch.
 
 Each ordinary copy dispatch reserves one binding for the packed destination
 and uses the remaining bindings for sources. On an eight-binding device, 27 compatible
