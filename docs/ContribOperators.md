@@ -4570,6 +4570,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 #### Attributes
 
 <dl>
+<dt><tt>activation</tt> : string</dt>
+<dd>Activation applied to the product. "swiglu": the N rows of B alternate blocks of 4 gate and 4 up projections and the output is SiLU(gate) * up with shape [..., N / 2] (no bias; N a multiple of 8). Empty (default): none.</dd>
 <dt><tt>block_size</tt> : int</dt>
 <dd>Number of consecutive K values that share one E4M3 weight scale. Default 16.</dd>
 </dl>
@@ -4595,7 +4597,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 
 <dl>
 <dt><tt>Y</tt> : T</dt>
-<dd>Output of shape [..., N] in the activation type.</dd>
+<dd>Output of shape [..., N], or [..., N / 2] with activation, in the activation type.</dd>
 </dl>
 
 #### Type Constraints
