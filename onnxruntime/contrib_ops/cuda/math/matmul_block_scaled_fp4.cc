@@ -37,6 +37,12 @@ bool IsNativeSm120Fp4Enabled() {
   return ParseEnvironmentVariableWithDefault<bool>("ORT_MATMUL_BLOCK_SCALED_FP4_NATIVE_SM120", false);
 }
 
+// The kernel of matmul_block_scaled_fp4_decode.cuh. 0 goes back to the general GEMV kernel, to compare them on a device.
+bool IsFp4DecodeGemvEnabled() {
+  static const bool enabled = ParseEnvironmentVariableWithDefault<bool>("ORT_FP4_DECODE_GEMV", true);
+  return enabled;
+}
+
 int64_t RoundUp(int64_t value, int64_t alignment) {
   return ((value + alignment - 1) / alignment) * alignment;
 }
@@ -192,7 +198,7 @@ Status MatMulBlockQuantizedFp4Weight::ComputeImpl(OpKernelContext* context) cons
     return Status::OK();
   }
 
-  if (bias == nullptr && block_size_ == 16 && m_i <= 16) {
+  if (bias == nullptr && block_size_ == 16 && m_i <= 16 && IsFp4DecodeGemvEnabled()) {
     fp4_decode::Params params;
     params.act = a->DataRaw();
     params.weight = b->Data<uint8_t>();
