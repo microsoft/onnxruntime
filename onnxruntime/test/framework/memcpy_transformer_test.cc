@@ -199,7 +199,7 @@ TEST(TransformerTest, MemcpyTransformerReportsInsertedCopies) {
   EXPECT_EQ(gpu_node.GetExecutionProviderType(), gpu_provider.Type());
 }
 
-#ifdef USE_CUDA
+#if defined(USE_CUDA) || defined(USE_DML)
 
 static InlinedVector<gsl::not_null<const IExecutionProvider*>> GetNotNullProviderPtrs(
     const ExecutionProviders& providers) {
@@ -209,6 +209,52 @@ static InlinedVector<gsl::not_null<const IExecutionProvider*>> GetNotNullProvide
   }
   return not_null_provider_ptrs;
 }
+
+#endif
+
+#ifdef USE_DML
+TEST(TransformerTest, MemcpyTransformerTestWithDmlProvider) {
+  auto dml_provider = DefaultDmlExecutionProvider();
+  if (!dml_provider) {
+    GTEST_SKIP() << "DirectML execution provider is unavailable.";
+  }
+
+  const auto& logger = DefaultLoggingManager().DefaultLogger();
+  Model model("dml_copy_insertion", false, logger);
+  auto& graph = model.MainGraph();
+  TypeProto tensor_type;
+  auto& tensor = *tensor_type.mutable_tensor_type();
+  tensor.set_elem_type(TensorProto_DataType_FLOAT);
+  tensor.mutable_shape()->add_dim()->set_dim_value(2);
+  tensor.mutable_shape()->add_dim()->set_dim_value(2);
+  auto& input = graph.GetOrCreateNodeArg("input", &tensor_type);
+  auto& weights = graph.GetOrCreateNodeArg("weights", &tensor_type);
+  auto& intermediate = graph.GetOrCreateNodeArg("intermediate", &tensor_type);
+  auto& dml_output = graph.GetOrCreateNodeArg("dml_output", &tensor_type);
+  auto& output = graph.GetOrCreateNodeArg("output", &tensor_type);
+  auto& cpu_node = graph.AddNode("cpu_matmul", "MatMul", "", ArgMap{&input, &weights}, ArgMap{&intermediate});
+  cpu_node.SetExecutionProviderType(kCpuExecutionProvider);
+  auto& dml_node = graph.AddNode("dml_matmul", "MatMul", "", ArgMap{&intermediate, &weights}, ArgMap{&dml_output});
+  dml_node.SetExecutionProviderType(dml_provider->Type());
+  auto& cpu_output_node = graph.AddNode("cpu_clip", "Clip", "", ArgMap{&dml_output}, ArgMap{&output});
+  cpu_output_node.SetExecutionProviderType(kCpuExecutionProvider);
+  ASSERT_STATUS_OK(graph.Resolve());
+
+  ExecutionProviders providers;
+  ASSERT_STATUS_OK(providers.Add(kDmlExecutionProvider, std::move(dml_provider)));
+  ASSERT_STATUS_OK(providers.Add(kCpuExecutionProvider, DefaultCpuExecutionProvider()));
+  KernelRegistryManager registry_manager;
+  ASSERT_STATUS_OK(registry_manager.RegisterKernels(providers));
+  MemcpyTransformer transformer(GetNotNullProviderPtrs(providers), registry_manager);
+  bool modified = false;
+  ASSERT_STATUS_OK(transformer.Apply(graph, modified, logger));
+  EXPECT_TRUE(modified);
+  ExpectCopy(cpu_node, "MemcpyFromHost", dml_node, 0);
+  ExpectCopy(dml_node, "MemcpyToHost", cpu_output_node, 0);
+}
+#endif
+
+#ifdef USE_CUDA
 
 TEST(TransformerTest, MemcpyTransformerTest) {
   std::unordered_map<std::string, int> domain_to_version;

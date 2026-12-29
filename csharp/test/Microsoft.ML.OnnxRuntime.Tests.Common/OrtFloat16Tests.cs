@@ -269,6 +269,30 @@ namespace Microsoft.ML.OnnxRuntime.Tests
             var obj = new object();
             Assert.Throws<ArgumentException>(() => one.CompareTo(obj));
         }
+
+        [Fact(DisplayName = "TestSignedZeros")]
+        public void TestSignedZeros()
+        {
+            Float16 positiveZero = (Float16)0.0f;
+            Float16 negativeZero = (Float16)(-0.0f);
+            Assert.True(Float16.IsNegative(negativeZero));
+
+            // IEEE 754 and System.Half: +0 and -0 are equal
+            Assert.True(positiveZero == negativeZero);
+            Assert.True(negativeZero == positiveZero);
+            Assert.False(positiveZero != negativeZero);
+            Assert.False(negativeZero != positiveZero);
+            Assert.True(positiveZero.Equals(negativeZero));
+
+            Assert.Equal(0, positiveZero.CompareTo(negativeZero));
+            Assert.Equal(0, negativeZero.CompareTo(positiveZero));
+            Assert.Equal(0, negativeZero.CompareTo((object)positiveZero));
+
+            Assert.True(positiveZero <= negativeZero);
+            Assert.True(positiveZero >= negativeZero);
+            Assert.False(positiveZero < negativeZero);
+            Assert.False(negativeZero < positiveZero);
+        }
     }
 
     [Collection("Ort BFloat16 tests")]
@@ -528,6 +552,30 @@ namespace Microsoft.ML.OnnxRuntime.Tests
             // Make sure it throws
             var obj = new object();
             Assert.Throws<ArgumentException>(() => one.CompareTo(obj));
+        }
+
+        [Fact(DisplayName = "TestSignedZeros")]
+        public void TestSignedZeros()
+        {
+            BFloat16 positiveZero = (BFloat16)0.0f;
+            BFloat16 negativeZero = (BFloat16)(-0.0f);
+            Assert.True(BFloat16.IsNegative(negativeZero));
+
+            // IEEE 754: +0 and -0 are equal
+            Assert.True(positiveZero == negativeZero);
+            Assert.True(negativeZero == positiveZero);
+            Assert.False(positiveZero != negativeZero);
+            Assert.False(negativeZero != positiveZero);
+            Assert.True(positiveZero.Equals(negativeZero));
+
+            Assert.Equal(0, positiveZero.CompareTo(negativeZero));
+            Assert.Equal(0, negativeZero.CompareTo(positiveZero));
+            Assert.Equal(0, negativeZero.CompareTo((object)positiveZero));
+
+            Assert.True(positiveZero <= negativeZero);
+            Assert.True(positiveZero >= negativeZero);
+            Assert.False(positiveZero < negativeZero);
+            Assert.False(negativeZero < positiveZero);
         }
     }
 }

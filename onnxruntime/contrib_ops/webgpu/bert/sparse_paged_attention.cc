@@ -8,12 +8,14 @@
 #include <initializer_list>
 #include <limits>
 #include <string>
+#include <tuple>
 
 #include "contrib_ops/cpu/bert/attention_parameters.h"
 #include "contrib_ops/cpu/bert/paged_attention_helper.h"
 #include "contrib_ops/webgpu/bert/paged_attention.h"
 #include "contrib_ops/webgpu/webgpu_contrib_kernels.h"
 #include "core/common/logging/logging.h"
+#include "core/framework/kv_cache_format.h"
 #include "core/providers/webgpu/webgpu_utils.h"
 
 namespace onnxruntime {
@@ -108,8 +110,10 @@ ONNX_OPERATOR_KERNEL_EX(
     kWebGpuExecutionProvider,
     (*KernelDefBuilder::Create())
         .TypeConstraint("T", DataTypeImpl::GetTensorType<MLFloat16>())
-        .TypeConstraint("T_CACHE", DataTypeImpl::GetTensorType<MLFloat16>())
-        .TypeConstraint("T_KV_SCALE", DataTypeImpl::GetTensorType<float>())
+        .TypeConstraint("T_CACHE_K", DataTypeImpl::GetTensorType<MLFloat16>())
+        .TypeConstraint("T_CACHE_V", DataTypeImpl::GetTensorType<MLFloat16>())
+        .TypeConstraint("T_K_SCALE", DataTypeImpl::GetTensorType<float>())
+        .TypeConstraint("T_V_SCALE", DataTypeImpl::GetTensorType<float>())
         .TypeConstraint("S", DataTypeImpl::GetTensorType<int32_t>())
         .InputMemoryType(OrtMemTypeCPUInput, 21)
         .MayInplace(3, 1)
@@ -522,6 +526,19 @@ SparsePagedAttention::SparsePagedAttention(const OpKernelInfo& info) : WebGpuKer
                   "contiguous",
               "Only auxiliary_cache_layout='contiguous' is supported.");
   auxiliary_kv_shared_ = get_boolean_attribute("auxiliary_kv_shared", 0);
+  for (auto [attr, dtype_attr, format_type] :
+       {std::tuple{"k_cache_format", "k_cache_dtype", &k_cache_format_type_},
+        std::tuple{"v_cache_format", "v_cache_dtype", &v_cache_format_type_}}) {
+    const std::string spec = info.GetAttrOrDefault<std::string>(attr, "");
+    std::string reason;
+    if (!kv_cache::IsNativeKvFormatSpec(spec, reason)) {
+      ORT_NOT_IMPLEMENTED("SparsePagedAttention (WebGPU): runtime KV cache format ", attr,
+                          " is not implemented: ", reason);
+    }
+    ORT_ENFORCE(kv_cache::ResolveKvCacheStorageType(info.GetAttrOrDefault<std::string>(dtype_attr, ""), spec,
+                                                    *format_type, reason),
+                "SparsePagedAttention (WebGPU): invalid ", dtype_attr, ": ", reason);
+  }
 }
 
 Status SparsePagedAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext& context) const {
@@ -530,6 +547,11 @@ Status SparsePagedAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext
   const Tensor* value = context.Input<Tensor>(2);
   const Tensor* key_cache = context.Input<Tensor>(3);
   const Tensor* value_cache = context.Input<Tensor>(4);
+  ORT_RETURN_IF((k_cache_format_type_ != 0 && key_cache != nullptr &&
+                 key_cache->GetElementType() != k_cache_format_type_) ||
+                    (v_cache_format_type_ != 0 && value_cache != nullptr &&
+                     value_cache->GetElementType() != v_cache_format_type_),
+                "SparsePagedAttention (WebGPU): k_cache_format / v_cache_format do not match the cache element types.");
   const Tensor* cumulative_seqlens_q = context.Input<Tensor>(5);
   const Tensor* past_seqlens = context.Input<Tensor>(6);
   const Tensor* block_table = context.Input<Tensor>(7);
@@ -551,6 +573,11 @@ Status SparsePagedAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext
   PagedAttentionParameters parameters{};
   const KVQuantizationType k_quant_type = StringToKVQuantizationType(k_quant_type_);
   const KVQuantizationType v_quant_type = StringToKVQuantizationType(v_quant_type_);
+  if (!IsStaticScaleKVQuantizationType(k_quant_type) || !IsStaticScaleKVQuantizationType(v_quant_type)) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                           "SparsePagedAttention (WebGPU): k_quant_type / v_quant_type must be NONE, PER_TENSOR or "
+                           "PER_CHANNEL.");
+  }
 
   // attention_metadata is intentionally not forwarded: the shared helper only
   // understands the PagedAttention 3-entry layout, while SparsePagedAttention

@@ -4,12 +4,18 @@
 #include "contrib_ops/cuda/quantization/matmul_packed.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cuda/atomic>
 #include <gsl/util>
 #include <type_traits>
 
+#include "contrib_ops/cuda/moe/moe_packed_handoff.h"
 #include "contrib_ops/cuda/quantization/gguf_quant_cuda.cuh"
+#include "contrib_ops/cuda/quantization/matmul_packed_ptq1.h"
 #include "contrib_ops/cuda/quantization/matmul_packed_q6k_pdl.cuh"
+#if defined(COMPILE_HOPPER_TMA_GEMMS)
+#include "contrib_ops/cuda/quantization/matmul_packed_sm90.h"
+#endif
 #include "core/common/safeint.h"
 #include "core/framework/allocator.h"
 #include "core/providers/cuda/cuda_common.h"
@@ -20,6 +26,8 @@ namespace contrib {
 namespace cuda {
 
 namespace {
+
+std::atomic<uint64_t> g_matmul_packed_pdl_launches{0};
 
 __global__ void StageHostInput(const uint32_t* flag, const uint4* src, uint4* dst, size_t vectors) {
   if (threadIdx.x == 0) {
@@ -887,6 +895,29 @@ __global__ __launch_bounds__(KW * 32) void MatMulPackedBf16TcMultiMKernel(
   }
 }
 
+#if defined(COMPILE_HOPPER_TMA_GEMMS)
+bool CanUseMatMulPackedBf16Sm90Wgmma(const MatMulPackedParams& params, int64_t m) {
+  using namespace onnxruntime::contrib::gguf_quant;
+  // This launcher writes native BF16 and does not implement the softcap epilogue.
+  if (!params.sm90_wgmma_supported || !params.is_bf16 || params.output_float || params.fp32_prefill ||
+      params.softcap != 0.0f || params.global_scale != nullptr || params.input_hadamard_block != 0 ||
+      (params.ggml_type != kGgmlTypeQ6_K && params.ggml_type != kGgmlTypeQ8_0) ||
+      m <= 8 || m > 64 || (params.k % 128) != 0 ||
+      params.n < 2560 || params.n > std::numeric_limits<int>::max() - 63) {
+    return false;
+  }
+  if (params.n <= kMatMulPackedSm90SplitKMaxN) {
+    // For Q8_0 body projections with m <= 32, the single-launch MultiM kernel avoids split-K reduction overhead.
+    if (params.ggml_type == kGgmlTypeQ8_0 && m <= 32) return false;
+    const int n_tiles = (params.n + 63) / 64;
+    if (n_tiles * GetMatMulPackedSm90SplitK(params.k, params.n) < 320) return false;
+    // For these small weights, dequantization plus cuBLAS is faster at larger M.
+    if (m > 32 && params.k <= 2560 && params.n <= 6144) return false;
+  }
+  return true;
+}
+#endif
+
 bool CanUseMatMulPackedBf16TcMultiM(const MatMulPackedParams& params, int64_t m) {
   static const bool enable_multi_m_tc = []() {
     const char* v = std::getenv("ORT_MATMUL_PACKED_MULTI_M_TC");
@@ -924,6 +955,9 @@ void LaunchMatMulPackedBf16TcMultiM(
     case kGgmlTypeIQ4_XS:
       MatMulPackedBf16TcMultiMKernel<KW, kGgmlTypeIQ4_XS, kMBlocks, OutT><<<grid, KW * 32, 0, stream>>>(a, params, y, m_rt);
       break;
+    case kGgmlTypePTQ1_0:
+      MatMulPackedBf16TcMultiMKernel<KW, kGgmlTypePTQ1_0, kMBlocks, OutT><<<grid, KW * 32, 0, stream>>>(a, params, y, m_rt);
+      break;
     default:
       MatMulPackedBf16TcMultiMKernel<KW, -1, kMBlocks, OutT><<<grid, KW * 32, 0, stream>>>(a, params, y, m_rt);
       break;
@@ -933,9 +967,23 @@ void LaunchMatMulPackedBf16TcMultiM(
 __device__ __forceinline__ float2 FewRowToFloat2(__nv_bfloat162 v) { return __bfloat1622float2(v); }
 __device__ __forceinline__ float2 FewRowToFloat2(__half2 v) { return __half22float2(v); }
 
+template <bool kRoundWeightToBf16>
+__device__ __forceinline__ float2 FewRowWeightToFloat2(__nv_bfloat162 v) {
+  return __bfloat1622float2(v);
+}
+
+template <bool kRoundWeightToBf16>
+__device__ __forceinline__ float2 FewRowWeightToFloat2(__half2 v) {
+  const float2 f = __half22float2(v);
+  if constexpr (kRoundWeightToBf16) {
+    return __bfloat1622float2(__floats2bfloat162_rn(f.x, f.y));
+  }
+  return f;
+}
+
 // High-occupancy 1-row-per-CTA BF16/F16-weight GEMV for few-row projections (e.g., 128-expert router [N<=256, K], M<=8).
 // Reads each weight row ONCE across all M<=8 tokens using vectorized uint4 loads on N CTAs (128 CTAs vs 8 CTAs!).
-template <typename CudaT, typename OutT, typename WT, bool kPdl = false>
+template <typename CudaT, typename OutT, typename WT, bool kPdl = false, bool kRoundWeightToBf16 = false>
 __global__ __launch_bounds__(256) void MatMulPackedFewRowGemvKernel(
     const CudaT* __restrict__ a,
     MatMulPackedParams p,
@@ -979,10 +1027,10 @@ __global__ __launch_bounds__(256) void MatMulPackedFewRowGemvKernel(
       w_u4 = w_aligned ? __ldg(reinterpret_cast<const uint4*>(w_row + k_off))
                        : gguf_cuda::LoadU4Dev(w_row + k_off);
     }
-    const float2 wf0 = FewRowToFloat2(*reinterpret_cast<const WT2*>(&w_u4.x));
-    const float2 wf1 = FewRowToFloat2(*reinterpret_cast<const WT2*>(&w_u4.y));
-    const float2 wf2 = FewRowToFloat2(*reinterpret_cast<const WT2*>(&w_u4.z));
-    const float2 wf3 = FewRowToFloat2(*reinterpret_cast<const WT2*>(&w_u4.w));
+    const float2 wf0 = FewRowWeightToFloat2<kRoundWeightToBf16>(*reinterpret_cast<const WT2*>(&w_u4.x));
+    const float2 wf1 = FewRowWeightToFloat2<kRoundWeightToBf16>(*reinterpret_cast<const WT2*>(&w_u4.y));
+    const float2 wf2 = FewRowWeightToFloat2<kRoundWeightToBf16>(*reinterpret_cast<const WT2*>(&w_u4.z));
+    const float2 wf3 = FewRowWeightToFloat2<kRoundWeightToBf16>(*reinterpret_cast<const WT2*>(&w_u4.w));
     const float w0 = wf0.x, w1 = wf0.y, w2 = wf1.x, w3 = wf1.y;
     const float w4 = wf2.x, w5 = wf2.y, w6 = wf3.x, w7 = wf3.y;
 #pragma unroll
@@ -1028,7 +1076,7 @@ __global__ __launch_bounds__(256) void MatMulPackedFewRowGemvKernel(
   }
 }
 
-template <typename CudaT, typename OutT, typename WT>
+template <typename CudaT, typename OutT, typename WT, bool kRoundWeightToBf16 = false>
 void LaunchMatMulPackedFewRowGemv(
     cudaStream_t stream, const CudaT* a, const MatMulPackedParams& params, OutT* y, int m_rt) {
   static const bool pdl_enabled = [] {
@@ -1039,7 +1087,7 @@ void LaunchMatMulPackedFewRowGemv(
   if (pdl_enabled && params.b_is_constant &&
       sm90_images.Get([](int device) {
         return onnxruntime::cuda::DeviceRunsSm90Kernels(
-            device, MatMulPackedFewRowGemvKernel<CudaT, OutT, WT, true>);
+            device, MatMulPackedFewRowGemvKernel<CudaT, OutT, WT, true, kRoundWeightToBf16>);
       })) {
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = dim3(static_cast<unsigned int>(params.n));
@@ -1050,13 +1098,14 @@ void LaunchMatMulPackedFewRowGemv(
     attr[0].val.programmaticStreamSerializationAllowed = 1;
     cfg.attrs = attr;
     cfg.numAttrs = 1;
-    if (cudaLaunchKernelEx(&cfg, MatMulPackedFewRowGemvKernel<CudaT, OutT, WT, true>, a, params, y, m_rt) ==
-        cudaSuccess) {
+    if (cudaLaunchKernelEx(&cfg, MatMulPackedFewRowGemvKernel<CudaT, OutT, WT, true, kRoundWeightToBf16>, a, params, y,
+                           m_rt) == cudaSuccess) {
+      g_matmul_packed_pdl_launches.fetch_add(1, std::memory_order_relaxed);
       return;
     }
     static_cast<void>(cudaGetLastError());
   }
-  MatMulPackedFewRowGemvKernel<CudaT, OutT, WT, false>
+  MatMulPackedFewRowGemvKernel<CudaT, OutT, WT, false, kRoundWeightToBf16>
       <<<static_cast<unsigned int>(params.n), 256, 0, stream>>>(a, params, y, m_rt);
 }
 
@@ -1302,7 +1351,7 @@ __global__ __launch_bounds__(256) void MatMulPackedGemvKernel(
   }
 }
 
-template <typename CudaT, typename ActivationT = CudaT>
+template <typename CudaT, typename ActivationT = CudaT, int kCompileType = -1>
 __global__ __launch_bounds__(256) void MatMulPackedDequantKernel(
     MatMulPackedParams p,
     CudaT* __restrict__ w_out) {
@@ -1320,7 +1369,7 @@ __global__ __launch_bounds__(256) void MatMulPackedDequantKernel(
     const int sb32_idx = q_idx >> 2;
     const int l = q_idx & 3;
     float w_vals[8];
-    gguf_cuda::DecodeGgufSubBlock8(row_ptr, p.ggml_type, sb32_idx, l, w_vals);
+    gguf_cuda::DecodeGgufSubBlock8Tpl<kCompileType>(row_ptr, p.ggml_type, sb32_idx, l, w_vals);
     CudaT* dst8 = dst_row + sb32_idx * 32 + l * 8;
     if constexpr (std::is_same_v<CudaT, float>) {
 #pragma unroll
@@ -1529,10 +1578,257 @@ void LaunchMatMulPackedBf16PrefillDequant(
     case kGgmlTypeBF16:
       MatMulPackedBf16DequantFastKernel<kGgmlTypeBF16, false><<<grid, 256, 0, stream>>>(tile_params, scratch_w);
       return;
+    case kGgmlTypePTQ1_0:
+      MatMulPackedBf16DequantFastKernel<kGgmlTypePTQ1_0, false><<<grid, 256, 0, stream>>>(tile_params, scratch_w);
+      return;
     default:
       MatMulPackedDequantKernel<__nv_bfloat16><<<grid, 256, 0, stream>>>(tile_params, scratch_w);
       return;
   }
+}
+
+inline size_t Align256MatMulPacked(size_t v) { return (v + 255u) & ~size_t{255u}; }
+
+inline bool CanUseQ8_0W8A8Prefill(const MatMulPackedParams& params, int64_t m) {
+  constexpr int kW8A8MaxK = static_cast<int>(std::numeric_limits<int32_t>::max() / (127 * 127));
+  return params.q8_w8a8_prefill && !params.is_capturing && (params.sm_arch == 120 || params.sm_arch == 89) &&
+         params.is_bf16 && params.ggml_type == gguf_quant::kGgmlTypeQ8_0 && !params.fp32_prefill &&
+         !params.output_float && !params.deterministic && params.global_scale == nullptr &&
+         params.activation_type == 0 && m >= 512 && params.n % 16 == 0 && params.k % 64 == 0 &&
+         params.k <= kW8A8MaxK && params.row_bytes == static_cast<int64_t>(params.k / 32) * 34 &&
+         static_cast<int64_t>(params.n) * params.k <= 128LL * 1024 * 1024;
+}
+
+inline int GetQ8_0W8A8ChunkM(int n, int k, int64_t m) {
+  constexpr size_t kMaxBufferBytes = 128u * 1024u * 1024u;
+  const size_t max_row_bytes = std::max(static_cast<size_t>(n) * sizeof(int32_t), static_cast<size_t>(k));
+  return static_cast<int>(std::min<int64_t>(m, kMaxBufferBytes / max_row_bytes));
+}
+
+__device__ __forceinline__ int Q8WordMaxAbs(uint32_t w) {
+  int m = 0;
+#pragma unroll
+  for (int sh = 0; sh < 32; sh += 8) {
+    int v = static_cast<int>(static_cast<int8_t>((w >> sh) & 0xFFu));
+    v = v < 0 ? -v : v;
+    if (v > m) m = v;
+  }
+  return m;
+}
+
+__device__ __forceinline__ uint32_t Q8RequantWord(uint32_t w, float factor) {
+  auto q1 = [&](int sh) -> uint32_t {
+    const float val = static_cast<float>(static_cast<int8_t>((w >> sh) & 0xFFu)) * factor;
+    const int qi = __float2int_rn(val);
+    const int8_t c = static_cast<int8_t>(qi < -127 ? -127 : (qi > 127 ? 127 : qi));
+    return static_cast<uint32_t>(static_cast<uint8_t>(c));
+  };
+  return q1(0) | (q1(8) << 8) | (q1(16) << 16) | (q1(24) << 24);
+}
+
+// 1 warp per output row (4 warps / 128 threads per CTA): converts Q8_0 [N, K] into per-row symmetric INT8 [N, K] +
+// FP32 row scales [N] in a single global read pass for K <= 4096 (up to 4 Q8_0 blocks/lane register-cached).
+__global__ __launch_bounds__(128) void MatMulPackedQ8_0ToRowInt8Kernel(
+    const uint8_t* __restrict__ b_data, int8_t* __restrict__ w_i8, float* __restrict__ w_scales,
+    int n, int k, int64_t row_bytes) {
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int row = static_cast<int>(blockIdx.x) * 4 + warp;
+  if (row >= n) return;
+
+  const int num_blocks = k >> 5;
+  const uint8_t* row_ptr = b_data + static_cast<int64_t>(row) * row_bytes;
+  const bool use_cache = (num_blocks <= 128);
+  uint32_t cache_q[4][8];
+  float cache_d[4];
+
+  float local_max = 0.0f;
+  bool local_nonfinite = false;
+  int ci = 0;
+  for (int b = lane; b < num_blocks; b += 32) {
+    const uint8_t* blk = row_ptr + static_cast<int64_t>(b) * 34;
+    const float d = gguf_cuda::Fp16ToFloatDev(gguf_cuda::ReadU16Dev(blk));
+    if (!isfinite(d)) local_nonfinite = true;
+    int bmax = 0;
+    uint32_t qw[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      qw[i] = gguf_cuda::ReadU32Unaligned2BDev(blk + 2 + i * 4);
+      const int wm = Q8WordMaxAbs(qw[i]);
+      if (wm > bmax) bmax = wm;
+    }
+    local_max = fmaxf(local_max, fabsf(d) * static_cast<float>(bmax));
+    if (use_cache) {
+      cache_d[ci] = d;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) cache_q[ci][i] = qw[i];
+      ++ci;
+    }
+  }
+  const bool row_nonfinite = __any_sync(0xffffffffu, local_nonfinite);
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, off));
+  }
+  const bool valid = (!row_nonfinite && local_max > 0.0f && isfinite(local_max));
+  if (lane == 0) {
+    w_scales[row] = row_nonfinite ? __int_as_float(0x7fc00000) : (valid ? (local_max * (1.0f / 127.0f)) : 0.0f);
+  }
+  const float inv = valid ? (127.0f / local_max) : 0.0f;
+  const bool inv_overflows = valid && !isfinite(inv);
+  int8_t* dst_row = w_i8 + static_cast<int64_t>(row) * k;
+
+  ci = 0;
+  for (int b = lane; b < num_blocks; b += 32) {
+    float d;
+    uint32_t qw[8];
+    if (use_cache) {
+      d = cache_d[ci];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) qw[i] = cache_q[ci][i];
+      ++ci;
+    } else {
+      const uint8_t* blk = row_ptr + static_cast<int64_t>(b) * 34;
+      d = gguf_cuda::Fp16ToFloatDev(gguf_cuda::ReadU16Dev(blk));
+#pragma unroll
+      for (int i = 0; i < 8; ++i) qw[i] = gguf_cuda::ReadU32Unaligned2BDev(blk + 2 + i * 4);
+    }
+    const float factor = valid ? (inv_overflows ? (__fdiv_rn(d, local_max) * 127.0f) : (d * inv)) : 0.0f;
+    uint4 out0, out1;
+    out0.x = Q8RequantWord(qw[0], factor);
+    out0.y = Q8RequantWord(qw[1], factor);
+    out0.z = Q8RequantWord(qw[2], factor);
+    out0.w = Q8RequantWord(qw[3], factor);
+    out1.x = Q8RequantWord(qw[4], factor);
+    out1.y = Q8RequantWord(qw[5], factor);
+    out1.z = Q8RequantWord(qw[6], factor);
+    out1.w = Q8RequantWord(qw[7], factor);
+    uint4* dst_u4 = reinterpret_cast<uint4*>(dst_row + static_cast<int64_t>(b) * 32);
+    dst_u4[0] = out0;
+    dst_u4[1] = out1;
+  }
+}
+
+__global__ __launch_bounds__(256) void MatMulPackedQuantizeBf16RowsToInt8Kernel(
+    const __nv_bfloat16* __restrict__ a, int8_t* __restrict__ a_i8, float* __restrict__ a_scales,
+    int m, int k) {
+  const int row = static_cast<int>(blockIdx.x);
+  if (row >= m) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int vec_k = k >> 3;
+  const uint4* a_row = reinterpret_cast<const uint4*>(a + static_cast<int64_t>(row) * k);
+
+  __shared__ float sm[8];
+  __shared__ int sm_nonfinite[8];
+
+  float local_max = 0.0f;
+  bool local_nonfinite = false;
+  for (int v = tid; v < vec_k; v += 256) {
+    const uint4 raw = a_row[v];
+    const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float lo = __uint_as_float((words[i] & 0xFFFFu) << 16);
+      const float hi = __uint_as_float(words[i] & 0xFFFF0000u);
+      if (!isfinite(lo) || !isfinite(hi)) local_nonfinite = true;
+      local_max = fmaxf(local_max, fmaxf(fabsf(lo), fabsf(hi)));
+    }
+  }
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const bool warp_nonfinite = __any_sync(0xffffffffu, local_nonfinite);
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, off));
+  }
+  if (lane == 0) {
+    sm[warp] = local_max;
+    sm_nonfinite[warp] = warp_nonfinite ? 1 : 0;
+  }
+  __syncthreads();
+  float row_max = 0.0f;
+  if (warp == 0) {
+    row_max = lane < 8 ? sm[lane] : 0.0f;
+    const int nf = lane < 8 ? sm_nonfinite[lane] : 0;
+    const bool any_nf = __any_sync(0xffffffffu, nf != 0);
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      row_max = fmaxf(row_max, __shfl_xor_sync(0xffffffffu, row_max, off));
+    }
+    if (lane == 0) {
+      sm[0] = row_max;
+      sm_nonfinite[0] = any_nf ? 1 : 0;
+      const bool valid_row = (!any_nf && row_max > 0.0f && isfinite(row_max));
+      a_scales[row] = any_nf ? __int_as_float(0x7fc00000) : (valid_row ? (row_max * (1.0f / 127.0f)) : 0.0f);
+    }
+  }
+  __syncthreads();
+  row_max = sm[0];
+  const bool row_nonfinite = (sm_nonfinite[0] != 0);
+  const bool valid = (!row_nonfinite && row_max > 0.0f && isfinite(row_max));
+  const float inv = valid ? (127.0f / row_max) : 0.0f;
+  const bool inv_overflows = valid && !isfinite(inv);
+
+  uint2* out_row = reinterpret_cast<uint2*>(a_i8 + static_cast<int64_t>(row) * k);
+  auto q_byte = [&](float f) -> uint32_t {
+    if (!valid) return 0u;
+    const int qi = __float2int_rn(inv_overflows ? (__fdiv_rn(f, row_max) * 127.0f) : (f * inv));
+    const int8_t c = static_cast<int8_t>(qi < -127 ? -127 : (qi > 127 ? 127 : qi));
+    return static_cast<uint32_t>(static_cast<uint8_t>(c));
+  };
+  for (int v = tid; v < vec_k; v += 256) {
+    const uint4 raw = a_row[v];
+    const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+    uint32_t p0 = q_byte(__uint_as_float((words[0] & 0xFFFFu) << 16)) |
+                  (q_byte(__uint_as_float(words[0] & 0xFFFF0000u)) << 8) |
+                  (q_byte(__uint_as_float((words[1] & 0xFFFFu) << 16)) << 16) |
+                  (q_byte(__uint_as_float(words[1] & 0xFFFF0000u)) << 24);
+    uint32_t p1 = q_byte(__uint_as_float((words[2] & 0xFFFFu) << 16)) |
+                  (q_byte(__uint_as_float(words[2] & 0xFFFF0000u)) << 8) |
+                  (q_byte(__uint_as_float((words[3] & 0xFFFFu) << 16)) << 16) |
+                  (q_byte(__uint_as_float(words[3] & 0xFFFF0000u)) << 24);
+    out_row[v] = make_uint2(p0, p1);
+  }
+}
+
+__global__ __launch_bounds__(256) void MatMulPackedDequantInt32ToBf16Kernel(
+    const int32_t* __restrict__ c_i32, const float* __restrict__ a_scales,
+    const float* __restrict__ w_scales, const __nv_bfloat16* __restrict__ a,
+    const uint8_t* __restrict__ b, __nv_bfloat16* __restrict__ out, int m, int n, int k, int64_t row_bytes) {
+  const int n4 = n >> 2;
+  const int64_t total = static_cast<int64_t>(m) * n4;
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+  if (idx >= total) return;
+  const int row = static_cast<int>(idx / n4);
+  const int col4 = static_cast<int>(idx - static_cast<int64_t>(row) * n4);
+  const int4 acc = reinterpret_cast<const int4*>(c_i32)[idx];
+  const float sa = __ldg(&a_scales[row]);
+  const float4 sw = __ldg(reinterpret_cast<const float4*>(w_scales) + col4);
+  const auto rescale = [&](int32_t value, float weight_scale, int col) {
+    if (isfinite(sa) && isfinite(weight_scale)) {
+      return (static_cast<float>(value) * weight_scale) * sa;
+    }
+
+    // Nonfinite rows/columns cannot be quantized: recompute this dot from the original BF16-rounded operands.
+    const auto* a_row = a + static_cast<int64_t>(row) * k;
+    const auto* b_row = b + static_cast<int64_t>(col) * row_bytes;
+    float sum = 0.0f;
+    for (int offset = 0; offset < k; offset += 8) {
+      float weights[8];
+      gguf_cuda::DecodeGgufSubBlock8Impl<gguf_quant::kGgmlTypeQ8_0>(b_row, offset / 32, offset % 32 / 8, weights);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const float w = __bfloat162float(__float2bfloat16_rn(weights[j]));
+        sum = fmaf(__bfloat162float(a_row[offset + j]), w, sum);
+      }
+    }
+    return sum;
+  };
+  const int col = col4 * 4;
+  const __nv_bfloat162 b0 = __floats2bfloat162_rn(rescale(acc.x, sw.x, col), rescale(acc.y, sw.y, col + 1));
+  const __nv_bfloat162 b1 = __floats2bfloat162_rn(rescale(acc.z, sw.z, col + 2), rescale(acc.w, sw.w, col + 3));
+  reinterpret_cast<uint2*>(out)[idx] =
+      make_uint2(*reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1));
 }
 
 int GetMatMulPackedPrefillMaxN(const MatMulPackedParams& params) {
@@ -1628,6 +1924,9 @@ void LaunchMatMulPackedGemvByMWithNR(
     case 2:
       MatMulPackedGemvKernel<CudaT, 2, NR, KW, kCompileType, OutT><<<grid, block, 0, stream>>>(a, params, y, 2);
       return;
+    case 3:
+      MatMulPackedGemvKernel<CudaT, 3, NR, KW, kCompileType, OutT><<<grid, block, 0, stream>>>(a, params, y, 3);
+      return;
     case 4:
       MatMulPackedGemvKernel<CudaT, 4, NR, KW, kCompileType, OutT><<<grid, block, 0, stream>>>(a, params, y, 4);
       return;
@@ -1715,6 +2014,10 @@ void LaunchMatMulPackedBf16TcWarpKSplit(
       MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeIQ1_S, 32, false, false, false, OutT>
           <<<tc_grid, kBlock, 0, stream>>>(a, params, y, m_int);
       return;
+    case kGgmlTypePTQ1_0:
+      MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypePTQ1_0, 32, false, false, false, OutT>
+          <<<tc_grid, kBlock, 0, stream>>>(a, params, y, m_int);
+      return;
     default:
       MatMulPackedBf16TcWarpKSplitKernel<KW, MT, -1, 32, false, false, false, OutT>
           <<<tc_grid, kBlock, 0, stream>>>(a, params, y, m_int);
@@ -1774,6 +2077,7 @@ bool TryLaunchMatMulPackedChunk64PreloadPdl(
     static_cast<void>(cudaGetLastError());
     return false;
   }
+  g_matmul_packed_pdl_launches.fetch_add(1, std::memory_order_relaxed);
   return true;
 }
 
@@ -1907,6 +2211,7 @@ bool LaunchMatMulPackedQ6KNarrowPdl(cudaStream_t stream, const __nv_bfloat16* a,
     static_cast<void>(cudaGetLastError());
     return false;
   }
+  g_matmul_packed_pdl_launches.fetch_add(1, std::memory_order_relaxed);
   return true;
 }
 
@@ -1942,6 +2247,7 @@ bool LaunchMatMulPackedQ6KWidePdl(cudaStream_t stream, const __nv_bfloat16* a, c
     static_cast<void>(cudaGetLastError());
     return false;
   }
+  g_matmul_packed_pdl_launches.fetch_add(1, std::memory_order_relaxed);
   return true;
 }
 
@@ -1964,7 +2270,7 @@ bool LaunchMatMulPackedQ8ComputeFirst(cudaStream_t stream, const __nv_bfloat16* 
             device, MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ8_0, 64, false, false, false, OutT, true>,
             MatMulPackedBf16TcWarpKSplitKernel<KW, MT, kGgmlTypeQ8_0, 64, false, true, false, OutT, true>);
       }) ||
-      a != nullptr /* MoEPacked wait handoff wired in MoE offload PR */) {
+      !DirectlyFollowsMoEPackedWait(stream, a, static_cast<size_t>(rows) * params.k * sizeof(__nv_bfloat16))) {
     return false;
   }
   cudaLaunchConfig_t config = {};
@@ -1990,6 +2296,7 @@ bool LaunchMatMulPackedQ8ComputeFirst(cudaStream_t stream, const __nv_bfloat16* 
     static_cast<void>(cudaGetLastError());
     return false;
   }
+  g_matmul_packed_pdl_launches.fetch_add(1, std::memory_order_relaxed);
   return true;
 }
 
@@ -2010,14 +2317,30 @@ Status DispatchMatMulPackedCuda(
   if (m == 0) return Status::OK();
   ORT_RETURN_IF_NOT((params.k % 32) == 0, "MatMulPacked requires K to be a multiple of 32");
 
+  size_t ptq1_ws_bytes = 0;
+  if (matmul_packed_ptq1::GetPtq1FastWorkspaceBytes(params, m, ptq1_ws_bytes) ||
+      matmul_packed_ptq1::CanUseQ4_0TcGemv(params, m)) {
+    return matmul_packed_ptq1::LaunchMatMulPackedPtq1OrQ4Fast(
+        stream, is_bf16, a, params, scratch_w, y, static_cast<int>(m));
+  }
+  ORT_RETURN_IF_NOT(params.input_hadamard_block == 0,
+                    "MatMulPacked: only the PTQ1_0 fast path applies the input Hadamard in its quantizer");
+
   if (m <= 8) {
     using namespace onnxruntime::contrib::gguf_quant;
     const int m_int = static_cast<int>(m);
 
     if constexpr (std::is_same_v<CudaT, __nv_bfloat16> || std::is_same_v<CudaT, __half>) {
-      // F16 weights convert exactly to FP32; the generic path underfills the GPU for N <= 256.
+      // Keep the high-occupancy few-row GEMV for N <= 256 even when allow_unrounded_gemv=0 by rounding F16 weights to
+      // BF16 in registers (matching M > 8 cuBLAS BF16 GEMM without falling back to the underfilled generic path).
       if (params.ggml_type == kGgmlTypeF16 && params.n <= 256) {
-        LaunchMatMulPackedFewRowGemv<CudaT, OutT, __half>(stream, a, params, y, m_int);
+        if constexpr (std::is_same_v<CudaT, __nv_bfloat16>) {
+          if (!params.allow_unrounded_gemv) {
+            LaunchMatMulPackedFewRowGemv<CudaT, OutT, __half, /*kRoundWeightToBf16=*/true>(stream, a, params, y, m_int);
+            return CUDA_CALL(cudaGetLastError());
+          }
+        }
+        LaunchMatMulPackedFewRowGemv<CudaT, OutT, __half, /*kRoundWeightToBf16=*/false>(stream, a, params, y, m_int);
         return CUDA_CALL(cudaGetLastError());
       }
     }
@@ -2097,6 +2420,8 @@ Status DispatchMatMulPackedCuda(
         } else if (params.n >= 8192) {
           if (wide)
             LaunchMatMulPackedBf16ContiguousK<8, 1, 128, OutT>(stream, a, params, y, m_int);
+          else if (params.ggml_type == kGgmlTypeQ8_0)
+            LaunchMatMulPackedBf16ContiguousK<8, 2, 64, OutT>(stream, a, params, y, m_int);
           else
             LaunchMatMulPackedBf16ContiguousK<8, 1, 64, OutT>(stream, a, params, y, m_int);
         } else {
@@ -2129,6 +2454,9 @@ Status DispatchMatMulPackedCuda(
     const dim3 grid(static_cast<unsigned int>((params.n + kWarpsPerBlock - 1) / kWarpsPerBlock));
 
     switch (params.ggml_type) {
+      case kGgmlTypeQ4_0:
+        LaunchMatMulPackedGemvByM<CudaT, kGgmlTypeQ4_0, OutT>(stream, grid, a, params, y, m_int);
+        return CUDA_CALL(cudaGetLastError());
       case kGgmlTypeQ8_0:
         LaunchMatMulPackedGemvByM<CudaT, kGgmlTypeQ8_0, OutT>(stream, grid, a, params, y, m_int);
         return CUDA_CALL(cudaGetLastError());
@@ -2144,6 +2472,9 @@ Status DispatchMatMulPackedCuda(
       case kGgmlTypeBF16:
         LaunchMatMulPackedGemvByM<CudaT, kGgmlTypeBF16, OutT>(stream, grid, a, params, y, m_int);
         return CUDA_CALL(cudaGetLastError());
+      case kGgmlTypePTQ1_0:
+        LaunchMatMulPackedGemvByM<CudaT, kGgmlTypePTQ1_0, OutT>(stream, grid, a, params, y, m_int);
+        return CUDA_CALL(cudaGetLastError());
       default:
         LaunchMatMulPackedGemvByM<CudaT, -1, OutT>(stream, grid, a, params, y, m_int);
         return CUDA_CALL(cudaGetLastError());
@@ -2151,6 +2482,14 @@ Status DispatchMatMulPackedCuda(
   }
 
   if constexpr (std::is_same_v<CudaT, __nv_bfloat16>) {
+#if defined(COMPILE_HOPPER_TMA_GEMMS)
+    if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
+      if (CanUseMatMulPackedBf16Sm90Wgmma(params, m)) {
+        return CUDA_CALL(LaunchMatMulPackedBf16Sm90WgmmaCuda(
+            stream, a, params, static_cast<float*>(scratch_w), y, static_cast<int>(m)));
+      }
+    }
+#endif
     MatMulPackedParams multi_m_params = params;
     multi_m_params.is_bf16 = true;
     if (CanUseMatMulPackedBf16TcMultiM(multi_m_params, m)) {
@@ -2189,9 +2528,58 @@ Status DispatchMatMulPackedCuda(
     }
   }
 
+  if constexpr (std::is_same_v<CudaT, __nv_bfloat16> && std::is_same_v<OutT, __nv_bfloat16>) {
+    if (CanUseQ8_0W8A8Prefill(params, m) && scratch_w != nullptr &&
+        (reinterpret_cast<uintptr_t>(a) & 15u) == 0 && (reinterpret_cast<uintptr_t>(y) & 7u) == 0) {
+      {
+        const int n = params.n;
+        const int k = params.k;
+        const int m_int = static_cast<int>(m);
+        const int chunk_m = GetQ8_0W8A8ChunkM(n, k, m);
+        const size_t w_i8_bytes = Align256MatMulPacked(static_cast<size_t>(n) * k);
+        const size_t w_sc_bytes = Align256MatMulPacked(static_cast<size_t>(n) * sizeof(float));
+        const size_t a_i8_bytes = Align256MatMulPacked(static_cast<size_t>(chunk_m) * k);
+        const size_t a_sc_bytes = Align256MatMulPacked(static_cast<size_t>(chunk_m) * sizeof(float));
+        uint8_t* base = static_cast<uint8_t*>(scratch_w);
+        int8_t* w_i8 = reinterpret_cast<int8_t*>(base);
+        float* w_scales = reinterpret_cast<float*>(base + w_i8_bytes);
+        int8_t* a_i8 = reinterpret_cast<int8_t*>(base + w_i8_bytes + w_sc_bytes);
+        float* a_scales = reinterpret_cast<float*>(base + w_i8_bytes + w_sc_bytes + a_i8_bytes);
+        int32_t* c_i32 = reinterpret_cast<int32_t*>(base + w_i8_bytes + w_sc_bytes + a_i8_bytes + a_sc_bytes);
+
+        MatMulPackedQ8_0ToRowInt8Kernel<<<static_cast<unsigned int>((n + 3) / 4), 128, 0, stream>>>(
+            params.b_data, w_i8, w_scales, n, k, params.row_bytes);
+        ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
+
+        const int32_t i1 = 1;
+        const int32_t i0 = 0;
+        for (int row0 = 0; row0 < m_int; row0 += chunk_m) {
+          const int cur_m = std::min(chunk_m, m_int - row0);
+          const __nv_bfloat16* a_chunk = a + static_cast<int64_t>(row0) * k;
+          __nv_bfloat16* y_chunk = y + static_cast<int64_t>(row0) * n;
+          MatMulPackedQuantizeBf16RowsToInt8Kernel<<<static_cast<unsigned int>(cur_m), 256, 0, stream>>>(
+              a_chunk, a_i8, a_scales, cur_m, k);
+          ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
+          CUBLAS_RETURN_IF_ERROR(cublasGemmEx(
+              cublas, CUBLAS_OP_T, CUBLAS_OP_N, n, cur_m, k, &i1,
+              w_i8, CUDA_R_8I, k, a_i8, CUDA_R_8I, k, &i0,
+              c_i32, CUDA_R_32I, n, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+          const int64_t total_n4 = static_cast<int64_t>(cur_m) * (n >> 2);
+          MatMulPackedDequantInt32ToBf16Kernel<<<static_cast<unsigned int>((total_n4 + 255) / 256), 256, 0, stream>>>(
+              c_i32, a_scales, w_scales, a_chunk, params.b_data, y_chunk, cur_m, n, k, params.row_bytes);
+          ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
+        }
+        return Status::OK();
+      }
+    }
+  }
+
+  // BF16 weights with BF16 activations and F16 weights with FP16 activations already have A's dtype, so cuBLAS reads them
+  // in place instead of after an identity dequantization.
   const bool direct_bf16_weights =
-      std::is_same_v<CudaT, __nv_bfloat16> && params.ggml_type == gguf_quant::kGgmlTypeBF16 &&
-      params.b_data != nullptr && (reinterpret_cast<uintptr_t>(params.b_data) & 15u) == 0;
+      params.b_data != nullptr && (reinterpret_cast<uintptr_t>(params.b_data) & 15u) == 0 &&
+      ((std::is_same_v<CudaT, __nv_bfloat16> && params.ggml_type == gguf_quant::kGgmlTypeBF16) ||
+       (std::is_same_v<CudaT, half> && params.ggml_type == gguf_quant::kGgmlTypeF16));
   ORT_RETURN_IF_NOT((direct_bf16_weights && params.global_scale == nullptr) || scratch_w != nullptr,
                     "MatMulPacked prefill requires non-null scratch_w");
 
@@ -2249,7 +2637,12 @@ Status DispatchMatMulPackedCuda(
       gemm_status = CUDA_CALL(cudaGetLastError());
     } else {
       const dim3 grid(static_cast<unsigned int>((tile_params.n + 7) / 8));
-      MatMulPackedDequantKernel<CudaT><<<grid, 256, 0, stream>>>(tile_params, static_cast<CudaT*>(scratch_w));
+      if (tile_params.ggml_type == gguf_quant::kGgmlTypePTQ1_0) {
+        MatMulPackedDequantKernel<CudaT, CudaT, gguf_quant::kGgmlTypePTQ1_0>
+            <<<grid, 256, 0, stream>>>(tile_params, static_cast<CudaT*>(scratch_w));
+      } else {
+        MatMulPackedDequantKernel<CudaT><<<grid, 256, 0, stream>>>(tile_params, static_cast<CudaT*>(scratch_w));
+      }
       gemm_status = CUDA_CALL(cudaGetLastError());
     }
     if (!gemm_status.IsOK()) break;
@@ -2301,8 +2694,27 @@ Status GetMatMulPackedWorkspaceBytes(const MatMulPackedParams& params, int64_t m
                         params.n > 0 && params.n <= kMatMulPackedMaxDimension &&
                         m >= 0 && m <= std::numeric_limits<int>::max(),
                     "MatMulPacked workspace parameters exceed the supported range");
+  if (matmul_packed_ptq1::GetPtq1FastWorkspaceBytes(params, m, workspace_bytes)) {
+    return Status::OK();
+  }
+#if defined(COMPILE_HOPPER_TMA_GEMMS)
+  if (CanUseMatMulPackedBf16Sm90Wgmma(params, m)) {
+    const int split_k = GetMatMulPackedSm90SplitK(params.k, params.n);
+    if (split_k == 1) {
+      workspace_bytes = 0;
+      return Status::OK();
+    }
+    const SafeInt<size_t> count = SafeInt<size_t>(split_k) * m * params.n;
+    ORT_RETURN_IF_NOT(IAllocator::CalcMemSizeForArray(count, sizeof(float), &workspace_bytes) &&
+                          workspace_bytes <= static_cast<size_t>(std::numeric_limits<ptrdiff_t>::max()),
+                      "MatMulPacked split-K workspace byte size exceeds the supported address range");
+    return Status::OK();
+  }
+#endif
   if (m <= 8 || CanUseMatMulPackedBf16TcMultiM(params, m) ||
-      (!params.fp32_prefill && params.ggml_type == gguf_quant::kGgmlTypeBF16 &&
+      (!params.fp32_prefill &&
+       ((params.is_bf16 && params.ggml_type == gguf_quant::kGgmlTypeBF16) ||
+        (!params.is_bf16 && params.ggml_type == gguf_quant::kGgmlTypeF16)) &&
        params.global_scale == nullptr && params.b_data != nullptr &&
        (reinterpret_cast<uintptr_t>(params.b_data) & 15u) == 0)) {
     workspace_bytes = 0;
@@ -2322,10 +2734,22 @@ Status GetMatMulPackedWorkspaceBytes(const MatMulPackedParams& params, int64_t m
   ORT_RETURN_IF_NOT(IAllocator::CalcMemSizeForArray(count, element_bytes, &workspace_bytes) &&
                         workspace_bytes <= static_cast<size_t>(std::numeric_limits<ptrdiff_t>::max()),
                     "MatMulPacked workspace byte size exceeds the supported address range");
+  if (CanUseQ8_0W8A8Prefill(params, m)) {
+    const int chunk_m = GetQ8_0W8A8ChunkM(params.n, params.k, m);
+    const size_t w8a8_bytes =
+        Align256MatMulPacked(static_cast<size_t>(params.n) * params.k) +
+        Align256MatMulPacked(static_cast<size_t>(params.n) * sizeof(float)) +
+        Align256MatMulPacked(static_cast<size_t>(chunk_m) * params.k) +
+        Align256MatMulPacked(static_cast<size_t>(chunk_m) * sizeof(float)) +
+        Align256MatMulPacked(static_cast<size_t>(chunk_m) * params.n * sizeof(int32_t));
+    if (w8a8_bytes > workspace_bytes) {
+      workspace_bytes = w8a8_bytes;
+    }
+  }
   return Status::OK();
 }
 
-Status GetMatMulPackedBf16KernelSupport(int device_id, bool& supported) {
+Status GetMatMulPackedBf16KernelSupport(int device_id, bool& supported, bool* sm90_wgmma_supported) {
   int previous_device = -1;
   CUDA_RETURN_IF_ERROR(cudaGetDevice(&previous_device));
   auto restore_device = gsl::finally([previous_device, device_id]() {
@@ -2340,6 +2764,27 @@ Status GetMatMulPackedBf16KernelSupport(int device_id, bool& supported) {
   // All BF16 MMA instantiations in this translation unit use the same virtual architecture.
   CUDA_RETURN_IF_ERROR(cudaFuncGetAttributes(&attributes, MatMulPackedBf16TcWarpKSplitKernel<4, 2, -1>));
   supported = attributes.ptxVersion >= 80;
+  if (sm90_wgmma_supported != nullptr) {
+    *sm90_wgmma_supported = false;
+#if defined(COMPILE_HOPPER_TMA_GEMMS)
+    if (supported) {
+      int major = 0;
+      int minor = 0;
+      CUDA_RETURN_IF_ERROR(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device_id));
+      CUDA_RETURN_IF_ERROR(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device_id));
+      if (major == 9 && minor == 0) {
+        const cudaError_t sm90_err = ProbeMatMulPackedBf16Sm90WgmmaKernels();
+        if (sm90_err == cudaSuccess) {
+          *sm90_wgmma_supported = true;
+        } else if (sm90_err == cudaErrorNoKernelImageForDevice || sm90_err == cudaErrorInvalidDeviceFunction) {
+          cudaGetLastError();
+        } else {
+          CUDA_RETURN_IF_ERROR(sm90_err);
+        }
+      }
+    }
+#endif
+  }
   return Status::OK();
 }
 
@@ -2377,6 +2822,34 @@ Status LaunchMatMulPackedCuda(
   return DispatchMatMulPackedCuda<half, half>(
       cublas, stream, false, static_cast<const half*>(a), params,
       scratch_w, static_cast<half*>(y), m);
+}
+
+#if defined(_WIN32)
+extern "C" __declspec(dllexport)
+#else
+extern "C" __attribute__((visibility("default")))
+#endif
+uint64_t
+OrtCudaMatMulPackedGetPdlLaunchCount() {
+  return g_matmul_packed_pdl_launches.load(std::memory_order_relaxed);
+}
+
+#if defined(_WIN32)
+extern "C" __declspec(dllexport)
+#else
+extern "C" __attribute__((visibility("default")))
+#endif
+int
+OrtCudaMatMulPackedIsPdlSupported() {
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    return 0;
+  }
+  return onnxruntime::cuda::DeviceRunsSm90Kernels(
+             device, MatMulPackedFewRowGemvKernel<__nv_bfloat16, __nv_bfloat16, __nv_bfloat16, true>)
+             ? 1
+             : 0;
 }
 
 }  // namespace cuda

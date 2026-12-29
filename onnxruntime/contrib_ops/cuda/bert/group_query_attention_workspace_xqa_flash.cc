@@ -512,9 +512,7 @@ GQAFlashWorkspaceResult GetGQAFlashWorkspaceRecipe(
                                   ? recipe.selected_split_count
                                   : 0;
 
-  result.status = CheckedGQAWorkspaceAlign(
-      static_cast<size_t>(problem.head_size), 32, recipe.rounded_head_size);
-  if (!result.status.IsOK()) return result;
+  recipe.rounded_head_size = GetFlashDispatchedHeadSize(static_cast<size_t>(problem.head_size));
 
   size_t lse_elements = 0;
   result.status = MultiplyMany(

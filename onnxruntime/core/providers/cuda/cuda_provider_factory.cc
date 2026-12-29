@@ -16,10 +16,13 @@
 #include <gsl/gsl>
 
 #include "core/common/status.h"
+#include "core/providers/cuda/cuda_moe_elastic_api.h"
 #include "core/providers/cuda/cuda_execution_provider.h"
+#include "core/providers/cuda/qmoe_session_controller.h"
 #include "core/providers/cuda/cuda_execution_provider_info.h"
 #include "core/providers/cuda/cuda_allocator.h"
 #include "core/providers/cuda/cuda_stream_handle.h"
+#include "core/providers/cuda/decode_active_rows.h"
 #include "core/providers/cuda/gpu_data_transfer.h"
 #include "core/providers/cuda/shared_inc/cuda_memory_capacity.h"
 #include "core/providers/cuda/math/unary_elementwise_ops_impl.h"
@@ -272,6 +275,7 @@ struct CUDA_Provider : Provider {
 
   std::shared_ptr<IExecutionProviderFactory> CreateExecutionProviderFactory(const void* void_params) override {
     auto params = reinterpret_cast<const OrtCUDAProviderOptionsV2*>(void_params);
+    ORT_ENFORCE(params->conv_plan_cache_size > 0, "conv_plan_cache_size must be a positive integer.");
     ORT_ENFORCE(
         params->external_data_loader_reading_threads <=
             OrtCUDAProviderOptionsV2::kMaxExternalDataLoaderReadingThreadCount,
@@ -326,6 +330,7 @@ struct CUDA_Provider : Provider {
     info.gpu_mem_limit = params->gpu_mem_limit;
     info.arena_extend_strategy = params->arena_extend_strategy;
     info.cudnn_conv_algo_search = params->cudnn_conv_algo_search;
+    info.conv_plan_cache_size = params->conv_plan_cache_size;
     info.do_copy_in_default_stream = params->do_copy_in_default_stream != 0;
     info.has_user_compute_stream = params->has_user_compute_stream != 0;
     info.user_compute_stream = params->user_compute_stream;
@@ -374,6 +379,7 @@ struct CUDA_Provider : Provider {
 
     cuda_options.device_id = internal_options.device_id;
     cuda_options.cudnn_conv_algo_search = internal_options.cudnn_conv_algo_search;
+    cuda_options.conv_plan_cache_size = internal_options.conv_plan_cache_size;
     cuda_options.gpu_mem_limit = internal_options.gpu_mem_limit;
     cuda_options.arena_extend_strategy = internal_options.arena_extend_strategy;
     cuda_options.do_copy_in_default_stream = internal_options.do_copy_in_default_stream;
@@ -448,6 +454,16 @@ CUDA_Provider* GetProvider() {
 }
 
 }  // namespace onnxruntime
+
+#if defined(_WIN32)
+extern "C" __declspec(dllexport)
+#else
+extern "C" __attribute__((visibility("default")))
+#endif
+const char*
+OrtCudaDecodeActiveRowsRunConfigKey() {
+  return onnxruntime::cuda::kDecodeActiveRowsRunConfig;
+}
 
 //
 // Plug-in EP infrastructure
@@ -1138,5 +1154,32 @@ OrtStatus* CreateEpFactories(const char* /*registration_name*/, const OrtApiBase
 OrtStatus* ReleaseEpFactory(OrtEpFactory* factory) {
   delete static_cast<CudaEpFactory*>(factory);
   return nullptr;
+}
+
+#if !defined(_WIN32)
+__attribute__((visibility("default")))
+#endif
+OrtErrorCode
+OrtCudaMoeTrySetDeviceElasticReclaimBytes(int device_id,
+                                          uint64_t reclaim_bytes,
+                                          uint64_t* out_evicted_bytes) noexcept {
+  uint64_t evicted = 0;
+  onnxruntime::common::Status st =
+      onnxruntime::cuda::QMoESessionController::TrySetDeviceElasticReclaimBytes(device_id, reclaim_bytes, evicted);
+  if (out_evicted_bytes != nullptr) {
+    *out_evicted_bytes = evicted;
+  }
+  if (!st.IsOK()) {
+    return (st.Code() == onnxruntime::common::INVALID_ARGUMENT) ? ORT_INVALID_ARGUMENT : ORT_FAIL;
+  }
+  return ORT_OK;
+}
+
+#if !defined(_WIN32)
+__attribute__((visibility("default")))
+#endif
+uint64_t
+OrtCudaMoeSetDeviceElasticReclaimBytes(int device_id, uint64_t reclaim_bytes) noexcept {
+  return onnxruntime::cuda::QMoESessionController::SetDeviceElasticReclaimBytes(device_id, reclaim_bytes);
 }
 }

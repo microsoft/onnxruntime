@@ -4,8 +4,13 @@
 #pragma once
 
 #include <atomic>
+#include <memory>
+#include <mutex>
+#include <string>
+#include "core/framework/kv_cache_format.h"
 #include "core/providers/cuda/cuda_kernel.h"
 #include "contrib_ops/cuda/bert/paged_attention_impl.h"
+#include "contrib_ops/cuda/bert/paged_attention_kv_format.h"
 #include "contrib_ops/cuda/bert/attention_kernel_options.h"
 
 namespace onnxruntime {
@@ -14,13 +19,19 @@ namespace cuda {
 
 using namespace onnxruntime::cuda;
 
-// T is the activation type (float16 / bfloat16). TCACHE is the paged KV cache element type:
-// the same as T for an unquantized cache, or int8_t / Float8E4M3FN for a quantized one.
-template <typename T, typename TCACHE>
+// T is the activation type (float16 / bfloat16). TK and TV are the paged key/value cache storage
+// types, which may differ (e.g. BF16 K / FP16 V, or FP8 K / NVFP4 uint8 V).
+template <typename T, typename TK, typename TV = TK>
 class PagedAttention final : public CudaKernel {
  public:
   PagedAttention(const OpKernelInfo& info);
   Status ComputeInternal(OpKernelContext* context) const override;
+
+ private:
+  // Standard symmetric path (only instantiated when TK == TV).
+  Status ComputeStandard(OpKernelContext* context) const;
+  // Format-aware path (independent K/V codecs, rotation, per-(token, head)/PER_GROUP).
+  Status ComputeKvFormat(OpKernelContext* context) const;
 
  protected:
   int num_heads_;     // number of attention heads
@@ -39,11 +50,21 @@ class PagedAttention final : public CudaKernel {
   // attribute string is parsed once here so the hot path only compares enums.
   KVCacheDataType k_cache_dtype_;
   KVCacheDataType v_cache_dtype_;
+  kv_cache::KvFormat k_format_;
+  kv_cache::KvFormat v_format_;
+  bool use_kv_format_path_{false};
   // Multi-head Latent Attention (docs/contrib_ops/cuda/paged_attention.md §12). is_latent_kv_ comes
   // from kv_cache_layout == "LATENT"; v_head_size_ == 0 means "same as head_size".
   bool is_latent_kv_;
   int v_head_size_;
   int rotary_offset_;
+  bool output_gate_packed_ = false;  // the output gate is the tail of the packed QKV query rows
+  float qk_clip_{0.0f};
+  float rel_clip_{0.0f};
+  bool v_rms_norm_{false};
+  float v_rms_norm_epsilon_{1e-6f};
+  float log_scale_floor_{0.0f};
+  float log_scale_alpha_{0.0f};
   bool has_explicit_scale_;
   bool disable_flash_attention_;
   bool disable_memory_efficient_attention_;
@@ -57,6 +78,23 @@ class PagedAttention final : public CudaKernel {
   // Defaults on; ORT_ENABLE_XQA_PER_CHANNEL_KV=0 routes those steps to the portable FP32 kernel,
   // which resolves scale tables whose dynamic range exceeds what the fold can represent.
   bool enable_per_channel_xqa_;
+  // Decode and causal speculative verification of a 16-row query group per KV head (GQA 8 / 16, BF16 query, INT8
+  // cache, head 128) run on the split-KV tensor-core kernel of paged_gqa_decode.cu instead of XQA. Defaults on;
+  // ORT_PAGED_GQA_DECODE=0 keeps XQA.
+  bool enable_gqa_decode_;
+  int gqa_wgmma_min_kv_len_;
+  // The fused QK-Norm / RoPE prologue of BFloat16 heads of 128 channels runs the vectorized kernel, which is bitwise
+  // identical to the per-head one. Defaults on; ORT_PAGED_QK_PROLOGUE_VEC=0 keeps one block per (token, head).
+  bool enable_vectorized_qk_prologue_;
+  // Causal prefill of one sequence over a quantized cache runs on cuDNN SDPA (SM 9.x) instead of FlashAttention, where
+  // cuDNN's automatic tier is allowed. ORT_PAGED_CUDNN_PREFILL=0 keeps FlashAttention.
+  bool enable_cudnn_prefill_;
+  // Its full-attention layers read the sequence lengths back to run a graph without a padding mask, where cuDNN
+  // supports that. ORT_PAGED_CUDNN_PREFILL=2 keeps the padding mask.
+  bool enable_cudnn_prefill_host_lengths_;
+  // Whether k_scale (input 14) and both QK-Norm weights (inputs 12, 13) are constant initializers.
+  bool k_scale_constant_ = false;
+  bool qk_norm_weights_constant_ = false;
   // cuDNN paged SDPA (decode-only tier). Mirrors GroupQueryAttention: the standard sdpa_kernel bit
   // and ORT_ENABLE_CUDNN_FLASH_ATTENTION opt users in explicitly, and sm>=90 gets it automatically
   // via AllowCudnnFlashAttentionAuto(). ORT_ENABLE_CUDNN_FLASH_ATTENTION=0 is the shared kill switch
@@ -64,6 +102,7 @@ class PagedAttention final : public CudaKernel {
   bool enable_cudnn_paged_;
   bool auto_enable_cudnn_paged_;
   bool skip_input_sanitizer_;
+  bool bf16_tc_supported_{false};
   // -1 = not yet resolved, 0 = the kernel needs more shared memory than this device allows,
   // 1 = it fits. Resolved once per node because it only depends on head_size / group size.
   mutable std::atomic<int> xqa_shared_memory_ok_{-1};
@@ -76,6 +115,11 @@ class PagedAttention final : public CudaKernel {
   // folds the capture-mode check internally, so a shape change or a second worker thread cannot
   // stale a global latch into a hard dispatch failure.
   const AttentionKernelOptions* kernel_options_;
+  // Per-node budget for the SealKV BF16 window kept while cptc_cache_generation is bound. Kernel-private until the
+  // window becomes explicit graph I/O.
+  static constexpr uint64_t kCptcWindowBudgetBytes = uint64_t{16} << 20;
+  mutable std::mutex cptc_window_mutex_;
+  mutable std::unique_ptr<PagedCptcWindowState> cptc_window_state_;
 };
 
 }  // namespace cuda

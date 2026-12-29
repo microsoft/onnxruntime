@@ -928,6 +928,12 @@ template <typename T>
 QMoECPU<T>::QMoECPU(const OpKernelInfo& op_kernel_info)
     : OpKernel(op_kernel_info),
       MoEBaseCPU(op_kernel_info) {
+  const std::string routing_type = op_kernel_info.GetAttrOrDefault<std::string>("routing_type", "softmax");
+  ORT_ENFORCE(routing_type == "softmax",
+              "CPU QMoE only supports routing_type='softmax', got '", routing_type, "'.");
+  const float routed_scaling_factor = op_kernel_info.GetAttrOrDefault<float>("routed_scaling_factor", 1.0f);
+  ORT_ENFORCE(std::isfinite(routed_scaling_factor) && routed_scaling_factor == 1.0f,
+              "CPU QMoE only supports routed_scaling_factor=1.0, got ", routed_scaling_factor, ".");
   const std::string deferred_scale = op_kernel_info.GetConfigOptions().GetConfigOrDefault(
       kOrtSessionOptionsCpuQmoeDeferredScale, "0");
   ORT_ENFORCE(deferred_scale == "0" || deferred_scale == "1",
@@ -935,6 +941,8 @@ QMoECPU<T>::QMoECPU(const OpKernelInfo& op_kernel_info)
   deferred_scale_ = deferred_scale == "1";
   ORT_ENFORCE(activation_type_ != ActivationType::SwiGLU || swiglu_fusion_ == 1,
               "CPU QMoE only supports interleaved SwiGLU format. Please set swiglu_fusion=1.");
+  ORT_ENFORCE(activation_type_ == ActivationType::SwiGLU || swiglu_fusion_ == 0,
+              "CPU QMoE requires swiglu_fusion=0 when activation_type is not swiglu.");
   ORT_ENFORCE(op_kernel_info.GetAttr<int64_t>("expert_weight_bits", &expert_weight_bits_).IsOK());
   ORT_ENFORCE(expert_weight_bits_ == 2 || expert_weight_bits_ == 3 || expert_weight_bits_ == 4 || expert_weight_bits_ == 8,
               "Attribute 'expert_weight_bits' must be 2, 3, 4, or 8.");
@@ -1297,7 +1305,7 @@ Status QMoECPU<T>::Compute(OpKernelContext* context) const {
         moe_helper::MoEWeightBits{fc1_expert_weight_bits_,
                                   fc2_expert_weight_bits_,
                                   fc3_expert_weight_bits_},
-        activation_type_ == ActivationType::SwiGLU,
+        swiglu_fusion_ > 0,
         block_size_));
 
     if (fc1_expert_weight_bits_ != expert_weight_bits_ ||
@@ -2281,7 +2289,9 @@ Status QMoECPU<T>::ComputeCommon(OpKernelContext* context, const ComputeInputs& 
         }
       } else {
         ApplyActivationVectorized(C1, num_expert_tokens * fc1_out_features);
-        std::copy(C1, C1 + (num_expert_tokens * fc1_out_features), A2);
+        const size_t copy_size = SafeInt<size_t>(num_expert_tokens) * static_cast<size_t>(fc1_out_features);
+        ORT_ENFORCE(copy_size <= A2_size, "QMoE FC1 output exceeds the FC2 input workspace.");
+        std::copy_n(C1, copy_size, A2);
       }
 
       const T* fc2_scales_ptr;
@@ -2644,6 +2654,7 @@ ONNX_OPERATOR_TYPED_KERNEL_EX(
     QMoE, kMSDomain, 1, float, kCpuExecutionProvider,
     KernelDefBuilder()
         .TypeConstraint("T", DataTypeImpl::GetTensorType<float>())
+        .TypeConstraint("T_ROUTER", DataTypeImpl::GetTensorType<float>())
         .TypeConstraint("T1", DataTypeImpl::GetTensorType<uint8_t>())
         .TypeConstraint("T2", QMOE_CPU_SCALE_CONSTRAINTS(float))
         .TypeConstraint("T4", DataTypeImpl::GetTensorType<float>()),
@@ -2653,6 +2664,7 @@ ONNX_OPERATOR_TYPED_KERNEL_EX(
     QMoE, kMSDomain, 1, MLFloat16, kCpuExecutionProvider,
     KernelDefBuilder()
         .TypeConstraint("T", DataTypeImpl::GetTensorType<MLFloat16>())
+        .TypeConstraint("T_ROUTER", DataTypeImpl::GetTensorType<MLFloat16>())
         .TypeConstraint("T1", DataTypeImpl::GetTensorType<uint8_t>())
         .TypeConstraint("T2", QMOE_CPU_SCALE_CONSTRAINTS(MLFloat16))
         .TypeConstraint("T4", DataTypeImpl::GetTensorType<float>()),
@@ -2662,6 +2674,7 @@ ONNX_OPERATOR_TYPED_KERNEL_EX(
     QMoE, kMSDomain, 1, BFloat16, kCpuExecutionProvider,
     KernelDefBuilder()
         .TypeConstraint("T", DataTypeImpl::GetTensorType<BFloat16>())
+        .TypeConstraint("T_ROUTER", DataTypeImpl::GetTensorType<BFloat16>())
         .TypeConstraint("T1", DataTypeImpl::GetTensorType<uint8_t>())
         .TypeConstraint("T2", QMOE_CPU_SCALE_CONSTRAINTS(BFloat16))
         .TypeConstraint("T4", DataTypeImpl::GetTensorType<float>()),

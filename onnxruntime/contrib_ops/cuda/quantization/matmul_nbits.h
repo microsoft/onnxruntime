@@ -112,15 +112,90 @@ constexpr const char* kFpAIntBDequantGemmMinMEnvVar = "ORT_FPA_INTB_DEQUANT_GEMM
 constexpr int kFpAIntBDequantGemmDefaultMinM = 512;
 constexpr int64_t kFpAIntBDequantGemmMaxScratchBytes = 256 * 1024 * 1024;
 
+// INT4 weights take the same route in column slices of whole dequantization blocks (a multiple of this many columns),
+// each sized to stay within kFpAIntBDequantGemmMaxScratchBytes, so any N is eligible.
+constexpr int64_t kFpAIntBDequantInt4SliceAlign = 64;
+
+// Columns per dequantized slice: all of N when the whole [N, K] copy fits the scratch cap (always the case for an
+// eligible INT8 node), else the largest multiple of kFpAIntBDequantInt4SliceAlign that does.
+inline int64_t FpAIntBDequantGemmSliceColumns(int64_t n, int64_t k, size_t element_size) {
+  const int64_t row_bytes = k * static_cast<int64_t>(element_size);
+  if (n * row_bytes <= kFpAIntBDequantGemmMaxScratchBytes) {
+    return n;
+  }
+  const int64_t cols = kFpAIntBDequantGemmMaxScratchBytes / row_bytes / kFpAIntBDequantInt4SliceAlign *
+                       kFpAIntBDequantInt4SliceAlign;
+  return std::max<int64_t>(cols, kFpAIntBDequantInt4SliceAlign);
+}
+
 // Returns the configured minimum M for nodes that can use the path, else 0.
 inline int ComputeFpAIntBDequantGemmMinM(
     int configured_min_m, int packing_sm, int64_t n, int64_t k, int64_t nbits, int64_t block_size,
     bool has_zero_points, bool has_bias, size_t element_size) {
   const bool group_ok = block_size >= 16 && (block_size & (block_size - 1)) == 0 && k % block_size == 0;
-  const bool supported = nbits == 8 && !has_zero_points && !has_bias && packing_sm == 80 && n % 16 == 0 &&
-                         k % 64 == 0 && group_ok &&
-                         n * k * static_cast<int64_t>(element_size) <= kFpAIntBDequantGemmMaxScratchBytes;
-  return supported ? configured_min_m : 0;
+  const bool common = !has_zero_points && !has_bias && packing_sm == 80 && k % 64 == 0 && group_ok;
+  const bool int8_ok = nbits == 8 && n % 16 == 0 &&
+                       n * k * static_cast<int64_t>(element_size) <= kFpAIntBDequantGemmMaxScratchBytes;
+  const bool int4_ok = nbits == 4 && n % kFpAIntBDequantInt4SliceAlign == 0 &&
+                       (block_size == 32 || block_size == 64 || block_size == 128);
+  return common && (int8_ok || int4_ok) ? configured_min_m : 0;
+}
+
+// SM120/SM89 W8A8 INT8 Tensor Core prefill: quantize activation rows to INT8 and run an INT8 cuBLAS GEMM. The option
+// kOrtSessionOptionsCudaMatMulNBitsW8A8Prefill (else this env var) opts accuracy_level 0 nodes in; accuracy_level 4
+// nodes are always eligible. kW8A8MinMEnvVar overrides the minimum M (512 on SM 12.0 and SM 8.9, else disabled).
+constexpr const char* kW8A8PrefillEnvVar = "ORT_MATMUL_NBITS_W8A8_PREFILL";
+constexpr const char* kW8A8MinMEnvVar = "ORT_FPA_INTB_W8A8_MIN_M";
+constexpr int kW8A8DefaultMinM = 512;
+constexpr int64_t kW8A8MaxCBytes = 128 * 1024 * 1024;
+
+// Returns the minimum M of the W8A8 route for nodes whose attributes and device can take it, else 0. Shared by
+// ComputeInternal and both workspace estimates so they agree on reachability.
+inline int ComputeMatMulNBitsW8A8MinM(int min_m_env, int device_sm, int packing_sm, int64_t n, int64_t k,
+                                      int64_t nbits, int64_t accuracy_level, bool w8a8_prefill,
+                                      bool has_zero_points, bool has_bias) {
+  const int min_m = min_m_env >= 0 ? min_m_env : ((device_sm == 120 || device_sm == 89) ? kW8A8DefaultMinM : 0);
+  // With |a|, |w| <= 127 the INT32 accumulator cannot overflow while K <= (2^31 - 1) / 127^2.
+  constexpr int64_t kMaxK = std::numeric_limits<int32_t>::max() / (127 * 127);
+  const bool accuracy_ok = accuracy_level == 4 || (w8a8_prefill && accuracy_level == 0);
+  const bool supported = nbits == 8 && accuracy_ok && k <= kMaxK && !has_zero_points && !has_bias &&
+                         packing_sm == 80 && n % 16 == 0 && k % 64 == 0 && n * k <= 128LL * 1024 * 1024;
+  return supported ? min_m : 0;
+}
+
+// Rows of A per INT8 GEMM launch of the W8A8 route; the INT32 output chunk stays within kW8A8MaxCBytes.
+inline int64_t MatMulNBitsW8A8ChunkRows(int64_t m, int64_t n) {
+  const int64_t max_c_rows = std::max<int64_t>(256, kW8A8MaxCBytes / (n * static_cast<int64_t>(sizeof(int32_t))));
+  return std::min(m, max_c_rows);
+}
+
+// Scratch of the W8A8 route for M rows: the row-major INT8 weights and scales plus one chunk of INT8 activations,
+// activation scales and INT32 output.
+inline size_t MatMulNBitsW8A8ScratchBytes(int64_t m, int64_t n, int64_t k) {
+  const auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t{255u}; };
+  const size_t chunk_m = static_cast<size_t>(MatMulNBitsW8A8ChunkRows(m, n));
+  return align256(static_cast<size_t>(n) * static_cast<size_t>(k)) + align256(static_cast<size_t>(n) * sizeof(float)) +
+         align256(chunk_m * static_cast<size_t>(k)) + align256(chunk_m * sizeof(float)) +
+         align256(chunk_m * static_cast<size_t>(n) * sizeof(int32_t));
+}
+
+// Opt-in FP8 prefill for INT4 nodes on SM 9.0 (kOrtSessionOptionsCudaMatMulNBitsFp8Prefill, else this env var): the
+// rows that take the dequantize + cuBLAS route run as FP8 E4M3 cuBLASLt GEMMs instead, with power-of-two per-row
+// activation and per-column weight scales applied to the FP32 sums (outer-vector scaling).
+constexpr const char* kFp8PrefillEnvVar = "ORT_MATMUL_NBITS_FP8_PREFILL";
+// Activation rows quantized at a time.
+constexpr int64_t kFp8PrefillRowChunk = 8192;
+constexpr size_t kFp8PrefillLtWorkspaceBytes = size_t{4} << 20;
+
+// Scratch of the FP8 prefill route for M rows: one E4M3 column slice of the weights (the slice of the BF16/FP16 route)
+// with its column scales and their inverses, one chunk of E4M3 activation rows with their scales, and the cuBLASLt
+// workspace.
+inline size_t MatMulNBitsFp8PrefillScratchBytes(int64_t m, int64_t n, int64_t k, size_t element_size) {
+  const auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t{255u}; };
+  const size_t slice = static_cast<size_t>(FpAIntBDequantGemmSliceColumns(n, k, element_size));
+  const size_t rows = static_cast<size_t>(std::min(m, kFp8PrefillRowChunk));
+  return align256(slice * static_cast<size_t>(k)) + 2 * align256(slice * sizeof(float)) +
+         align256(rows * static_cast<size_t>(k)) + align256(rows * sizeof(float)) + kFp8PrefillLtWorkspaceBytes;
 }
 
 // Computes the prepack portion of the Level-1 estimate from model metadata only.
@@ -276,6 +351,7 @@ class MatMulNBits final : public CudaKernel {
     ORT_ENFORCE(Status::OK() == info.GetAttr<int64_t>("N", &N_));
     ORT_ENFORCE(Status::OK() == info.GetAttr<int64_t>("block_size", &block_size_));
     ORT_ENFORCE(Status::OK() == info.GetAttr<int64_t>("bits", &nbits_));
+    accuracy_level_ = info.GetAttrOrDefault<int64_t>("accuracy_level", 0);
     ORT_ENFORCE(block_size_ > 0, "block_size must be greater than zero");
     // The op schema and matmul_nbits_helper::CheckInputs accept bits in {2, 4, 8}. Keep this in
     // lockstep with the widths the CUDA kernels actually implement: without it a node with an
@@ -293,6 +369,9 @@ class MatMulNBits final : public CudaKernel {
     has_g_idx_ = InputExists(info, kInputIndexGroupIndex);
     has_bias_ = InputExists(info, kInputIndexBias);
     is_zero_points_scale_same_type_ = has_zero_points_ && GetInputElementType(info, kInputIndexZeroPoints) == GetInputElementType(info, kInputIndexScale);
+    const std::string activation = info.GetAttrOrDefault<std::string>("activation", "");
+    ORT_ENFORCE(activation.empty() || activation == "swiglu", "MatMulNBits: unsupported activation '", activation, "'");
+    swiglu_ = activation == "swiglu";
 
     const Tensor* group_index_initializer = nullptr;
     group_index_is_initializer_ = has_g_idx_ &&
@@ -306,6 +385,8 @@ class MatMulNBits final : public CudaKernel {
     }
 
 #if USE_FPA_INTB_GEMM
+    const Tensor* constant_b = nullptr;
+    b_is_constant_ = info.TryGetConstantInput(1, &constant_b);
     weight_prepacked_ = info.GetAttrOrDefault<int64_t>("weight_prepacked", kMatMulNBitsWeightNotPrepacked);
     ORT_ENFORCE(weight_prepacked_ == kMatMulNBitsWeightNotPrepacked ||
                     weight_prepacked_ == kMatMulNBitsWeightPrepackedSm80 ||
@@ -321,6 +402,31 @@ class MatMulNBits final : public CudaKernel {
                 "Invalid MatMulNBits wave-aware GEMV option '", wave_aware, "': expected 0 or 1.");
     wave_aware_gemv_ = wave_aware == "1" && std::is_same_v<T, MLFloat16> && sm_ / 10 == 12 &&
                        nbits_ == 4 && !has_zero_points_ && FpAIntBPackingSmForKernel() == 80;
+    const std::string short_gemm =
+        ResolveFpAIntBConfigOrEnv(info, kOrtSessionOptionsCudaFpAIntBShortGemm, "ORT_FPA_INTB_SHORT_GEMM");
+    ORT_ENFORCE(short_gemm.empty() || short_gemm == "0" || short_gemm == "1",
+                "Invalid MatMulNBits short GEMM option '", short_gemm, "': expected 0 or 1.");
+    const bool short_gemm_shape_ok = (std::is_same_v<T, BFloat16> || std::is_same_v<T, MLFloat16>) &&
+                                     sm_ / 10 == 12 && nbits_ == 4 && block_size_ == 32 &&
+                                     !has_zero_points_ && !has_g_idx_ && !has_bias_ &&
+                                     FpAIntBPackingSmForKernel() == 80;
+    short_gemm_ = short_gemm == "1" && short_gemm_shape_ok;
+    short_gemm_auto_ = short_gemm.empty() && short_gemm_shape_ok;
+    const std::string w8a8_prefill_opt =
+        ResolveFpAIntBConfigOrEnv(info, kOrtSessionOptionsCudaMatMulNBitsW8A8Prefill, kW8A8PrefillEnvVar);
+    ORT_ENFORCE(w8a8_prefill_opt.empty() || w8a8_prefill_opt == "0" || w8a8_prefill_opt == "1",
+                "Invalid MatMulNBits W8A8 prefill option '", w8a8_prefill_opt, "': expected 0 or 1.");
+    w8a8_prefill_ = (w8a8_prefill_opt == "1");
+    w8a8_min_m_ = ComputeMatMulNBitsW8A8MinM(
+        ParseEnvironmentVariableWithDefault<int>(kW8A8MinMEnvVar, -1), sm_, FpAIntBPackingSmForKernel(), N_, K_,
+        nbits_, accuracy_level_, w8a8_prefill_, has_zero_points_, has_bias_);
+    const std::string fp8_prefill_opt =
+        ResolveFpAIntBConfigOrEnv(info, kOrtSessionOptionsCudaMatMulNBitsFp8Prefill, kFp8PrefillEnvVar);
+    ORT_ENFORCE(fp8_prefill_opt.empty() || fp8_prefill_opt == "0" || fp8_prefill_opt == "1",
+                "Invalid MatMulNBits FP8 prefill option '", fp8_prefill_opt, "': expected 0 or 1.");
+    // The route also needs the dequantize + cuBLAS route's conditions (dequant_gemm_min_m_ > 0), checked per call.
+    fp8_prefill_ = fp8_prefill_opt == "1" && sm_ == 90 && nbits_ == 4 &&
+                   (std::is_same_v<T, BFloat16> || std::is_same_v<T, MLFloat16>);
     m_chunk_size_ = ParseMatMulNBitsMChunkSize(ResolveFpAIntBConfigOrEnv(
         info, kOrtSessionOptionsCudaMatMulNBitsMChunkSize, kMChunkSizeEnvVar));
     m_chunk_size_ = static_cast<int>(FpAIntBProfileSafeMCap(m_chunk_size_));
@@ -377,13 +483,15 @@ class MatMulNBits final : public CudaKernel {
         InitGemmProfiler(FpAIntBPackingSmForKernel());
 
         // Opt-in: let the tactic profiler also try the paired-K fp16 int4 GEMV for M = 5..8 ("1"), or use
-        // only it ("force", for testing). Only the SM80-interleaved layout has this kernel.
+        // only it ("force", for testing). Nodes that the kernel cannot run ignore both: it reads only the
+        // SM80-interleaved layout and has no fused SwiGLU epilogue.
         if constexpr (std::is_same<T, MLFloat16>::value) {
           const int packing_sm = FpAIntBPackingSmForKernel();
           const std::string paired_option = ResolveFpAIntBConfigOrEnv(
               info, kOrtSessionOptionsCudaFpAIntBGemvPairedK, kFpAIntBGemvPairedKOption);
           const bool paired_eligible = has_fpA_intB_gemv_ && nbits_ == 4 && block_size_ == 32 &&
-                                       !has_zero_points_ && !has_bias_ && !(packing_sm >= 90 && packing_sm < 100);
+                                       !has_zero_points_ && !has_bias_ && !swiglu_ &&
+                                       !(packing_sm >= 90 && packing_sm < 100);
           if (paired_eligible && ParseFpAIntBEnabled(paired_option)) {
             paired_gemv_mode_ =
                 onnxruntime::utils::GetLowercaseString(onnxruntime::utils::TrimString(paired_option)) == "force" ? 2 : 1;
@@ -397,6 +505,16 @@ class MatMulNBits final : public CudaKernel {
             ResolveFpAIntBConfigOrEnv(info, kOrtSessionOptionsCudaFpAIntBProfileM,
                                       onnxruntime::llm::kernels::weight_only::kEnvProfileM));
         gemmProfiler_->setProfileMOverride(profile_m);
+        {
+          const std::string reuse = onnxruntime::utils::TrimString(ResolveFpAIntBConfigOrEnv(
+              info, kOrtSessionOptionsCudaFpAIntBLargeMReuseMinM,
+              onnxruntime::llm::kernels::weight_only::kEnvLargeMReuseMinM));
+          int reuse_min_m = 0;
+          ORT_ENFORCE(reuse.empty() || (TryParseStringWithClassicLocale(reuse, reuse_min_m) && reuse_min_m >= 0),
+                      "Invalid ", kOrtSessionOptionsCudaFpAIntBLargeMReuseMinM, " value '", reuse,
+                      "': expected a non-negative integer.");
+          gemmProfiler_->setLargeMReuseMinM(reuse_min_m);
+        }
 
         int max_m = profile_m.empty() ? onnxruntime::llm::kernels::weight_only::kDefaultProfileMaxM
                                       : profile_m.back();
@@ -413,7 +531,7 @@ class MatMulNBits final : public CudaKernel {
         dequant_gemm_min_m_ = ComputeFpAIntBDequantGemmMinM(
             dequant_gemm_min_m_option, FpAIntBPackingSmForKernel(), N_, K_, nbits_, block_size_, has_zero_points_,
             has_bias_, sizeof(T));
-        if (dequant_gemm_min_m_ > 0) {
+        if (dequant_gemm_min_m_ > 0 || w8a8_min_m_ > 0) {
 #ifdef BUILD_CUDA_EP_AS_PLUGIN
           graph_capture_enabled_ = onnxruntime::cuda::detail::GetCudaKernelAdapterRuntimeConfigForProvider(
                                        info.GetExecutionProvider())
@@ -462,6 +580,17 @@ class MatMulNBits final : public CudaKernel {
     ORT_ENFORCE(weight_prepacked == 0,
                 "weight_prepacked requires an ONNX Runtime build with onnxruntime_USE_FPA_INTB_GEMM=ON");
 #endif
+#if USE_FPA_INTB_GEMM
+    // The fused epilogue needs every GEMV tile to cover whole blocks of 4 gate + 4 up columns. The SM80 layout
+    // (interleave 4 for INT4) guarantees that for every tile; the SM90 layout (weight_prepacked=2, interleave 1) does not.
+    ORT_ENFORCE(!swiglu_ || (has_fpA_intB_gemm_ && nbits_ == 4 && !has_bias_ && N_ % 8 == 0 &&
+                             FpAIntBPackingSmForKernel() == 80),
+                "MatMulNBits activation='swiglu' needs the fpA_intB path with INT4 weights in the SM80 layout "
+                "(weight_prepacked 0 or 1), no bias and N a multiple of 8; got bits=",
+                nbits_, ", N=", N_, ", bias=", has_bias_, ", weight_prepacked=", weight_prepacked_);
+#else
+    ORT_ENFORCE(!swiglu_, "MatMulNBits activation='swiglu' needs a CUDA build with the fpA_intB GEMM");
+#endif
   }
 
   Status ComputeInternal(OpKernelContext* context) const override;
@@ -494,8 +623,17 @@ class MatMulNBits final : public CudaKernel {
   int FpAIntBPackingSmForKernel() const;
   int64_t RequiredWeightPrepackedFormat() const;
 
-  // Bytes of the dequantized [N, K] weight copy used by the large-M INT8 route.
-  size_t DequantGemmScratchBytes() const { return static_cast<size_t>(N_) * static_cast<size_t>(K_) * sizeof(T); }
+  // Bytes of the dequantized [N, K] weight copy (one column slice of it for INT4) used by the large-M route.
+  size_t DequantGemmScratchBytes() const {
+    return static_cast<size_t>(FpAIntBDequantGemmSliceColumns(N_, K_, sizeof(T))) * static_cast<size_t>(K_) *
+           sizeof(T);
+  }
+
+  // The large-M route as FP8 E4M3 GEMMs (fp8_prefill_). Sets `done` when it wrote the output; leaves it unset when the
+  // arguments or cuBLASLt do not support one of its launches. The output may then be partly written, so the caller
+  // computes all of it on the BF16/FP16 route.
+  Status ComputeFp8Prefill(OpKernelContext* ctx, const void* a_data, void* out_data, int m, int n, int k,
+                           const void* weight, int chunk_m, bool& done) const;
 
   int64_t FpAIntBRowsPerLaunch(int64_t m) const {
     return MatMulNBitsFpAIntBRowsPerLaunch(
@@ -507,6 +645,9 @@ class MatMulNBits final : public CudaKernel {
 
   Status PrePack_B(const Tensor& tensor, AllocatorPtr alloc, cudaStream_t stream, bool& is_packed);
   Status PrePack_Scale(const Tensor& tensor, AllocatorPtr alloc, cudaStream_t stream);
+  // Clears fp8_prefill_ if a weight column's scale could overflow the FP32 sums: cuBLASLt multiplies them by the column
+  // scales before the row scales, so a finite output may pass through an infinite intermediate.
+  Status CheckFp8PrefillScales(cudaStream_t stream);
   Status PrePack_ZeroPoint(const Tensor& tensor, AllocatorPtr alloc, cudaStream_t stream);
 #endif
 
@@ -514,6 +655,18 @@ class MatMulNBits final : public CudaKernel {
   int64_t N_;
   int64_t block_size_;
   int64_t nbits_;
+  // MatMulNBits accuracy_level: 4 permits INT8 activations without a session opt-in.
+  int64_t accuracy_level_{0};
+  bool fp_a_int_b_debug_{ParseEnvironmentVariableWithDefault<int>("ORT_FPA_INTB_DEBUG", 0) != 0};
+  // ep.cuda.matmul_nbits_w8a8_prefill: opt-in to SM120 W8A8 INT8 TC prefill even when accuracy_level is 0 (default).
+  bool w8a8_prefill_{false};
+  // Minimum M for the W8A8 INT8 prefill path (see ComputeMatMulNBitsW8A8MinM); 0 = not used by this node.
+  int w8a8_min_m_{0};
+  // ep.cuda.matmul_nbits_fp8_prefill resolved with the device and type conditions (see kFp8PrefillEnvVar).
+  bool fp8_prefill_{false};
+  // Index of the FP8 GEMM launch of a run that is treated as declined by cuBLASLt; -1 for none.
+  int fp8_prefill_declined_launch_for_test_{
+      ParseEnvironmentVariableWithDefault<int>("ORT_TEST_ONLY_MATMUL_NBITS_FP8_PREFILL_DECLINED_LAUNCH", -1)};
   int sm_{0};
   bool column_wise_quant_blk_{true};
 
@@ -523,6 +676,8 @@ class MatMulNBits final : public CudaKernel {
   mutable std::atomic<bool> is_group_index_validated_{false};
   bool has_bias_{false};
   bool has_zero_points_{false};
+  // activation = "swiglu": the N columns alternate blocks of 4 gate and 4 up columns and the output is [M, N / 2].
+  bool swiglu_{false};
   bool is_zero_points_scale_same_type_{false};
   bool force_chunked_{false};
   int64_t chunk_target_rows_{kDefaultChunkTargetRows};
@@ -536,6 +691,9 @@ class MatMulNBits final : public CudaKernel {
   int paired_gemv_mode_{0};
   bool has_fpA_intB_gemm_{false};
   bool wave_aware_gemv_{false};
+  // kOrtSessionOptionsCudaFpAIntBShortGemm resolved with the shape and device conditions it needs.
+  bool short_gemm_{false};
+  bool short_gemm_auto_{false};
   bool tensor_core_gemv_{true};
   int64_t weight_prepacked_{kMatMulNBitsWeightNotPrepacked};
   // Max rows of A per fpA_intB launch; 0 disables M chunking.
@@ -544,12 +702,14 @@ class MatMulNBits final : public CudaKernel {
   int64_t m_chunk_min_rows_{0};
   // Minimum M for the dequantize + cuBLAS GEMM path (see kFpAIntBDequantGemmMinMEnvVar); 0 = not used by this node.
   int dequant_gemm_min_m_{0};
-  // True when the session enables CUDA graphs. Only read when dequant_gemm_min_m_ > 0: such a node captures large M
-  // on the CUTLASS path, so the dequantize route must tune that path's M buckets during warmup.
+  // Scratch-based prefill routes must tune the capture-compatible CUTLASS buckets during warmup.
   bool graph_capture_enabled_{false};
 
   bool is_prepacked_weight_{false};
+  // B is a constant initializer, so no kernel earlier in the stream writes it.
+  bool b_is_constant_{false};
   bool is_prepacked_scale_{false};
+  bool short_scales_{false};  // fpA_intB_gemv::Params::short_scales
   bool is_prepacked_zero_point_{false};
 
   WeightOnlyGemmRunnerPtr weightOnlyGemmRunner_{nullptr};

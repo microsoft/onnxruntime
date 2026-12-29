@@ -568,6 +568,10 @@ Status CreateAccountants(
       config_options.GetConfigEntry(kOrtSessionOptionsKernelDispatchPolicy);
   estimator_config.cuda_fpa_intb_dequant_gemm_min_m =
       config_options.GetConfigEntry(kOrtSessionOptionsCudaFpAIntBDequantGemmMinM);
+  estimator_config.cuda_matmul_nbits_w8a8_prefill =
+      config_options.GetConfigEntry(kOrtSessionOptionsCudaMatMulNBitsW8A8Prefill);
+  estimator_config.cuda_matmul_nbits_fp8_prefill =
+      config_options.GetConfigEntry(kOrtSessionOptionsCudaMatMulNBitsFp8Prefill);
   if (estimator_config.kernel_dispatch_policy.has_value()) {
     KernelDispatchPolicy parsed_policy = KernelDispatchPolicy::Auto;
     if (!TryParseKernelDispatchPolicy(

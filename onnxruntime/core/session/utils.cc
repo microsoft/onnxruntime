@@ -64,11 +64,6 @@ Status TestAutoSelectEPsImpl(const Environment& env, InferenceSession& sess, con
     // get internal factory if available.
     EpFactoryInternal* internal_factory = env.GetEpFactoryInternal(ep_device->ep_factory);
 
-    // in the real implementation multiple devices can be assigned to an EP
-    // in our current test-able setup it's 1:1
-    std::vector<const OrtHardwareDevice*> devices{ep_device->device};
-    std::vector<const OrtKeyValuePairs*> ep_metadata{&ep_device->ep_metadata};
-
     // add ep_options to SessionOptions with prefix.
     // preserve any user provided values.
     const std::string ep_options_prefix = OrtSessionOptions::GetProviderOptionPrefix(ep_device->ep_name.c_str());
@@ -84,19 +79,13 @@ Status TestAutoSelectEPsImpl(const Environment& env, InferenceSession& sess, con
 
     if (internal_factory) {
       // this is a factory we created and registered. internal or provider bridge EP.
+      // The regular EP selection path supports multiple devices per EP. This test helper selects only one.
       ORT_RETURN_IF_ERROR(ToStatusAndRelease(internal_factory->CreateIExecutionProvider(
-          devices.data(), ep_metadata.data(), devices.size(), &ort_so, &api_session_logger, &ep)));
+          {&ep_device, 1}, &ort_so, &api_session_logger, &ep)));
     } else {
       // in the real setup we need an IExecutionProvider wrapper implementation that uses the OrtEp internally,
       // and we would add that IExecutionProvider to the InferenceSession.
       ORT_NOT_IMPLEMENTED("IExecutionProvider that wraps OrtEp has not been implemented.");
-
-      /*
-      OrtEp* api_ep = nullptr;
-      ORT_RETURN_IF_ERROR(ToStatusAndRelease(ep_device->ep_factory->CreateEp(
-          ep_device->ep_factory, devices.data(), ep_metadata.data(), devices.size(),
-          &ort_so, &api_session_logger, &api_ep)));
-      */
     }
 
     ORT_RETURN_IF_ERROR(sess.RegisterExecutionProvider(std::move(ep)));
@@ -733,13 +722,18 @@ Status LoadPluginOrProviderBridge(const std::string& registration_name,
       provider_library->Unload();
     }
   });
-  // Keep a plugin DLL initialized until EpLibraryPlugin holds its own reference.
+  // Retain the probe's handle so EpLibraryPlugin can reuse it without loading the DLL again.
   bool is_provider_bridge = provider_library->Load(/*retain_library_on_missing_get_provider=*/true).IsOK();
   LOGS_DEFAULT(INFO) << "Loading EP library: " << resolved_library_path
                      << (is_provider_bridge ? " as a provider bridge" : " as a plugin");
 
   // create EpLibraryPlugin to ensure CreateEpFactories and ReleaseEpFactory are available
-  auto ep_library_plugin = std::make_unique<EpLibraryPlugin>(registration_name, resolved_library_path);
+  auto ep_library_plugin = std::make_unique<EpLibraryPlugin>(registration_name, resolved_library_path,
+                                                             provider_library->GetHandle(),
+                                                             /*owns_handle=*/!is_provider_bridge);
+  if (!is_provider_bridge) {
+    (void)provider_library->ReleaseHandle();
+  }
   ORT_RETURN_IF_ERROR(ep_library_plugin->Load());
 
   if (is_provider_bridge) {
@@ -901,11 +895,6 @@ Status GetVariantSelectionEpInfo(gsl::span<const std::unique_ptr<IExecutionProvi
       if (ep_device->device != nullptr) {
         ep_info.hardware_devices.push_back(ep_device->device);
       }
-    }
-
-    ep_info.ep_metadata.reserve(ep_devices.size());
-    for (const auto& ep_device : ep_devices) {
-      ep_info.ep_metadata.push_back(&ep_device->ep_metadata);
     }
   }
 

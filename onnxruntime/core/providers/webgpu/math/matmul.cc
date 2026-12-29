@@ -15,6 +15,7 @@
 #include "core/providers/webgpu/vendor/intel/math/matmul_execution_planner.h"
 #include "core/providers/webgpu/vendor/intel/math/matmul.h"
 #include "core/providers/webgpu/webgpu_utils.h"
+#include "core/providers/webgpu/wgsl_templates/wgsl_gen.h"
 
 namespace onnxruntime {
 namespace webgpu {
@@ -55,10 +56,20 @@ Status MatMulGemvProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const auto& a = shader.AddInput("a", ShaderUsage::None);
   const auto& b = shader.AddInput("b", ShaderUsage::None);
   const auto& output = shader.AddOutput("output", ShaderUsage::UseValueTypeAlias);
+  const auto* bias = has_bias_ ? &shader.AddInput("bias", ShaderUsage::None) : nullptr;
+  shader.AdditionalImplementation()
+      << GetActivationDeclaration(activation_, "vec4<f32>", "f32")
+      << "fn gemv_write(offset: u32, n_vec: u32, acc: vec4<f32>) {\n"
+      << "  var value = acc;\n";
+  if (bias != nullptr) {
+    shader.AdditionalImplementation() << "  value += vec4<f32>(" << bias->GetByOffset("n_vec") << ");\n";
+  }
+  shader.AdditionalImplementation()
+      << GetActivationSnippet(activation_, "vec4<f32>", "f32")
+      << output.SetByOffset("offset", "output_value_t(value)") << "}\n";
   return WGSL_TEMPLATE_APPLY(shader, "math/matmul_gemv.wgsl.template",
                              WGSL_TEMPLATE_VARIABLE(a, a),
-                             WGSL_TEMPLATE_VARIABLE(b, b),
-                             WGSL_TEMPLATE_VARIABLE(output, output));
+                             WGSL_TEMPLATE_VARIABLE(b, b));
 }
 
 namespace {
@@ -78,8 +89,9 @@ class MatMulZeroKProgram final : public Program<MatMulZeroKProgram> {
         "output", ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
     shader.AdditionalImplementation()
         << GetActivationDeclaration(activation_, "output_value_t", "output_element_t");
+    const ShaderVariableHelper* bias_var = nullptr;
     if (has_bias_) {
-      shader.AddInput("bias", ShaderUsage::UseValueTypeAlias);
+      bias_var = &shader.AddInput("bias", ShaderUsage::UseValueTypeAlias);
     }
     shader.MainFunctionBody()
         << shader.GuardAgainstOutOfBoundsWorkgroupSizes("uniforms.output_size")
@@ -87,7 +99,7 @@ class MatMulZeroKProgram final : public Program<MatMulZeroKProgram> {
     if (has_bias_) {
       const char* index = bias_is_scalar_ ? "0" : is_channels_last_ ? "global_idx % uniforms.N"
                                                                     : "(global_idx / uniforms.N) % uniforms.M";
-      shader.MainFunctionBody() << "value = output_value_t(bias[" << index << "]);\n";
+      shader.MainFunctionBody() << "value = output_value_t(" << bias_var->GetByOffset(index) << ");\n";
     }
     shader.MainFunctionBody()
         << GetActivationSnippet(activation_, "output_value_t", "output_element_t")
@@ -110,14 +122,14 @@ class MatMulZeroKProgram final : public Program<MatMulZeroKProgram> {
 
 }  // namespace
 
-static std::string CalcResult(int64_t components, int64_t a_components, int64_t output_number) {
+static std::string CalcResult(const ShaderVariableHelper& a, const ShaderVariableHelper& b, int64_t components, int64_t a_components, int64_t output_number) {
   std::ostringstream oss;
   oss << "var a_data: a_value_t;\n";
   for (int i = 0; i < a_components; ++i) {
-    oss << "let b_data" << i << " = b[(b_offset + (k + " << i << ") * uniforms.N + col) / " << components << "];\n";
+    oss << "let b_data" << i << " = " << b.GetByOffset(MakeStringWithClassicLocale("(b_offset + (k + ", i, ") * uniforms.N + col) / ", components)) << ";\n";
   }
   for (int i = 0; i < output_number; ++i) {
-    oss << "a_data = a[(a_offset + (row + " << i << ") * uniforms.K + k) / " << a_components << "];\n";
+    oss << "a_data = " << a.GetByOffset(MakeStringWithClassicLocale("(a_offset + (row + ", i, ") * uniforms.K + k) / ", a_components)) << ";\n";
 
     for (int j = 0; j < a_components; j++) {
       oss << "values[" << i << "] = fma(b_value_t(a_data" << (a_components == 1 ? "" : "[" + std::to_string(j) + "]") << "), b_data" << j << ", values[" << i << "]);\n";
@@ -129,6 +141,7 @@ static std::string CalcResult(int64_t components, int64_t a_components, int64_t 
 Status MatMulNaiveProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const ShaderVariableHelper* a = nullptr;
   const ShaderVariableHelper* b = nullptr;
+  const ShaderVariableHelper* bias_var = nullptr;
   int a_components = 1;
   if (!is_zero_k_) {
     a = &shader.AddInput("a", ShaderUsage::UseUniform | ShaderUsage::UseIndicesTypeAlias |
@@ -141,10 +154,10 @@ Status MatMulNaiveProgram::GenerateShaderCode(ShaderHelper& shader) const {
 
   std::string process_bias;
   if (has_bias_) {
-    shader.AddInput("bias", ShaderUsage::UseUniform);
+    bias_var = &shader.AddInput("bias", ShaderUsage::UseUniform);
     process_bias = is_channels_last_
-                       ? "value += output_value_t(bias[col / " + std::to_string(components) + "]);"
-                       : "value += output_value_t(bias[row + i]);";
+                       ? "value += output_value_t(" + bias_var->GetByOffset("col / " + std::to_string(components)) + ");"
+                       : "value += output_value_t(" + bias_var->GetByOffset("row + i") + ");";
   }
 
   std::string apply_activation = GetActivationSnippet(activation_, "output_value_t", "output_element_t");
@@ -175,7 +188,7 @@ Status MatMulNaiveProgram::GenerateShaderCode(ShaderHelper& shader) const {
                               << b->IndicesSet("b_indices", b->Rank() - 1, 0) << "\n"
                               << "let b_offset = " << b->IndicesToOffset("b_indices") << " * " << components << ";\n"
                               << "for (var k: u32 = 0u; k < uniforms.K; k = k + " << a_components << ") {\n"
-                              << CalcResult(components, a_components, output_number_) << "\n"
+                              << CalcResult(*a, *b, components, a_components, output_number_) << "\n"
                               << "}\n";
   }
   shader.MainFunctionBody() << "for (var i = 0u; i < " << output_number_ << "u; i++) {\n"
@@ -280,6 +293,7 @@ static Status ApplyMatMulNaive(ComputeContext& context,
 }
 
 static Status ApplyMatMulGemv(ComputeContext& context,
+                              const Activation& activation,
                               const std::vector<const Tensor*>& inputs,
                               Tensor* output_tensor,
                               const MatMulComputeHelper& helper) {
@@ -289,14 +303,118 @@ static Status ApplyMatMulGemv(ComputeContext& context,
   const uint32_t n = narrow<uint32_t>(helper.N());
   const uint32_t k = narrow<uint32_t>(helper.K());
   const uint32_t n_vec_count = n / 4;
+  const bool has_bias = inputs.size() > 2;
+  const uint32_t workgroup_y = k <= 128 ? MatMulGemvProgram::kSmallKWorkgroupSizeY : MatMulGemvProgram::kWorkgroupSizeY;
 
-  MatMulGemvProgram program;
-  program.AddInputs({{a, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten},
-                     {b, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten, 4}})
+  MatMulGemvProgram program{activation, has_bias};
+  program.CacheHint(activation.CacheKey(), has_bias)
+      .AddInputs({{a, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten},
+                  {b, ProgramTensorMetadataDependency::Type, ProgramInput::Flatten, 4}})
       .AddOutput({output_tensor, ProgramTensorMetadataDependency::Type, ProgramOutput::Flatten, 4})
       .AddUniformVariables({{k}, {n}, {m}})
-      .SetWorkgroupSize(MatMulGemvProgram::kWorkgroupSizeX, MatMulGemvProgram::kWorkgroupSizeY)
+      .SetWorkgroupSize(MatMulGemvProgram::kWorkgroupSizeX, workgroup_y)
       .SetDispatchGroupSize(CeilDiv(n_vec_count, MatMulGemvProgram::kWorkgroupSizeX) * m);
+  if (has_bias) {
+    program.AddInput({inputs[2], ProgramTensorMetadataDependency::Type, ProgramInput::Flatten, 4});
+  }
+  AppendActivationUniformsData(activation, program);
+  return context.RunProgram(program);
+}
+
+namespace {
+
+class MatMulSmallKNProgram final : public Program<MatMulSmallKNProgram> {
+ public:
+  MatMulSmallKNProgram(const Activation& activation, bool has_bias, uint32_t constant_k, uint32_t constant_n,
+                       bool full_rows, bool guard_workgroups, bool use_f32_accumulation)
+      : Program{"MatMulSmallKN"},
+        activation_(activation),
+        has_bias_(has_bias),
+        constant_k_(constant_k),
+        constant_n_(constant_n),
+        full_rows_(full_rows),
+        guard_workgroups_(guard_workgroups),
+        use_f32_accumulation_(use_f32_accumulation) {}
+
+  Status GenerateShaderCode(ShaderHelper& shader) const override {
+    const auto& a = shader.AddInput("a", ShaderUsage::None);
+    const auto& b = shader.AddInput("b", ShaderUsage::None);
+    const auto* bias = has_bias_ ? &shader.AddInput("bias", ShaderUsage::None) : nullptr;
+    const auto& output = shader.AddOutput("output", ShaderUsage::UseValueTypeAlias | ShaderUsage::UseElementTypeAlias);
+    const bool has_activation = activation_.activation_kind_ != ActivationKind::None;
+    if (has_activation) {
+      const char* value_type = use_f32_accumulation_ ? "vec4<f32>" : "output_value_t";
+      const char* element_type = use_f32_accumulation_ ? "f32" : "output_element_t";
+      shader.AdditionalImplementation()
+          << GetActivationDeclaration(activation_, value_type, element_type)
+          << "fn small_kn_activate(value_in: " << value_type << ") -> " << value_type << " {\n"
+          << "  var value = value_in;\n"
+          << GetActivationSnippet(activation_, value_type, element_type)
+          << "\n  return value;\n}\n";
+    }
+    return WGSL_TEMPLATE_APPLY(shader, "math/matmul_small_kn.wgsl.template",
+                               WGSL_TEMPLATE_PARAMETER(constant_n_vec, constant_n_ / 4),
+                               WGSL_TEMPLATE_PARAMETER(full_rows, full_rows_),
+                               WGSL_TEMPLATE_PARAMETER(guard_workgroups, guard_workgroups_),
+                               WGSL_TEMPLATE_PARAMETER(has_activation, has_activation),
+                               WGSL_TEMPLATE_PARAMETER(has_bias, has_bias_),
+                               WGSL_TEMPLATE_PARAMETER(unroll_groups, constant_k_ / 4),
+                               WGSL_TEMPLATE_PARAMETER(use_f32_accumulation, use_f32_accumulation_),
+                               WGSL_TEMPLATE_VARIABLE(a, a),
+                               WGSL_TEMPLATE_VARIABLE(b, b),
+                               WGSL_TEMPLATE_OPTIONAL_VARIABLE(bias, bias),
+                               WGSL_TEMPLATE_VARIABLE(output, output));
+  }
+
+  WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"M", ProgramUniformVariableDataType::Uint32},
+                                          {"K", ProgramUniformVariableDataType::Uint32},
+                                          {"N", ProgramUniformVariableDataType::Uint32},
+                                          {"workgroup_count", ProgramUniformVariableDataType::Uint32},
+                                          WEBGPU_PROGRAM_ACTIVATION_UNIFORM_VARIABLES);
+
+ private:
+  const Activation activation_;
+  const bool has_bias_;
+  const uint32_t constant_k_;
+  const uint32_t constant_n_;
+  const bool full_rows_;
+  const bool guard_workgroups_;
+  const bool use_f32_accumulation_;
+};
+
+}  // namespace
+
+static Status ApplyMatMulSmallKN(ComputeContext& context,
+                                 const Activation& activation, const std::vector<const Tensor*>& inputs,
+                                 Tensor* output, uint32_t m, uint32_t k, uint32_t n,
+                                 bool use_f32_accumulation) {
+  const auto columns = n / 4;
+  const uint32_t column_tile = std::min(columns, 8u);
+  constexpr uint32_t workgroup_size = 32;
+  const uint32_t rows_per_group = workgroup_size / column_tile;
+  const bool full_rows = m % rows_per_group == 0;
+  const bool has_bias = inputs.size() > 2;
+  // Each logical workgroup covers at least one output vec4, so the checked
+  // flat output size also bounds this product.
+  const uint32_t workgroup_count = CeilDiv(m, rows_per_group) * CeilDiv(columns, column_tile);
+  const bool guard_workgroups = workgroup_count > context.DeviceLimits().maxComputeWorkgroupsPerDimension;
+  // Specializing the small channels enables loop unrolling and constant-divisor indexing.
+  // Use uniforms for larger shapes to bound code size and share their shader variants.
+  const uint32_t constant_k = k <= 128 ? k : 0u;
+  const uint32_t constant_n = n <= 128 ? n : 0u;
+  MatMulSmallKNProgram program{activation, has_bias, constant_k, constant_n, full_rows, guard_workgroups,
+                               use_f32_accumulation};
+  program.CacheHint(activation.CacheKey(), has_bias, constant_k, constant_n, full_rows, guard_workgroups, use_f32_accumulation)
+      .AddInputs({{inputs[0], ProgramTensorMetadataDependency::Type, ProgramInput::Flatten, 4},
+                  {inputs[1], ProgramTensorMetadataDependency::Type, ProgramInput::Flatten, 4}})
+      .AddOutput({output, ProgramTensorMetadataDependency::Type, ProgramOutput::Flatten, 4})
+      .AddUniformVariables({{m}, {k}, {n}, guard_workgroups ? ProgramUniformVariableValue{workgroup_count} : ProgramUniformVariableValue{}})
+      .SetWorkgroupSize(workgroup_size)
+      .SetDispatchGroupSize(workgroup_count);
+  if (has_bias) {
+    program.AddInput({inputs[2], ProgramTensorMetadataDependency::Type, ProgramInput::Flatten, 4});
+  }
+  AppendActivationUniformsData(activation, program);
   return context.RunProgram(program);
 }
 
@@ -534,10 +652,13 @@ Status MatMulComputeDispatcher::Compute(ComputeContext& context,
                                ? logical_a_shape.SizeToDimension(logical_a_shape.NumDimensions() - 1)
                                : helper.M();
   const uint64_t packed_batch_size = folds_batch_into_m ? 1 : batch_size;
+  const bool supports_channel_bias =
+      !has_bias || (is_channels_last && inputs[2] != nullptr && inputs[2]->DataType() == output_tensor->DataType() &&
+                    inputs[2]->Shape().Size() == helper.N());
   const bool can_run_gemv =
       packed_batch_size == 1 && packed_m >= 1 && packed_m <= 8 &&
       helper.N() > 0 && helper.N() % 4 == 0 && helper.K() > 0 &&
-      !has_bias && activation.activation_kind_ == ActivationKind::None &&
+      supports_channel_bias &&
       a->IsDataType<MLFloat16>() && b->IsDataType<MLFloat16>() &&
       output_tensor->IsDataType<MLFloat16>();
 
@@ -551,11 +672,21 @@ Status MatMulComputeDispatcher::Compute(ComputeContext& context,
   selection_params.adapter_architecture = context.AdapterInfo().architecture;
   selection_params.a_data_type = a->GetElementType();
   selection_params.b_data_type = b->GetElementType();
+  selection_params.use_f32_accumulation = requires_fp32_accumulation;
   selection_params.can_use_subgroup_matrix = can_use_subgroup_matrix;
   selection_params.can_run_gemv = can_run_gemv;
   selection_params.has_subgroup_capability = has_subgroup_capability;
   selection_params.subgroup_size = subgroup_size.value_or(0);
   selection_params.is_vec4 = helper.K() % 4 == 0 && helper.N() % 4 == 0;
+  // The shader addresses flat vec4 tensors and workgroups with uint32 indices.
+  constexpr auto max_index = std::numeric_limits<uint32_t>::max();
+  selection_params.can_run_small_kn =
+      is_channels_last && packed_batch_size == 1 && selection_params.is_vec4 && supports_channel_bias &&
+      packed_m <= max_index && helper.K() <= max_index && helper.N() <= max_index &&
+      a->Shape().Size() / 4 <= max_index && b->Shape().Size() / 4 <= max_index &&
+      output_tensor->Shape().Size() / 4 <= max_index &&
+      (a->IsDataType<MLFloat16>() || a->IsDataType<float>()) &&
+      a->DataType() == b->DataType() && a->DataType() == output_tensor->DataType();
   selection_params.deterministic_compute = context.KernelContext().GetUseDeterministicCompute();
   selection_params.has_fused_activation = activation.activation_kind_ != ActivationKind::None;
   selection_params.has_bias = has_bias;
@@ -575,7 +706,7 @@ Status MatMulComputeDispatcher::Compute(ComputeContext& context,
       return subgroup_impl->Compute(
           context, inputs, output_tensor, activation, is_channels_last, b_is_constant);
     case MatMulAlgorithm::Gemv:
-      return ApplyMatMulGemv(context, inputs, output_tensor, helper);
+      return ApplyMatMulGemv(context, activation, inputs, output_tensor, helper);
     case MatMulAlgorithm::Naive:
       return ApplyMatMulNaive(
           context, activation, inputs, output_tensor, is_channels_last, helper);
@@ -583,6 +714,9 @@ Status MatMulComputeDispatcher::Compute(ComputeContext& context,
       return intel::ApplyMatMulSubgroup(
           context, activation, inputs, output_tensor, is_channels_last,
           subgroup_configuration->subgroup_size);
+    case MatMulAlgorithm::SmallKN:
+      return ApplyMatMulSmallKN(context, activation, inputs, output_tensor, narrow<uint32_t>(packed_m),
+                                narrow<uint32_t>(helper.K()), narrow<uint32_t>(helper.N()), requires_fp32_accumulation);
     case MatMulAlgorithm::Packed:
       return ApplyMatMulPacked(
           context, activation, inputs, output_tensor, is_channels_last, helper,

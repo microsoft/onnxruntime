@@ -244,7 +244,7 @@ class GateProgram final : public Program<GateProgram> {
     }
     const auto& topk_values = shader.AddOutput("topk_values");
     const auto& hiddenstate_for_expert = shader.AddOutput("hiddenstate_for_expert");
-    shader.AddOutput("tokencount_for_expert");
+    const auto& tokencount_for_expert = shader.AddOutput("tokencount_for_expert");
 
     return WGSL_TEMPLATE_APPLY(shader, "moe/gate.wgsl.template",
                                WGSL_TEMPLATE_PARAMETER(has_router_weights, has_router_weights_),
@@ -254,6 +254,7 @@ class GateProgram final : public Program<GateProgram> {
                                WGSL_TEMPLATE_VARIABLE(hiddenstate_for_expert, hiddenstate_for_expert),
                                WGSL_TEMPLATE_VARIABLE(router_logits, router_logits),
                                WGSL_TEMPLATE_VARIABLE(router_weights, *router_weights),
+                               WGSL_TEMPLATE_VARIABLE(tokencount_for_expert, tokencount_for_expert),
                                WGSL_TEMPLATE_VARIABLE(topk_values, topk_values));
   };
 
@@ -477,6 +478,8 @@ Status QMoE::ComputeInternal(ComputeContext& context) const {
                                 fc2_expert_weight_bits_,
                                 fc3_expert_weight_bits_},
       is_fused_swiglu, block_size_));
+  ORT_RETURN_IF(router_logits->DataType() != hidden_state->DataType(),
+                "WebGPU QMoE requires router_probs and input to share the same element type.");
   ORT_RETURN_IF(router_weights && router_weights->Shape() != router_logits->Shape(),
                 "router_weights must have the same shape as router_probs; got ",
                 router_weights->Shape(), " and ", router_logits->Shape());
@@ -896,6 +899,7 @@ ONNX_OPERATOR_KERNEL_EX(
     kWebGpuExecutionProvider,
     (*KernelDefBuilder::Create())
         .TypeConstraint("T", WebGpuSupportedFloatTypes())
+        .TypeConstraint("T_ROUTER", WebGpuSupportedFloatTypes())
         .TypeConstraint("T1", QMoET1Constraint())
         .TypeConstraint("T2", WebGpuSupportedFloatTypes()),
     QMoE);

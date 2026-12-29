@@ -158,6 +158,9 @@ class DynamicSparseAttention final : public WebGpuKernel {
   bool auxiliary_kv_shared_;
   DynamicSparseAttentionMode attention_mode_;
   DynamicSparseAttentionKvSource selected_kv_source_;
+  // Cache element types that explicit native k_cache_format / v_cache_format attributes require (0 when auto).
+  int32_t k_cache_format_type_ = 0;
+  int32_t v_cache_format_type_ = 0;
 };
 
 }  // namespace webgpu

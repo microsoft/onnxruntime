@@ -154,6 +154,13 @@ The CUDA plugin EP supports the same external GPU allocator provider options as 
 
 `user_compute_stream` and an external allocator cannot be used together in the same session. If both are configured, session creation fails with `ORT_INVALID_ARGUMENT`.
 
+### Conv Plan Cache
+
+The `conv_plan_cache_size` CUDA provider option sets the maximum number of cuDNN frontend plans cached per Conv node.
+It must be a positive integer and defaults to 8. Increasing it can reduce plan rebuilds for models with many input
+shapes, at the cost of host memory per node. Evictions are logged at verbose level. This option applies to cuDNN 9
+and newer; the plugin also accepts the session config entry `ep.cuda.conv_plan_cache_size`.
+
 ## Running Tests
 
 The focused validation script for the CUDA Plugin EP is `onnxruntime/test/python/transformers/test_cuda_plugin_ep.py`.

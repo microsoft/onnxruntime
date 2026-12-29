@@ -140,6 +140,7 @@ cmake_dependent_option(onnxruntime_USE_MEMORY_EFFICIENT_ATTENTION "Build memory 
 cmake_dependent_option(onnxruntime_USE_TRT_FUSED_ATTENTION "Build TensorRT fused multi-head attention cubin kernels" ON "onnxruntime_USE_CUDA" OFF)
 cmake_dependent_option(onnxruntime_USE_FP4_QMOE "Build CUDA QMoE FP4 kernels" ON "onnxruntime_USE_CUDA" OFF)
 option(onnxruntime_USE_FP8_QMOE "Build CUDA QMoE FP8 kernels" OFF)
+option(onnxruntime_USE_TRELLIS "Enable trellis-coded quantized weights in GatherPacked, MatMulPacked, and MoEPacked" ON)
 cmake_dependent_option(onnxruntime_USE_FPA_INTB_GEMM "Build FpA IntB GEMM CUDA kernels" ON "onnxruntime_USE_CUDA" OFF)
 cmake_dependent_option(onnxruntime_USE_FPA_INTB_GEMM_FULL
   "Build all FpA IntB GEMM CUDA kernel variants instead of the compact FP16/BF16 INT2/INT4/INT8 set" OFF
@@ -366,6 +367,21 @@ if("${CMAKE_C_COMPILER_ID}" STREQUAL "GNU" AND CMAKE_C_COMPILER_VERSION VERSION_
 endif()
 
 include(detect_onnxruntime_target_platform.cmake)
+
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+  if(NOT WIN32 OR NOT onnxruntime_target_platform STREQUAL "x64")
+    message(FATAL_ERROR "Building with clang-cl is supported only for Windows x64 targets "
+                        "(target platform: '${onnxruntime_target_platform}').")
+  endif()
+  # The Visual Studio ClangCL toolset defaults to lld-link. Link with MSVC link.exe instead, which binary analysis
+  # tooling such as BinSkim supports. CMAKE_LINKER_TYPE, including a user-provided value, needs CMake 3.29.
+  if(CMAKE_VERSION VERSION_LESS 3.29)
+    message(FATAL_ERROR "Building with clang-cl requires CMake 3.29 or newer to select the MSVC linker.")
+  endif()
+  if(NOT DEFINED CMAKE_LINKER_TYPE)
+    set(CMAKE_LINKER_TYPE MSVC)
+  endif()
+endif()
 include(onnxruntime_msvc_runtime.cmake)
 
 # OneCore builds link the Windows umbrella libraries (onecoreuap.lib, onecoreuap_apiset.lib) instead of CMake's default
@@ -583,6 +599,11 @@ endif()
 # 'extended' implies minimal.
 if (onnxruntime_EXTENDED_MINIMAL_BUILD AND NOT onnxruntime_MINIMAL_BUILD)
   set(onnxruntime_MINIMAL_BUILD ON)
+endif()
+
+# Keep the LoRA device cache out of basic minimal builds without WebGPU.
+if(onnxruntime_MINIMAL_BUILD AND NOT (onnxruntime_EXTENDED_MINIMAL_BUILD OR onnxruntime_USE_WEBGPU))
+  add_compile_definitions(ORT_DISABLE_LORA_INPUT_CACHE)
 endif()
 
 set(ONNXRUNTIME_ROOT ${PROJECT_SOURCE_DIR}/../onnxruntime)
@@ -909,6 +930,7 @@ if (onnxruntime_USE_CUDA)
     set(onnxruntime_USE_LEAN_ATTENTION OFF)
     set(onnxruntime_USE_FPA_INTB_GEMM OFF)
     set(onnxruntime_USE_FPA_INTB_GEMM_FULL OFF)
+    set(onnxruntime_USE_TRELLIS OFF)
   endif()
 
   if (WIN32)
@@ -929,6 +951,31 @@ if (onnxruntime_USE_CUDA)
     if (onnxruntime_USE_FLASH_ATTENTION)
       message( STATUS "Enable flash attention for CUDA EP")
       list(APPEND ORT_PROVIDER_FLAGS -DUSE_FLASH_ATTENTION=1)
+    endif()
+
+    if (onnxruntime_USE_TRELLIS)
+      message( STATUS "Enable trellis-coded quantized weights for GatherPacked and MatMulPacked")
+      list(APPEND ORT_PROVIDER_FLAGS -DUSE_TRELLIS=1)
+    endif()
+
+    include(CheckCXXSourceCompiles)
+    set(_ort_saved_required_flags "${CMAKE_REQUIRED_FLAGS}")
+    if(MSVC)
+      string(APPEND CMAKE_REQUIRED_FLAGS " /arch:AVX2")
+    endif()
+    check_cxx_source_compiles("
+      #include <immintrin.h>
+      #if defined(__GNUC__) || defined(__clang__)
+      __attribute__((target(\"avx2,fma,f16c,avxvnni\")))
+      #endif
+      __m256i test_vnni(__m256i a, __m256i b, __m256i c) {
+        return _mm256_dpbusd_avx_epi32(a, b, c);
+      }
+      int main() { return 0; }
+    " onnxruntime_COMPILER_SUPPORTS_EXL3_AVXVNNI)
+    set(CMAKE_REQUIRED_FLAGS "${_ort_saved_required_flags}")
+    if(onnxruntime_COMPILER_SUPPORTS_EXL3_AVXVNNI)
+      list(APPEND ORT_PROVIDER_FLAGS -DORT_MOE_PACKED_EXL3_AVXVNNI=1)
     endif()
 
     if (onnxruntime_USE_LEAN_ATTENTION)
@@ -1950,6 +1997,7 @@ endif()
 
 # Link OneCore builds against the OneCore (or Spectre-mitigated OneCore) MSVC runtime libraries.
 onnxruntime_configure_msvc_onecore_runtime()
+onnxruntime_configure_msvc_desktop_spectre_runtime()
 
 foreach(onnxruntime_cmake_file ${ONNXRUNTIME_CMAKE_FILES})
   include(${onnxruntime_cmake_file}.cmake)

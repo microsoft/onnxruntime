@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 
 #include "gtest/gtest.h"
+#include "core/providers/cpu/tensor/tile.h"
+#include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/util/include/default_providers.h"
 
@@ -242,6 +244,23 @@ void RunTestWrapperForBool() {
 
 TEST(TensorOpTest, TileFloatType) { RunTestWrapper<float>(); }
 
+TEST(TensorOpTest, TileMemcpyRepeatProductOverflow) {
+  const std::vector<int64_t> dims{1, 1};
+  const TensorShape input_shape(dims);
+  const int64_t large_repeat = sizeof(size_t) > sizeof(int32_t)
+                                   ? std::numeric_limits<int64_t>::max()
+                                   : std::numeric_limits<int32_t>::max();
+  const int64_t repeats[] = {large_repeat, 3};
+  bool is_batched_memcpy = false;
+  size_t num_of_elements_per_batch = 1;
+  size_t num_of_copies_per_batch = 1;
+  size_t num_of_batch_copies = 1;
+
+  EXPECT_FALSE(TileOp::IsTileMemcpy(input_shape, repeats, 2, is_batched_memcpy,
+                                    num_of_elements_per_batch, num_of_copies_per_batch,
+                                    num_of_batch_copies));
+}
+
 TEST(TensorOpTest, TileDoubleType) { RunTestWrapper<double>(); }
 
 TEST(TensorOpTest, TileInt8Type) { RunTestWrapper<int8_t>(); }
@@ -266,6 +285,32 @@ TEST(TensorOpTest, TileBoolType) { RunTestWrapperForBool(); }
 
 #if defined(USE_CUDA) || defined(USE_WEBGPU)
 TEST(TensorOpTest, TileMLFloat16Type) { RunTestWrapper<MLFloat16>(); }
+#endif
+
+#if defined(USE_CUDA)
+TEST(TensorOpTest, TileCudaRejectsOutputBeyondInt32IndexRange) {
+  for (const auto& repeats : {std::vector<int64_t>{int64_t{1} << 31},
+                              std::vector<int64_t>{65536, 32768}}) {
+    auto cuda_ep = DefaultCudaExecutionProvider();
+    if (!cuda_ep) {
+      GTEST_SKIP() << "CUDA EP not available";
+    }
+
+    SessionOptions options;
+    ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+
+    OpTester test("Tile", 13);
+    const std::vector<int64_t> dims(repeats.size(), 1);
+    const std::vector<MLFloat16> data{MLFloat16(1.0f)};
+    test.AddInput<MLFloat16>("input", dims, data);
+    test.AddInput<int64_t>("repeats", {static_cast<int64_t>(repeats.size())}, repeats);
+    test.AddOutput<MLFloat16>("output", dims, data);
+    test.Config(options)
+        .Config(OpTester::ExpectResult::kExpectFailure, "CUDA Tile output exceeds the maximum number of elements")
+        .ConfigEp(std::move(cuda_ep))
+        .RunWithConfig();
+  }
+}
 #endif
 
 TEST(TensorOpTest, TileRepeatsMustBe1D) {

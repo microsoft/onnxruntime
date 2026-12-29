@@ -9,6 +9,21 @@ namespace onnxruntime {
 namespace contrib {
 namespace cuda {
 
+// sigmoid(x) for x >= -87 or NaN: 1 / (1 + exp(-x)) for x > 0 and exp(x) / (1 + exp(x)) otherwise, which keeps the exponent
+// non-positive without cancelling small negative-input results. The quotient is correctly rounded, like the `/` operator's,
+// but without its special-case branch: the divisor is in [1, 2], and the dividend is scaled by 2^32 so that the remainder
+// stays a normal number.
+__device__ __forceinline__ float SwiGluSigmoid(float x) {
+  const float e = expf(-fabsf(x));
+  const float divisor = 1.0f + e;
+  const float dividend = (x > 0.0f ? 1.0f : e) * 0x1p32f;
+  float r;
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(divisor));
+  r = fmaf(fmaf(-divisor, r, 1.0f), r, r);
+  const float q = dividend * r;
+  return fmaf(fmaf(-divisor, q, dividend), r, q) * 0x1p-32f;
+}
+
 // The clamped SwiGLU of one element, shared by every kernel that fuses it:
 //   G = min(gate, limit), L = clamp(up, -limit, limit)         (clamps off when limit <= 0)
 //   result = G * sigmoid(alpha * G) * (L + beta)
@@ -43,9 +58,7 @@ __device__ __forceinline__ float SwiGluActivation(float gate, float up, float li
     }
     return static_cast<float>(activated * (static_cast<double>(l) + static_cast<double>(bias)));
   }
-  // Keeps the exponent non-positive without cancelling small negative-input results.
-  const float sigmoid = scaled > 0.0f ? 1.0f / (1.0f + expf(-scaled)) : expf(scaled) / (1.0f + expf(scaled));
-  float activated = g * sigmoid;
+  float activated = g * SwiGluSigmoid(scaled);
   if (round_activation) activated = static_cast<float>(static_cast<CudaT>(activated));
   return activated * (l + bias);
 }

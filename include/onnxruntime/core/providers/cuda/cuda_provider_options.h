@@ -63,4 +63,7 @@ struct OrtCUDAProviderOptionsV2 {
   int external_data_loader_reading_threads_explicit = 0;
   int external_data_loader_pinned_memory_bytes_explicit = 0;
   int external_data_loader_chunk_bytes_explicit = 0;
+
+  // Maximum cuDNN frontend plans retained per Conv node (positive; default 8).
+  int conv_plan_cache_size = 8;
 };

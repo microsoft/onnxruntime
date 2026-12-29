@@ -1,3 +1,4 @@
+import functools
 import os
 import pathlib
 import re
@@ -24,6 +25,10 @@ def has_sm80_cuda():
     )
 
 
+def is_sm90():
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
+
+
 def has_fp8_xqa_cuda():
     if os.getenv("ORT_PAGED_ATTENTION_TEST_RUNNER"):
         return True
@@ -40,7 +45,7 @@ def int4_kernel_available():
         return any(
             kernel.op_name == "PagedAttention"
             and kernel.provider == "CUDAExecutionProvider"
-            and "tensor(uint8)" in kernel.type_constraints.get("T_CACHE", [])
+            and "tensor(uint8)" in kernel.type_constraints.get("T_CACHE_K", [])
             for kernel in _pybind_state.get_all_opkernel_def()
         )
     except (ImportError, AttributeError):
@@ -120,7 +125,9 @@ def make_case(
     kv_heads=2,
     block_size=16,
     cache_dtype=np.uint8,
+    k_quant_type=None,
 ):
+    quant_types = {"k": k_quant_type or quant_type, "v": quant_type}
     rng = np.random.default_rng(1234)
     batch = len(lengths)
     tokens = sum(lengths)
@@ -150,8 +157,8 @@ def make_case(
         dense[-1] = 0
         broadcast = None
         if int4:
-            scale = static_scale(quant_type, kv_heads, width)
-            broadcast = scale.reshape(kv_heads, width) if quant_type == "PER_CHANNEL" else scale
+            scale = static_scale(quant_types[prefix], kv_heads, width)
+            broadcast = scale.reshape(kv_heads, width) if quant_types[prefix] == "PER_CHANNEL" else scale
             cache_inputs[f"{prefix}_scale"] = scale
             cache = quantize(dense, broadcast, cache_dtype)
         else:
@@ -211,8 +218,8 @@ def make_case(
         "kv_num_heads": kv_heads,
         "k_cache_dtype": ("int8" if cache_dtype == np.int8 else "int4") if int4 else "",
         "v_cache_dtype": ("int8" if cache_dtype == np.int8 else "int4") if int4 else "",
-        "k_quant_type": quant_type if int4 else "NONE",
-        "v_quant_type": quant_type if int4 else "NONE",
+        "k_quant_type": quant_types["k"] if int4 else "NONE",
+        "v_quant_type": quant_types["v"] if int4 else "NONE",
         "softcap": softcap,
         "local_window_size": window,
     }
@@ -257,6 +264,7 @@ def make_case(
 
 
 def run_case(model, feeds, steps=1, updates=None, cuda_graph=False, config_entries=None, input_byte_offsets=None):
+    """input_byte_offsets maps an input, or an output without a matching input, to the byte offset it is bound at."""
     updates = updates or {}
     input_byte_offsets = input_byte_offsets or {}
     runner = os.getenv("ORT_PAGED_ATTENTION_TEST_RUNNER")
@@ -336,23 +344,29 @@ def run_case(model, feeds, steps=1, updates=None, cuda_graph=False, config_entri
             feeds[name].shape,
             values[name].data_ptr() + input_byte_offsets.get(name, 0),
         )
+
+    def output_offset(output):
+        aliased = output.name.endswith("_out") and output.name[:-4] in values
+        return input_byte_offsets.get(output.name[:-4] if aliased else output.name, 0)
+
     outputs = {}
     for output in model.graph.output:
         tensor = output.type.tensor_type
         shape = [dimension.dim_value for dimension in tensor.shape.dim]
+        offset = output_offset(output)
         if output.name.endswith("_out") and output.name[:-4] in values:
             outputs[output.name] = values[output.name[:-4]]
         else:
-            dtype = helper.tensor_dtype_to_np_dtype(tensor.elem_type)
-            outputs[output.name] = ort.OrtValue.ortvalue_from_numpy(storage(np.zeros(shape, dtype=dtype)), "cuda", 0)
-        offset = input_byte_offsets.get(output.name[:-4], 0) if output.name.endswith("_out") else 0
+            dtype = np.dtype(helper.tensor_dtype_to_np_dtype(tensor.elem_type))
+            size = int(np.prod(shape, dtype=np.int64)) * dtype.itemsize
+            outputs[output.name] = ort.OrtValue.ortvalue_from_numpy(np.zeros(size + offset, dtype=np.uint8), "cuda", 0)
         binding.bind_output(output.name, "cuda", 0, tensor.elem_type, shape, outputs[output.name].data_ptr() + offset)
 
     def read_output(output):
         tensor = output.type.tensor_type
         shape = [dimension.dim_value for dimension in tensor.shape.dim]
         dtype = np.dtype(helper.tensor_dtype_to_np_dtype(tensor.elem_type))
-        offset = input_byte_offsets.get(output.name[:-4], 0) if output.name.endswith("_out") else 0
+        offset = output_offset(output)
         size = int(np.prod(shape, dtype=np.int64)) * dtype.itemsize
         raw = outputs[output.name].numpy().view(np.uint8).reshape(-1)
         return raw[offset : offset + size].view(dtype).reshape(shape).copy()
@@ -367,7 +381,8 @@ def run_case(model, feeds, steps=1, updates=None, cuda_graph=False, config_entri
     return results
 
 
-def run_with_kernel(model, feeds, expected_kernel, **kwargs):
+def observe_kernels(model, feeds, **kwargs):
+    """Returns the results of run_case, the SDPA kernel of each dispatch, and the debug output that names them."""
     sys.stdout.flush()
     saved_fd = os.dup(1)
     try:
@@ -389,10 +404,63 @@ def run_with_kernel(model, feeds, expected_kernel, **kwargs):
         line for line in debug_output.splitlines() if "Operator=PagedAttention" in line and "SdpaKernel=" in line
     ]
     assert dispatches, f"Missing PagedAttention dispatch telemetry: {debug_output}"
-    kernels = [re.search(r"\bSdpaKernel=([A-Z0-9_]+)", line) for line in dispatches]
+    matches = [re.search(r"\bSdpaKernel=([A-Z0-9_]+)", line) for line in dispatches]
+    return results, [match and match.group(1) for match in matches], debug_output
+
+
+def run_with_kernel(model, feeds, expected_kernel, expected_gqa_mma=None, **kwargs):
+    results, kernels, debug_output = observe_kernels(model, feeds, **kwargs)
     expected_kernels = (expected_kernel,) if isinstance(expected_kernel, str) else expected_kernel
-    assert all(kernel is not None and kernel.group(1) in expected_kernels for kernel in kernels), debug_output
+    assert all(kernel in expected_kernels for kernel in kernels), debug_output
+    if expected_gqa_mma is not None:
+        # A build without the SM 9.0 warpgroup kernels reports mma.sync-only.
+        mma = set(re.findall(r"\bGqaMma=(\S+)", debug_output))
+        assert mma <= {expected_gqa_mma, "mma.sync-only"} and mma, debug_output
     return results
+
+
+@functools.cache
+def cudnn_prefill_supported(heads, kv_heads):
+    """Whether the shortest eligible prefill of a sequence over an INT8 cache runs on cuDNN SDPA.
+
+    Observing the dispatch keeps the kernel's device, cuDNN version and graph planning rules out of Python. A routing
+    regression would look like missing support, so ORT_TEST_REQUIRE_CUDNN_SDPA=1 demands cuDNN on SM 9.x, the only GPUs
+    with this route, instead of probing.
+    """
+    is_sm9 = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9
+    if is_sm9 and os.getenv("ORT_TEST_REQUIRE_CUDNN_SDPA") == "1":
+        return True
+    model, feeds, _ = make_case(
+        width=128,
+        heads=heads,
+        kv_heads=kv_heads,
+        lengths=(1024,),
+        past=(0,),
+        block_size=256,
+        activation_dtype=ml_dtypes.bfloat16,
+        cache_dtype=np.int8,
+    )
+    with patch.dict(os.environ, {"ORT_PAGED_CUDNN_PREFILL": "1"}):
+        kernels = observe_kernels(model, feeds)[1]
+    return all(kernel == "CUDNN_FLASH_ATTENTION" for kernel in kernels)
+
+
+def gqa_mma_environments(cache_dtype, lengths):
+    """Environments that keep mma.sync for the GQA kernel and that allow wgmma at any KV capacity, each with the MMA of
+    a step without a sliding window."""
+    wgmma = cache_dtype == np.int8 and max(lengths) > 1 and is_sm90()
+    for min_kv, mma in (("-1", "mma.sync"), ("0", "wgmma" if wgmma else "mma.sync")):
+        yield {"ORT_ENABLE_XQA": "1", "ORT_PAGED_GQA_WGMMA_MIN_KV": min_kv}, mma
+
+
+def flash_prefill_kernel(window):
+    return "FLASH_ATTENTION_PAGED_INT8" if window > 0 else "FLASH_ATTENTION"
+
+
+def prefill_kernel(window, mode, heads, kv_heads):
+    """The kernel for ORT_PAGED_CUDNN_PREFILL=mode: FlashAttention when that is "0" or without cuDNN support."""
+    use_cudnn = mode != "0" and cudnn_prefill_supported(heads, kv_heads)
+    return "CUDNN_FLASH_ATTENTION" if use_cudnn else flash_prefill_kernel(window)
 
 
 class TestPagedAttentionInt4Helpers(unittest.TestCase):
@@ -1008,6 +1076,474 @@ class TestPagedAttentionInt4(unittest.TestCase):
                             cache_dtype=cache_dtype,
                         )
 
+    @unittest.skipUnless(has_sm80_cuda(), "The GQA decode kernel requires an SM80 or newer GPU")
+    def test_bf16_gqa_tc_decode(self):
+        # The split-KV tensor-core kernel serves BF16-query decode and causal speculative verification (up to 16
+        # tokens) over INT8 or packed INT4 caches with a 16-row query group per KV head (group 8 or 16, head size
+        # 128, PER_CHANNEL scales), including the INT4 group 16 shape that has no XQA kernel.
+        with patch.dict(os.environ, {"ORT_ENABLE_XQA": "1", "ORT_PAGED_GQA_DECODE": "1"}):
+            for cache_dtype in (np.uint8, np.int8):
+                for heads in (16, 32):
+                    for lengths in ((1, 1), (2, 1), (16, 3), (0, 16)):
+                        for window in (-1, 129):
+                            for block_size in (32, 128):
+                                with self.subTest(
+                                    cache_dtype=cache_dtype,
+                                    heads=heads,
+                                    lengths=lengths,
+                                    window=window,
+                                    block_size=block_size,
+                                ):
+                                    self.check_case(
+                                        expected_kernel="GQA_TC_DECODE",
+                                        width=128,
+                                        heads=heads,
+                                        kv_heads=2,
+                                        lengths=lengths,
+                                        past=(513, 138),
+                                        block_size=block_size,
+                                        window=window,
+                                        activation_dtype=ml_dtypes.bfloat16,
+                                        cache_dtype=cache_dtype,
+                                    )
+
+    def check_gqa_matches_portable(self, model, feeds):
+        with patch.dict(os.environ, {"ORT_ENABLE_XQA": "0", "ORT_PAGED_GQA_DECODE": "0"}):
+            portable = run_with_kernel(model, feeds, "DECODER_ATTENTION")[0]
+        # The SM 9.0 wgmma kernel serves the shapes it supports from this KV capacity on; -1 keeps the mma.sync kernel.
+        for wgmma_min_kv in ("-1", "0"):
+            environment = {
+                "ORT_ENABLE_XQA": "1",
+                "ORT_PAGED_GQA_DECODE": "1",
+                "ORT_PAGED_GQA_WGMMA_MIN_KV": wgmma_min_kv,
+            }
+            with self.subTest(wgmma_min_kv=wgmma_min_kv), patch.dict(os.environ, environment):
+                actual = run_with_kernel(model, feeds, "GQA_TC_DECODE")[0]
+                self.assertTrue(np.isfinite(actual["output"].astype(np.float32)).all())
+                np.testing.assert_allclose(
+                    actual["output"].astype(np.float32), portable["output"].astype(np.float32), atol=6e-3, rtol=5e-3
+                )
+                for name in ("key_cache_out", "value_cache_out"):
+                    np.testing.assert_array_equal(actual[name], portable[name])
+
+    @unittest.skipUnless(has_sm80_cuda(), "The GQA decode kernel requires an SM80 or newer GPU")
+    def test_bf16_gqa_tc_decode_tree(self):
+        # Tree verification steps run on the split-KV kernel for INT4 caches too, which have no XQA kernel for these shapes.
+        rng = np.random.default_rng(11)
+        for cache_dtype in (np.uint8, np.int8):
+            for heads in (16, 32):
+                for window in (-1, 3):
+                    with self.subTest(cache_dtype=cache_dtype, heads=heads, window=window):
+                        lengths = (16, 5)
+                        model, feeds, _ = make_case(
+                            width=128,
+                            heads=heads,
+                            kv_heads=2,
+                            lengths=lengths,
+                            past=(513, 138),
+                            block_size=128,
+                            window=window,
+                            activation_dtype=ml_dtypes.bfloat16,
+                            cache_dtype=cache_dtype,
+                        )
+                        node = model.graph.node[0]
+                        node.input.extend([""] * (24 - len(node.input)))
+                        node.input[23] = "tree_parent_ids"
+                        parents = [
+                            -1 if offset == 0 else int(rng.integers(0, offset))
+                            for length in lengths
+                            for offset in range(length)
+                        ]
+                        replace_input(model, feeds, "tree_parent_ids", np.array(parents, dtype=np.int32))
+                        self.check_gqa_matches_portable(model, feeds)
+
+    @unittest.skipUnless(has_sm80_cuda(), "The GQA decode kernel requires an SM80 or newer GPU")
+    def test_bf16_gqa_tc_decode_query_beyond_fp16_range(self):
+        # The kernel multiplies in FP16: one query head is finite in BF16 only, the others must keep their precision.
+        for cache_dtype in (np.uint8, np.int8):
+            for lengths in ((1, 1), (9, 2)):
+                with self.subTest(cache_dtype=cache_dtype, lengths=lengths):
+                    heads = 32
+                    model, feeds, _ = make_case(
+                        width=128,
+                        heads=heads,
+                        kv_heads=2,
+                        lengths=lengths,
+                        past=(513, 138),
+                        block_size=128,
+                        activation_dtype=ml_dtypes.bfloat16,
+                        cache_dtype=cache_dtype,
+                    )
+                    query = feeds["query"].astype(np.float32).reshape(-1, heads, 128)
+                    query[:, 5] *= 2.0**22 / np.abs(query[:, 5]).max()
+                    feeds["query"] = query.astype(ml_dtypes.bfloat16).reshape(feeds["query"].shape)
+                    self.check_gqa_matches_portable(model, feeds)
+
+    @unittest.skipUnless(has_sm80_cuda(), "The GQA decode kernel requires an SM80 or newer GPU")
+    def test_bf16_gqa_tc_decode_tiny_query(self):
+        # Moving 2^27 from Q to K and its scale leaves the cache codes, the logits and the output unchanged, but no
+        # value of Q survives a conversion to FP16. A per-tensor K scale reaches the kernel as a scalar with Q unfolded.
+        shift = np.float32(2.0**27)
+        for cache_dtype, k_quant_type in (
+            (np.uint8, "PER_CHANNEL"),
+            (np.int8, "PER_CHANNEL"),
+            (np.int8, "PER_TENSOR"),
+        ):
+            for lengths in ((1, 1), (9, 2)):
+                with self.subTest(cache_dtype=cache_dtype, k_quant_type=k_quant_type, lengths=lengths):
+                    model, feeds, expected = make_case(
+                        width=128,
+                        heads=32,
+                        kv_heads=2,
+                        lengths=lengths,
+                        past=(513, 138),
+                        block_size=128,
+                        activation_dtype=ml_dtypes.bfloat16,
+                        cache_dtype=cache_dtype,
+                        k_quant_type=k_quant_type,
+                    )
+                    feeds["query"] = (feeds["query"].astype(np.float32) / shift).astype(ml_dtypes.bfloat16)
+                    feeds["key"] = (feeds["key"].astype(np.float32) * shift).astype(ml_dtypes.bfloat16)
+                    feeds["k_scale"] = feeds["k_scale"] * shift
+                    for environment, mma in gqa_mma_environments(cache_dtype, lengths):
+                        with self.subTest(environment=environment), patch.dict(os.environ, environment):
+                            actual = run_with_kernel(model, feeds, "GQA_TC_DECODE", expected_gqa_mma=mma)[0]
+                            np.testing.assert_allclose(
+                                actual["output"].astype(np.float32),
+                                expected["output"].astype(np.float32),
+                                atol=6e-3,
+                                rtol=5e-3,
+                            )
+                            for name in ("key_cache_out", "value_cache_out"):
+                                np.testing.assert_array_equal(actual[name], expected[name])
+
+    @unittest.skipUnless(has_sm80_cuda(), "The GQA decode kernel requires an SM80 or newer GPU")
+    def test_bf16_gqa_tc_decode_mixed_magnitude_query(self):
+        # Every query row holds values of 2^20 in channels whose keys are zero, next to values around 2^-30 that decide
+        # the logits: rescaling a row cannot fit both into FP16.
+        for lengths in ((1, 1), (9, 2)):
+            with self.subTest(lengths=lengths):
+                model, feeds, _ = make_case(
+                    width=128,
+                    heads=32,
+                    kv_heads=2,
+                    lengths=lengths,
+                    past=(513, 138),
+                    block_size=128,
+                    activation_dtype=ml_dtypes.bfloat16,
+                    cache_dtype=np.int8,
+                    k_quant_type="PER_TENSOR",
+                )
+                query = feeds["query"].astype(np.float32).reshape(-1, 32, 128) / np.float32(2.0**27)
+                key = feeds["key"].astype(np.float32).reshape(-1, 2, 128) * np.float32(2.0**27)
+                query[..., ::16] = 2.0**20
+                key[..., ::16] = 0
+                feeds["key_cache"][..., ::16] = 0
+                feeds["query"] = query.astype(ml_dtypes.bfloat16).reshape(feeds["query"].shape)
+                feeds["key"] = key.astype(ml_dtypes.bfloat16).reshape(feeds["key"].shape)
+                feeds["k_scale"] = feeds["k_scale"] * np.float32(2.0**27)
+                self.check_gqa_matches_portable(model, feeds)
+
+    @unittest.skipUnless(has_sm80_cuda(), "The GQA decode kernel requires an SM80 or newer GPU")
+    def test_bf16_gqa_tc_decode_finite_score_of_overflowing_codes(self):
+        # Q = -2^126 times the K code -8 overflows FP32, but with a K scale of 2^-125 the logit is 16. One cached key of
+        # each sequence has that code, every other logit is 0, so attention returns that key's value.
+        target = 77
+        for cache_dtype, k_quant_type in (
+            (np.uint8, "PER_CHANNEL"),
+            (np.int8, "PER_CHANNEL"),
+            (np.int8, "PER_TENSOR"),
+        ):
+            for lengths in ((1, 1), (9, 2)):
+                with self.subTest(cache_dtype=cache_dtype, k_quant_type=k_quant_type, lengths=lengths):
+                    model, feeds, _ = make_case(
+                        width=128,
+                        heads=32,
+                        kv_heads=2,
+                        lengths=lengths,
+                        past=(513, 138),
+                        block_size=128,
+                        activation_dtype=ml_dtypes.bfloat16,
+                        cache_dtype=cache_dtype,
+                        k_quant_type=k_quant_type,
+                    )
+                    set_attribute(model, "scale", 1.0)
+                    query = np.zeros((sum(lengths), 32, 128), dtype=np.float32)
+                    query[..., 5] = -(2.0**126)
+                    feeds["query"] = query.astype(ml_dtypes.bfloat16).reshape(feeds["query"].shape)
+                    feeds["key"][:] = 0
+                    feeds["k_scale"][:] = 2.0**-125
+                    codes = np.zeros((*feeds["key_cache"].shape[:3], 128), dtype=np.float32)
+                    pages = feeds["block_table"][:, target // 128]
+                    codes[pages, target % 128, :, 5] = -8
+                    feeds["key_cache"] = quantize(codes, np.float32(1), cache_dtype)
+                    self.check_gqa_matches_portable(model, feeds)
+
+                    v_scale = feeds["v_scale"].reshape(2, 128)
+                    values = unpack(feeds["value_cache"], v_scale)[pages, target % 128]
+                    expected = np.repeat(np.repeat(values, 16, axis=1), lengths, axis=0).reshape(feeds["query"].shape)
+                    for environment, mma in gqa_mma_environments(cache_dtype, lengths):
+                        with self.subTest(environment=environment), patch.dict(os.environ, environment):
+                            actual = run_with_kernel(model, feeds, "GQA_TC_DECODE", expected_gqa_mma=mma)[0]
+                            np.testing.assert_allclose(
+                                actual["output"].astype(np.float32), expected, atol=6e-3, rtol=5e-3
+                            )
+
+    @unittest.skipUnless(has_sm80_cuda(), "The GQA decode kernel requires an SM80 or newer GPU")
+    @unittest.skipIf(os.getenv("ORT_PAGED_ATTENTION_TEST_RUNNER"), "Requires Python offset IO bindings")
+    def test_bf16_quantized_decode_unaligned_buffers(self):
+        # The GQA and XQA kernels read the cache, and a Q that no earlier stage copied, with 16-byte accesses. Tensors
+        # bound at other addresses take the portable kernel; an unaligned output does not matter to the GQA kernel.
+        gqa = {"heads": 32, "kv_heads": 2, "kernel": "GQA_TC_DECODE"}
+        xqa = {"heads": 48, "kv_heads": 8, "kernel": "XQA"}
+        for shape in (gqa, xqa):
+            for cache_dtype, k_quant_type in (
+                (np.uint8, "PER_CHANNEL"),
+                (np.int8, "PER_CHANNEL"),
+                (np.int8, "PER_TENSOR"),
+            ):
+                portable = [{"key_cache": 1}, {"value_cache": 1}, {"key_cache": 8, "value_cache": 8}]
+                accelerated = [{}]
+                (portable if k_quant_type == "PER_TENSOR" else accelerated).append({"query": 2})
+                if shape is gqa:
+                    accelerated.append({"output": 2})
+                for lengths in ((1, 1), (5, 2)):
+                    model, feeds, expected = make_case(
+                        width=128,
+                        heads=shape["heads"],
+                        kv_heads=shape["kv_heads"],
+                        lengths=lengths,
+                        past=(513, 138),
+                        block_size=128,
+                        activation_dtype=ml_dtypes.bfloat16,
+                        cache_dtype=cache_dtype,
+                        k_quant_type=k_quant_type,
+                    )
+                    for kernel, cases in ((shape["kernel"], accelerated), ("DECODER_ATTENTION", portable)):
+                        for offsets in cases:
+                            with (
+                                self.subTest(
+                                    shape=shape["kernel"],
+                                    cache_dtype=cache_dtype,
+                                    k_quant_type=k_quant_type,
+                                    lengths=lengths,
+                                    offsets=offsets,
+                                ),
+                                patch.dict(os.environ, {"ORT_ENABLE_XQA": "1"}),
+                            ):
+                                actual = run_with_kernel(model, feeds, kernel, input_byte_offsets=offsets)[0]
+                                np.testing.assert_allclose(
+                                    actual["output"].astype(np.float32),
+                                    expected["output"].astype(np.float32),
+                                    atol=6e-3,
+                                    rtol=5e-3,
+                                )
+                                for name in ("key_cache_out", "value_cache_out"):
+                                    np.testing.assert_array_equal(actual[name], expected[name])
+
+    @unittest.skipUnless(has_sm80_cuda(), "The GQA decode kernel requires an SM80 or newer GPU")
+    def test_bf16_vectorized_qk_prologue_is_bitwise_identical(self):
+        # The vectorized QK-Norm / RoPE prologue (BFloat16, head size 128) reproduces the per-head kernel bit for bit:
+        # the attention output and the INT8 cache it stores (derived slots), for prefill-sized steps and for decode and
+        # speculative verification with the per-channel K fold and tree positions.
+        rng = np.random.default_rng(7)
+        cases = (
+            ((40, 0, 17), (0, 5, 300), False),
+            ((1, 1), (513, 138), False),
+            ((16,), (513,), True),
+            ((16, 9), (300, 1200), True),
+        )
+        for lengths, past, tree in cases:
+            for rotary in (True, False):
+                with self.subTest(lengths=lengths, past=past, tree=tree, rotary=rotary):
+                    model, feeds, _ = make_case(
+                        width=128,
+                        heads=32,
+                        kv_heads=2,
+                        lengths=lengths,
+                        past=past,
+                        block_size=128,
+                        packed=True,
+                        activation_dtype=ml_dtypes.bfloat16,
+                        cache_dtype=np.int8,
+                    )
+                    remove_input(model, feeds, "slot_mapping")
+                    node = model.graph.node[0]
+                    node.input.extend([""] * (24 - len(node.input)))
+                    positions = 2048
+                    angles = np.arange(positions)[:, None] * np.power(10000.0, -np.arange(64) / 64.0)[None, :]
+                    extra_inputs = {
+                        8: ("cos_cache", np.cos(angles).astype(ml_dtypes.bfloat16)),
+                        9: ("sin_cache", np.sin(angles).astype(ml_dtypes.bfloat16)),
+                        12: ("q_norm_weight", (1 + rng.normal(0, 0.3, 128)).astype(ml_dtypes.bfloat16)),
+                        13: ("k_norm_weight", (1 + rng.normal(0, 0.3, 128)).astype(ml_dtypes.bfloat16)),
+                    }
+                    if tree:
+                        parents = [
+                            -1 if offset == 0 else int(rng.integers(0, offset))
+                            for length in lengths
+                            for offset in range(length)
+                        ]
+                        extra_inputs[23] = ("tree_parent_ids", np.array(parents, dtype=np.int32))
+                    for index, (name, values) in extra_inputs.items():
+                        if name.endswith("_cache") and not rotary:
+                            continue
+                        node.input[index] = name
+                        replace_input(model, feeds, name, values)
+                    set_attribute(model, "do_rotary", int(rotary))
+                    outputs = []
+                    for vectorized in ("0", "1"):
+                        with patch.dict(os.environ, {"ORT_ENABLE_XQA": "1", "ORT_PAGED_QK_PROLOGUE_VEC": vectorized}):
+                            outputs.append(run_case(model, feeds)[0])
+                    for name, reference in outputs[0].items():
+                        np.testing.assert_array_equal(
+                            outputs[1][name].view(np.uint8), reference.view(np.uint8), err_msg=name
+                        )
+
+    @unittest.skipUnless(has_sm80_cuda(), "Requires SM80+ CUDA")
+    def test_bf16_cudnn_prefill(self):
+        # One sequence's causal prefill of at least 1024 tokens over an INT8 cache runs on cuDNN SDPA over the
+        # dequantized staging buffers, bottom-right aligned to the cached context, with or without a sliding window, and
+        # with key counts that are not multiples of its 128-row key tiles. Full attention reads its lengths back to drop
+        # the padding mask, which ORT_PAGED_CUDNN_PREFILL=2 keeps; ORT_PAGED_CUDNN_PREFILL=0 keeps FlashAttention, and so
+        # does a GPU or cuDNN without support. All match the FP32 reference. The bounds in attention_metadata must not
+        # move the mask, even when they agree.
+        for window, modes in ((-1, ("1", "2", "0")), (2048, ("1", "0"))):
+            for lengths, past in (((2100,), (300,)), ((1024,), (0,)), ((1200,), (130,))):
+                model, feeds, expected = make_case(
+                    width=128,
+                    heads=32,
+                    kv_heads=2,
+                    lengths=lengths,
+                    past=past,
+                    block_size=256,
+                    window=window,
+                    activation_dtype=ml_dtypes.bfloat16,
+                    cache_dtype=np.int8,
+                )
+                capacity = feeds["block_table"].shape[1] * 256
+                for mode in modes:
+                    for kv_bounds in ((lengths[0] + past[0], 1), (capacity, capacity)):
+                        with self.subTest(window=window, lengths=lengths, past=past, mode=mode, kv_bounds=kv_bounds):
+                            feeds["attention_metadata"][1:] = kv_bounds
+                            with patch.dict(os.environ, {"ORT_PAGED_CUDNN_PREFILL": mode}):
+                                kernel = prefill_kernel(window, mode, heads=32, kv_heads=2)
+                                actual = run_with_kernel(model, feeds, kernel)[0]
+                            np.testing.assert_allclose(
+                                actual["output"].astype(np.float32),
+                                expected["output"].astype(np.float32),
+                                atol=6e-3,
+                                rtol=5e-3,
+                            )
+
+    @unittest.skipUnless(has_sm80_cuda(), "Requires SM80+ CUDA")
+    def test_bf16_prefill_without_cudnn(self):
+        # With cuDNN SDPA disabled, the prefills that would run on it take FlashAttention, as they do where cuDNN cannot
+        # run them.
+        environment = {"ORT_ENABLE_CUDNN_FLASH_ATTENTION": "0", "ORT_PAGED_CUDNN_PREFILL": "1"}
+        for window in (-1, 512):
+            with self.subTest(window=window), patch.dict(os.environ, environment):
+                self.check_case(
+                    expected_kernel=flash_prefill_kernel(window),
+                    width=128,
+                    heads=8,
+                    kv_heads=2,
+                    lengths=(1024,),
+                    past=(130,),
+                    block_size=256,
+                    window=window,
+                    activation_dtype=ml_dtypes.bfloat16,
+                    cache_dtype=np.int8,
+                )
+
+    @unittest.skipUnless(has_sm80_cuda(), "Requires SM80+ CUDA")
+    @unittest.skipIf(os.getenv("ORT_PAGED_ATTENTION_TEST_RUNNER"), "Requires Python offset IO bindings")
+    def test_bf16_cudnn_prefill_unaligned_buffers(self):
+        # 1024 tokens fill the query capacity, so that cuDNN could write to the output of the op directly. FlashAttention
+        # accesses both Q and the output in place.
+        model, feeds, expected = make_case(
+            width=128,
+            heads=8,
+            kv_heads=2,
+            lengths=(1024,),
+            past=(300,),
+            block_size=256,
+            activation_dtype=ml_dtypes.bfloat16,
+            cache_dtype=np.int8,
+        )
+        for mode in ("1", "0"):
+            kernel = prefill_kernel(-1, mode, heads=8, kv_heads=2)
+            for offsets in ({}, {"output": 2}, {"output": 8}, {"query": 2}, {"query": 8, "output": 2}):
+                with (
+                    self.subTest(mode=mode, offsets=offsets),
+                    patch.dict(os.environ, {"ORT_PAGED_CUDNN_PREFILL": mode}),
+                ):
+                    actual = run_with_kernel(model, feeds, kernel, input_byte_offsets=offsets)[0]
+                    np.testing.assert_allclose(
+                        actual["output"].astype(np.float32), expected["output"].astype(np.float32), atol=6e-3, rtol=5e-3
+                    )
+
+    @unittest.skipUnless(has_sm80_cuda(), "Requires SM80+ CUDA")
+    def test_bf16_cudnn_prefill_unmapped_pages(self):
+        for window, modes in ((-1, ("1", "2", "0")), (2048, ("1", "0"))):
+            length, past, block_size = 1200, 4000, 256
+            model, feeds, expected = make_case(
+                width=128,
+                heads=8,
+                kv_heads=2,
+                lengths=(length,),
+                past=(past,),
+                block_size=block_size,
+                window=window,
+                activation_dtype=ml_dtypes.bfloat16,
+                cache_dtype=np.int8,
+            )
+            mapped = feeds["block_table"].copy()
+            first_visible = max(0, past - window + 1) // block_size if window > 0 else 0
+            for mode in modes:
+                kernel = prefill_kernel(window, mode, heads=8, kv_heads=2)
+                with patch.dict(os.environ, {"ORT_PAGED_CUDNN_PREFILL": mode}):
+                    # A runtime may unmap the pages that no query token's window reaches.
+                    with self.subTest(window=window, mode=mode, page="below the window"):
+                        feeds["block_table"] = mapped.copy()
+                        feeds["block_table"][0, :first_visible] = -1
+                        actual = run_with_kernel(model, feeds, kernel)[0]["output"].astype(np.float32)
+                        np.testing.assert_allclose(actual, expected["output"].astype(np.float32), atol=6e-3, rtol=5e-3)
+                    # It must not unmap a page inside a window: the gathered copy holds zero keys and values there,
+                    # which still take part in the softmax. Both prefill kernels behave as with a mapped page of zeros.
+                    with self.subTest(window=window, mode=mode, page="inside the window"):
+                        page = first_visible + 1
+                        feeds["block_table"] = mapped.copy()
+                        feeds["block_table"][0, page] = -1
+                        unmapped = run_with_kernel(model, feeds, kernel)[0]["output"]
+                        zeroed = {**feeds, "block_table": mapped}
+                        for name in ("key_cache", "value_cache"):
+                            zeroed[name] = feeds[name].copy()
+                            zeroed[name][mapped[0, page]] = 0
+                        np.testing.assert_array_equal(unmapped, run_with_kernel(model, zeroed, kernel)[0]["output"])
+
+    @unittest.skipUnless(has_sm80_cuda(), "The GQA decode kernel requires an SM80 or newer GPU")
+    def test_bf16_int4_group16_without_gqa_kernel_falls_back(self):
+        # Attention sinks (or ORT_PAGED_GQA_DECODE=0) keep INT4 group 16 off the GQA kernel; with no XQA kernel for
+        # that shape, the portable paged kernel runs.
+        for environment, sink in (({"ORT_PAGED_GQA_DECODE": "1"}, True), ({"ORT_PAGED_GQA_DECODE": "0"}, False)):
+            with (
+                self.subTest(environment=environment, sink=sink),
+                patch.dict(os.environ, {"ORT_ENABLE_XQA": "1", **environment}),
+            ):
+                self.check_case(
+                    expected_kernel="DECODER_ATTENTION",
+                    width=128,
+                    heads=32,
+                    kv_heads=2,
+                    lengths=(1, 1),
+                    past=(513, 138),
+                    block_size=128,
+                    sink=sink,
+                    activation_dtype=ml_dtypes.bfloat16,
+                    cache_dtype=np.uint8,
+                )
+
     @unittest.skipUnless(has_sm80_cuda(), "XQA requires an SM80 or newer GPU")
     def test_bf16_quantized_rc14_xqa_ragged_local(self):
         with patch.dict(os.environ, {"ORT_ENABLE_XQA": "1"}):
@@ -1278,7 +1814,11 @@ class TestPagedAttentionInt4(unittest.TestCase):
             cases.extend(
                 [
                     (f"{side}_ambiguous_uint8", (f"{prefix}_cache_dtype", ""), "explicit int4"),
-                    (f"{side}_wrong_dtype", (f"{prefix}_cache_dtype", "float4e2m1"), "explicit int4"),
+                    (
+                        f"{side}_wrong_dtype",
+                        (f"{prefix}_cache_dtype", "float4e2m1"),
+                        f"requires the {prefix}_cache_format attribute",
+                    ),
                 ]
             )
         for label, attribute, message in cases:

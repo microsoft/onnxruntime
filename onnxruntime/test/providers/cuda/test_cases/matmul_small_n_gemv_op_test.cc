@@ -4,6 +4,7 @@
 #include "gtest/gtest.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <string>
 #include <type_traits>
@@ -21,15 +22,26 @@ namespace test {
 namespace {
 
 enum class DispatchMode {
-  kForceSmallN,  // ORT_ENABLE_SMALL_N_GEMV=1
-  kAutoTune,     // ep.cuda.enable_gemm_auto_tune=1
+  kForceSmallN,    // ORT_ENABLE_SMALL_N_GEMV=1
+  kAutoTune,       // ep.cuda.enable_gemm_auto_tune=1
+  kSmallMCluster,  // ep.cuda.small_m_cluster_gemv=1
 };
+
+const char* DispatchModeName(DispatchMode mode) {
+  switch (mode) {
+    case DispatchMode::kForceSmallN:
+      return " forced";
+    case DispatchMode::kAutoTune:
+      return " auto-tune";
+    default:
+      return " small-m cluster";
+  }
+}
 
 template <typename T>
 void RunMatMulOperatorCase(int m, int n, int k, DispatchMode mode, bool b_is_constant = false) {
   SCOPED_TRACE(std::string(std::is_same_v<T, MLFloat16> ? "fp16" : "bf16") + " m=" + std::to_string(m) +
-               " n=" + std::to_string(n) + " k=" + std::to_string(k) +
-               (mode == DispatchMode::kAutoTune ? " auto-tune" : " forced"));
+               " n=" + std::to_string(n) + " k=" + std::to_string(k) + DispatchModeName(mode));
   std::vector<T> a(static_cast<size_t>(m) * k);
   std::vector<T> b(static_cast<size_t>(k) * n);
   std::vector<T> expected(static_cast<size_t>(m) * n);
@@ -55,10 +67,13 @@ void RunMatMulOperatorCase(int m, int n, int k, DispatchMode mode, bool b_is_con
   ScopedEnvironmentVariables scoped_env_vars{
       EnvVarMap{{"ORT_ENABLE_SMALL_N_GEMV",
                  mode == DispatchMode::kForceSmallN ? optional<std::string>{"1"} : std::nullopt},
-                {"ORT_CUDA_GEMM_AUTO_TUNE", std::nullopt}}};
+                {"ORT_CUDA_GEMM_AUTO_TUNE", std::nullopt},
+                {"ORT_CUDA_SMALL_M_CLUSTER_GEMV", std::nullopt}}};
   SessionOptions session_options;
   if (mode == DispatchMode::kAutoTune) {
     ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsCudaEnableGemmAutoTune, "1"));
+  } else if (mode == DispatchMode::kSmallMCluster) {
+    ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry("ep.cuda.small_m_cluster_gemv", "1"));
   }
 
   OpTester test("MatMul", 14);
@@ -104,6 +119,16 @@ TEST(MatMulSmallNGemvOpTest, FallsBackForIneligibleShapes) {
     RunMatMulOperatorCase<MLFloat16>(8, 32, 127, mode);
     RunMatMulOperatorCase<BFloat16>(65, 48, 256, mode);
     RunMatMulOperatorCase<MLFloat16>(4, 1025, 256, mode);
+  }
+}
+
+// On sm_90+ the first three shapes take the cluster GEMV (8-CTA and 4-CTA clusters, up to the K limit); the others,
+// and every shape on older devices, use cuBLAS.
+TEST(MatMulSmallNGemvOpTest, SmallMClusterGemvWithConstantWeights) {
+  const std::array<std::array<int, 3>, 5> shapes{{{1, 64, 2048}, {3, 256, 6144}, {8, 2048, 1024}, {8, 48, 1024}, {9, 64, 1024}}};
+  for (const auto& shape : shapes) {
+    RunMatMulOperatorCase<MLFloat16>(shape[0], shape[1], shape[2], DispatchMode::kSmallMCluster, true);
+    RunMatMulOperatorCase<BFloat16>(shape[0], shape[1], shape[2], DispatchMode::kSmallMCluster, true);
   }
 }
 

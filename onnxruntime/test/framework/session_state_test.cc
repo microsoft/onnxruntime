@@ -882,6 +882,47 @@ TEST_P(SessionStateAddGetKernelTest, AddGetKernelTest) {
 
 INSTANTIATE_TEST_SUITE_P(SessionStateTests, SessionStateAddGetKernelTest, testing::Values(0, 1));
 
+static Status FinalizeSessionStateForMemoryPatternFlagTest(SessionState& session_state,
+                                                           ExecutionProviders& execution_providers) {
+  KernelRegistryManager krm;
+  ORT_RETURN_IF_ERROR(krm.RegisterKernels(execution_providers));
+  return session_state.FinalizeSessionState(std::basic_string<PATH_CHAR_TYPE>(), krm);
+}
+
+TEST(SessionStateTest, ResolveMemoryPatternFlagKeepsEnabledForShapedGraphInput) {
+  onnxruntime::Model model("graph_1", false, DefaultLoggingManager().DefaultLogger());
+  auto& graph = model.MainGraph();
+
+  TypeProto tensor_float;
+  tensor_float.mutable_tensor_type()->set_elem_type(TensorProto_DataType_FLOAT);
+  tensor_float.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_param("batch");
+  tensor_float.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(2);
+
+  auto& input_arg = graph.GetOrCreateNodeArg("X", &tensor_float);
+  auto& output_arg = graph.GetOrCreateNodeArg("Y", &tensor_float);
+  graph.AddNode("node_1", "Identity", "node 1", {&input_arg}, {&output_arg})
+      .SetExecutionProviderType(kCpuExecutionProvider);
+  ASSERT_STATUS_OK(graph.Resolve());
+
+  ExecutionProviders execution_providers;
+  ASSERT_STATUS_OK(execution_providers.Add(kCpuExecutionProvider,
+                                           std::make_unique<CPUExecutionProvider>(CPUExecutionProviderInfo(false))));
+  DataTransferManager dtm;
+  ExternalDataLoaderManager edlm;
+  profiling::Profiler profiler;
+
+  SessionOptions sess_options;
+  sess_options.enable_mem_pattern = true;
+  sess_options.execution_mode = ExecutionMode::ORT_SEQUENTIAL;
+
+  SessionState session_state(graph, execution_providers, nullptr, nullptr, dtm, edlm,
+                             DefaultLoggingManager().DefaultLogger(), profiler, sess_options);
+  ASSERT_STATUS_OK(FinalizeSessionStateForMemoryPatternFlagTest(session_state, execution_providers));
+
+  session_state.ResolveMemoryPatternFlag();
+  EXPECT_TRUE(session_state.GetEnableMemoryPattern());
+}
+
 class TestParam {
  public:
   int ir_version;
@@ -1465,6 +1506,78 @@ class ConcurrentPrePackingTestOpKernel : public OpKernel {
   std::shared_ptr<ParallelPrepackTestState> state_;
 };
 
+class ThreadPoolPrePackTestState {
+ public:
+  void RecordCall(const concurrency::ThreadPool* thread_pool, bool outer_parallelism) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    thread_pools_.push_back(thread_pool);
+    outer_parallelism_flags_.push_back(outer_parallelism);
+  }
+
+  void Reset() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    thread_pools_.clear();
+    outer_parallelism_flags_.clear();
+  }
+
+  std::vector<const concurrency::ThreadPool*> ThreadPools() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return thread_pools_;
+  }
+
+  std::vector<bool> OuterParallelismFlags() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return outer_parallelism_flags_;
+  }
+
+ private:
+  mutable std::mutex mutex_;
+  std::vector<const concurrency::ThreadPool*> thread_pools_;
+  std::vector<bool> outer_parallelism_flags_;
+};
+
+class ThreadPoolPrePackingTestOpKernel : public OpKernel {
+ public:
+  ThreadPoolPrePackingTestOpKernel(const OpKernelInfo& info, std::shared_ptr<ThreadPoolPrePackTestState> state)
+      : OpKernel(info), state_(std::move(state)) {}
+
+  Status Compute(OpKernelContext* context) const override {
+    ORT_UNUSED_PARAMETER(context);
+    return Status::OK();
+  }
+
+  Status PrePack(const Tensor& tensor, int input_idx, AllocatorPtr alloc,
+                 /*out*/ bool& is_packed, /*out*/ PrePackedWeights* prepacked_weights) override {
+    ORT_UNUSED_PARAMETER(tensor);
+    ORT_UNUSED_PARAMETER(input_idx);
+
+    state_->RecordCall(GetPrePackThreadPool(), IsOuterPrePackParallelismEnabled());
+    if (prepacked_weights != nullptr) {
+      constexpr size_t buffer_size = sizeof(float);
+      auto buffer = IAllocator::MakeUniquePtr<void>(alloc, buffer_size, true);
+      *static_cast<float*>(buffer.get()) = 1.0f;
+      prepacked_weights->buffers_.push_back(std::move(buffer));
+      prepacked_weights->buffer_sizes_.push_back(buffer_size);
+    }
+    is_packed = true;
+    return Status::OK();
+  }
+
+  Status UseSharedPrePackedBuffers(std::vector<BufferUniquePtr>& prepacked_buffers,
+                                   gsl::span<const size_t> prepacked_buffer_sizes,
+                                   int input_idx,
+                                   /*out*/ bool& used_shared_buffers) override {
+    ORT_UNUSED_PARAMETER(prepacked_buffers);
+    ORT_UNUSED_PARAMETER(prepacked_buffer_sizes);
+    ORT_UNUSED_PARAMETER(input_idx);
+    used_shared_buffers = true;
+    return Status::OK();
+  }
+
+ private:
+  std::shared_ptr<ThreadPoolPrePackTestState> state_;
+};
+
 class FailingPrePackTestState {
  public:
   void RecordPrePackCall() {
@@ -1764,6 +1877,11 @@ void RegisterPrePackingTestSchemaOnce() {
         .Input(0, "Input_0", "input 0", "tensor(float)")
         .Input(1, "Input_1", "input 1", "tensor(float)")
         .Output(0, "output_0", "docstr for output_0.", "tensor(float)");
+    ONNX_OPERATOR_SCHEMA(ThreadPoolPrePackingTest)
+        .SetDoc("Faking nodes that record the forwarded PrePack ThreadPool argument")
+        .Input(0, "Input_0", "input 0", "tensor(float)")
+        .Input(1, "Input_1", "input 1", "tensor(float)")
+        .Output(0, "output_0", "docstr for output_0.", "tensor(float)");
     ONNX_OPERATOR_SCHEMA(FailingPrePackingTest)
         .SetDoc("Faking nodes that fail during parallel PrePack")
         .Input(0, "Input_0", "input 0", "tensor(float)")
@@ -1867,6 +1985,7 @@ class SessionStateTestSharedInitalizersWithPrePacking : public ::testing::Test {
   KernelRegistryManager kernel_registry_manager;
   std::unique_ptr<concurrency::ThreadPool> tp;
   std::shared_ptr<ParallelPrepackTestState> parallel_prepack_test_state;
+  std::shared_ptr<ThreadPoolPrePackTestState> thread_pool_prepack_test_state;
   std::shared_ptr<FailingPrePackTestState> failing_prepack_test_state;
   std::shared_ptr<BlockingPrePackTestState> blocking_prepack_test_state;
 
@@ -1876,6 +1995,7 @@ class SessionStateTestSharedInitalizersWithPrePacking : public ::testing::Test {
     to.thread_pool_size = 2;
     tp = concurrency::CreateThreadPool(&onnxruntime::Env::Default(), to, concurrency::ThreadPoolType::INTRA_OP);
     parallel_prepack_test_state = std::make_shared<ParallelPrepackTestState>();
+    thread_pool_prepack_test_state = std::make_shared<ThreadPoolPrePackTestState>();
     failing_prepack_test_state = std::make_shared<FailingPrePackTestState>();
     blocking_prepack_test_state = std::make_shared<BlockingPrePackTestState>();
     RegisterPrePackingTestSchemaOnce();
@@ -1922,6 +2042,20 @@ class SessionStateTestSharedInitalizersWithPrePacking : public ::testing::Test {
                          [state = parallel_prepack_test_state](
                              FuncManager&, const OpKernelInfo& info, std::unique_ptr<OpKernel>& out) -> Status {
                            out = std::make_unique<ConcurrentPrePackingTestOpKernel>(info, state);
+                           return Status::OK();
+                         })));
+
+    auto thread_pool_kernel_def = KernelDefBuilder()
+                                      .SetName("ThreadPoolPrePackingTest")
+                                      .Provider(kCpuExecutionProvider)
+                                      .SinceVersion(1)
+                                      .Build();
+
+    ASSERT_STATUS_OK(kernel_registry->Register(
+        KernelCreateInfo(std::move(thread_pool_kernel_def),
+                         [state = thread_pool_prepack_test_state](
+                             FuncManager&, const OpKernelInfo& info, std::unique_ptr<OpKernel>& out) -> Status {
+                           out = std::make_unique<ThreadPoolPrePackingTestOpKernel>(info, state);
                            return Status::OK();
                          })));
 
@@ -2310,6 +2444,113 @@ TEST_F(SessionStateTestSharedInitalizersWithPrePacking, OuterParallelPrepackIsDi
                                                       kernel_registry_manager));
   EXPECT_FALSE(parallel_prepack_test_state->OuterParallelismObserved());
   EXPECT_EQ(parallel_prepack_test_state->PrePackCallCount(), 4U);
+}
+
+TEST_F(SessionStateTestSharedInitalizersWithPrePacking, PrePackForwardsThreadPoolOnlyWhenOuterParallelismDisabled) {
+  // Sequential default path: forwards the session intra-op thread pool.
+  {
+    thread_pool_prepack_test_state->Reset();
+    SessionOptions sess_options;
+    Model model("sequential_thread_pool_prepack", false, ModelMetaData(), PathString(),
+                IOnnxRuntimeOpSchemaRegistryList(), domain_to_version,
+                std::vector<ONNX_NAMESPACE::FunctionProto>(),
+                DefaultLoggingManager().DefaultLogger());
+    CreateMultiNodePrepackGraph(model.MainGraph(), "ThreadPoolPrePackingTest");
+    PlaceAllNodesToCPUEP(model.MainGraph());
+
+    SessionState session_state(model.MainGraph(),
+                               execution_providers,
+                               tp.get(),
+                               nullptr, /*inter_op_thread_pool*/
+                               dtm,
+                               edlm,
+                               DefaultLoggingManager().DefaultLogger(),
+                               profiler,
+                               sess_options);
+
+    ASSERT_STATUS_OK(session_state.FinalizeSessionState(std::basic_string<PATH_CHAR_TYPE>(),
+                                                        kernel_registry_manager));
+    const auto pools = thread_pool_prepack_test_state->ThreadPools();
+    const auto outer_flags = thread_pool_prepack_test_state->OuterParallelismFlags();
+    ASSERT_EQ(pools.size(), 4U);
+    for (size_t i = 0; i < pools.size(); ++i) {
+      EXPECT_EQ(pools[i], tp.get());
+      EXPECT_FALSE(outer_flags[i]);
+    }
+  }
+
+  // Shared prepacked-weights container path: serialized across nodes, so forwards the session thread pool.
+  {
+    thread_pool_prepack_test_state->Reset();
+    SessionOptions sess_options;
+    OrtMemoryInfo mem_info(CPU, OrtDeviceAllocator);
+    std::vector<float> initializer_data(1, 1.0f);
+    OrtValue initializer;
+    Tensor::InitOrtValue(DataTypeImpl::GetType<float>(), TensorShape({1}),
+                         initializer_data.data(), mem_info, initializer);
+    ASSERT_STATUS_OK(sess_options.AddInitializer("prepack_node_0_initializer", &initializer));
+
+    PrepackedWeightsContainer shared_container;
+    Model model("shared_container_thread_pool_prepack", false, ModelMetaData(), PathString(),
+                IOnnxRuntimeOpSchemaRegistryList(), domain_to_version,
+                std::vector<ONNX_NAMESPACE::FunctionProto>(),
+                DefaultLoggingManager().DefaultLogger());
+    CreateMultiNodePrepackGraph(model.MainGraph(), "ThreadPoolPrePackingTest", 1);
+    PlaceAllNodesToCPUEP(model.MainGraph());
+
+    SessionState session_state(model.MainGraph(),
+                               execution_providers,
+                               tp.get(),
+                               nullptr, /*inter_op_thread_pool*/
+                               dtm,
+                               edlm,
+                               DefaultLoggingManager().DefaultLogger(),
+                               profiler,
+                               sess_options,
+                               &shared_container);
+
+    ASSERT_STATUS_OK(session_state.FinalizeSessionState(std::basic_string<PATH_CHAR_TYPE>(),
+                                                        kernel_registry_manager));
+    const auto pools = thread_pool_prepack_test_state->ThreadPools();
+    const auto outer_flags = thread_pool_prepack_test_state->OuterParallelismFlags();
+    ASSERT_EQ(pools.size(), 1U);
+    EXPECT_EQ(pools[0], tp.get());
+    EXPECT_FALSE(outer_flags[0]);
+  }
+
+  // Outer parallel prepack path: passes nullptr to avoid nested parallelism.
+  {
+    thread_pool_prepack_test_state->Reset();
+    SessionOptions sess_options;
+    ASSERT_STATUS_OK(sess_options.config_options.AddConfigEntry(kOrtSessionOptionsEnableParallelPrepack, "1"));
+
+    Model model("parallel_thread_pool_prepack", false, ModelMetaData(), PathString(),
+                IOnnxRuntimeOpSchemaRegistryList(), domain_to_version,
+                std::vector<ONNX_NAMESPACE::FunctionProto>(),
+                DefaultLoggingManager().DefaultLogger());
+    CreateMultiNodePrepackGraph(model.MainGraph(), "ThreadPoolPrePackingTest");
+    PlaceAllNodesToCPUEP(model.MainGraph());
+
+    SessionState session_state(model.MainGraph(),
+                               execution_providers,
+                               tp.get(),
+                               nullptr, /*inter_op_thread_pool*/
+                               dtm,
+                               edlm,
+                               DefaultLoggingManager().DefaultLogger(),
+                               profiler,
+                               sess_options);
+
+    ASSERT_STATUS_OK(session_state.FinalizeSessionState(std::basic_string<PATH_CHAR_TYPE>(),
+                                                        kernel_registry_manager));
+    const auto pools = thread_pool_prepack_test_state->ThreadPools();
+    const auto outer_flags = thread_pool_prepack_test_state->OuterParallelismFlags();
+    ASSERT_EQ(pools.size(), 4U);
+    for (size_t i = 0; i < pools.size(); ++i) {
+      EXPECT_EQ(pools[i], nullptr);
+      EXPECT_TRUE(outer_flags[i]);
+    }
+  }
 }
 
 // Pre-packing enabled + no shared initializers, however, we put all the pre-packs

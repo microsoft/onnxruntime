@@ -7,7 +7,9 @@
 #include <utility>
 
 #include "core/common/safeint.h"
+#include "core/graph/onnx_protobuf.h"
 #include "core/providers/webgpu/vendor/intel/math/gemm_subgroup.h"
+#include "core/providers/webgpu/vendor/intel/math/gemm_subgroup16.h"
 
 namespace onnxruntime {
 namespace webgpu {
@@ -54,6 +56,8 @@ bool IsMatMulAlgorithmConfigurationCompatible(const MatMulExecutionPlan& plan) {
       return std::holds_alternative<MatMulSubgroupMatrixConfiguration>(plan.configuration);
     case MatMulAlgorithm::Gemv:
       return std::holds_alternative<MatMulGemvConfiguration>(plan.configuration);
+    case MatMulAlgorithm::SmallKN:
+      return std::holds_alternative<MatMulSmallKNConfiguration>(plan.configuration);
     case MatMulAlgorithm::Naive:
       return std::holds_alternative<MatMulNaiveConfiguration>(plan.configuration);
     case MatMulAlgorithm::Subgroup:
@@ -170,6 +174,12 @@ MatMulAlgorithm MatMulExecutionPlanner::SelectCommonAlgorithm(
   if (params.can_use_subgroup_matrix) {
     return MatMulAlgorithm::SubgroupMatrix;
   }
+  // This range for FP16 direct weight loads was measured on Intel, NVIDIA, Adreno, and Apple GPUs.
+  if (params.can_run_small_kn && params.a_data_type == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16 &&
+      params.packed_m >= 64 && params.packed_m <= 576 &&
+      params.k >= 16 && params.k <= 24 && params.n >= 20 && params.n <= 24) {
+    return MatMulAlgorithm::SmallKN;
+  }
   if (ShouldUseGemv(params)) {
     return MatMulAlgorithm::Gemv;
   }
@@ -190,6 +200,8 @@ MatMulAlgorithmConfiguration MatMulExecutionPlanner::SelectCommonConfiguration(
       return MatMulSubgroupMatrixConfiguration{};
     case MatMulAlgorithm::Gemv:
       return MatMulGemvConfiguration{};
+    case MatMulAlgorithm::SmallKN:
+      return MatMulSmallKNConfiguration{};
     case MatMulAlgorithm::Naive:
       return MatMulNaiveConfiguration{};
     case MatMulAlgorithm::Subgroup:
@@ -228,6 +240,10 @@ Status MatMulExecutionPlanner::ValidateExecutionPlan(
                             IsUint32Dimension(params.k),
                         "MatMul algorithm gemv does not support these inputs or this device.");
       break;
+    case MatMulAlgorithm::SmallKN:
+      ORT_RETURN_IF_NOT(params.can_run_small_kn,
+                        "MatMul algorithm small_kn does not support these inputs or this device.");
+      break;
     case MatMulAlgorithm::Naive:
       ORT_RETURN_IF_NOT(IsMatMulNaiveOutputSizeValid(params),
                         "MatMul algorithm naive dimensions or vectorized output size exceed uint32 limits.");
@@ -252,13 +268,24 @@ Status MatMulExecutionPlanner::ValidateExecutionPlan(
                             effective_batch_size > 0 && effective_batch_size <= kMaxUint32,
                         "MatMul subgroup dimensions must fit in uint32.");
 
+      // Must match the kernel and tile height that ApplyMatMulSubgroup derives from the same facts.
+      const bool use_subgroup16_kernel =
+          intel::UseMatMulSubgroup16Kernel(params.adapter_architecture, configuration.subgroup_size);
+      const bool f32_accumulator = params.use_f32_accumulation ||
+                                   params.a_data_type != ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
       const uint32_t elements_per_thread_y = static_cast<uint32_t>(
-          intel::MatMulSubgroupElementsPerThreadY(params.adapter_architecture,
-                                                  static_cast<uint32_t>(effective_m)));
+          use_subgroup16_kernel
+              ? intel::MatMulSubgroup16ElementsPerThreadY(
+                    static_cast<uint32_t>(effective_m), static_cast<uint32_t>(params.n), effective_batch_size,
+                    f32_accumulator, intel::CanLoadMatMulSubgroup16AVec4(static_cast<uint64_t>(params.k)))
+              : intel::MatMulSubgroupElementsPerThreadY(params.adapter_architecture,
+                                                        static_cast<uint32_t>(effective_m)));
       const auto dispatch_x = TryGetMatMulPackedDispatchGroupCount(
-          static_cast<uint64_t>(params.n), intel::kSubgroupLogicalWorkGroupSizeX, 4);
+          static_cast<uint64_t>(params.n),
+          use_subgroup16_kernel ? intel::kSubgroup16WorkGroupSizeX : intel::kSubgroupLogicalWorkGroupSizeX, 4);
       const auto dispatch_y = TryGetMatMulPackedDispatchGroupCount(
-          static_cast<uint64_t>(effective_m), intel::kSubgroupLogicalWorkGroupSizeY,
+          static_cast<uint64_t>(effective_m),
+          use_subgroup16_kernel ? intel::kSubgroup16WorkGroupSizeY : intel::kSubgroupLogicalWorkGroupSizeY,
           elements_per_thread_y);
       const auto dispatch_z = TryGetMatMulPackedDispatchGroupCount(
           effective_batch_size, intel::kSubgroupLogicalWorkGroupSizeZ, 1);
@@ -336,9 +363,12 @@ bool MatMulExecutionPlanner::ShouldUseSplitK(
 
 bool MatMulExecutionPlanner::ShouldUseGemv(
     const MatMulAlgorithmSelectionParams& params) const {
-  return params.can_run_gemv &&
-         params.n >= 16 && params.n <= 64 &&
-         params.k >= 2048 && params.k <= 8192;
+  const bool single_row_projection =
+      params.packed_m == 1 && params.n >= 8 && params.n <= 128 && params.k <= 2048;
+  // Narrow projections have too few output tiles to amortize a packed MatMul.
+  const int64_t min_k = params.n <= 32 ? 1024 : 2048;
+  const bool long_reduction = params.n >= 16 && params.n <= 64 && params.k >= min_k && params.k <= 8192;
+  return params.can_run_gemv && (single_row_projection || long_reduction);
 }
 
 }  // namespace webgpu

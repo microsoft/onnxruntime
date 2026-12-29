@@ -140,9 +140,7 @@ GQAWorkspaceStatus FlashBackendEnvelope(const GQAWorkspaceProblem& problem,
   if (!status.IsOK()) return status;
   status = Append(split_lse, bytes);
   if (!status.IsOK()) return status;
-  size_t rounded_head_size = 0;
-  status = CheckedGQAWorkspaceAlign(head_size, 32, rounded_head_size);
-  if (!status.IsOK()) return status;
+  const size_t rounded_head_size = GetFlashDispatchedHeadSize(head_size);
   size_t output = 0;
   status = Mul4(split_elements, rounded_head_size, sizeof(float), 1, output);
   if (!status.IsOK()) return status;

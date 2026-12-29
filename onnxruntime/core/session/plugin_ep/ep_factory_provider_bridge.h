@@ -39,7 +39,7 @@ class ProviderBridgeEpFactory : public EpFactoryInternalImpl {
                                       size_t num_devices,
                                       const OrtSessionOptions* session_options,
                                       const OrtLogger* session_logger,
-                                      std::unique_ptr<IExecutionProvider>* ep) noexcept override;
+                                      std::unique_ptr<IExecutionProvider>* ep) override;
 
   OrtStatus* CreateAllocator(const OrtMemoryInfo* memory_info,
                              const OrtKeyValuePairs* allocator_options,

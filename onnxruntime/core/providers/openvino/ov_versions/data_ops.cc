@@ -432,6 +432,17 @@ void DataOps::populate_op_mode_supported() {
     op_list_.insert({"GroupQueryAttention", obj});
   }
   {
+    // A fused activation (activation="swiglu", gate/up rows interleaved, N / 2 output columns) is implemented only by
+    // the CUDA EP.
+    UnsupportedOpMode obj = {{V_2024_5, V_2024_6, V_2025_0, V_2025_1, V_2025_2, V_2025_3, V_2025_4, V_2026_0, V_2026_1,
+                              V_2026_2},
+                             [](const Node* node, const InitializedTensorSet&) {
+                               const auto& attributes = node->GetAttributes();
+                               return attributes.count("activation") > 0 && !attributes.at("activation").s().empty();
+                             }};
+    op_list_.insert({"MatMulNBits", obj});
+  }
+  {
     UnsupportedOpMode obj = {{V_2023_1, V_2023_2, V_2023_3, V_2024_0, V_2024_1, V_2024_2,
                               V_2024_3, V_2024_4, V_2024_5, V_2024_6, V_2025_0, V_2025_1,
                               V_2025_2, V_2025_3, V_2025_4, V_2026_0, V_2026_1, V_2026_2},
@@ -863,7 +874,8 @@ bool DataOps::node_is_supported(const NodeIndex node_idx, bool& has_external_wei
   }
 
   // Check 3a
-  if ((domain == kOnnxDomain || (domain == kMSDomain && optype == "GroupQueryAttention")) &&
+  if ((domain == kOnnxDomain ||
+       (domain == kMSDomain && (optype == "GroupQueryAttention" || optype == "MatMulNBits"))) &&
       unsupported_op_mode(node, has_external_weights_)) {
     if (optype == "GatherElements") {
       return true;

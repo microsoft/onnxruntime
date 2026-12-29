@@ -116,6 +116,24 @@ TEST(GatherOpTest, Gather_invalid_index_cpu) {
 }
 
 #if defined(USE_CUDA)
+TEST(GatherOpTest, Gather_large_output_cuda) {
+  auto cuda_ep = DefaultCudaExecutionProvider();
+  if (!cuda_ep) {
+    GTEST_SKIP() << "CUDA execution provider is unavailable.";
+  }
+
+  constexpr int64_t count = 16785409;
+  const std::vector<float> values(static_cast<size_t>(count), 42.0f);
+  SessionOptions options;
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  OpTester test("Gather");
+  test.AddAttribute<int64_t>("axis", 0);
+  test.AddInput<float>("data", {1, count}, values);
+  test.AddInput<int32_t>("indices", {1}, {0});
+  test.AddOutput<float>("output", {1, count}, values);
+  test.Config(options).ConfigEp(std::move(cuda_ep)).RunWithConfig();
+}
+
 TEST(GatherOpTest, Gather_invalid_index_gpu) {
   OpTester test("Gather");
   // Invalid index 3. data[3] does not exist.

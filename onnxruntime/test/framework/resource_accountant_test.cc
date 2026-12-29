@@ -889,6 +889,8 @@ TEST(RealAccountantTest, FactoryRetainsNarrowWorkspaceEstimatorConfig) {
   ASSERT_STATUS_OK(config.AddConfigEntry(
       kOrtSessionOptionsCudaFpAIntBDequantGemmMinM, "256"));
   ASSERT_STATUS_OK(config.AddConfigEntry(
+      kOrtSessionOptionsCudaMatMulNBitsW8A8Prefill, "1"));
+  ASSERT_STATUS_OK(config.AddConfigEntry(
       kOrtSessionOptionsCudaGqaWorkspaceMaxTotalSequenceLength, "4096"));
   ASSERT_STATUS_OK(config.AddConfigEntry(
       kOrtSessionOptionsKernelDispatchPolicy, "memory"));
@@ -906,6 +908,8 @@ TEST(RealAccountantTest, FactoryRetainsNarrowWorkspaceEstimatorConfig) {
             std::optional<std::string>{"4096"});
   EXPECT_EQ(estimator_config.cuda_fpa_intb_dequant_gemm_min_m,
             std::optional<std::string>{"256"});
+  EXPECT_EQ(estimator_config.cuda_matmul_nbits_w8a8_prefill,
+            std::optional<std::string>{"1"});
   EXPECT_EQ(estimator_config.cuda_gqa_workspace_max_total_sequence_length,
             int64_t{4096});
   EXPECT_EQ(estimator_config.kernel_dispatch_policy,
