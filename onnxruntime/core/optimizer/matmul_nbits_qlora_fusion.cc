@@ -54,7 +54,7 @@ bool Projection(const Node* node, int64_t bits) {
   return node && graph_utils::IsSupportedOptypeVersionAndDomain(*node, "MatMulNBits", {1}, kMSDomain) &&
          node->GetExecutionProviderType() == kWebGpuExecutionProvider && GetIntAttr(*node, "bits", 4) == bits &&
          GetIntAttr(*node, "block_size", -1, true) == 32 && GetIntAttr(*node, "weight_prepacked", 0) == 0 &&
-         !HasInput(*node, 3) && !HasInput(*node, 4) && !HasInput(*node, 5) &&
+         !HasInput(*node, 3) && !HasInput(*node, 4) && !HasInput(*node, 5) && !HasFusedActivation(*node) &&
          (bits != 8 || GetIntAttr(*node, "accuracy_level", 0) == 0);
 }
 
@@ -113,6 +113,7 @@ Status MatMulNBitsQLoRAFusion::ApplyImpl(Graph& graph, bool& modified, int graph
     if (!flat_scales && !Shape(*inputs[2], {n, k / 32})) continue;
     auto attrs = base->GetAttributes();
     attrs.erase("weight_prepacked");
+    attrs.erase("activation");
     utils::SetNodeAttribute(utils::MakeAttribute("lora_bits", int64_t{8}), attrs);
     utils::SetNodeAttribute(utils::MakeAttribute("lora_block_size", int64_t{32}), attrs);
     auto& fused = graph.AddNode(graph.GenerateNodeName("MatMulNBitsQLoRA"), "MatMulNBitsQLoRA",

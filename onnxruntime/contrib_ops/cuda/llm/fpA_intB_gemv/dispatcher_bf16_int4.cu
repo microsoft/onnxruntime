@@ -15,6 +15,7 @@
  */
 #if USE_FPA_INTB_GEMM
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/dispatcher.h"
+#include "contrib_ops/cuda/llm/fpA_intB_gemv/int4_tc_gemv.cuh"
 #include "contrib_ops/cuda/llm/moe_gemm/moe_gemv_tc.cuh"
 #include "core/providers/cuda/cuda_per_device_flag.h"
 
@@ -24,31 +25,9 @@ namespace fpA_intB_gemv {
 
 INSTANTIATE_WEIGHT_ONLY_CUDA_DISPATCHERS(
     KernelType::BF16Int4Groupwise, BF16DetailsA, Int4DetailsW, ColumnMajorInterleaved, true, 64);
+INSTANTIATE_DEQUANTIZE_INTERLEAVED(BF16DetailsA, Int4DetailsW, ColumnMajorInterleaved, true, 64)
 
 namespace {
-
-template <int Word, int RowTiles>
-__device__ __forceinline__ void ShortGemmMma(
-    float (&acc)[RowTiles][4], uint4 lo, uint4 hi, uint32_t scale_lo, uint32_t scale_hi,
-    const uint4 (&x)[RowTiles][4]) {
-  const uint32_t w0 = moe_tc::Comp<Word>(lo);
-  const uint32_t w1 = moe_tc::Comp<Word>(hi);
-  const uint32_t a0 = moe_tc::DequantPair<0>(w0, scale_lo);
-  const uint32_t a1 = moe_tc::DequantPair<0>(w1, scale_hi);
-  const uint32_t a2 = moe_tc::DequantPair<4>(w0, scale_lo);
-  const uint32_t a3 = moe_tc::DequantPair<4>(w1, scale_hi);
-  const uint32_t a4 = moe_tc::DequantPair<8>(w0, scale_lo);
-  const uint32_t a5 = moe_tc::DequantPair<8>(w1, scale_hi);
-  const uint32_t a6 = moe_tc::DequantPair<12>(w0, scale_lo);
-  const uint32_t a7 = moe_tc::DequantPair<12>(w1, scale_hi);
-#pragma unroll
-  for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
-    moe_tc::MmaBf16(acc[row_tile], a0, a1, a2, a3,
-                    moe_tc::Comp<Word>(x[row_tile][0]), moe_tc::Comp<Word>(x[row_tile][1]));
-    moe_tc::MmaBf16(acc[row_tile], a4, a5, a6, a7,
-                    moe_tc::Comp<Word>(x[row_tile][2]), moe_tc::Comp<Word>(x[row_tile][3]));
-  }
-}
 
 template <int KWarps, int RowTiles>
 __global__ __launch_bounds__(KWarps * 32) void Bf16Int4ShortGemmKernel(
@@ -80,10 +59,10 @@ __global__ __launch_bounds__(KWarps * 32) void Bf16Int4ShortGemmKernel(
 #pragma unroll
       for (int j = 0; j < 4; ++j) x[row_tile][j] = __ldg(input + j);
     }
-    ShortGemmMma<0>(acc, lo, hi, sl, sh, x);
-    ShortGemmMma<1>(acc, lo, hi, sl, sh, x);
-    ShortGemmMma<2>(acc, lo, hi, sl, sh, x);
-    ShortGemmMma<3>(acc, lo, hi, sl, sh, x);
+    int4_tc::StepMma<__nv_bfloat16, 0>(acc, lo, hi, sl, sh, x);
+    int4_tc::StepMma<__nv_bfloat16, 1>(acc, lo, hi, sl, sh, x);
+    int4_tc::StepMma<__nv_bfloat16, 2>(acc, lo, hi, sl, sh, x);
+    int4_tc::StepMma<__nv_bfloat16, 3>(acc, lo, hi, sl, sh, x);
   }
   __shared__ float4 partial[RowTiles][KWarps][32];
 #pragma unroll
@@ -130,6 +109,10 @@ bool LaunchShortGemm(const Params& p, cudaStream_t stream) {
 }
 
 }  // namespace
+
+bool LaunchBf16Int4TcGemv(const Params& p, cudaStream_t stream) {
+  return int4_tc::LaunchInt4TcGemv<__nv_bfloat16>(p, KernelType::BF16Int4Groupwise, stream);
+}
 
 bool LaunchBf16Int4ShortGemm(const Params& p, cudaStream_t stream, int max_m) {
   if (p.type != KernelType::BF16Int4Groupwise || p.device_sm < 80 || p.m < 1 || p.m > max_m || p.m > 32 ||

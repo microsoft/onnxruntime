@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
 #include <cassert>
 #include <cfloat>  // FLT_MAX
 #include <cuda_fp16.h>
@@ -8,10 +9,13 @@
 #include <cuda_fp8.h>
 #endif
 #include <limits>
+#include <memory>
 #include <type_traits>
 #include "core/providers/cuda/cu_inc/common.cuh"
+#include "core/providers/cuda/cu_inc/pdl.cuh"
 #include "core/providers/cuda/cuda_common.h"
 #include "core/providers/cuda/shared_inc/fpgeneric.h"
+#include "core/platform/env_var_utils.h"
 #include "contrib_ops/cuda/bert/attention_softmax.h"
 #include "contrib_ops/cuda/utils/dump_cuda_tensor.h"
 #include "contrib_ops/cuda/bert/flash_attention/flash_api.h"
@@ -19,6 +23,7 @@
 #include "contrib_ops/cuda/bert/cutlass_fmha/memory_efficient_attention.h"
 #include "contrib_ops/cuda/bert/cudnn_fmha/cudnn_flash_attention.h"
 #include "contrib_ops/cuda/bert/paged_attention_impl.h"
+#include "contrib_ops/cuda/bert/paged_gqa_decode.h"
 #include "contrib_ops/cuda/bert/tree_parent_ids_device.cuh"
 #include "contrib_ops/cuda/bert/group_query_attention_qdq.cuh"
 #include "contrib_ops/cuda/bert/kv_cache_codecs.cuh"
@@ -219,6 +224,49 @@ template Status LaunchMaskInvalidTreeRowOutputs<half>(half*, const int32_t*, con
 template Status LaunchMaskInvalidTreeRowOutputs<BFloat16>(BFloat16*, const int32_t*, const int32_t*, int, int,
                                                           cudaStream_t);
 
+template <typename T, int kVec>
+__global__ void SigmoidOutputGateKernel(T* output, const T* gate, int64_t count, int64_t row_size,
+                                        int64_t gate_stride) {
+  using VecT = onnxruntime::cuda::aligned_vector<T, kVec>;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t v = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; v * kVec < count; v += stride) {
+    VecT out = *reinterpret_cast<const VecT*>(output + v * kVec);
+    const int64_t e = v * kVec;
+    const int64_t gate_index = gate_stride == row_size ? e : (e / row_size) * gate_stride + e % row_size;
+    const VecT g = *reinterpret_cast<const VecT*>(gate + gate_index);
+#pragma unroll
+    for (int i = 0; i < kVec; ++i) {
+      const float s = static_cast<float>(static_cast<T>(1.0f / (1.0f + __expf(-static_cast<float>(g.val[i])))));
+      out.val[i] = static_cast<T>(static_cast<float>(out.val[i]) * s);
+    }
+    *reinterpret_cast<VecT*>(output + v * kVec) = out;
+  }
+}
+
+// `gate` rows are gate_stride elements apart (row_size when the gate is its own tensor).
+template <typename T>
+Status LaunchSigmoidOutputGate(T* output, const T* gate, int64_t count, int64_t row_size, int64_t gate_stride,
+                               cudaStream_t stream) {
+  if (count <= 0) {
+    return Status::OK();
+  }
+  constexpr int kThreads = 256;
+  const bool vectorized = count % 8 == 0 && row_size % 8 == 0 && gate_stride % 8 == 0 &&
+                          reinterpret_cast<uintptr_t>(output) % 16 == 0 && reinterpret_cast<uintptr_t>(gate) % 16 == 0;
+  const int64_t vecs = vectorized ? count / 8 : count;
+  const int blocks = static_cast<int>(std::min<int64_t>((vecs + kThreads - 1) / kThreads, 65535));
+  if (vectorized) {
+    SigmoidOutputGateKernel<T, 8><<<blocks, kThreads, 0, stream>>>(output, gate, count, row_size, gate_stride);
+  } else {
+    SigmoidOutputGateKernel<T, 1><<<blocks, kThreads, 0, stream>>>(output, gate, count, row_size, gate_stride);
+  }
+  return CUDA_CALL(cudaGetLastError());
+}
+
+template Status LaunchSigmoidOutputGate<half>(half*, const half*, int64_t, int64_t, int64_t, cudaStream_t);
+template Status LaunchSigmoidOutputGate<BFloat16>(BFloat16*, const BFloat16*, int64_t, int64_t, int64_t,
+                                                  cudaStream_t);
+
 ////////// Quantized paged KV cache helpers
 //
 // Symmetric, zero-point-free quantization with the same numerics GroupQueryAttention uses
@@ -385,6 +433,114 @@ Status LaunchUnpackCumulative(const T* input, T* output, const int token_count, 
 // and, more importantly, it removes the last dependence of the prologue on a host-computed
 // max_query_len, which could only be obtained with a device-to-host synchronization
 // (docs/contrib_ops/cuda/paged_attention.md section 4.7).
+// Optional second tensor of a merged Q + K prologue launch, and an optional per-channel scale folded into the first
+// tensor's output (the XQA PER_CHANNEL K fold).
+template <typename T>
+struct QkPrologueExtra {
+  T* output2 = nullptr;
+  const T* input2 = nullptr;
+  const T* norm_weight2 = nullptr;
+  int split_heads = INT_MAX;
+  int3 in_strides2 = {0, 0, 0};
+  int3 out_strides2 = {0, 0, 0};
+  const float* fold_scale = nullptr;  // [kv_heads, head_size]
+  int fold_count = 0;                 // kv_heads * head_size
+  int fold_group = 1;                 // query heads per kv head
+  float fold_attention_scale = 1.0f;
+  float* fold_norm_out = nullptr;
+  // fold_scale / the norm weights are constant initializers: read them before waiting for the query's producer.
+  bool fold_scale_constant = false;
+  bool norm_weight_constant = false;
+  // Optional store of the second tensor (K) and of V into the paged cache, replacing ReshapeAndCache (derived slots
+  // only). cache_kind: 0 = off, 1 = int8 quantization, 2 = copy into a cache of type T. Heads >= v_split_heads (after
+  // the K heads) are V heads: they read value_input and are only stored.
+  int cache_kind = 0;
+  void* key_cache = nullptr;
+  void* value_cache = nullptr;
+  const float* k_cache_scale = nullptr;
+  const float* v_cache_scale = nullptr;
+  bool k_per_channel = false;
+  bool v_per_channel = false;
+  const T* value_input = nullptr;
+  int value_seq_stride = 0;
+  int v_split_heads = INT_MAX;
+  int kv_hidden_size = 0;
+  const int* block_table = nullptr;
+  const int* sequence_validity = nullptr;
+  const int* tree_row_invalid = nullptr;
+  int max_num_blocks_per_seq = 0;
+  int block_size = 0;
+  int64_t num_slots = 0;
+};
+
+// Cache slot of token position s of sequence b, as DerivedSlotResolver computes it; -1 = do not store.
+template <typename T>
+__device__ __forceinline__ int64_t PrologueCacheSlot(const QkPrologueExtra<T>& extra, const int32_t* past_seqlens,
+                                                     const int b, const int s) {
+  if ((extra.sequence_validity != nullptr && extra.sequence_validity[b] == 0) ||
+      (extra.tree_row_invalid != nullptr && extra.tree_row_invalid[b] != 0)) {
+    return -1;
+  }
+  const int position = past_seqlens[b] + s;
+  const int block_idx_in_seq = position / extra.block_size;
+  if (position < 0 || block_idx_in_seq >= extra.max_num_blocks_per_seq) {
+    return -1;
+  }
+  const int block_id = extra.block_table[b * extra.max_num_blocks_per_seq + block_idx_in_seq];
+  if (block_id < 0) {
+    return -1;
+  }
+  const int64_t slot = static_cast<int64_t>(block_id) * extra.block_size + position % extra.block_size;
+  return slot < extra.num_slots ? slot : -1;
+}
+
+template <typename T>
+__device__ __forceinline__ void PrologueStoreCache(void* cache, const int cache_kind, const int64_t index,
+                                                   const T value, const float* scale, const int channel,
+                                                   const bool per_channel) {
+  if (cache_kind == 1) {
+    const float sc = scale == nullptr ? 1.0f : (per_channel ? scale[channel] : scale[0]);
+    const float scaled = sc == 0.0f ? 0.0f : static_cast<float>(value) / sc;
+    const float clamped = fminf(127.0f, fmaxf(-128.0f, scaled));
+    reinterpret_cast<int8_t*>(cache)[index] = static_cast<int8_t>(__float2int_rn(clamped));
+  } else {
+    reinterpret_cast<T*>(cache)[index] = value;
+  }
+}
+
+// Power of two just above max_abs, the max |k_scale| (see PagedScaleNormalizerKernel for the derivation).
+__device__ __forceinline__ float PagedPow2Normalizer(const float m, const float attention_scale) {
+  const int headroom = 126 - ilogbf(fmaxf(attention_scale, 1.0f));
+  const int exponent = max(min(ilogbf(m) + 1, headroom), -126);
+  return m > 0.0f ? ldexpf(1.0f, exponent) : 1.0f;
+}
+
+// The per-channel K-scale fold factor of lane h of Q head n: scale / the power of two just above max|scale| (as
+// PagedScaleNormalizerKernel computes it); *norm receives that normalizer. Block-wide: every thread must call it.
+template <typename T>
+__device__ __forceinline__ float QkPrologueFold(const QkPrologueExtra<T>& extra, int n, int h, int head_size,
+                                                float* norm) {
+  __shared__ float fold_max[32];
+  float m = 0.0f;
+  for (int i = h; i < extra.fold_count; i += blockDim.x) {
+    const float v = fabsf(extra.fold_scale[i]);
+    m = fmaxf(m, isfinite(v) ? v : 0.0f);
+  }
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, offset));
+  }
+  if ((h & 31) == 0) {
+    fold_max[h >> 5] = m;
+  }
+  __syncthreads();
+  m = 0.0f;
+  for (int w = 0; w < static_cast<int>((blockDim.x + 31) >> 5); ++w) {
+    m = fmaxf(m, fold_max[w]);
+  }
+  *norm = PagedPow2Normalizer(m, extra.fold_attention_scale);
+  return h < head_size ? extra.fold_scale[(n / extra.fold_group) * head_size + h] / *norm : 1.0f;
+}
+
 template <typename T>
 __global__ void QkNormRotaryTNH(T* output,                            // TxNxH
                                 const T* input,                       // TxNxH
@@ -400,14 +556,84 @@ __global__ void QkNormRotaryTNH(T* output,                            // TxNxH
                                 const int rotary_embedding_dim,
                                 const int rotary_offset,
                                 const bool interleaved,
-                                const int3 in_strides,   // TxNxH
-                                const int3 out_strides,  // TxNxH
-                                const int32_t* tree_parent_ids = nullptr) {
+                                int3 in_strides,   // TxNxH
+                                int3 out_strides,  // TxNxH
+                                const int32_t* tree_parent_ids = nullptr,
+                                QkPrologueExtra<T> extra = {}) {
   // Use .x in innermost loop to access global memory efficiently
 
   const int t = blockIdx.x;  // index of the token in the unpadded input/output
-  const int n = blockIdx.y;
+  int n = blockIdx.y;
   const int h = threadIdx.x;
+  const bool v_head = n >= extra.v_split_heads;  // V head of a fused cache store: uniform across the block
+  // Heads >= extra.split_heads belong to the second tensor (K in a merged Q + K launch).
+  const bool second = !v_head && n >= extra.split_heads;
+  if (second) {
+    n -= extra.split_heads;
+    output = extra.output2;
+    input = extra.input2;
+    norm_weight = extra.norm_weight2;
+    in_strides = extra.in_strides2;
+    out_strides = extra.out_strides2;
+  }
+  const bool valid = h < head_size;
+  // Optional fold of a per-channel K scale into Q (first tensor only); block (0, 0) publishes the normalizer. Constant
+  // scales and norm weights are read before waiting for the producer of the input, so they overlap its tail; only the
+  // normalizer's store, to scratch memory, waits.
+  const bool fold_q = !v_head && !second && extra.fold_scale != nullptr;  // uniform across the block
+  float fold = 1.0f;
+  float fold_norm = 1.0f;
+  if (fold_q && extra.fold_scale_constant) {
+    fold = QkPrologueFold(extra, n, h, head_size, &fold_norm);
+  }
+  float weight = 1.0f;
+  if (!v_head && norm_weight != nullptr && extra.norm_weight_constant && valid) {
+    weight = static_cast<float>(norm_weight[h]);
+  }
+  // Inputs come from the preceding projection (programmatic dependent launch); the successor may start its setup.
+  onnxruntime::cuda::PdlWait();
+  onnxruntime::cuda::PdlLaunchDependents();
+  if (v_head) {
+    n -= extra.v_split_heads;
+    if (h >= head_size) {
+      return;
+    }
+    int left = 0;
+    int right = batch_size;
+    while (left < right) {
+      const int mid = left + (right - left) / 2;
+      if (t < cumulative_seqlens_q[mid + 1]) {
+        right = mid;
+      } else {
+        left = mid + 1;
+      }
+    }
+    if (left >= batch_size) {
+      return;
+    }
+    const int64_t slot = PrologueCacheSlot(extra, past_seqlens, left, t - cumulative_seqlens_q[left]);
+    if (slot >= 0) {
+      const int channel = n * head_size + h;
+      PrologueStoreCache<T>(extra.value_cache, extra.cache_kind, slot * extra.kv_hidden_size + channel,
+                            extra.value_input[static_cast<int64_t>(t) * extra.value_seq_stride + channel],
+                            extra.v_cache_scale, channel, extra.v_per_channel);
+    }
+    return;
+  }
+  if (fold_q && !extra.fold_scale_constant) {
+    fold = QkPrologueFold(extra, n, h, head_size, &fold_norm);
+  }
+  if (fold_q && blockIdx.x == 0 && blockIdx.y == 0 && h == 0) {
+    *extra.fold_norm_out = fold_norm;
+  }
+
+  // Every global load of the head is issued before the norm's reduction, so their round trips overlap.
+  const T* input_data = input + t * in_strides.x + n * in_strides.y;
+  T* output_data = output + t * out_strides.x + n * out_strides.y;
+  float value = valid ? static_cast<float>(input_data[h]) : 0.0f;
+  if (norm_weight != nullptr && !extra.norm_weight_constant && valid) {
+    weight = static_cast<float>(norm_weight[h]);
+  }
 
   // cumulative_seqlens_q is non-decreasing, so this finds the first sequence whose exclusive end
   // exceeds t -- which is the owning sequence, and correctly skips sequences with no new token.
@@ -429,18 +655,83 @@ __global__ void QkNormRotaryTNH(T* output,                            // TxNxH
   }
   const int s = t - cumulative_seqlens_q[b];  // position of the token within its own sequence
 
+  // Fused cache store of a K head (the second tensor), with the value written to output_data.
+  const int64_t k_slot =
+      (valid && second && extra.cache_kind != 0) ? PrologueCacheSlot(extra, past_seqlens, b, s) : -1;
+
+  // A channel outside [rotary_offset, rotary_offset + rotary_embedding_dim) is copied through.
+  // rotary_embedding_dim == 0 makes every lane take this branch, which is the pure
+  // normalize-and-copy (or plain unpack) path. past_seqlens / cos_cache / sin_cache are then
+  // never dereferenced and may be null.
+  const int hr = h - rotary_offset;
+  const bool rotary_lane = valid && hr >= 0 && hr < rotary_embedding_dim;
+  T cos_val = static_cast<T>(1.0f);
+  T sin_val = static_cast<T>(0.0f);
+  T sign = 0;
+  int j = 0;
+  if (rotary_lane) {
+    // Cache is (M, H/2)
+    const int half_rotary_embedding_dim = rotary_embedding_dim / 2;
+    int local_pos = s;
+    const int seq_start = cumulative_seqlens_q[b];
+    const int seq_len = cumulative_seqlens_q[b + 1] - seq_start;
+    if (tree_parent_ids != nullptr && seq_len > 0 && tree_parent_ids[seq_start] != -2) {
+      int cur = s;
+      int depth = -1;
+      for (int step = 0; step < 32 && cur >= 0 && cur < seq_len; ++step) {
+        ++depth;
+        const int next_p = tree_parent_ids[seq_start + cur];
+        cur = (next_p >= 0 && next_p < cur) ? next_p : -1;
+      }
+      local_pos = max(0, depth);
+    }
+    const int raw_pos = past_seqlens[b] + local_pos;
+    const int position_id = raw_pos < 0 ? 0 : raw_pos;
+
+    int cache_idx = 0;
+    if (interleaved) {
+      cache_idx = (hr / 2) % half_rotary_embedding_dim;
+      sign = (hr % 2 == 0) ? -1 : 1;
+      j = (hr % 2 == 0) ? hr + 1 : hr - 1;  // i - sign
+    } else {
+      cache_idx = hr % half_rotary_embedding_dim;
+      sign = (hr < half_rotary_embedding_dim) ? -1 : 1;
+      j = (hr + half_rotary_embedding_dim) % rotary_embedding_dim;
+    }
+
+    if (rotary_cache_length <= 0 || position_id < rotary_cache_length) {
+      const int64_t cache_offset = static_cast<int64_t>(position_id) * half_rotary_embedding_dim;
+      cos_val = cos_cache[cache_offset + cache_idx];
+      sin_val = sin_cache[cache_offset + cache_idx];
+    } else if (rotary_cache_length >= 2) {
+      // Exact trigonometric angle addition beyond the precomputed cache length M:
+      // position_id = q * (M - 1) + rem, keeping every cache load strictly in-bounds.
+      const int step = rotary_cache_length - 1;
+      const int q = position_id / step;
+      const int rem = position_id - q * step;
+      float c = static_cast<float>(cos_cache[static_cast<int64_t>(rem) * half_rotary_embedding_dim + cache_idx]);
+      float sv = static_cast<float>(sin_cache[static_cast<int64_t>(rem) * half_rotary_embedding_dim + cache_idx]);
+      const float cs =
+          static_cast<float>(cos_cache[static_cast<int64_t>(step) * half_rotary_embedding_dim + cache_idx]);
+      const float ss =
+          static_cast<float>(sin_cache[static_cast<int64_t>(step) * half_rotary_embedding_dim + cache_idx]);
+      for (int iter = 0; iter < q; ++iter) {
+        const float next_c = c * cs - sv * ss;
+        const float next_s = sv * cs + c * ss;
+        c = next_c;
+        sv = next_s;
+      }
+      cos_val = static_cast<T>(c);
+      sin_val = static_cast<T>(sv);
+    }
+  }
+
   // Layout: blockDim.x floats for the reduction tree, then head_size elements of T holding the
   // (optionally normalized) head so the rotary step can read its partner lane without a second
   // global load. The float array comes first to keep both regions naturally aligned.
   extern __shared__ char smem[];
   float* reduce_buffer = reinterpret_cast<float*>(smem);
   T* head_values = reinterpret_cast<T*>(reduce_buffer + blockDim.x);
-
-  const T* input_data = input + t * in_strides.x + n * in_strides.y;
-  T* output_data = output + t * out_strides.x + n * out_strides.y;
-
-  const bool valid = h < head_size;
-  float value = valid ? static_cast<float>(input_data[h]) : 0.0f;
 
   if (norm_weight != nullptr) {
     // RMSNorm across head_size, accumulated in fp32 regardless of T.
@@ -454,7 +745,7 @@ __global__ void QkNormRotaryTNH(T* output,                            // TxNxH
     }
     const float inv_rms = rsqrtf(reduce_buffer[0] / static_cast<float>(head_size) + epsilon);
     if (valid) {
-      value = value * inv_rms * static_cast<float>(norm_weight[h]);
+      value = value * inv_rms * weight;
     }
   }
 
@@ -467,76 +758,348 @@ __global__ void QkNormRotaryTNH(T* output,                            // TxNxH
     return;
   }
 
-  // A channel outside [rotary_offset, rotary_offset + rotary_embedding_dim) is copied through.
-  // rotary_embedding_dim == 0 makes every lane take this branch, which is the pure
-  // normalize-and-copy (or plain unpack) path. past_seqlens / cos_cache / sin_cache are then
-  // never dereferenced and may be null.
-  const int hr = h - rotary_offset;
-  if (hr < 0 || hr >= rotary_embedding_dim) {
-    output_data[h] = head_values[h];
+  const auto store_k = [&](const T v) {
+    if (k_slot >= 0) {
+      const int channel = n * head_size + h;
+      PrologueStoreCache<T>(extra.key_cache, extra.cache_kind, k_slot * extra.kv_hidden_size + channel, v,
+                            extra.k_cache_scale, channel, extra.k_per_channel);
+    }
+  };
+  if (!rotary_lane) {
+    output_data[h] = fold == 1.0f ? head_values[h] : static_cast<T>(static_cast<float>(head_values[h]) * fold);
+    store_k(head_values[h]);
     return;
   }
+  const T rotated = head_values[h] * cos_val + sign * head_values[rotary_offset + j] * sin_val;
+  output_data[h] = fold == 1.0f ? rotated : static_cast<T>(static_cast<float>(rotated) * fold);
+  store_k(rotated);
+}
 
-  // Cache is (M, H/2)
-  const int half_rotary_embedding_dim = rotary_embedding_dim / 2;
-  int local_pos = s;
-  const int seq_start = cumulative_seqlens_q[b];
-  const int seq_len = cumulative_seqlens_q[b + 1] - seq_start;
-  if (tree_parent_ids != nullptr && seq_len > 0 && tree_parent_ids[seq_start] != -2) {
-    int cur = s;
-    int depth = -1;
-    for (int step = 0; step < 32 && cur >= 0 && cur < seq_len; ++step) {
-      ++depth;
-      const int next_p = tree_parent_ids[seq_start + cur];
-      cur = (next_p >= 0 && next_p < cur) ? next_p : -1;
+// Reproduces QkNormRotaryTNH's shared-memory reduction tree (r[h] += r[h + s] for s = head_size / 2, ..., 1) on a
+// group of kLanes threads that each hold the squares of kElems consecutive channels. The cross-thread levels run as a
+// reduce-scatter that halves the live values per thread, then the last log2(kElems) levels pair the scatter bits.
+// Every partial sum adds the same two values as the tree (float addition is commutative), so each thread of the
+// group returns the tree's total bit for bit.
+template <int kStride, int kLive, int kElems>
+__device__ __forceinline__ void QkPrologueTreeLevels(float (&v)[kElems], const int lane, const unsigned mask) {
+  if constexpr (kStride >= 1) {
+    if constexpr (kLive > 1) {
+      constexpr int kHalf = kLive / 2;
+      const bool upper = (lane & kStride) != 0;
+#pragma unroll
+      for (int k = 0; k < kHalf; ++k) {
+        const float send = upper ? v[k] : v[k + kHalf];
+        const float keep = upper ? v[k + kHalf] : v[k];
+        v[k] = keep + __shfl_xor_sync(mask, send, kStride);
+      }
+      QkPrologueTreeLevels<kStride / 2, kHalf, kElems>(v, lane, mask);
+    } else {
+      v[0] = v[0] + __shfl_xor_sync(mask, v[0], kStride);
+      QkPrologueTreeLevels<kStride / 2, 1, kElems>(v, lane, mask);
     }
-    local_pos = max(0, depth);
   }
-  const int raw_pos = past_seqlens[b] + local_pos;
-  const int position_id = raw_pos < 0 ? 0 : raw_pos;
+}
 
-  int cache_idx = 0;
-  T sign = 0;
-  int j = 0;
-  if (interleaved) {
-    cache_idx = (hr / 2) % half_rotary_embedding_dim;
-    sign = (hr % 2 == 0) ? -1 : 1;
-    j = (hr % 2 == 0) ? hr + 1 : hr - 1;  // i - sign
-  } else {
-    cache_idx = hr % half_rotary_embedding_dim;
-    sign = (hr < half_rotary_embedding_dim) ? -1 : 1;
-    j = (hr + half_rotary_embedding_dim) % rotary_embedding_dim;
+template <int kLanes, int kElems>
+__device__ __forceinline__ float QkPrologueTreeSum(float (&v)[kElems], const int lane, const unsigned mask) {
+  static_assert(kLanes <= 32 && kElems <= kLanes && (kLanes & (kLanes - 1)) == 0 && (kElems & (kElems - 1)) == 0,
+                "power-of-two lanes and channels per lane, within a warp");
+  QkPrologueTreeLevels<kLanes / 2, kElems, kElems>(v, lane, mask);
+#pragma unroll
+  for (int s = kLanes / 2; s >= kLanes / kElems; s >>= 1) {
+    v[0] = v[0] + __shfl_xor_sync(mask, v[0], s);
   }
+  return v[0];
+}
 
-  T cos_val;
-  T sin_val;
-  if (rotary_cache_length <= 0 || position_id < rotary_cache_length) {
-    const int64_t cache_offset = static_cast<int64_t>(position_id) * half_rotary_embedding_dim;
-    cos_val = cos_cache[cache_offset + cache_idx];
-    sin_val = sin_cache[cache_offset + cache_idx];
-  } else if (rotary_cache_length >= 2) {
-    // Exact trigonometric angle addition beyond the precomputed cache length M:
-    // position_id = q * (M - 1) + rem, keeping every cache load strictly in-bounds.
-    const int step = rotary_cache_length - 1;
-    const int q = position_id / step;
-    const int rem = position_id - q * step;
-    float c = static_cast<float>(cos_cache[static_cast<int64_t>(rem) * half_rotary_embedding_dim + cache_idx]);
-    float sv = static_cast<float>(sin_cache[static_cast<int64_t>(rem) * half_rotary_embedding_dim + cache_idx]);
-    const float cs = static_cast<float>(cos_cache[static_cast<int64_t>(step) * half_rotary_embedding_dim + cache_idx]);
-    const float ss = static_cast<float>(sin_cache[static_cast<int64_t>(step) * half_rotary_embedding_dim + cache_idx]);
-    for (int iter = 0; iter < q; ++iter) {
-      const float next_c = c * cs - sv * ss;
-      const float next_s = sv * cs + c * ss;
-      c = next_c;
-      sv = next_s;
+// QkPrologueFold's normalizer, the power of two just above max |fold_scale|, reduced by each warp on its own (the max
+// does not depend on the order). Every lane of the warp must call it.
+template <typename T>
+__device__ __forceinline__ float QkPrologueWarpFoldNorm(const QkPrologueExtra<T>& extra) {
+  float m = 0.0f;
+  for (int i = static_cast<int>(threadIdx.x & 31); i < extra.fold_count; i += 32) {
+    const float v = fabsf(extra.fold_scale[i]);
+    m = fmaxf(m, isfinite(v) ? v : 0.0f);
+  }
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, offset));
+  }
+  return PagedPow2Normalizer(m, extra.fold_attention_scale);
+}
+
+// PrologueStoreCache for kElems consecutive channels starting at `index` / `channel`, as one vector store.
+template <typename T, int kElems>
+__device__ __forceinline__ void PrologueStoreCacheVec(void* cache, const int cache_kind, const int64_t index,
+                                                      const T (&value)[kElems], const float* scale, const int channel,
+                                                      const bool per_channel) {
+  if (cache_kind == 1) {
+    onnxruntime::cuda::aligned_vector<int8_t, kElems> packed;
+#pragma unroll
+    for (int i = 0; i < kElems; ++i) {
+      const float sc = scale == nullptr ? 1.0f : (per_channel ? scale[channel + i] : scale[0]);
+      const float scaled = sc == 0.0f ? 0.0f : static_cast<float>(value[i]) / sc;
+      const float clamped = fminf(127.0f, fmaxf(-128.0f, scaled));
+      packed.val[i] = static_cast<int8_t>(__float2int_rn(clamped));
     }
-    cos_val = static_cast<T>(c);
-    sin_val = static_cast<T>(sv);
+    *reinterpret_cast<onnxruntime::cuda::aligned_vector<int8_t, kElems>*>(reinterpret_cast<int8_t*>(cache) + index) =
+        packed;
   } else {
-    cos_val = static_cast<T>(1.0f);
-    sin_val = static_cast<T>(0.0f);
+    onnxruntime::cuda::aligned_vector<T, kElems> v;
+#pragma unroll
+    for (int i = 0; i < kElems; ++i) {
+      v.val[i] = value[i];
+    }
+    *reinterpret_cast<onnxruntime::cuda::aligned_vector<T, kElems>*>(reinterpret_cast<T*>(cache) + index) = v;
   }
-  output_data[h] = head_values[h] * cos_val + sign * head_values[rotary_offset + j] * sin_val;
+}
+
+// QkNormRotaryTNH for BFloat16 heads of kLanes * kElems channels with RoPE over the whole head (rotate-half) or
+// none. kLanes threads handle one (token, head), kElems channels each with vector accesses, and consecutive groups
+// take consecutive (token, head) pairs, so a block covers several heads instead of one and the norm needs no shared
+// memory. Per channel it computes what QkNormRotaryTNH computes, in the same order, and its norm follows the same
+// reduction tree, so the outputs and the cache contents are bitwise identical. kSpec compiles in the Q fold and the
+// tree positions of speculative verification; without them the kernel assumes both are absent.
+template <typename T, int kLanes, int kElems, bool kSpec>
+__global__ void QkNormRotaryTNHVec(T* output, const T* input, const T* cos_cache, const T* sin_cache,
+                                   const int rotary_cache_length, const int32_t* past_seqlens,
+                                   const int32_t* cumulative_seqlens_q, const T* norm_weight, const float epsilon,
+                                   const int batch_size, const int token_count, const int total_heads,
+                                   const bool rotary, const int3 in_strides, const int3 out_strides,
+                                   const int32_t* tree_parent_ids, const QkPrologueExtra<T> extra) {
+  constexpr int kHeadSize = kLanes * kElems;
+  constexpr int kHalfRotary = kHeadSize / 2;
+  using Vec = onnxruntime::cuda::aligned_vector<T, kElems>;
+  // The Q and K norm weights are kept as raw words, so that choosing one per head is a register select.
+  using Raw = std::conditional_t<kElems == 8, uint4, uint2>;
+  static_assert(sizeof(T) == 2 && sizeof(Raw) == sizeof(Vec), "16-bit activations, 4 or 8 channels per thread");
+  const int lane = static_cast<int>(threadIdx.x) & (kLanes - 1);
+  const unsigned mask =
+      kLanes == 32 ? 0xffffffffu : ((1u << kLanes) - 1u) << (static_cast<int>(threadIdx.x) & 31 & ~(kLanes - 1));
+  // The launcher guarantees that every task index fits in 32 bits, which keeps the (token, head) split cheap.
+  const unsigned task_count = static_cast<unsigned>(token_count) * static_cast<unsigned>(total_heads);
+  const unsigned task = blockIdx.x * (blockDim.x / kLanes) + threadIdx.x / kLanes;
+  const int channel = lane * kElems;
+  // Constant scales and norm weights are read before waiting for the producer of the input (see QkNormRotaryTNH).
+  const bool fold_enabled = kSpec && extra.fold_scale != nullptr;  // uniform across the grid
+  float fold_norm = 1.0f;
+  if (fold_enabled && extra.fold_scale_constant) {
+    fold_norm = QkPrologueWarpFoldNorm(extra);
+  }
+  Raw weight_q{};
+  Raw weight_k{};
+  if (extra.norm_weight_constant && task < task_count) {
+    if (norm_weight != nullptr) {
+      weight_q = *reinterpret_cast<const Raw*>(norm_weight + channel);
+    }
+    if (extra.norm_weight2 != nullptr) {
+      weight_k = *reinterpret_cast<const Raw*>(extra.norm_weight2 + channel);
+    }
+  }
+  onnxruntime::cuda::PdlWait();
+  onnxruntime::cuda::PdlLaunchDependents();
+  if (fold_enabled && !extra.fold_scale_constant) {
+    fold_norm = QkPrologueWarpFoldNorm(extra);
+  }
+  if (fold_enabled && blockIdx.x == 0 && threadIdx.x == 0) {
+    *extra.fold_norm_out = fold_norm;
+  }
+  if (task >= task_count) {
+    return;
+  }
+  if (!extra.norm_weight_constant) {
+    if (norm_weight != nullptr) {
+      weight_q = *reinterpret_cast<const Raw*>(norm_weight + channel);
+    }
+    if (extra.norm_weight2 != nullptr) {
+      weight_k = *reinterpret_cast<const Raw*>(extra.norm_weight2 + channel);
+    }
+  }
+  const int t = static_cast<int>(task / static_cast<unsigned>(total_heads));
+  int n = static_cast<int>(task - static_cast<unsigned>(t) * static_cast<unsigned>(total_heads));
+  const bool v_head = n >= extra.v_split_heads;
+  const bool second = !v_head && n >= extra.split_heads;
+  // The head's input load is issued before the dependent loads that locate its sequence and position.
+  const T* src;
+  if (v_head) {
+    n -= extra.v_split_heads;
+    src = extra.value_input + static_cast<int64_t>(t) * extra.value_seq_stride + n * kHeadSize;
+  } else if (second) {
+    n -= extra.split_heads;
+    src = extra.input2 + static_cast<int64_t>(t) * extra.in_strides2.x + static_cast<int64_t>(n) * extra.in_strides2.y;
+  } else {
+    src = input + static_cast<int64_t>(t) * in_strides.x + static_cast<int64_t>(n) * in_strides.y;
+  }
+  const Vec x = *reinterpret_cast<const Vec*>(src + channel);
+
+  // The owning sequence: the first whose exclusive end exceeds t (cumulative_seqlens_q is non-decreasing).
+  int left = 0;
+  int right = batch_size;
+  while (left < right) {
+    const int mid = left + (right - left) / 2;
+    if (t < cumulative_seqlens_q[mid + 1]) {
+      right = mid;
+    } else {
+      left = mid + 1;
+    }
+  }
+  const int b = left;
+  if (b >= batch_size) {
+    return;
+  }
+  const int s = t - cumulative_seqlens_q[b];
+
+  if (v_head) {
+    const int64_t slot = PrologueCacheSlot(extra, past_seqlens, b, s);
+    if (slot >= 0) {
+      const int c = n * kHeadSize + channel;
+      PrologueStoreCacheVec<T, kElems>(extra.value_cache, extra.cache_kind, slot * extra.kv_hidden_size + c, x.val,
+                                       extra.v_cache_scale, c, extra.v_per_channel);
+    }
+    return;
+  }
+  const int64_t k_slot = (second && extra.cache_kind != 0) ? PrologueCacheSlot(extra, past_seqlens, b, s) : -1;
+
+  T cos_val[kElems];
+  T sin_val[kElems];
+#pragma unroll
+  for (int i = 0; i < kElems; ++i) {
+    cos_val[i] = static_cast<T>(1.0f);
+    sin_val[i] = static_cast<T>(0.0f);
+  }
+  if (rotary) {
+    int local_pos = s;
+    const int seq_start = cumulative_seqlens_q[b];
+    const int seq_len = cumulative_seqlens_q[b + 1] - seq_start;
+    if (kSpec && tree_parent_ids != nullptr && seq_len > 0 && tree_parent_ids[seq_start] != -2) {
+      int cur = s;
+      int depth = -1;
+      for (int step = 0; step < 32 && cur >= 0 && cur < seq_len; ++step) {
+        ++depth;
+        const int next_p = tree_parent_ids[seq_start + cur];
+        cur = (next_p >= 0 && next_p < cur) ? next_p : -1;
+      }
+      local_pos = max(0, depth);
+    }
+    const int raw_pos = past_seqlens[b] + local_pos;
+    const int position_id = raw_pos < 0 ? 0 : raw_pos;
+    const int cache_idx = channel % kHalfRotary;  // kElems consecutive cache entries
+    if (rotary_cache_length <= 0 || position_id < rotary_cache_length) {
+      const int64_t offset = static_cast<int64_t>(position_id) * kHalfRotary + cache_idx;
+      const Vec c = *reinterpret_cast<const Vec*>(cos_cache + offset);
+      const Vec sn = *reinterpret_cast<const Vec*>(sin_cache + offset);
+#pragma unroll
+      for (int i = 0; i < kElems; ++i) {
+        cos_val[i] = c.val[i];
+        sin_val[i] = sn.val[i];
+      }
+    } else if (rotary_cache_length >= 2) {
+      // Exact angle addition beyond the cache length, as in QkNormRotaryTNH.
+      const int step = rotary_cache_length - 1;
+      const int q = position_id / step;
+      const int rem = position_id - q * step;
+#pragma unroll
+      for (int i = 0; i < kElems; ++i) {
+        const int ci = cache_idx + i;
+        float c = static_cast<float>(cos_cache[static_cast<int64_t>(rem) * kHalfRotary + ci]);
+        float sv = static_cast<float>(sin_cache[static_cast<int64_t>(rem) * kHalfRotary + ci]);
+        const float cs = static_cast<float>(cos_cache[static_cast<int64_t>(step) * kHalfRotary + ci]);
+        const float ss = static_cast<float>(sin_cache[static_cast<int64_t>(step) * kHalfRotary + ci]);
+        for (int iter = 0; iter < q; ++iter) {
+          const float next_c = c * cs - sv * ss;
+          const float next_s = sv * cs + c * ss;
+          c = next_c;
+          sv = next_s;
+        }
+        cos_val[i] = static_cast<T>(c);
+        sin_val[i] = static_cast<T>(sv);
+      }
+    }
+  }
+
+  float value[kElems];
+#pragma unroll
+  for (int i = 0; i < kElems; ++i) {
+    value[i] = static_cast<float>(x.val[i]);
+  }
+  if ((second ? extra.norm_weight2 : norm_weight) != nullptr) {
+    Raw raw_weight;
+    raw_weight.x = second ? weight_k.x : weight_q.x;
+    raw_weight.y = second ? weight_k.y : weight_q.y;
+    if constexpr (kElems == 8) {
+      raw_weight.z = second ? weight_k.z : weight_q.z;
+      raw_weight.w = second ? weight_k.w : weight_q.w;
+    }
+    Vec weight;
+    memcpy(&weight, &raw_weight, sizeof(weight));
+    // The explicitly rounded square, division and addition keep every step as QkNormRotaryTNH rounds it (its tree
+    // stores the squares in shared memory), never contracted into a fused multiply-add.
+    float squares[kElems];
+#pragma unroll
+    for (int i = 0; i < kElems; ++i) {
+      squares[i] = __fmul_rn(value[i], value[i]);
+    }
+    const float sum = QkPrologueTreeSum<kLanes, kElems>(squares, lane, mask);
+    const float inv_rms = rsqrtf(__fadd_rn(__fdiv_rn(sum, static_cast<float>(kHeadSize)), epsilon));
+#pragma unroll
+    for (int i = 0; i < kElems; ++i) {
+      value[i] = value[i] * inv_rms * static_cast<float>(weight.val[i]);
+    }
+  }
+  T head[kElems];
+#pragma unroll
+  for (int i = 0; i < kElems; ++i) {
+    head[i] = static_cast<T>(value[i]);
+  }
+  T rotated[kElems];
+  if (rotary) {
+    // Rotate-half: channel h pairs with h + head_size / 2 (mod head_size), held by lane ^ (kLanes / 2) at the same i.
+    uint32_t words[kElems / 2];
+    memcpy(words, head, sizeof(words));
+#pragma unroll
+    for (int w = 0; w < kElems / 2; ++w) {
+      words[w] = __shfl_xor_sync(mask, words[w], kLanes / 2);
+    }
+    // QkNormRotaryTNH multiplies the partner by sign = -1 in the first half, an exact negation. Flipping the sign bit
+    // gives the same value (a NaN differs only in its sign bit, which the multiplication by sin canonicalizes).
+    if (lane < kLanes / 2) {
+#pragma unroll
+      for (int w = 0; w < kElems / 2; ++w) {
+        words[w] ^= 0x80008000u;
+      }
+    }
+    T partner[kElems];
+    memcpy(partner, words, sizeof(words));
+#pragma unroll
+    for (int i = 0; i < kElems; ++i) {
+      rotated[i] = head[i] * cos_val[i] + partner[i] * sin_val[i];
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < kElems; ++i) {
+      rotated[i] = head[i];
+    }
+  }
+
+  const bool fold_q = !second && fold_enabled;
+  // fold_norm is a power of two, so multiplying by its exact reciprocal equals QkPrologueFold's division.
+  const float inv_fold_norm = 1.0f / fold_norm;
+  Vec out;
+#pragma unroll
+  for (int i = 0; i < kElems; ++i) {
+    const float fold =
+        fold_q ? extra.fold_scale[(n / extra.fold_group) * kHeadSize + channel + i] * inv_fold_norm : 1.0f;
+    out.val[i] = fold == 1.0f ? rotated[i] : static_cast<T>(static_cast<float>(rotated[i]) * fold);
+  }
+  T* dst = second ? extra.output2 + static_cast<int64_t>(t) * extra.out_strides2.x +
+                        static_cast<int64_t>(n) * extra.out_strides2.y
+                  : output + static_cast<int64_t>(t) * out_strides.x + static_cast<int64_t>(n) * out_strides.y;
+  *reinterpret_cast<Vec*>(dst + channel) = out;
+  if (k_slot >= 0) {
+    const int c = n * kHeadSize + channel;
+    PrologueStoreCacheVec<T, kElems>(extra.key_cache, extra.cache_kind, k_slot * extra.kv_hidden_size + c, rotated,
+                                     extra.k_cache_scale, c, extra.k_per_channel);
+  }
 }
 
 // Launches the fused QK-Norm / rotary prologue. Pass norm_weight == nullptr to disable QK-Norm and
@@ -549,12 +1112,18 @@ Status LaunchQkNormRotaryKernel(cudaStream_t stream, T* output, const T* input, 
                                 const int batch_size, const int token_count, const int num_heads, const int head_size,
                                 const int rotary_embedding_dim, const int rotary_offset, const bool interleaved,
                                 const int in_seq_stride, const int max_threads_per_block,
-                                const int32_t* tree_parent_ids = nullptr) {
+                                const int32_t* tree_parent_ids = nullptr, QkPrologueExtra<T> extra = {},
+                                const int extra_heads = 0, const bool allow_vectorized = false) {
   if (batch_size == 0 || token_count == 0 || num_heads == 0) {
     return Status::OK();
   }
   int3 in_strides = {in_seq_stride <= 0 ? num_heads * head_size : in_seq_stride, head_size, 1};
   int3 out_strides = {num_heads * head_size, head_size, 1};
+  if (extra_heads > 0) {
+    extra.split_heads = num_heads;
+    extra.in_strides2 = {in_seq_stride <= 0 ? extra_heads * head_size : in_seq_stride, head_size, 1};
+    extra.out_strides2 = {extra_heads * head_size, head_size, 1};
+  }
   // Round up to a power of two so the reduction tree halves exactly.
   int tpb = 32;
   while (tpb < head_size) {
@@ -564,14 +1133,61 @@ Status LaunchQkNormRotaryKernel(cudaStream_t stream, T* output, const T* input, 
               "PagedAttention prologue requires head_size rounded up to a power of two (", tpb,
               ") to be <= max_threads_per_block (", max_threads_per_block, ")");
 
+  // A fused cache store adds one block row per V head after the K heads.
+  const int v_heads = (extra.cache_kind != 0 && extra_heads > 0) ? extra_heads : 0;
+  if (v_heads > 0) {
+    extra.v_split_heads = num_heads + extra_heads;
+  } else {
+    extra.cache_kind = 0;
+  }
+  if constexpr (std::is_same_v<T, BFloat16>) {
+    // BFloat16 heads of 128 channels with RoPE over the whole head (rotate-half) or none take the vectorized kernel,
+    // which writes bitwise the same outputs and cache contents. 8 channels per thread with 256-thread blocks stream
+    // long prefills best; 4 channels per thread with 128-thread blocks keep short speculative steps (the fold and
+    // tree positions) at QkNormRotaryTNH's latency or better.
+    const auto aligned = [](const void* p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0; };
+    const int total_heads = num_heads + extra_heads + v_heads;
+    const bool rotary_ok = rotary_embedding_dim == 0 || (rotary_embedding_dim == head_size && rotary_offset == 0 &&
+                                                         !interleaved && aligned(cos_cache) && aligned(sin_cache));
+    const bool vectorized =
+        allow_vectorized && head_size == 128 && rotary_ok &&
+        static_cast<int64_t>(token_count) * total_heads <= std::numeric_limits<int32_t>::max() &&
+        aligned(input) && aligned(output) && in_strides.x % 8 == 0 &&
+        (norm_weight == nullptr || aligned(norm_weight)) &&
+        (extra_heads == 0 || (aligned(extra.input2) && aligned(extra.output2) && extra.in_strides2.x % 8 == 0 &&
+                              (extra.norm_weight2 == nullptr || aligned(extra.norm_weight2)))) &&
+        (extra.cache_kind == 0 ||
+         (aligned(extra.key_cache) && aligned(extra.value_cache) && aligned(extra.value_input) &&
+          extra.value_seq_stride % 8 == 0 && extra.kv_hidden_size % 8 == 0));
+    if (vectorized) {
+      const bool spec = extra.fold_scale != nullptr || tree_parent_ids != nullptr;
+      const int64_t task_count = static_cast<int64_t>(token_count) * total_heads;
+      const int threads = spec ? 128 : 256;
+      const int heads_per_block = threads / (spec ? 32 : 16);
+      const dim3 vec_grid(static_cast<unsigned>((task_count + heads_per_block - 1) / heads_per_block));
+      const bool rotary = rotary_embedding_dim != 0;
+      if (spec) {
+        static onnxruntime::cuda::CudaPerDeviceFlag spec_image_flag;
+        return CUDA_CALL(onnxruntime::cuda::LaunchKernelPdl(
+            spec_image_flag, QkNormRotaryTNHVec<T, 32, 4, true>, vec_grid, dim3(threads), 0, stream, output, input,
+            cos_cache, sin_cache, rotary_cache_length, past_seqlens, cumulative_seqlens_q, norm_weight, epsilon,
+            batch_size, token_count, total_heads, rotary, in_strides, out_strides, tree_parent_ids, extra));
+      }
+      static onnxruntime::cuda::CudaPerDeviceFlag stream_image_flag;
+      return CUDA_CALL(onnxruntime::cuda::LaunchKernelPdl(
+          stream_image_flag, QkNormRotaryTNHVec<T, 16, 8, false>, vec_grid, dim3(threads), 0, stream, output, input,
+          cos_cache, sin_cache, rotary_cache_length, past_seqlens, cumulative_seqlens_q, norm_weight, epsilon,
+          batch_size, token_count, total_heads, rotary, in_strides, out_strides, tree_parent_ids, extra));
+    }
+  }
   const size_t shared_bytes = static_cast<size_t>(tpb) * sizeof(float) + static_cast<size_t>(head_size) * sizeof(T);
-  const dim3 grid(token_count, num_heads);
+  const dim3 grid(token_count, num_heads + extra_heads + v_heads);
   const dim3 block(tpb);
-  QkNormRotaryTNH<<<grid, block, shared_bytes, stream>>>(
-      output, input, cos_cache, sin_cache, rotary_cache_length, past_seqlens, cumulative_seqlens_q, norm_weight,
-      epsilon, batch_size, head_size, rotary_embedding_dim, rotary_offset, interleaved, in_strides, out_strides,
-      tree_parent_ids);
-  return CUDA_CALL(cudaGetLastError());
+  static onnxruntime::cuda::CudaPerDeviceFlag image_flag;
+  return CUDA_CALL(onnxruntime::cuda::LaunchKernelPdl(
+      image_flag, QkNormRotaryTNH<T>, grid, block, shared_bytes, stream, output, input, cos_cache, sin_cache,
+      rotary_cache_length, past_seqlens, cumulative_seqlens_q, norm_weight, epsilon, batch_size, head_size,
+      rotary_embedding_dim, rotary_offset, interleaved, in_strides, out_strides, tree_parent_ids, extra));
 }
 
 struct MaxInt32 {
@@ -1093,6 +1709,14 @@ Status LaunchApplyHeadSink(T* output, const float* softmax_lse, const T* head_si
   return CUDA_CALL(cudaGetLastError());
 }
 
+// A windowed gather starts at a multiple of this many keys, so that every key tile a prefill kernel reads at the
+// window's left edge is gathered: FlashAttention's kBlockN (flash::GetPagedKvGatherAlignment) and the 128-row key tiles
+// of cuDNN SDPA.
+constexpr int kPagedKvWindowGatherAlignment = 256;
+static_assert(kPagedKvWindowGatherAlignment % flash::GetPagedKvGatherAlignment(64) == 0 &&
+                  kPagedKvWindowGatherAlignment % flash::GetPagedKvGatherAlignment(128) == 0,
+              "the window gather alignment must cover FlashAttention's key tiles");
+
 // Gather paged KV into packed-varlen [total_kv_tokens, out_num_heads, head_size], dequantizing on
 // the fly when the cache is quantized. out_num_heads == num_heads expands GQA groups (what the
 // CUTLASS memory-efficient kernel needs); out_num_heads == kv_num_heads keeps the grouped layout
@@ -1132,7 +1756,7 @@ __global__ void GatherAndExpandPagedKVCache(const TCACHE* __restrict__ key_cache
   const int query_length = windowed ? cumulative_seqlens_q[window_batch + 1] -
                                           cumulative_seqlens_q[window_batch]
                                     : 0;
-  const int gather_alignment = flash::GetPagedKvGatherAlignment(head_size);
+  const int gather_alignment = kPagedKvWindowGatherAlignment;
   const int first_token = windowed ? max(0, window_length - query_length - (local_window_size - 1)) /
                                          gather_alignment * gather_alignment
                                    : 0;
@@ -1223,7 +1847,7 @@ __global__ void GatherInt8PagedKVCacheVectorized(
   const int kv_length = cumulative_seqlens_kv[batch_id + 1] - first_kv;
   const bool windowed = cumulative_seqlens_q != nullptr && local_window_size > 0;
   const int query_length = windowed ? cumulative_seqlens_q[batch_id + 1] - cumulative_seqlens_q[batch_id] : 0;
-  const int gather_alignment = flash::GetPagedKvGatherAlignment(effective_head_size);
+  const int gather_alignment = kPagedKvWindowGatherAlignment;
   const int first_token = windowed ? max(0, kv_length - query_length - (local_window_size - 1)) /
                                          gather_alignment * gather_alignment
                                    : 0;
@@ -1287,7 +1911,7 @@ Status LaunchGatherAndExpandPagedKVCache(const TCACHE* key_cache, const TCACHE* 
     return Status::OK();
   }
   const bool windowed = cumulative_seqlens_q != nullptr && local_window_size > 0;
-  const int gather_alignment = flash::GetPagedKvGatherAlignment(head_size);
+  const int gather_alignment = kPagedKvWindowGatherAlignment;
   const int64_t launch_tokens = windowed ? std::min<int64_t>(
                                                total_kv_tokens, static_cast<int64_t>(max_query_len) + local_window_size +
                                                                     gather_alignment - 1)
@@ -1375,14 +1999,16 @@ __device__ __forceinline__ float CacheToFloat(const TCACHE value) {
 
 template <typename TCACHE>
 __device__ __forceinline__ float4 ReadPagedCacheVec4(const TCACHE* cache, int64_t base_index) {
+  // The address decides, not the index: an I/O-bound cache may start at any element.
+  const bool aligned = reinterpret_cast<uintptr_t>(cache + base_index) % (4 * sizeof(TCACHE)) == 0;
   if constexpr (std::is_same_v<TCACHE, int8_t>) {
-    if ((base_index & 3) == 0) {
+    if (aligned) {
       const char4 v = *reinterpret_cast<const char4*>(cache + base_index);
       return make_float4(static_cast<float>(v.x), static_cast<float>(v.y),
                          static_cast<float>(v.z), static_cast<float>(v.w));
     }
   } else if constexpr (std::is_same_v<TCACHE, half>) {
-    if ((base_index & 3) == 0) {
+    if (aligned) {
       const uint2 raw = *reinterpret_cast<const uint2*>(cache + base_index);
       const half2 h0 = *reinterpret_cast<const half2*>(&raw.x);
       const half2 h1 = *reinterpret_cast<const half2*>(&raw.y);
@@ -1391,7 +2017,7 @@ __device__ __forceinline__ float4 ReadPagedCacheVec4(const TCACHE* cache, int64_
       return make_float4(f0.x, f0.y, f1.x, f1.y);
     }
   } else if constexpr (std::is_same_v<TCACHE, __nv_bfloat16>) {
-    if ((base_index & 3) == 0) {
+    if (aligned) {
       const uint2 raw = *reinterpret_cast<const uint2*>(cache + base_index);
       const __nv_bfloat162 b0 = *reinterpret_cast<const __nv_bfloat162*>(&raw.x);
       const __nv_bfloat162 b1 = *reinterpret_cast<const __nv_bfloat162*>(&raw.y);
@@ -3275,6 +3901,12 @@ Status LaunchPagedLatentAttention(const T* query, const TCACHE* key_cache, const
 // requested, and scatter K/V into the paged cache (quantizing on the way in when the cache is
 // quantized). None of this depends on which attention backend runs afterwards. On return
 // *query_out points at the densified, post-prologue Q.
+// Row stride of a packed QKV query (wider than Q + K + V when the output gate is packed after V).
+inline int PackedQkvStride(const contrib::PagedAttentionParameters& parameters) {
+  return parameters.packed_qkv_stride > 0 ? parameters.packed_qkv_stride
+                                          : parameters.hidden_size + 2 * parameters.kv_hidden_size;
+}
+
 template <typename T, typename TCACHE>
 Status PrepareQueryAndCache(cudaStream_t stream, contrib::PagedAttentionParameters& parameters,
                             PagedAttentionData<T, TCACHE>& data, const int max_threads_per_block,
@@ -3301,29 +3933,67 @@ Status PrepareQueryAndCache(cudaStream_t stream, contrib::PagedAttentionParamete
 
   int* cumulative_seqlens_q = const_cast<int*>(data.cumulative_seqlens_q);
   int* past_seqlens = const_cast<int*>(data.past_seqlens);
+  bool cache_stored = false;
 
   if (parameters.do_rotary || parameters.use_qk_norm) {
     // Fused QK-Norm + rotary prologue. Also unpacks Q and K in case of packed_qkv.
-    auto q_buffer = data.workspace_buffer;
+    // One launch covers the Q heads and then the K heads. With prologue_q_out set (XQA PER_CHANNEL K), Q is written
+    // there with the K scale folded in and the fold's normalizer is published, replacing two follow-up kernels.
+    // The cuDNN prefill reads Q from its padded buffer, so the prologue writes it there directly.
+    auto q_buffer = data.prologue_q_out != nullptr    ? data.prologue_q_out
+                    : data.cudnn_prefill_q != nullptr ? data.cudnn_prefill_q
+                                                      : data.workspace_buffer;
     auto k_buffer = data.workspace_buffer + token_count * num_heads * head_size;
-    const int packed_seq_stride = parameters.is_packed_qkv ? (num_heads + 2 * kv_num_heads) * head_size : -1;
+    const int packed_seq_stride = parameters.is_packed_qkv ? PackedQkvStride(parameters) : -1;
     const int rotary_dim = parameters.do_rotary ? parameters.rotary_dim : 0;
+    QkPrologueExtra<T> extra;
+    extra.output2 = k_buffer;
+    extra.input2 = key;
+    extra.norm_weight2 = data.k_norm_weight;
+    extra.norm_weight_constant = data.qk_norm_weights_constant;
+    if (data.prologue_q_out != nullptr) {
+      extra.fold_scale = data.k_scale;
+      extra.fold_scale_constant = data.k_scale_constant;
+      extra.fold_count = kv_num_heads * head_size;
+      extra.fold_group = num_heads / kv_num_heads;
+      extra.fold_attention_scale = data.prologue_attention_scale;
+      extra.fold_norm_out = data.prologue_q_scale_norm;
+    }
+    // Store K and V into the paged cache from the prologue itself (one launch instead of two) for derived slots.
+    constexpr bool kFusableCache = std::is_same_v<TCACHE, int8_t> || std::is_same_v<TCACHE, T>;
+    static const bool fused_store_enabled =
+        ParseEnvironmentVariableWithDefault<int>("ORT_PAGED_FUSED_KV_STORE", 1) != 0;
+    if (kFusableCache && fused_store_enabled && data.slot_mapping == nullptr && !parameters.is_latent_kv &&
+        data.value_cache != nullptr && data.block_table != nullptr) {
+      extra.cache_kind = std::is_same_v<TCACHE, int8_t> ? 1 : 2;
+      extra.key_cache = data.key_cache;
+      extra.value_cache = data.value_cache;
+      extra.k_cache_scale = data.k_scale;
+      extra.v_cache_scale = data.v_scale;
+      extra.k_per_channel = parameters.k_quant_type == KVQuantizationType::PER_CHANNEL;
+      extra.v_per_channel = parameters.v_quant_type == KVQuantizationType::PER_CHANNEL;
+      extra.value_input = value;
+      extra.value_seq_stride = parameters.is_packed_qkv ? PackedQkvStride(parameters) : kv_hidden_size;
+      extra.kv_hidden_size = kv_hidden_size;
+      extra.block_table = data.block_table;
+      extra.sequence_validity = data.sequence_validity;
+      extra.tree_row_invalid = data.tree_row_invalid;
+      extra.max_num_blocks_per_seq = parameters.max_num_blocks_per_seq;
+      extra.block_size = parameters.block_size;
+      extra.num_slots = static_cast<int64_t>(parameters.num_blocks) * parameters.block_size;
+      cache_stored = true;
+    }
     ORT_RETURN_IF_ERROR(LaunchQkNormRotaryKernel<T>(
         stream, q_buffer, query, past_seqlens, cumulative_seqlens_q, data.cos_cache, data.sin_cache,
         data.rotary_cache_length, data.q_norm_weight, parameters.qk_norm_epsilon, batch_size, token_count, num_heads,
         head_size, rotary_dim, parameters.rotary_offset, parameters.rotary_interleaved, packed_seq_stride,
-        max_threads_per_block, data.tree_parent_ids));
-    ORT_RETURN_IF_ERROR(LaunchQkNormRotaryKernel<T>(
-        stream, k_buffer, key, past_seqlens, cumulative_seqlens_q, data.cos_cache, data.sin_cache,
-        data.rotary_cache_length, data.k_norm_weight, parameters.qk_norm_epsilon, batch_size, token_count, kv_num_heads,
-        head_size, rotary_dim, parameters.rotary_offset, parameters.rotary_interleaved, packed_seq_stride,
-        max_threads_per_block, data.tree_parent_ids));
+        max_threads_per_block, data.tree_parent_ids, extra, kv_num_heads, data.vectorized_qk_prologue));
     query = q_buffer;
     key = k_buffer;
   } else if (parameters.is_packed_qkv) {
     // Only unpack Q. K and V are unpacked by ReshapeAndCache.
-    auto q_buffer = data.workspace_buffer;
-    const int packed_seq_stride = q_hidden_size + 2 * kv_hidden_size;
+    auto q_buffer = data.cudnn_prefill_q != nullptr ? data.cudnn_prefill_q : data.workspace_buffer;
+    const int packed_seq_stride = PackedQkvStride(parameters);
     ORT_RETURN_IF_ERROR(LaunchUnpackCumulative<T>(
         query, q_buffer, token_count, q_hidden_size, packed_seq_stride, stream, max_threads_per_block));
     query = q_buffer;
@@ -3332,11 +4002,13 @@ Status PrepareQueryAndCache(cudaStream_t stream, contrib::PagedAttentionParamete
   // Insert key and value into block-based KV cache. The prologue (if it ran) already densified K
   // into the workspace, so only the "no prologue" packed-QKV case still needs the packed stride.
   const bool k_is_packed = parameters.is_packed_qkv && !(parameters.do_rotary || parameters.use_qk_norm);
-  const int key_stride = k_is_packed ? q_hidden_size + 2 * kv_hidden_size : kv_hidden_size;
-  const int value_stride = parameters.is_packed_qkv ? q_hidden_size + 2 * kv_hidden_size : kv_hidden_size;
+  const int key_stride = k_is_packed ? PackedQkvStride(parameters) : kv_hidden_size;
+  const int value_stride = parameters.is_packed_qkv ? PackedQkvStride(parameters) : kv_hidden_size;
   const bool k_per_channel = parameters.k_quant_type == KVQuantizationType::PER_CHANNEL;
   const bool v_per_channel = parameters.v_quant_type == KVQuantizationType::PER_CHANNEL;
-  if constexpr (std::is_same_v<TCACHE, uint8_t>) {
+  if (cache_stored) {
+    // Done by the prologue.
+  } else if constexpr (std::is_same_v<TCACHE, uint8_t>) {
     if (data.slot_mapping != nullptr) {
       ORT_RETURN_IF_ERROR(LaunchCacheHeads(
           key, value, data, parameters,
@@ -3502,6 +4174,29 @@ __global__ void PagedFoldChannelScaleKernel(T* dst,
   dst[i] = static_cast<T>(static_cast<float>(src[i]) * normalized_scale);
 }
 
+// out = T(T(out * v_scale[kv_head, channel]) * T(sigmoid(gate))): the PER_CHANNEL V fold followed by the output
+// gate, rounded as the two separate passes would be.
+template <typename T>
+__global__ void PagedVScaleOutputGateKernel(T* out, const float* __restrict__ v_scale, const T* __restrict__ gate,
+                                            const int num_heads, const int head_size, const int group_size,
+                                            const int64_t total_elements, const int gate_stride) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const bool active = i < total_elements;
+  const int h = static_cast<int>(i / head_size) % num_heads;
+  const int c = static_cast<int>(i % head_size);
+  const float vs = active ? v_scale[(h / group_size) * head_size + c] : 0.0f;  // constant: read before the PDL wait
+  onnxruntime::cuda::PdlWait();
+  onnxruntime::cuda::PdlLaunchDependents();
+  if (!active) {
+    return;
+  }
+  const T scaled = static_cast<T>(static_cast<float>(out[i]) * vs);
+  const int row_size = num_heads * head_size;
+  const int64_t g = gate_stride == row_size ? i : (i / row_size) * gate_stride + i % row_size;
+  const float s = static_cast<float>(static_cast<T>(1.0f / (1.0f + __expf(-static_cast<float>(gate[g])))));
+  out[i] = static_cast<T>(static_cast<float>(scaled) * s);
+}
+
 // Normalizer for the PER_CHANNEL K fold, computed in one block so the XQA path stays capturable.
 //
 // The fold stores Q * k_scale in T, so a large scale saturates fp16 and a zero cache code then
@@ -3633,13 +4328,22 @@ Status PagedXqaDecodeAttention(
   const int kv_num_heads = parameters.kv_num_heads;
   const int head_size = parameters.head_size;
 
+  const bool k_per_channel_fold = parameters.k_quant_type == KVQuantizationType::PER_CHANNEL;
+  const bool prologue_fold = k_per_channel_fold && (parameters.do_rotary || parameters.use_qk_norm) &&
+                             data.xqa_query != nullptr && data.xqa_k_scale_norm != nullptr;
+  if (prologue_fold) {
+    data.prologue_q_out = data.xqa_query;
+    data.prologue_q_scale_norm = data.xqa_k_scale_norm;
+    data.prologue_attention_scale = scale;
+  }
   T* query = nullptr;
   ORT_RETURN_IF_ERROR((PrepareQueryAndCache<T, TCACHE>(stream, parameters, data, max_threads_per_block, &query)));
+  data.prologue_q_out = nullptr;
 
   const int pages_per_block = parameters.block_size / onnxruntime::contrib::cuda::kXqaTokensPerPage;
   const int max_pages_per_seq = parameters.max_num_blocks_per_seq * pages_per_block;
   const int* page_table = data.block_table;
-  if (pages_per_block > 1) {
+  if (pages_per_block > 1 && !data.use_gqa_decode) {
     ORT_RETURN_IF_NOT(data.xqa_page_table_scratch, "XQA page-table scratch was not allocated.");
     const int total_pages = batch_size * max_pages_per_seq;
     const int blocks = (total_pages + max_threads_per_block - 1) / max_threads_per_block;
@@ -3654,7 +4358,7 @@ Status PagedXqaDecodeAttention(
   const bool v_per_channel = parameters.v_quant_type == KVQuantizationType::PER_CHANNEL;
   const int64_t q_elements = static_cast<int64_t>(parameters.token_count) * num_heads * head_size;
 
-  if (k_per_channel) {
+  if (k_per_channel && !prologue_fold) {
     // Q may point straight at the (const) graph input when there is no packed-QKV / rotary
     // prologue, so the scaled copy always goes to a dedicated scratch buffer.
     ORT_RETURN_IF_NOT(data.xqa_k_scale_norm, "XQA k_scale normalizer scratch was not allocated.");
@@ -3696,6 +4400,44 @@ Status PagedXqaDecodeAttention(
   // scale (one).
   const float* xqa_k_scale = k_per_channel ? data.xqa_k_scale_norm : data.k_scale;
   const float* xqa_v_scale = v_per_channel ? nullptr : data.v_scale;
+  if constexpr (std::is_same_v<T, BFloat16> && (std::is_same_v<TCACHE, int8_t> || kIsInt4Cache)) {
+    if (data.use_gqa_decode) {
+      PagedGqaDecodeParams gp;
+      gp.query = reinterpret_cast<const __nv_bfloat16*>(query);
+      gp.key_cache = data.key_cache;
+      gp.value_cache = data.value_cache;
+      gp.int4 = kIsInt4Cache;
+      gp.block_table = data.block_table;
+      gp.past_seqlens = data.past_seqlens;
+      gp.cumulative_seqlens_q = data.cumulative_seqlens_q;
+      gp.qk_scale_mult = xqa_k_scale;
+      gp.scale = scale;
+      gp.batch = batch_size;
+      gp.tokens = parameters.token_count;
+      gp.num_heads = num_heads;
+      gp.kv_heads = kv_num_heads;
+      gp.block_size = parameters.block_size;
+      gp.max_blocks_per_seq = parameters.max_num_blocks_per_seq;
+      gp.num_blocks = parameters.num_blocks;
+      gp.local_window = parameters.local_window_size;
+      gp.num_splits = data.gqa_decode_splits;
+      gp.partial_o = data.gqa_partial_o;
+      gp.partial_ml = data.gqa_partial_ml;
+      gp.output = reinterpret_cast<__nv_bfloat16*>(data.output);
+      gp.v_scale = v_per_channel ? data.v_scale : nullptr;
+      gp.gate = reinterpret_cast<const __nv_bfloat16*>(data.output_gate);
+      gp.gate_stride = data.output_gate_stride > 0 ? data.output_gate_stride : num_heads * head_size;
+      // The fused QK prologue (launched for rotary or QK-norm) waits for its predecessor before its dependents launch.
+      gp.metadata_ready = parameters.do_rotary || parameters.use_qk_norm;
+      gp.tree_parent_ids = data.tree_parent_ids;
+      ORT_RETURN_IF_ERROR(LaunchPagedGqaDecode(gp, stream));
+      data.output_gate_applied = data.output_gate != nullptr;
+      DUMP_TENSOR_INIT();
+      DUMP_TENSOR("paged gqa decode attention output", data.output, parameters.token_count, parameters.num_heads,
+                  parameters.head_size);
+      return Status::OK();
+    }
+  }
   if (data.use_xqa_spec_dec) {
     ORT_RETURN_IF_NOT(data.xqa_spec_dec_mask, "Speculative XQA mask scratch was not allocated.");
     const int words_per_row = (data.max_query_len + 31) / 32;
@@ -3731,7 +4473,16 @@ Status PagedXqaDecodeAttention(
         data.xqa_workspace, data.xqa_workspace_size));
   }
 
-  if (v_per_channel) {
+  if (v_per_channel && data.output_gate != nullptr) {
+    // V scale and the sigmoid output gate in one pass; the operator then skips its own gate epilogue.
+    const int blocks = static_cast<int>((q_elements + max_threads_per_block - 1) / max_threads_per_block);
+    static onnxruntime::cuda::CudaPerDeviceFlag image_flag;
+    CUDA_RETURN_IF_ERROR(onnxruntime::cuda::LaunchKernelPdl(
+        image_flag, PagedVScaleOutputGateKernel<T>, dim3(blocks), dim3(max_threads_per_block), 0, stream,
+        data.output, data.v_scale, data.output_gate, num_heads, head_size, num_heads / kv_num_heads, q_elements,
+        data.output_gate_stride > 0 ? data.output_gate_stride : num_heads * head_size));
+    data.output_gate_applied = true;
+  } else if (v_per_channel) {
     const int blocks = static_cast<int>((q_elements + max_threads_per_block - 1) / max_threads_per_block);
     PagedFoldChannelScaleKernel<T><<<blocks, max_threads_per_block, 0, stream>>>(
         data.output, data.output, data.v_scale, /*scale_norm*/ nullptr, num_heads, head_size,
@@ -4139,6 +4890,108 @@ Status PreparePagedAttentionQueryAndCache(
       device_prop.maxThreadsPerBlock, query, key, value, key_stride, value_stride);
 }
 
+// The actual {s_q, s_kv} of the single sequence of a cuDNN prefill (clamped to the graph's capacities), and zeros in
+// the staging rows [s_kv, round_up(s_kv, 256)) that cuDNN's 128-row key tiles read.
+template <typename T>
+__global__ void CudnnPrefillLengthsKernel(const int* __restrict__ cumulative_seqlens_q,
+                                          const int* __restrict__ cumulative_seqlens_kv, int* __restrict__ seq_lens,
+                                          T* __restrict__ key, T* __restrict__ value, const int kv_hidden_size,
+                                          const int q_capacity, const int kv_capacity, const int staging_rows) {
+  const int kv_length = min(max(cumulative_seqlens_kv[1] - cumulative_seqlens_kv[0], 0), min(kv_capacity, staging_rows));
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    seq_lens[0] = min(max(cumulative_seqlens_q[1] - cumulative_seqlens_q[0], 0), q_capacity);
+    seq_lens[1] = kv_length;
+  }
+  const int tail_end = min((kv_length + 255) / 256 * 256, staging_rows);
+  const int64_t first = static_cast<int64_t>(kv_length) * kv_hidden_size;
+  const int64_t count = static_cast<int64_t>(tail_end - kv_length) * kv_hidden_size;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += stride) {
+    key[first + i] = static_cast<T>(0.0f);
+    value[first + i] = static_cast<T>(0.0f);
+  }
+}
+
+// Causal prefill of one sequence on cuDNN SDPA (cudnn_sdpa::run_prefill): the quantized cache is dequantized into the
+// dense staging buffers as for FlashAttention, the prologue writes Q straight into the padded query buffer, and a
+// padded output is copied back. With cudnn_prefill_host_seqlens, the sequence lengths are copied to the host ahead of
+// the prologue and awaited behind the gather, which keep the GPU busy meanwhile.
+template <typename T, typename TCACHE>
+Status CudnnPrefillAttention(const cudaDeviceProp& device_prop, Stream* ort_stream,
+                             contrib::PagedAttentionParameters& parameters, PagedAttentionData<T, TCACHE>& data,
+                             float scale) {
+  if constexpr (!IsQuantizedCache<TCACHE>::value) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "PagedAttention: the cuDNN prefill expects a quantized KV cache.");
+  } else {
+    auto stream = static_cast<cudaStream_t>(ort_stream->GetHandle());
+    const int max_threads_per_block = device_prop.maxThreadsPerBlock;
+    int* host_seqlens = data.cudnn_prefill_host_seqlens;
+    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, decltype(&cudaEventDestroy)> host_seqlens_ready(
+        nullptr, cudaEventDestroy);
+    if (host_seqlens != nullptr) {
+      cudaEvent_t event = nullptr;
+      CUDA_RETURN_IF_ERROR(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+      host_seqlens_ready.reset(event);
+      CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(host_seqlens, data.cumulative_seqlens_q, 2 * sizeof(int),
+                                           cudaMemcpyDeviceToHost, stream));
+      CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(host_seqlens + 2, data.cumulative_seqlens_kv, 2 * sizeof(int),
+                                           cudaMemcpyDeviceToHost, stream));
+      CUDA_RETURN_IF_ERROR(cudaEventRecord(event, stream));
+    }
+    T* query = nullptr;
+    ORT_RETURN_IF_ERROR((PrepareQueryAndCache<T, TCACHE>(stream, parameters, data, max_threads_per_block, &query)));
+    const size_t rows_bytes =
+        sizeof(T) * static_cast<size_t>(parameters.token_count) * parameters.num_heads * parameters.head_size;
+    if (query != data.cudnn_prefill_q) {
+      CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(data.cudnn_prefill_q, query, rows_bytes, cudaMemcpyDeviceToDevice, stream));
+    }
+    const bool k_per_channel = parameters.k_quant_type == KVQuantizationType::PER_CHANNEL;
+    const bool v_per_channel = parameters.v_quant_type == KVQuantizationType::PER_CHANNEL;
+    ORT_RETURN_IF_ERROR((LaunchGatherAndExpandPagedKVCache<T, TCACHE>(
+        data.key_cache, data.value_cache, data.gathered_key, data.gathered_value, data.k_scale, data.v_scale,
+        k_per_channel, v_per_channel, data.block_table, data.cumulative_seqlens_kv, parameters.batch_size,
+        /*num_heads*/ parameters.kv_num_heads, parameters.kv_num_heads, parameters.head_size, parameters.block_size,
+        parameters.max_num_blocks_per_seq, data.total_kv_tokens, stream, max_threads_per_block,
+        data.use_int8_paged_prefill ? data.cumulative_seqlens_q : nullptr, parameters.local_window_size,
+        data.max_query_len, data.use_int8_vectorized_gather, data.max_kv_len)));
+    CudnnPrefillLengthsKernel<T><<<32, 256, 0, stream>>>(
+        data.cumulative_seqlens_q, data.cumulative_seqlens_kv, data.cudnn_prefill_seq_lens, data.gathered_key,
+        data.gathered_value, parameters.kv_num_heads * parameters.head_size, data.cudnn_prefill_q_capacity,
+        data.cudnn_prefill_kv_capacity, data.cudnn_prefill_staging_rows);
+    CUDA_RETURN_IF_ERROR(cudaGetLastError());
+    int s_q = 0;
+    int s_kv = 0;
+    if (host_seqlens != nullptr) {
+      CUDA_RETURN_IF_ERROR(cudaEventSynchronize(host_seqlens_ready.get()));
+      // The clamps of CudnnPrefillLengthsKernel.
+      s_q = std::clamp(host_seqlens[1] - host_seqlens[0], 0, data.cudnn_prefill_q_capacity);
+      s_kv = std::clamp(host_seqlens[3] - host_seqlens[2], 0,
+                        std::min(data.cudnn_prefill_kv_capacity, data.cudnn_prefill_staging_rows));
+      if (s_q == 0 || s_q > s_kv) {
+        // Only malformed lengths leave the query rows without a defined context.
+        CUDA_RETURN_IF_ERROR(cudaMemsetAsync(data.output, 0, rows_bytes, stream));
+        return Status::OK();
+      }
+    }
+    const onnxruntime::cudnn_sdpa::PrefillParams prefill_params{
+        parameters.num_heads, parameters.kv_num_heads, parameters.head_size, data.cudnn_prefill_q_capacity,
+        data.cudnn_prefill_kv_capacity, scale, std::max(parameters.local_window_size, 0), std::is_same_v<T, BFloat16>,
+        /*host_lengths*/ host_seqlens != nullptr};
+    onnxruntime::cudnn_sdpa::run_prefill(prefill_params, data.cudnn_prefill_out, data.cudnn_prefill_q,
+                                         data.gathered_key, data.gathered_value, data.cudnn_prefill_seq_lens, s_q, s_kv,
+                                         static_cast<cudnnHandle_t>(data.cudnn_handle), ort_stream,
+                                         data.cudnn_allocator);
+    if (data.cudnn_prefill_out != data.output) {
+      CUDA_RETURN_IF_ERROR(
+          cudaMemcpyAsync(data.output, data.cudnn_prefill_out, rows_bytes, cudaMemcpyDeviceToDevice, stream));
+    }
+    DUMP_TENSOR_INIT();
+    DUMP_TENSOR("cudnn prefill output", data.output, parameters.token_count, parameters.num_heads,
+                parameters.head_size);
+    return Status::OK();
+  }
+}
+
 template <typename T, typename TCACHE>
 Status QkvToContext(
     const cudaDeviceProp& device_prop,
@@ -4159,6 +5012,8 @@ Status QkvToContext(
     attention_status = PagedXqaDecodeAttention(device_prop, stream, parameters, data, scale);
   } else if (data.use_cudnn_paged) {
     attention_status = CudnnPagedAttention(device_prop, ort_stream, parameters, data);
+  } else if (data.use_cudnn_prefill) {
+    attention_status = CudnnPrefillAttention(device_prop, ort_stream, parameters, data, scale);
   } else if (data.use_paged_decode) {
     attention_status = PagedDecodeAttention(device_prop, stream, parameters, data, scale);
 #if USE_FLASH_ATTENTION

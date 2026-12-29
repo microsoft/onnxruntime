@@ -124,6 +124,9 @@ struct GroupQueryAttentionParameters : AttentionParameters {
 
 // Parameters deduced from node attributes and inputs/outputs.
 struct PagedAttentionParameters : AttentionParameters {
+  // Row stride of a packed QKV query input: (num_heads + 2 * kv_num_heads) * head_size, plus num_heads * head_size
+  // when the output gate is packed after V ('output_gate_packed').
+  int packed_qkv_stride = 0;
   int kv_num_heads;            // number of heads of key or value
   int kv_hidden_size;          // hidden size of key or value
   int token_count;             // number of tokens in packed query

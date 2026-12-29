@@ -283,15 +283,14 @@ Status LaunchXQAPagedSpecDecKernel(
       head_size == 128 && kv_quant_type == XqaQuantType::kInt8;
   const bool h128_bf16_int4 =
       head_size == 128 && kv_quant_type == XqaQuantType::kInt4 && is_bf16;
-  const bool h256_bf16_int8 =
-      head_size == 256 && kv_quant_type == XqaQuantType::kInt8 && is_bf16;
+  const bool bf16_int8 = kv_quant_type == XqaQuantType::kInt8 && is_bf16;
   const bool valid_group =
       kv_num_heads > 0 && (num_heads == 6 * kv_num_heads ||
-                           (h256_bf16_int8 && num_heads == 16 * kv_num_heads));
+                           (bf16_int8 && num_heads == 16 * kv_num_heads));
   if (device_prop.major < 8 || !IsXQAPagedSpecDecHeadSizeSupported(head_size, kv_quant_type, is_bf16) ||
       (head_size == 128 && !h128_int8 && !h128_bf16_int4) || !valid_group) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
-                           "Speculative paged XQA requires SM80+, group size 6 (or 16 for H256 BF16/INT8), "
+                           "Speculative paged XQA requires SM80+, group size 6 (or 16 for BF16/INT8), "
                            "and H256, H128 INT8, or BF16 H128 INT4 query/cache geometry.");
   }
 

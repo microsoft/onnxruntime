@@ -3,6 +3,7 @@
 
 #ifndef ORT_MINIMAL_BUILD
 
+#include <cmath>
 #include <optional>
 #include <sstream>
 
@@ -647,6 +648,81 @@ TEST(MatMulNBits, Float16_4b_Accuracy4) {
   // and flaky failures.
   TestMatMulNBitsTyped<MLFloat16, 369, 6144, 2048, 32, 4>(0.2f, 0.03f);
 }
+
+// activation="swiglu" halves the output (N / 2 columns); only the CUDA execution provider implements it, so the CPU
+// kernel must refuse the node instead of producing the unfused projection.
+static void ExpectActivationRejectedByCpuKernel(std::vector<std::unique_ptr<IExecutionProvider>> eps) {
+  OpTester test("MatMulNBits", 1, kMSDomain);
+  test.AddAttribute<int64_t>("K", 32);
+  test.AddAttribute<int64_t>("N", 8);
+  test.AddAttribute<int64_t>("bits", 4);
+  test.AddAttribute<int64_t>("block_size", 32);
+  test.AddAttribute<std::string>("activation", "swiglu");
+  test.AddInput<float>("A", {1, 32}, std::vector<float>(32, 1.0f));
+  test.AddInput<uint8_t>("B", {8, 1, 16}, std::vector<uint8_t>(128, 0x88), true);
+  test.AddInput<float>("scales", {8, 1}, std::vector<float>(8, 1.0f), true);
+  test.AddOutput<float>("Y", {1, 4}, std::vector<float>(4, 0.0f));
+  test.Run(OpTester::ExpectResult::kExpectFailure, "only supported by the CUDA execution provider", {}, nullptr, &eps);
+}
+
+TEST(MatMulNBits, ActivationRejectedByCpuKernel) {
+  std::vector<std::unique_ptr<IExecutionProvider>> eps;
+  eps.push_back(DefaultCpuExecutionProvider());
+  ExpectActivationRejectedByCpuKernel(std::move(eps));
+}
+
+#if defined(USE_WEBGPU)
+// WebGPU must leave the node to the providers behind it when it partitions the graph, so the CPU kernel reports the
+// error: had WebGPU claimed the node, its own kernel constructor would fail the session.
+TEST(MatMulNBits, ActivationNotClaimedByWebGpu) {
+  std::vector<std::unique_ptr<IExecutionProvider>> eps;
+  eps.push_back(DefaultWebGpuExecutionProvider());
+  if (eps.back() == nullptr) {
+    GTEST_SKIP() << "WebGPU EP not available.";
+  }
+  eps.push_back(DefaultCpuExecutionProvider());
+  ExpectActivationRejectedByCpuKernel(std::move(eps));
+}
+
+#if defined(USE_CUDA) && USE_FPA_INTB_GEMM
+TEST(MatMulNBits, ActivationRunsOnCudaBehindWebGpu) {
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "MatMulNBits activation requires CUDA SM80+.";
+  }
+  std::vector<std::unique_ptr<IExecutionProvider>> eps;
+  eps.push_back(DefaultWebGpuExecutionProvider());
+  if (eps.back() == nullptr) {
+    GTEST_SKIP() << "WebGPU EP not available.";
+  }
+  eps.push_back(DefaultCudaExecutionProvider());
+
+  // Weight rows alternate 4 gate rows of 1 / K and 4 up rows of 2 / K, so every gate is 1 and every up is 2.
+  constexpr int64_t N = 64, K = 128, block_size = 32;
+  std::vector<uint8_t> b;
+  for (int64_t row = 0; row < N; ++row) {
+    b.insert(b.end(), static_cast<size_t>(K / 2), row % 8 < 4 ? uint8_t{0x99} : uint8_t{0xAA});
+  }
+  OpTester test("MatMulNBits", 1, kMSDomain);
+  test.AddAttribute<int64_t>("K", K);
+  test.AddAttribute<int64_t>("N", N);
+  test.AddAttribute<int64_t>("bits", 4);
+  test.AddAttribute<int64_t>("block_size", block_size);
+  test.AddAttribute<std::string>("activation", "swiglu");
+  test.AddInput<MLFloat16>("A", {1, K}, std::vector<MLFloat16>(K, MLFloat16(1.0f)));
+  test.AddInput<uint8_t>("B", {N, K / block_size, block_size / 2}, b, true);
+  test.AddInput<MLFloat16>("scales", {N, K / block_size},
+                           std::vector<MLFloat16>(N * K / block_size, MLFloat16(1.0f / K)), true);
+  test.AddOutput<MLFloat16>("Y", {1, N / 2},
+                            std::vector<MLFloat16>(N / 2, MLFloat16(2.0f / (1.0f + std::exp(-1.0f)))));
+  test.SetOutputAbsErr("Y", 2e-3f);
+  // Neither provider falls back to the CPU, which would reject the node.
+  SessionOptions so;
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBGemm, "1"));
+  test.Run(so, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+}
+#endif  // defined(USE_CUDA) && USE_FPA_INTB_GEMM
+#endif  // defined(USE_WEBGPU)
 
 TEST(MatMulNBits, LegacyShape_4b) {
   constexpr bool legacy_shape = true;

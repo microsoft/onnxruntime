@@ -17,6 +17,7 @@ namespace {
 
 using matmul_nbits_fusion_utils::GetFloatAttr;
 using matmul_nbits_fusion_utils::GetIntAttr;
+using matmul_nbits_fusion_utils::HasFusedActivation;
 using matmul_nbits_fusion_utils::HasInput;
 using matmul_nbits_fusion_utils::HasProducedOutput;
 using matmul_nbits_fusion_utils::IsSupportedSimplifiedLayerNormalization;
@@ -83,7 +84,7 @@ bool IsMatMulNBitsWithoutZeroPointOrGroupIdx(const Node& node) {
            GetIntAttr(node, "lora_block_size", 32) == 32;
   }
   return graph_utils::IsSupportedOptypeVersionAndDomain(node, "MatMulNBits", {1}, kMSDomain) &&
-         !HasInput(node, 3) && !HasInput(node, 4);
+         !HasInput(node, 3) && !HasInput(node, 4) && !HasFusedActivation(node);
 }
 
 bool IsSupportedQuickGelu(const Node& node) {

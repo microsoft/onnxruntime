@@ -52,6 +52,8 @@ struct MatMulNBitsMemoryEstimateOptions {
   std::optional<std::string_view> dequant_gemm_min_m = std::nullopt;
   // ep.cuda.matmul_nbits_w8a8_prefill; unset falls back to ORT_MATMUL_NBITS_W8A8_PREFILL.
   std::optional<std::string_view> w8a8_prefill = std::nullopt;
+  // ep.cuda.matmul_nbits_fp8_prefill; unset falls back to ORT_MATMUL_NBITS_FP8_PREFILL.
+  std::optional<std::string_view> fp8_prefill = std::nullopt;
 };
 
 // Product of all input-A dimensions except the final K dimension. A known zero takes precedence
