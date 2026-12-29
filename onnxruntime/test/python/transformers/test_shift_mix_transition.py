@@ -134,6 +134,33 @@ class TestShiftMixTransition(unittest.TestCase):
                         atol = ulp * np.abs(want[index]).max()
                         np.testing.assert_allclose(got[index], want[index], rtol=0, atol=atol, err_msg=name)
 
+    def test_narrow_groups_and_many_rows(self):
+        # A constant mix_weight is transposed at session creation, and one thread block handles up to 16 rows of a group. The other
+        # inputs take the separate kernels of a mix_weight that is not constant; both have to agree.
+        rng = np.random.default_rng(3)
+        elem_type = TensorProto.BFLOAT16
+        for rows, block, hidden, groups in ((16, 16, 2048, 128), (32, 16, 2048, 128), (16, 4, 1536, 96), (20, 4, 2048, 128), (48, 24, 512, 64)):
+            with self.subTest(rows=rows, block=block, hidden=hidden, groups=groups):
+
+                def value(*shape, scale=1.0):
+                    return _round((rng.standard_normal(shape) * scale).astype(np.float32), elem_type)
+
+                feeds = {
+                    "residual": value(rows, hidden),
+                    "norm_weight": value(hidden),
+                    "block_output": value(rows, hidden),
+                    "finish_mix": value(rows, 2, hidden),
+                    "mix_weight": value(hidden, 4 * groups, scale=0.02),
+                    "base_mix": value(1, 1, 4, groups, hidden // groups),
+                }
+                want = _reference(feeds, elem_type, block)
+                for constant in (True, False):
+                    got = self._run(feeds, elem_type, block, constant)
+                    np.testing.assert_array_equal(got[1], want[1], err_msg="residual_out")
+                    for index, name in ((0, "output"), (2, "finish_mix_out")):
+                        atol = 2.0**-7 * np.abs(want[index]).max()
+                        np.testing.assert_allclose(got[index], want[index], rtol=0, atol=atol, err_msg=name)
+
     def test_rows_per_block_overrides_the_attribute(self):
         rng = np.random.default_rng(2)
         hidden, groups, elem_type = 512, 8, TensorProto.BFLOAT16

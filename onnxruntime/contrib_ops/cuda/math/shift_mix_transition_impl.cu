@@ -37,6 +37,25 @@ __device__ __forceinline__ Vec<T> Load(const T* p) {
   return r;
 }
 
+// A load that is issued where it is written. The compiler sinks ordinary loads of read-only memory to their first use, also past
+// GridWait, and then they wait for one another.
+template <bool kAligned, typename T>
+__device__ __forceinline__ Vec<T> LoadNow(const T* p) {
+  if constexpr (kAligned) {
+    uint4 v;
+    asm volatile("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return *reinterpret_cast<const Vec<T>*>(&v);
+  } else {
+    return Load<false>(p);
+  }
+}
+
+__device__ __forceinline__ float LoadNow(const float* p) {
+  float v;
+  asm volatile("ld.global.f32 %0, [%1];" : "=f"(v) : "l"(p));
+  return v;
+}
+
 template <bool kAligned, typename T>
 __device__ __forceinline__ void Store(T* p, const Vec<T>& r) {
   if constexpr (kAligned) {
@@ -172,6 +191,192 @@ __global__ void __launch_bounds__(kThreads)
   }
 }
 
+// The running residual and the inverse RMS of its rows, one block per row: FinishNormKernel without the normalized row.
+template <typename T, bool kAligned>
+__global__ void __launch_bounds__(kThreads)
+    FinishKernel(const T* __restrict__ block_output, const T* __restrict__ finish_mix, const T* __restrict__ residual,
+                 T* __restrict__ residual_out, float* __restrict__ inverse_rms, int hidden, int block_length,
+                 float epsilon) {
+  onnxruntime::cuda::GridLaunchDependents();
+  onnxruntime::cuda::GridWait();
+  const int row = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int column = tid * kVector;
+  const int64_t base = static_cast<int64_t>(row) * hidden;
+  const float inverse_width = 1.0f / static_cast<float>(hidden);
+  float square = 0.0f;
+  if (column < hidden) {
+    Vec<T> sum = Load<kAligned>(residual + base + column);
+    if (block_output != nullptr) {
+      const Vec<T> x = Load<kAligned>(block_output + base + column);
+      const Vec<T> shifted = row % block_length != 0 ? Load<kAligned>(block_output + base - hidden + column) : Zero<T>();
+      const Vec<T> c0 = Load<kAligned>(finish_mix + 2 * base + column);
+      const Vec<T> c1 = Load<kAligned>(finish_mix + 2 * base + hidden + column);
+#pragma unroll
+      for (int e = 0; e < kVector; ++e) {
+        sum.v[e] = static_cast<T>(F(sum.v[e]) + F(Mix(x.v[e], c0.v[e], shifted.v[e], c1.v[e])));
+      }
+    }
+    Store<kAligned>(residual_out + base + column, sum);
+#pragma unroll
+    for (int e = 0; e < kVector; ++e) square += (inverse_width * F(sum.v[e])) * F(sum.v[e]);
+  }
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) square += __shfl_xor_sync(0xffffffffu, square, offset);
+  __shared__ float partial[kThreads / 32];
+  if ((tid & 31) == 0) partial[tid >> 5] = square;
+  __syncthreads();
+  if (tid == 0) {
+    float mean = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kThreads / 32; ++w) mean += partial[w];
+    inverse_rms[row] = rsqrtf(mean + epsilon);
+  }
+}
+
+constexpr int kFusedRows = 16;                               // per thread block
+constexpr int kWarpRows = 4;                                 // warps 2 i and 2 i + 1 multiply rows 4 i to 4 i + 3 of these
+constexpr int kFusedSteps = kMaxFusedHidden / kVector / 64;  // vectors of a row per thread: two warps share it
+
+// Norm, projection and mix of one group of columns; see LaunchFused.
+template <typename T, bool kAligned>
+__global__ void __launch_bounds__(kThreads)
+    NormMixKernel(const T* __restrict__ residual, const float* __restrict__ inverse_rms, const T* __restrict__ norm_weight,
+                  const T* __restrict__ packed_mix, const T* __restrict__ base_mix, T* __restrict__ output,
+                  T* __restrict__ finish_mix_out, int rows, int hidden, int groups, int block_length) {
+  onnxruntime::cuda::GridLaunchDependents();
+  const int group = static_cast<int>(blockIdx.x);
+  const int first_row = static_cast<int>(blockIdx.y) * kFusedRows;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int vectors = hidden / kVector;
+  const int width = hidden / groups;
+  const int own_vectors = width / kVector;
+  static_assert(kFusedRows * kMaxFusedWidth / kVector <= kThreads, "one thread per vector of the group's columns");
+
+  // The constants arrive while the previous kernels still run. No load of this kernel sits behind a branch (indices are clamped,
+  // and what a clamped one brings in is multiplied by zero or not stored), so all of a phase are in flight together.
+  const int slot = ((warp & 1) << 5) + lane;
+  Vec<T> norm[kFusedSteps];
+  Vec<T> weight[kFusedSteps][4];
+  int column[kFusedSteps];
+#pragma unroll
+  for (int i = 0; i < kFusedSteps; ++i) {
+    const int q = slot + 64 * i;
+    column[i] = min(q, vectors - 1) * kVector;
+    norm[i] = LoadNow<kAligned>(norm_weight + column[i]);
+#pragma unroll
+    for (int tap = 0; tap < 4; ++tap) {
+      weight[i][tap] = LoadNow<kAligned>(packed_mix + static_cast<int64_t>(4 * group + tap) * hidden + column[i]);
+    }
+  }
+  // This thread's vector of the group's own columns, for the last phase.
+  const int own_row = tid / own_vectors;
+  const bool active = own_row < kFusedRows && first_row + own_row < rows;
+  const int row = min(first_row + own_row, rows - 1);
+  const int own_column = group * width + tid % own_vectors * kVector;
+  const bool has_previous = row % block_length != 0;
+  const int previous_row = has_previous ? row - 1 : row;
+  const Vec<T> own_norm = LoadNow<kAligned>(norm_weight + own_column);
+  Vec<T> mix[4];
+#pragma unroll
+  for (int tap = 0; tap < 4; ++tap) mix[tap] = LoadNow<kAligned>(base_mix + static_cast<int64_t>(tap) * hidden + own_column);
+  onnxruntime::cuda::GridWait();
+
+  Vec<T> x[kWarpRows][kFusedSteps];
+#pragma unroll
+  for (int r = 0; r < kWarpRows; ++r) {
+    const int64_t base = static_cast<int64_t>(min(first_row + (warp >> 1) * kWarpRows + r, rows - 1)) * hidden;
+#pragma unroll
+    for (int i = 0; i < kFusedSteps; ++i) x[r][i] = LoadNow<kAligned>(residual + base + column[i]);
+  }
+  const Vec<T> own = LoadNow<kAligned>(residual + static_cast<int64_t>(row) * hidden + own_column);
+  const Vec<T> previous = LoadNow<kAligned>(residual + static_cast<int64_t>(previous_row) * hidden + own_column);
+  const float scale = LoadNow(inverse_rms + row);
+  const float previous_scale = LoadNow(inverse_rms + previous_row) * (has_previous ? 1.0f : 0.0f);
+
+  float sum[kWarpRows][4]{};
+#pragma unroll
+  for (int i = 0; i < kFusedSteps; ++i) {
+    const float valid = slot + 64 * i < vectors ? 1.0f : 0.0f;
+#pragma unroll
+    for (int e = 0; e < kVector; ++e) {
+      const float n = F(norm[i].v[e]) * valid;
+      float value[kWarpRows];
+#pragma unroll
+      for (int r = 0; r < kWarpRows; ++r) value[r] = F(x[r][i].v[e]);
+#pragma unroll
+      for (int tap = 0; tap < 4; ++tap) {
+        const float w = n * F(weight[i][tap].v[e]);
+#pragma unroll
+        for (int r = 0; r < kWarpRows; ++r) sum[r][tap] += value[r] * w;
+      }
+    }
+  }
+  // Sums over the lanes: two halvings leave every lane with one row, then its eight lanes add up.
+  const bool upper = (lane & 16) != 0;
+  const bool odd = (lane & 8) != 0;
+  float half_sum[2][4];
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+#pragma unroll
+    for (int tap = 0; tap < 4; ++tap) {
+      const float keep = upper ? sum[r + 2][tap] : sum[r][tap];
+      const float give = upper ? sum[r][tap] : sum[r + 2][tap];
+      half_sum[r][tap] = keep + __shfl_xor_sync(0xffffffffu, give, 16);
+    }
+  }
+  float row_sum[4];
+#pragma unroll
+  for (int tap = 0; tap < 4; ++tap) {
+    const float keep = odd ? half_sum[1][tap] : half_sum[0][tap];
+    const float give = odd ? half_sum[0][tap] : half_sum[1][tap];
+    row_sum[tap] = keep + __shfl_xor_sync(0xffffffffu, give, 8);
+#pragma unroll
+    for (int offset = 4; offset > 0; offset >>= 1) row_sum[tap] += __shfl_xor_sync(0xffffffffu, row_sum[tap], offset);
+  }
+  __shared__ float projection[2][kFusedRows][4];
+  if ((lane & 7) == 0) {
+    const int r = (warp >> 1) * kWarpRows + (upper ? 2 : 0) + (odd ? 1 : 0);
+#pragma unroll
+    for (int tap = 0; tap < 4; ++tap) projection[warp & 1][r][tap] = row_sum[tap];
+  }
+  __syncthreads();
+  if (!active) return;
+
+#pragma unroll
+  for (int tap = 0; tap < 4; ++tap) {
+    const float c = F(static_cast<T>((projection[0][own_row][tap] + projection[1][own_row][tap]) * scale));
+#pragma unroll
+    for (int e = 0; e < kVector; ++e) mix[tap].v[e] = static_cast<T>(F(mix[tap].v[e]) + c);
+  }
+  Vec<T> y;
+#pragma unroll
+  for (int e = 0; e < kVector; ++e) {
+    const T normed = static_cast<T>(F(own_norm.v[e]) * (F(own.v[e]) * scale));
+    const T shifted = static_cast<T>(F(own_norm.v[e]) * (F(previous.v[e]) * previous_scale));
+    y.v[e] = Mix(normed, mix[0].v[e], shifted, mix[1].v[e]);
+  }
+  const int64_t at = static_cast<int64_t>(row) * hidden + own_column;
+  Store<kAligned>(output + at, y);
+  if (finish_mix_out != nullptr) {
+    const int64_t finish = at + static_cast<int64_t>(row) * hidden;
+    Store<kAligned>(finish_mix_out + finish, mix[2]);
+    Store<kAligned>(finish_mix_out + finish + hidden, mix[3]);
+  }
+}
+
+// [hidden, 4 * groups] to [groups, 4, hidden].
+template <typename T>
+__global__ void PackMixKernel(const T* __restrict__ mix_weight, T* __restrict__ packed_mix, int hidden, int groups) {
+  const int target = static_cast<int>(blockIdx.x);  // 4 * group + tap
+  for (int k = static_cast<int>(threadIdx.x); k < hidden; k += static_cast<int>(blockDim.x)) {
+    packed_mix[static_cast<int64_t>(target) * hidden + k] =
+        mix_weight[static_cast<int64_t>(k) * 4 * groups + (target & 3) * groups + (target >> 2)];
+  }
+}
+
 template <auto kKernel>
 bool Programmatic(bool requested) {
   if (!requested) return false;
@@ -237,10 +442,47 @@ Status LaunchPrepare(cudaStream_t stream, const T* normed, const T* projection, 
                 : launch(Kernel<PrepareKernel<T, false, kMaxVectors>>{});
 }
 
+template <typename T>
+Status LaunchPackMix(cudaStream_t stream, const T* mix_weight, T* packed_mix, int hidden, int groups) {
+  PackMixKernel<T><<<dim3(4 * groups), dim3(kThreads), 0, stream>>>(mix_weight, packed_mix, hidden, groups);
+  return CUDA_CALL(cudaGetLastError());
+}
+
+template <typename T, bool kAligned>
+Status LaunchFusedKernels(cudaStream_t stream, const T* block_output, const T* finish_mix, const T* residual,
+                          const T* norm_weight, const T* packed_mix, const T* base_mix, T* output, T* residual_out,
+                          T* finish_mix_out, float* inverse_rms, int rows, int hidden, int groups, int block_length,
+                          float epsilon, bool programmatic) {
+  ORT_RETURN_IF_ERROR((LaunchRows<FinishKernel<T, kAligned>>(stream, rows, programmatic, block_output, finish_mix, residual,
+                                                             residual_out, inverse_rms, hidden, block_length, epsilon)));
+  constexpr auto kernel = NormMixKernel<T, kAligned>;
+  onnxruntime::cuda::PreferSharedMemory<kernel>();
+  CUDA_RETURN_IF_ERROR(onnxruntime::cuda::LaunchKernel(
+      kernel, dim3(groups, (rows + kFusedRows - 1) / kFusedRows), dim3(kThreads), stream, Programmatic<kernel>(programmatic),
+      residual_out, inverse_rms, norm_weight, packed_mix, base_mix, output, finish_mix_out, rows, hidden, groups,
+      block_length));
+  return Status::OK();
+}
+
+template <typename T>
+Status LaunchFused(cudaStream_t stream, const T* block_output, const T* finish_mix, const T* residual, const T* norm_weight,
+                   const T* packed_mix, const T* base_mix, T* output, T* residual_out, T* finish_mix_out, float* inverse_rms,
+                   int rows, int hidden, int groups, int block_length, float epsilon, bool programmatic) {
+  const auto launch = Aligned(block_output, finish_mix, residual, norm_weight, packed_mix, base_mix, output, residual_out,
+                              finish_mix_out)
+                          ? LaunchFusedKernels<T, true>
+                          : LaunchFusedKernels<T, false>;
+  return launch(stream, block_output, finish_mix, residual, norm_weight, packed_mix, base_mix, output, residual_out,
+                finish_mix_out, inverse_rms, rows, hidden, groups, block_length, epsilon, programmatic);
+}
+
 #define INSTANTIATE(T)                                                                                             \
   template Status LaunchFinishNorm<T>(cudaStream_t, const T*, const T*, const T*, const T*, T*, T*, int, int, int, \
                                       float, bool);                                                                \
-  template Status LaunchPrepare<T>(cudaStream_t, const T*, const T*, const T*, T*, T*, int, int, int, int, bool);
+  template Status LaunchPrepare<T>(cudaStream_t, const T*, const T*, const T*, T*, T*, int, int, int, int, bool);  \
+  template Status LaunchPackMix<T>(cudaStream_t, const T*, T*, int, int);                                          \
+  template Status LaunchFused<T>(cudaStream_t, const T*, const T*, const T*, const T*, const T*, const T*, T*, T*, \
+                                 T*, float*, int, int, int, int, float, bool);
 INSTANTIATE(half)
 INSTANTIATE(__nv_bfloat16)
 #undef INSTANTIATE
