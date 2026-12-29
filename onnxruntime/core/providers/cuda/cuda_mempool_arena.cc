@@ -77,9 +77,13 @@ CudaMempoolArena::CudaMempoolArena(const OrtMemoryInfo& memory_info,
 
   // Intentionally DO NOT call cudaDeviceSetMemPool(device_id_, pool_);
   // All allocations explicitly target this pool via cudaMallocFromPoolAsync.
+
+  RegisterCudaStreamObserver(*this);
 }
 
 CudaMempoolArena::~CudaMempoolArena() {
+  UnregisterCudaStreamObserver(*this);
+
   // 1) Best-effort: enqueue frees for any remaining allocations on their recorded streams.
   //    No locking by design: destruction implies no concurrent access.
   for (auto& kv : alloc_map_) {
@@ -213,19 +217,17 @@ void CudaMempoolArena::Free(void* p) {
   }
 }
 
-void CudaMempoolArena::ReleaseStreamBuffers(Stream* stream) {
+void CudaMempoolArena::OnStreamRetired(cudaStream_t stream) noexcept {
   constexpr const cudaStream_t kDefaultStream = static_cast<cudaStream_t>(0);
-  const cudaStream_t s = ResolveCudaStream(stream);
-  if (s == kDefaultStream) return;
 
   std::lock_guard<std::mutex> lock(mutex_);
-  auto it = stream_map_.find(s);
+  auto it = stream_map_.find(stream);
   if (it == stream_map_.end()) return;
 
-  // The run may have skipped synchronization, and ORT's streams are non-blocking, so the default
+  // Runs may have skipped synchronization, and ORT's streams are non-blocking, so the default
   // stream does not wait for them implicitly. Do this before a Free() can see the new records.
   ScopedCudaDevice device_scope(this->Info().device.Id());
-  OrderDefaultStreamAfter(s);
+  OrderDefaultStreamAfter(stream);
 
   const InlinedHashSet<void*> ptrs = std::move(it->second);
   stream_map_.erase(it);

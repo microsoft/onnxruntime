@@ -4,7 +4,10 @@
 #include "core/providers/cuda/cuda_stream_handle.h"
 #include "core/providers/cuda/cuda_common.h"
 #include "core/providers/cuda/cudnn_loader.h"
+#include "core/common/inlined_containers.h"
 #include "core/common/spin_pause.h"
+
+#include <mutex>
 
 namespace onnxruntime {
 
@@ -96,6 +99,42 @@ CudaStream::CudaStream(cudaStream_t stream,
 #endif
 }
 
+namespace {
+
+struct CudaStreamObservers {
+  std::mutex mutex;
+  InlinedHashSet<CudaStreamObserver*> observers;
+};
+
+CudaStreamObservers& GetCudaStreamObservers() {
+  // Leaked on purpose: arenas and streams can be destroyed during static destruction.
+  static auto* instance = new CudaStreamObservers();
+  return *instance;
+}
+
+}  // namespace
+
+void RegisterCudaStreamObserver(CudaStreamObserver& observer) {
+  auto& registry = GetCudaStreamObservers();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  registry.observers.insert(&observer);
+}
+
+void UnregisterCudaStreamObserver(CudaStreamObserver& observer) {
+  auto& registry = GetCudaStreamObservers();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  registry.observers.erase(&observer);
+}
+
+void NotifyCudaStreamRetired(cudaStream_t stream) noexcept {
+  auto& registry = GetCudaStreamObservers();
+  // Held during the calls, so that an observer cannot be destroyed while it is being notified.
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  for (auto* observer : registry.observers) {
+    observer->OnStreamRetired(stream);
+  }
+}
+
 CudaStream::~CudaStream() {
   ORT_IGNORE_RETURN_VALUE(CleanUpOnRunEnd());
 #ifndef USE_CUDA_MINIMAL
@@ -105,8 +144,10 @@ CudaStream::~CudaStream() {
       cudnnDestroy(cudnn_handle_);
     }
     auto* handle = GetHandle();
-    if (handle)
+    if (handle) {
+      NotifyCudaStreamRetired(static_cast<cudaStream_t>(handle));
       cudaStreamDestroy(static_cast<cudaStream_t>(handle));
+    }
   }
 #endif
 }

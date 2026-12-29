@@ -761,6 +761,8 @@ typedef struct OrtCUDAProviderOptions {
 
   /** \brief User provided compute stream.
    *   If provided, please set `has_user_compute_stream` to 1.
+   *   It must stay valid until the session is released. If the arena uses a CUDA memory pool
+   *   (`use_cuda_mempool`), it must also stay valid until all outputs of the session's runs are released.
    */
   void* user_compute_stream;
 

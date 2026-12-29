@@ -56,6 +56,24 @@ struct CudaStream : Stream {
   const CUDAExecutionProviderInfo ep_info_;
 };
 
+// Told when ORT is about to destroy a CUDA stream it owns, so that nothing keeps using the handle.
+// Streams provided by the user are never reported.
+class CudaStreamObserver {
+ public:
+  // `stream` is still valid during the call, and no further work will be queued on it.
+  virtual void OnStreamRetired(cudaStream_t stream) noexcept = 0;
+
+ protected:
+  ~CudaStreamObserver() = default;
+};
+
+// An observer has to be unregistered before it is destroyed. Neither may be called from OnStreamRetired().
+void RegisterCudaStreamObserver(CudaStreamObserver& observer);
+void UnregisterCudaStreamObserver(CudaStreamObserver& observer);
+
+// Call right before cudaStreamDestroy().
+void NotifyCudaStreamRetired(cudaStream_t stream) noexcept;
+
 void RegisterCudaStreamHandles(IStreamCommandHandleRegistry& stream_handle_registry,
                                const OrtDevice::DeviceType device_type,
                                AllocatorPtr cpu_allocator,

@@ -31,7 +31,8 @@ namespace cuda {
  *   caller-provided stream. The allocation stream is recorded for ordered free.
  * - `Free()` enqueue **`cudaFreeAsync()`** on the recorded stream to
  *   respect CUDA's stream-ordered semantics.
- * - `ReleaseStreamBuffers()`, called at the end of a run, re-records live allocations on stream 0.
+ * - When ORT is about to destroy a stream it owns, allocations still live on it are re-recorded on stream 0.
+ *   A stream provided by the user has to outlive the allocations made on it.
  * - `Shrink()` trims the pool with **`cudaMemPoolTrimTo(bytes_to_keep)`** and right-sizes the book-keeping maps
  *   under lock.
  *
@@ -48,7 +49,7 @@ namespace cuda {
  *
  * @note The allocator **does not** set the device default mempool and **does not** switch the current device.
  */
-class CudaMempoolArena final : public IArena {
+class CudaMempoolArena final : public IArena, private CudaStreamObserver {
  public:
   /**
    * @brief Construct a `CudaMempoolArena` with a private CUDA mempool.
@@ -114,12 +115,11 @@ class CudaMempoolArena final : public IArena {
 
   // -------- IArena overrides --------
 
-  /**
-   * @brief Move the allocations still live on @p stream to the legacy default stream (0).
-   * The memory is not freed, since live OrtValues such as run outputs may still own it. They can also
-   * outlive the session and with it @p stream, so their eventual `Free()` must not use that stream.
-   */
-  void ReleaseStreamBuffers(Stream* stream) override;
+  // ReleaseStreamBuffers() is intentionally not implemented. It is called at the end of every run and
+  // subgraph execution, when live OrtValues may still own memory allocated on the stream, and when
+  // others may still be queuing work on the same native stream: a concurrent run or the parent graph on
+  // an EP level unified stream, or the user on a stream they provided. The frees have to stay ordered
+  // after that work, so allocations stay on their stream until it is retired.
 
   /**
    * @brief Trim the pool to `bytes_to_keep_on_shrink_` (configured at construction) using `cudaMemPoolTrimTo()`.
@@ -135,6 +135,10 @@ class CudaMempoolArena final : public IArena {
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(CudaMempoolArena);
 
  private:
+  /// Move the allocations still live on @p stream to the legacy default stream (0). Run outputs can
+  /// outlive the session that owns the stream, and their `Free()` must not use a destroyed stream.
+  void OnStreamRetired(cudaStream_t stream) noexcept override;
+
   /// Convert ORT `Stream*` to native `cudaStream_t`; null means legacy default (0).
   static cudaStream_t ResolveCudaStream(Stream* stream) noexcept;
 
