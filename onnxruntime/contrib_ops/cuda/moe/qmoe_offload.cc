@@ -7989,6 +7989,42 @@ Status QMoEOffload::TryEvictElasticBytesImpl(size_t min_bytes_to_free, int32_t l
     InlinedVector<int> next_expert_slot = expert_slot_;
 
     const int new_res_cap = std::max(0, static_cast<int>(target_phys) - spare_slots_ - dummy_slots_);
+    const bool keep_most_used = !logical && !deterministic_replay_ && !host_complement_mode_;
+    if (keep_most_used) {
+      // Promotions put the experts that are in use now into the tail. Before it goes, they take the place of less used
+      // ones that stay.
+      InlinedVector<int> kept, leaving;
+      for (int s = 0; s < physical_slots_; ++s) {
+        if (slot_expert_[s] >= 0) (s < target_phys ? kept : leaving).push_back(s);
+      }
+      const auto score = [&](int s) { return expert_score_[slot_expert_[s]]; };
+      std::stable_sort(kept.begin(), kept.end(), [&](int a, int b) { return score(a) < score(b); });
+      std::stable_sort(leaving.begin(), leaving.end(), [&](int a, int b) { return score(a) > score(b); });
+      const float margin = static_cast<float>(resident_margin_percent_) / 100.0f;
+      uint8_t* slab = resident_slab_.get();
+      for (size_t i = 0; i < std::min(kept.size(), leaving.size()); ++i) {
+        const int from = leaving[i], to = kept[i];
+        if (score(from) <= score(to) * margin) break;
+        bool copied = true;
+        for (size_t bank = 0; bank < resident_bank_bytes_.size() && copied; ++bank) {
+          uint8_t* base = slab + resident_bank_offsets_[bank];
+          const size_t bytes = resident_bank_bytes_[bank];
+          copied = cudaMemcpyAsync(base + to * bytes, base + from * bytes, bytes, cudaMemcpyDeviceToDevice, nullptr) ==
+                   cudaSuccess;
+        }
+        // No kernel runs now and the slot table reaches the device below, so nothing reads a slot that is half written.
+        next_expert_slot[slot_expert_[to]] = -1;
+        next_expert_slot[slot_expert_[from]] = copied ? to : -1;
+        next_slot_expert[to] = copied ? slot_expert_[from] : -1;
+        next_slot_expert[from] = -1;
+        if (!copied) break;
+      }
+      dev_sync_err = cudaDeviceSynchronize();
+      if (dev_sync_err != cudaSuccess) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "QMoEOffload device sync failed after moving experts: ",
+                               cudaGetErrorString(dev_sync_err));
+      }
+    }
     for (int s = target_phys; s < physical_slots_; ++s) {
       const int exp = next_slot_expert[s];
       if (exp >= 0 && exp < num_experts_) {
@@ -8004,7 +8040,7 @@ Status QMoEOffload::TryEvictElasticBytesImpl(size_t min_bytes_to_free, int32_t l
     while (occupied > new_res_cap) {
       int victim_s = -1;
       float worst_score = std::numeric_limits<float>::infinity();
-      for (int s = std::max(0, core_resident_slots_); s < target_phys; ++s) {
+      for (int s = keep_most_used ? 0 : std::max(0, core_resident_slots_); s < target_phys; ++s) {
         const int exp = next_slot_expert[s];
         if (exp >= 0 && exp < num_experts_) {
           const float sc = expert_score_[exp];

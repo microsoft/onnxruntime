@@ -6684,6 +6684,46 @@ with tempfile.TemporaryDirectory() as directory:
             self.assertGreater(promotions[0], 0)
             self.assertGreater(promotions[12], 0)
 
+    def test_v4_elastic_eviction_keeps_the_promoted_experts(self):
+        # Promotions put the experts in use into the elastic tail. Evicting the tail must not send those to the CPU while
+        # experts that nothing uses stay on the GPU.
+        num_experts, slot_bytes, used = 32, 13832, [28, 29]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model_path = _build_canonical_nvfp4_qmoe_model(tmpdir, num_layers=1, num_experts=num_experts, top_k=2)
+            reference = self._make_session(model_path, {"session.moe.offload.mode": "disabled"})
+
+            def cold_routes(steps_after_eviction: int) -> int:
+                evict = ort.RunOptions()
+                evict.add_run_config_entry("ep.cuda.qmoe_elastic_reclaim_bytes", str(1 << 40))
+                with (
+                    mock.patch.dict(os.environ, {"ORT_QMOE_SHARED_CPU_TIMING": "1"}),
+                    _capture_native_stderr() as captured,
+                ):
+                    sess = self._make_session(
+                        model_path,
+                        {
+                            "session.moe.offload.mode": "required",
+                            "session.moe.offload.placement": "adaptive",
+                            "session.moe.offload.device_expert_bytes": str(2 * num_experts * 4 + 24 * slot_bytes),
+                            "session.moe.offload.elastic_reclaim_bytes": str(12 * slot_bytes),
+                        },
+                    )
+                    rng = np.random.default_rng(94)
+                    for step in range(200 + steps_after_eviction):
+                        x = rng.standard_normal((2, 128), dtype=np.float32) * 0.5
+                        router = np.full((2, num_experts), -10.0, dtype=np.float32)
+                        router[:, used] = [3.0, 2.0]
+                        actual = self._run_bf16(sess, x, router, run_options=evict if step == 200 else None)
+                        if step >= 200:
+                            self._assert_parity(self._run_bf16(reference, x, router), actual, f"step={step}")
+                    del sess
+                    gc.collect()
+                return _cpu_path_route_rows(captured[0])[0][2]
+
+            before = cold_routes(0)
+            self.assertLess(before, 400, "the experts in use were not promoted")
+            self.assertEqual(cold_routes(20), before)
+
     def test_v4_elastic_reclaim_api_symbols_in_cuda_provider_libraries(self):
         # Verify OrtCudaMoeTrySetDeviceElasticReclaimBytes (OrtErrorCode return) and
         # OrtCudaMoeSetDeviceElasticReclaimBytes (uint64_t return) can be loaded and invoked
