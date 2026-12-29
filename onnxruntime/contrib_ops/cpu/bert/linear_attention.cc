@@ -106,6 +106,8 @@ Status LinearAttention<T>::Compute(OpKernelContext* context) const {
   const int64_t batch_size = query_shape[0];
   const int64_t seq_len = query_shape[1];
   const int64_t query_hidden = query_shape[2];
+  ORT_RETURN_IF_NOT(batch_size <= std::numeric_limits<int>::max() && seq_len <= std::numeric_limits<int>::max(),
+                    "batch size and sequence length must be <= INT_MAX");
 
   // ==== Determine d_k and d_v ====
   ORT_RETURN_IF_NOT(key_tensor != nullptr && value_tensor != nullptr,
