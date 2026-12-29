@@ -41,7 +41,7 @@ provider into its WebAssembly module.
 | Built-in EP | The WebGPU EP compiled into the ORT binary as an internal execution provider |
 | Plugin EP | The WebGPU EP built on the plugin EP API, either as a shared library loaded at runtime or statically linked into the host |
 | EP API adapter | Headers under `include/onnxruntime/ep/adapter/` that let kernels written against ORT's internal kernel-authoring types build as a plugin EP. Code isolation removes WebGPU's dependence on it |
-| Staging root | `plugin-ep-webgpu/`, the in-tree directory the provider is consolidated into before the move |
+| Staging root | `plugin-ep-webgpu/`, the in-tree directory the provider is consolidated into before the source transfer |
 
 The WebGPU build modes are:
 
@@ -86,7 +86,7 @@ Dropping a consumer requires an explicit compatibility decision rather than sile
 
 ## Sequencing
 
-Most work proceeds concurrently, but one sequence determines the end date:
+Most work proceeds concurrently. The main dependencies are:
 
 ```mermaid
 graph LR
@@ -101,9 +101,8 @@ graph LR
 Code isolation replaces the internal kernel-authoring types the provider is written against, so the WebGPU EP no longer
 depends on the EP API adapter. After that, the provider can be built only as a plugin EP, and the built-in EP build
 goes away. Every consumer must already be off the built-in EP by then: `onnxruntime-web` through static plugin
-registration, and the other consumers through separate plugin packages. Moving the sources into the staging root is
-not blocked by either; removing the adapter dependence is. Source transfer then waits on the staging root being
-independently buildable.
+registration, and the other consumers through separate plugin packages. Source transfer then waits on the staging root
+being independently buildable.
 
 The other convergence points between workstreams:
 
