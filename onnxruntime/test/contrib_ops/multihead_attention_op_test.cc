@@ -20,18 +20,22 @@ namespace test {
 
 #if USE_MEMORY_EFFICIENT_ATTENTION
 static void TestMeaDifferentHeadSizeBuckets(int qk_head_size, int v_head_size) {
-  constexpr int kSeq = 64;
+  // The kernel accumulates the output over tiles of 128 keys. Each tile has its own logit and value, so that dropping,
+  // repeating or not rescaling the partial result of the first tile changes the output.
+  constexpr int kTileKeys = 128;
+  constexpr int kSeq = 2 * kTileKeys;
   SCOPED_TRACE(::testing::Message() << "QK=" << qk_head_size << " V=" << v_head_size);
   std::vector<float> q(kSeq * qk_head_size, 0.0f);
   std::vector<float> k(kSeq * qk_head_size, 0.0f);
   std::vector<float> v(kSeq * v_head_size, 0.0f);
   for (int s = 0; s < kSeq; ++s) {
+    const float tile = static_cast<float>(s / kTileKeys);
     for (int h = v_head_size; h < qk_head_size; ++h) {
       q[s * qk_head_size + h] = 1.0f;
-      k[s * qk_head_size + h] = s >= kSeq / 2 ? 1.0f : 0.0f;
+      k[s * qk_head_size + h] = tile;
     }
     for (int h = 0; h < v_head_size; ++h) {
-      v[s * v_head_size + h] = s >= kSeq / 2 ? 1.0f : 0.0f;
+      v[s * v_head_size + h] = 1.0f + 2.0f * tile;
     }
   }
 
@@ -41,12 +45,18 @@ static void TestMeaDifferentHeadSizeBuckets(int qk_head_size, int v_head_size) {
   test.AddInput<MLFloat16>("query", {1, kSeq, qk_head_size}, ToFloat16(q));
   test.AddInput<MLFloat16>("key", {1, kSeq, qk_head_size}, ToFloat16(k));
   test.AddInput<MLFloat16>("value", {1, kSeq, v_head_size}, ToFloat16(v));
-  std::vector<float> expected(kSeq * v_head_size, 1.0f / (1.0f + std::exp(-1.0f)));
+  // Half of the keys have logit 0 and value 1, the other half logit 1 and value 3.
+  const float e = std::exp(1.0f);
+  std::vector<float> expected(kSeq * v_head_size, (1.0f + 3.0f * e) / (1.0f + e));
   test.AddOutput<MLFloat16>("output", {1, kSeq, v_head_size}, ToFloat16(expected), false, 0, 0.02f);
 
   std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
   execution_providers.push_back(DefaultCudaExecutionProvider());
+  testing::internal::CaptureStdout();
   test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+  const std::string debug_output = testing::internal::GetCapturedStdout();
+  std::cout << debug_output;  // Includes the failure messages of Run.
+  EXPECT_NE(debug_output.find("SdpaKernel=EFFICIENT_ATTENTION"), std::string::npos);
 }
 #endif
 
@@ -63,25 +73,9 @@ TEST(MultiHeadAttentionTest, MemoryEfficientDifferentHeadSizeBuckets) {
                 {onnxruntime::contrib::attention::kDisableFusedSelfAttention, "1"},
                 {onnxruntime::contrib::attention::kDisableFusedCrossAttention, "1"},
                 {onnxruntime::contrib::attention::kDisableMemoryEfficientAttention, "0"},
-                {onnxruntime::contrib::attention::kEnableCudnnFlashAttention, "0"}}};
+                {onnxruntime::contrib::attention::kEnableCudnnFlashAttention, "0"},
+                {onnxruntime::contrib::attention::kEnableAttentionKernelDebugInfo, "1"}}};
   TestMeaDifferentHeadSizeBuckets(128, 64);
-#endif
-}
-
-TEST(MultiHeadAttentionTest, MemoryEfficientDifferentHeadSizeBucketsLarge) {
-#if !USE_MEMORY_EFFICIENT_ATTENTION
-  GTEST_SKIP() << "Memory Efficient Attention not compiled";
-#else
-  if (!HasCudaEnvironment(900) || GetCudaArchitecture() != 900) {
-    GTEST_SKIP() << "Requires SM 90 for the large-bucket shared-memory capacity";
-  }
-  ScopedEnvironmentVariables scoped_env_vars{
-      EnvVarMap{{onnxruntime::contrib::attention::kDisableFlashAttention, "1"},
-                {onnxruntime::contrib::attention::kDisableTrtFlashAttention, "1"},
-                {onnxruntime::contrib::attention::kDisableFusedSelfAttention, "1"},
-                {onnxruntime::contrib::attention::kDisableFusedCrossAttention, "1"},
-                {onnxruntime::contrib::attention::kDisableMemoryEfficientAttention, "0"},
-                {onnxruntime::contrib::attention::kEnableCudnnFlashAttention, "0"}}};
   TestMeaDifferentHeadSizeBuckets(192, 128);
 #endif
 }

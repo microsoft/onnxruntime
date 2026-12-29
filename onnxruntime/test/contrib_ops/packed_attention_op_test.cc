@@ -330,6 +330,42 @@ TEST(PackedAttentionTest, PackedRouteObservedUnfusedWithPadding) {
   RunPackedAttentionRouteTest(PackedAttentionRoute::Unfused);
 }
 
+TEST(PackedAttentionTest, MemoryEfficientQKHeadSize192VHeadSize128) {
+  if (!IsMemoryEfficientAttentionRouteObservable(192)) {
+    GTEST_SKIP() << "PackedAttention MEA route is unavailable in this build or CUDA environment.";
+  }
+
+  PackedAttentionTestData data;
+  GetPackedMultiHeadAttentionData_Batch3_QKHeadSize192_VHeadSize128(data);
+
+  // Each input token holds its Q, K and V, which the identity projection passes on unchanged.
+  const int input_hidden_size = 2 * data.hidden_size + data.v_hidden_size;
+  std::vector<float> input_data;
+  input_data.reserve(static_cast<size_t>(data.token_count) * input_hidden_size);
+  for (int token = 0; token < data.token_count; ++token) {
+    const auto append = [&](const std::vector<float>& values, int size) {
+      input_data.insert(input_data.end(), values.begin() + token * size, values.begin() + (token + 1) * size);
+    };
+    append(data.query_data, data.hidden_size);
+    append(data.key_data, data.hidden_size);
+    append(data.value_data, data.v_hidden_size);
+  }
+  std::vector<float> weight_data(static_cast<size_t>(input_hidden_size) * input_hidden_size, 0.0f);
+  for (int i = 0; i < input_hidden_size; ++i) {
+    weight_data[static_cast<size_t>(i) * input_hidden_size + i] = 1.0f;
+  }
+  const std::vector<float> bias_data(input_hidden_size, 0.0f);
+
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{onnxruntime::contrib::attention::kEnableAttentionKernelDebugInfo, "1"}}};
+  RunAndVerifyAttentionRoute("SdpaKernel=EFFICIENT_ATTENTION", [&]() {
+    RunPackedAttentionTest(
+        input_data, weight_data, bias_data, data.token_offset, data.cumulative_sequence_length,
+        data.fp16_output_data, data.batch_size, data.sequence_length, input_hidden_size, data.num_heads,
+        data.token_count, true, false, {data.hidden_size, data.hidden_size, data.v_hidden_size}, {});
+  });
+}
+
 TEST(PackedAttentionTest, EmptyTokensAndSequence_CUDA) {
   if (!HasCudaEnvironment(0)) {
     GTEST_SKIP() << "PackedAttention empty-output test requires a CUDA device.";
