@@ -23,7 +23,10 @@ export function requireTestCompletion(): void {
       process.exitCode = 1;
     }
   };
-  process.once('exit', failIncompleteRun);
+  // Mocha skips both root hooks when no tests match.
+  before(() => {
+    process.once('exit', failIncompleteRun);
+  });
   after(() => {
     process.off('exit', failIncompleteRun);
   });

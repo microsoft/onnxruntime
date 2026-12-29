@@ -54,8 +54,25 @@ describe('Standalone Process Tests', () => {
     assert.ok(!stderr.includes('std::__1::system_error'));
   };
 
-  const runMocha = async (env = process.env) =>
-    runTest([path.join(__dirname, 'mocha-failures.js'), '--no-color'], require.resolve('mocha/bin/mocha.js'), env);
+  const runMocha = async ({ earlyExit, grep }: { earlyExit?: boolean; grep?: string } = {}) => {
+    // The fixture needs predictable test selection and spec output regardless of the parent run.
+    const args = [
+      path.join(__dirname, 'mocha-failures.js'),
+      '--no-config',
+      '--no-package',
+      '--reporter',
+      'spec',
+      '--no-color',
+    ];
+    if (grep) {
+      args.push('--grep', grep);
+    }
+    return runTest(args, require.resolve('mocha/bin/mocha.js'), {
+      ...process.env,
+      MOCHA_OPTIONS: undefined,
+      ORT_TEST_EARLY_EXIT: earlyExit ? '1' : undefined,
+    });
+  };
 
   it('reports async 64-bit mismatches and finishes the remaining tests', async () => {
     const { code, stdout, stderr } = await runMocha();
@@ -71,9 +88,16 @@ describe('Standalone Process Tests', () => {
   });
 
   it('fails if Mocha exits before finishing the suite', async () => {
-    const { code, stdout, stderr } = await runMocha({ ...process.env, ORT_TEST_EARLY_EXIT: '1' });
+    const { code, stdout, stderr } = await runMocha({ earlyExit: true });
     assert.strictEqual(code, 1, stdout + stderr);
     assert.match(stderr, /Mocha exited before the Node.js test suite finished/);
+  });
+
+  it('allows an empty Mocha selection without reporting an early exit', async () => {
+    const result = await runMocha({ grep: '^$' });
+    assertNormalExit(result);
+    assert.match(result.stdout, /0 passing/);
+    assert.doesNotMatch(result.stderr, /Mocha exited before the Node.js test suite finished/);
   });
 
   it('should handle normal process exit', async () => {
