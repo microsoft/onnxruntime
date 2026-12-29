@@ -85,8 +85,10 @@ __global__ __launch_bounds__(KWarps * 32) void Bf16Int4ShortGemmKernel(
         for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
           const int row = min(m - 1, 8 * row_tile + g);
           const auto* input = reinterpret_cast<const uint4*>(a + static_cast<int64_t>(row) * k + 128 * step + 32 * t);
+          // Not __ldg: the producer of the activations may still run before PdlWait(), and ptxas may hoist read-only
+          // loads above it.
 #pragma unroll
-          for (int j = 0; j < 4; ++j) x[row_tile][j] = __ldg(input + j);
+          for (int j = 0; j < 4; ++j) x[row_tile][j] = dense_tc::LoadActivations(input + j);
         }
         const uint4 current_lo = lo[slot];
         const uint4 current_hi = hi[slot];

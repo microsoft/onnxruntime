@@ -264,6 +264,12 @@ class Int4TensorCoreGemvTest : public ::testing::Test {
     std::string log;
     const std::vector<T> out = Run(p, rows, 0, true, kTensorCoreSm, &log);
     ASSERT_TRUE(rows > 16 || UsedTensorCore(log)) << log;
+    ExpectOutputMatchesReference(p, w, rows, out);
+  }
+
+  template <typename T>
+  void ExpectOutputMatchesReference(const ProblemT<T>& p, const std::vector<float>& w, int rows,
+                                    const std::vector<T>& out) {
     int bad = 0;
     for (int t = 0; t < rows; ++t) {
       const T* a = &p.act[static_cast<size_t>(t) * p.k];
@@ -285,6 +291,26 @@ class Int4TensorCoreGemvTest : public ::testing::Test {
       }
     }
     ASSERT_EQ(bad, 0) << "rows=" << rows;
+  }
+
+  // The BF16 short GEMM that MatMulNBits launches on SM 12.x runs on any SM 8.0+ device. `act` is [rows][p.k].
+  void LaunchShortGemm(Problem& p, const void* act, void* out, int rows, int prefetch_steps, bool overlap) {
+    wo::Params params(act, nullptr, p.d_weight.data(), p.d_scales.data(), nullptr, nullptr, out, 1.f, rows, p.n, p.k,
+                      kGroupSize, Act<bf16>::kType);
+    params.device_sm = prop_.major * 10 + prop_.minor;
+    params.device_sm_count = prop_.multiProcessorCount;
+    params.programmatic_launch = overlap;
+    params.prefetch_steps = prefetch_steps;
+    if (!wo::LaunchBf16Int4ShortGemm(params, stream_, /*max_m=*/32)) {
+      throw std::runtime_error("the short GEMM did not launch");
+    }
+  }
+
+  std::vector<bf16> Download(const DeviceBuffer& buffer, size_t count) {
+    CheckCuda(cudaStreamSynchronize(stream_));
+    std::vector<bf16> out(count);
+    CheckCuda(cudaMemcpy(out.data(), buffer.data(), count * sizeof(bf16), cudaMemcpyDeviceToHost));
+    return out;
   }
 
   cudaDeviceProp prop_{};
@@ -455,6 +481,48 @@ TEST_F(Int4TensorCoreGemvTest, WideRowCountsMatchReference) {
   }
   Problem p(32, 512, 4096, 15);
   EXPECT_THROW(Run(p, 32, 0, true), std::runtime_error);  // K is not above 4096: left to CUTLASS
+}
+
+// The short GEMM shares the MMA steps of the tensor-core GEMV and keeps two K steps of weights in flight: one, two and
+// four row tiles, eight and four K-split warps, and K steps that do not fill the pipeline of every warp.
+TEST_F(Int4TensorCoreGemvTest, ShortGemmMatchesReference) {
+  const int four_warps_n = 64 * (3 * prop_.multiProcessorCount / 4 + 1);  // more than three 16-column tiles per SM
+  for (const Shape& shape : {Shape{256, 128}, Shape{256, 2432}, Shape{four_warps_n, 1408}}) {
+    Problem p(32, shape.n, shape.k, 16);
+    const std::vector<float> w = ProbeWeights(p);
+    for (int rows : {1, 8, 9, 17, 32}) {
+      for (int prefetch_steps : {0, 4}) {
+        SCOPED_TRACE(testing::Message() << "n=" << p.n << " k=" << p.k << " prefetch_steps=" << prefetch_steps);
+        CheckCuda(cudaMemsetAsync(p.d_out.data(), 0xFF, p.d_out.bytes(), stream_));
+        LaunchShortGemm(p, p.d_act.data(), p.d_out.data(), rows, prefetch_steps, /*overlap=*/true);
+        const std::vector<bf16> out = Download(p.d_out, static_cast<size_t>(rows) * p.n);
+        ASSERT_NO_FATAL_FAILURE(ExpectOutputMatchesReference(p, w, rows, out));
+      }
+    }
+  }
+}
+
+// A short GEMM may start while the one that computes its activations still runs. Activations read before that one has
+// finished are the NaN pattern of the buffer.
+TEST_F(Int4TensorCoreGemvTest, OverlappingShortGemmsReadFinishedActivations) {
+  if (prop_.major < 9) {
+    GTEST_SKIP() << "Programmatic dependent launch needs SM 9.0 or newer";
+  }
+  Problem p(16, 2048, 2048, 17);
+  DeviceBuffer d_second(p.d_out.bytes());
+  const auto run_chain = [&](bool overlap) {
+    CheckCuda(cudaMemsetAsync(p.d_out.data(), 0xFF, p.d_out.bytes(), stream_));
+    CheckCuda(cudaMemsetAsync(d_second.data(), 0xFF, d_second.bytes(), stream_));
+    LaunchShortGemm(p, p.d_act.data(), p.d_out.data(), p.m, /*prefetch_steps=*/0, overlap);
+    LaunchShortGemm(p, p.d_out.data(), d_second.data(), p.m, /*prefetch_steps=*/0, overlap);
+    return Download(d_second, static_cast<size_t>(p.m) * p.n);
+  };
+  const std::vector<bf16> expected = run_chain(false);
+  ASSERT_TRUE(std::isfinite(Act<bf16>::ToFloat(expected[0])));
+  for (int run = 0; run < 10; ++run) {
+    const std::vector<bf16> out = run_chain(true);
+    ASSERT_EQ(std::memcmp(out.data(), expected.data(), out.size() * sizeof(bf16)), 0) << "run " << run;
+  }
 }
 
 // The large-M MatMulNBits route dequantizes the INT4 weights into [n_cols][k] column slices (dequantize_int4_interleaved)
