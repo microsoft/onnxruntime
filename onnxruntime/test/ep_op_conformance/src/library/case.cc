@@ -253,15 +253,15 @@ Result<std::set<std::string>> ReadCasesManifest(const fs::path& cases_directory)
   if (!version.is_number_integer() || version.get<int64_t>() != 1) {
     return Status::Error("Unsupported cases manifest version");
   }
-  auto listed = StringArray(*Field(manifest, "case_ids"), "Case IDs");
-  if (!listed.IsOK()) {
-    return listed.GetStatus();
+  auto case_ids = StringArray(*Field(manifest, "case_ids"), "Case IDs");
+  if (!case_ids.IsOK()) {
+    return case_ids.GetStatus();
   }
-  if (listed.Value().empty()) {
+  if (case_ids.Value().empty()) {
     return Status::Error("Cases manifest lists no cases");
   }
   std::set<std::string> ids;
-  for (const auto& id : listed.Value()) {
+  for (const auto& id : case_ids.Value()) {
     if (!ParseCaseId(id)) {
       return Status::Error("Invalid case ID: " + id);
     }
