@@ -1,8 +1,11 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
+#include <numeric>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -978,6 +981,99 @@ TEST(TopKOperator, RadixSortedTiesAcrossItemsPerThread) {
                        OpTester::ExpectResult::kExpectSuccess, "", true);
     }
   }
+}
+
+TEST(TopKOperator, RadixNaNIsNotEqualToCutoff) {
+  std::vector<float> input_vals(300, 0.0f);
+  input_vals[1] = std::numeric_limits<float>::quiet_NaN();
+  input_vals[256] = -1.0f;
+  RunTest<float>(11, 1, input_vals, {300, 1}, {-1.0f}, {256}, {1, 1}, false, 0, 0, 0,
+                 OpTester::ExpectResult::kExpectSuccess, "", true);
+}
+
+// Compares RadixTopK with a stable sort that ranks NaN, whatever its sign, above every other value.
+template <typename T>
+static void RunRadixTopKReferenceCases(const std::vector<T>& input_vals, const std::vector<int64_t>& ks,
+                                       int opset_version = 11) {
+  const int64_t dimension = static_cast<int64_t>(input_vals.size());
+  const auto less = [&input_vals](int64_t i, int64_t j) {
+    const double x = static_cast<double>(input_vals[i]);
+    const double y = static_cast<double>(input_vals[j]);
+    return x < y || (!std::isnan(x) && std::isnan(y));
+  };
+  for (int64_t largest : {0, 1}) {
+    std::vector<int64_t> ranking(dimension);
+    std::iota(ranking.begin(), ranking.end(), 0);
+    std::stable_sort(ranking.begin(), ranking.end(),
+                     [&](int64_t i, int64_t j) { return largest ? less(j, i) : less(i, j); });
+    for (int64_t k : ks) {
+      for (int64_t sorted : {0, 1}) {
+        SCOPED_TRACE("k=" + std::to_string(k) + ", largest=" + std::to_string(largest) +
+                     ", sorted=" + std::to_string(sorted));
+        std::vector<int64_t> expected_indices(ranking.begin(), ranking.begin() + k);
+        OpTester test("TopK", opset_version);
+        test.AddAttribute<int64_t>("axis", 0);
+        test.AddAttribute("largest", largest);
+        test.AddAttribute("sorted", sorted);
+        test.AddInput<T>("X", {dimension, 1}, input_vals);
+        test.AddInput<int64_t>("K", {1}, {k});
+        test.AddOutput<T>("Values", {k, 1}, std::vector<T>(k));
+        test.AddOutput<int64_t>("Indices", {k, 1}, expected_indices);
+        test.SetCustomOutputVerifier([&](const std::vector<OrtValue>& fetches, const std::string& /*provider_type*/) {
+          const auto* values = fetches[0].Get<Tensor>().Data<T>();
+          const auto* indices = fetches[1].Get<Tensor>().Data<int64_t>();
+          std::vector<int64_t> actual_indices(indices, indices + k);
+          if (sorted == 0) {  // the output order is unspecified
+            std::sort(actual_indices.begin(), actual_indices.end());
+            std::sort(expected_indices.begin(), expected_indices.end());
+          }
+          ASSERT_EQ(actual_indices, expected_indices);
+          for (int64_t i = 0; i < k; ++i) {
+            EXPECT_EQ(std::memcmp(&values[i], &input_vals[indices[i]], sizeof(T)), 0) << "i:" << i;
+          }
+        });
+        SessionOptions session_options;
+        ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+        test.Config(session_options).ConfigEp(DefaultCudaExecutionProvider()).RunWithConfig();
+      }
+    }
+  }
+}
+
+template <typename T>
+static void RunRadixTopKSpecialValueCases(int opset_version = 11) {
+  constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+  constexpr float inf = std::numeric_limits<float>::infinity();
+  // The cutoff falls on NaN, -inf, +inf or zeros of both signs.
+  const std::vector<float> values = {-1.0f, nan, 0.0f, -inf, 1.0f, -0.0f, inf, -nan};
+  std::vector<T> input_vals(300);
+  for (size_t i = 0; i < input_vals.size(); ++i) {
+    input_vals[i] = static_cast<T>(values[i % values.size()]);
+  }
+  RunRadixTopKReferenceCases<T>(input_vals, {30, 100, 150, 299}, opset_version);
+
+  // Fewer than k values, or no value, are not NaN.
+  std::fill(input_vals.begin(), input_vals.end(), static_cast<T>(nan));
+  RunRadixTopKReferenceCases<T>(input_vals, {4}, opset_version);
+  input_vals[7] = static_cast<T>(2.0f);
+  input_vals[260] = static_cast<T>(-3.0f);
+  RunRadixTopKReferenceCases<T>(input_vals, {4}, opset_version);
+}
+
+TEST(TopKOperator, RadixSpecialValues) {
+  RunRadixTopKSpecialValueCases<float>();
+  RunRadixTopKSpecialValueCases<double>();
+  RunRadixTopKSpecialValueCases<MLFloat16>();
+  if (CudaHasBF16Support()) {
+    RunRadixTopKSpecialValueCases<BFloat16>(24);
+  }
+}
+
+TEST(TopKOperator, RadixLowestInteger) {
+  std::vector<int8_t> input_vals(300, 1);
+  input_vals[3] = input_vals[270] = std::numeric_limits<int8_t>::lowest();
+  input_vals[100] = -127;
+  RunRadixTopKReferenceCases<int8_t>(input_vals, {1, 2, 3, 299});
 }
 
 template <typename T>
