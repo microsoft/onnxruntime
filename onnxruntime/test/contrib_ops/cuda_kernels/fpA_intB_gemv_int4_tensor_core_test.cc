@@ -322,9 +322,10 @@ TEST_F(Int4TensorCoreGemvTest, RandomActivationsMatchReference) {
 }
 
 // 9..16 rows pick the tile configuration by shape (wide N, deep K, mid K with a narrow N); each against the reference,
-// for BF16 and FP16 activations. The deep K (K = 16384) takes the two-way cluster split-K on SM 9.x.
+// for BF16 and FP16 activations. The deep K (K = 16384) takes the two-way cluster split-K on SM 9.x, a deeper and narrow one
+// (K = 32768) the four-way one.
 TEST_F(Int4TensorCoreGemvTest, TwoRowTileShapeConfigurationsMatchReference) {
-  for (const Shape& shape : {Shape{32832, 256}, Shape{512, 16384}, Shape{1024, 4224}}) {
+  for (const Shape& shape : {Shape{32832, 256}, Shape{512, 16384}, Shape{512, 32768}, Shape{1024, 4224}}) {
     SCOPED_TRACE(testing::Message() << "n=" << shape.n << " k=" << shape.k);
     Problem p(16, shape.n, shape.k, 5);
     const std::vector<float> w = ProbeWeights(p);
@@ -338,10 +339,11 @@ TEST_F(Int4TensorCoreGemvTest, TwoRowTileShapeConfigurationsMatchReference) {
 }
 
 // 2..8 rows pick the tile configuration by shape too (N >= 65536 like an LM head, N >= 32768 like gate/up,
-// 4096 < K < 16384, and K >= 16384 with the two-way cluster split-K on SM 9.x); each against the reference, for BF16
-// and FP16 activations.
+// 4096 < K < 16384, and K >= 16384 and K >= 32768 with the cluster split-K on SM 9.x); each against the reference, for
+// BF16 and FP16 activations.
 TEST_F(Int4TensorCoreGemvTest, OneRowTileShapeConfigurationsMatchReference) {
-  for (const Shape& shape : {Shape{65536, 256}, Shape{32832, 256}, Shape{512, 4224}, Shape{512, 16384}}) {
+  for (const Shape& shape :
+       {Shape{65536, 256}, Shape{32832, 256}, Shape{512, 4224}, Shape{512, 16384}, Shape{512, 32768}}) {
     SCOPED_TRACE(testing::Message() << "n=" << shape.n << " k=" << shape.k);
     Problem p(8, shape.n, shape.k, 7);
     const std::vector<float> w = ProbeWeights(p);
@@ -453,8 +455,13 @@ TEST_F(Int4TensorCoreGemvTest, WideRowCountsMatchReference) {
       ASSERT_NO_FATAL_FAILURE(ExpectMatchesReference(p, w, rows));
     }
   }
-  Problem p(32, 512, 4096, 15);
-  EXPECT_THROW(Run(p, 32, 0, true), std::runtime_error);  // K is not above 4096: left to CUTLASS
+  Problem narrow(32, 4096, 2048, 16);
+  const std::vector<float> w = ProbeWeights(narrow);
+  for (int rows : {17, 25, 32}) {
+    ASSERT_NO_FATAL_FAILURE(ExpectMatchesReference(narrow, w, rows));
+  }
+  Problem p(32, 512, 1024, 15);
+  EXPECT_THROW(Run(p, 32, 0, true), std::runtime_error);  // K is below 2048: left to CUTLASS
 }
 
 // The large-M MatMulNBits route dequantizes the INT4 weights into [n_cols][k] column slices (dequantize_int4_interleaved)

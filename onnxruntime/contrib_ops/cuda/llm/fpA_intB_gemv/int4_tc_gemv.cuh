@@ -473,6 +473,9 @@ bool LaunchTcGemvRows(const Params& p, cudaStream_t stream) {
   // Two-way split-K over clusters of two blocks (SM90). A deep K (down, K = 19968) fills one block slot per SM better in
   // halves (23.6 / 28.5 us, against 24.4 / 30.4 us unsplit); q/k/v/gate (N = 8704) would leave four of 136 blocks to a
   // second wave (13.6 / 16.9 us, against 15.1 / 17.6 us).
+  // A deeper and narrow one (eight feature layers of a drafter, 53248 to 2048) leaves half of the SMs idle in two parts: in
+  // four parts it takes 33.5 / 38.1 us instead of 35.4 / 50.3 us.
+  if (p.k >= 32768 && p.n <= 4096 && wide_tiles && LaunchTcGemvSplit<T, 8, RowTiles, 4, 1, 1, 4>(p, stream)) return true;
   if (p.k >= 16384 && wide_tiles) {
     if constexpr (RowTiles == 1) {
       if (LaunchTcGemvSplit<T, 8, RowTiles, 4, 1, 2, 2>(p, stream)) return true;
@@ -529,6 +532,8 @@ bool LaunchInt4TcGemvWide(const Params& p, KernelType type, cudaStream_t stream)
   if (p.k <= 4096 && p.k >= 2048 && p.n >= 4096 && p.n <= 16384 && p.m <= 24) {
     return LaunchTcGemv<T, 8, 3, 4, 1, 1>(p, stream);
   }
+  // A narrower drafter's q/k/v (K = 2048, N = 4096) at up to 32 rows: 6.7 us, against 15 us for the CUTLASS tactic.
+  if (p.k <= 4096 && p.k >= 2048 && p.n <= 8192) return LaunchTcGemv<T, 8, 4, 2, 1, 1>(p, stream);
   if (p.k <= 4096 || p.n > 8192) return false;
   return p.m <= 24 ? LaunchTcGemv<T, 8, 3, 4, 1, 1>(p, stream) : LaunchTcGemvSplit<T, 4, 4, 4, 1, 2, 2>(p, stream);
 }
