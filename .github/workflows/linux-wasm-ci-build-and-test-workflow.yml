@@ -232,12 +232,17 @@ jobs:
             fi
           done
           cp "$build_dir/Debug/CTestTestfile.cmake" "$inputs/node.cmake"
-          # The test runner's shared tool cache is read-only. Carry Emscripten's
-          # exact Node executable with the tests instead of installing it again.
-          (
-            source cmake/external/emsdk/emsdk_env.sh
-            cp "$EMSDK_NODE" "$inputs/emsdk-node"
-          )
+          # CMake uses bare node for relaxed SIMD or when EMSDK_NODE is unset.
+          # Package the selected runtime because the test runner's tool cache is read-only.
+          node_path=$(sed -nE 's#^add_test\(.* "((/[^"]*/)?node)" "onnxruntime_test_all\.js".*#\1#p' "$inputs/node.cmake")
+          if [[ -z "$node_path" ]] || ! grep -Fq "\"$node_path\" \"onnxruntime_provider_test.js\"" "$inputs/node.cmake"; then
+            echo "::error::Expected both Wasm tests to use the same Node executable"
+            exit 1
+          fi
+          if [[ "$node_path" == node ]]; then
+            node_path=$(command -v node)
+          fi
+          cp "$node_path" "$inputs/wasm-node"
           node -p process.versions.node > "$inputs/browser.version"
           python ./tools/ci_build/build.py \
             ${{ env.common_build_args }} \
@@ -308,10 +313,10 @@ jobs:
               test -s "$target.$ext" || { echo "::error::Missing $target.$ext"; exit 1; }
             done
           done
-          # CMake records absolute paths to emsdk's node or the producer's npm.
+          # Use the staged runtime for both bare node and absolute SDK paths.
           if [[ "${{ matrix.runtime }}" == node ]]; then
-            chmod +x emsdk-node
-            sed 's#"[^"]*/node" #"./emsdk-node" #g' node.cmake > CTestTestfile.cmake
+            chmod +x wasm-node
+            sed -E 's#"([^"]*/)?node" #"./wasm-node" #g' node.cmake > CTestTestfile.cmake
           else
             sed 's#"[^"]*/npm" #"npm" #g' browser.cmake > CTestTestfile.cmake
           fi
@@ -321,7 +326,7 @@ jobs:
             if [[ "${{ matrix.runtime }}" == browser ]]; then
               grep -Fq -- "\"--entry=$target\"" CTestTestfile.cmake
             else
-              grep -Fq -- "\"./emsdk-node\" \"$target.js\"" CTestTestfile.cmake
+              grep -Fq -- "\"./wasm-node\" \"$target.js\"" CTestTestfile.cmake
             fi
           done
           ctest --build-config Debug --verbose --timeout 10800 --parallel 2 --output-on-failure --no-tests=error

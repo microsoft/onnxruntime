@@ -570,13 +570,11 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
         download = next(step for step in consumer["steps"] if "actions/download-artifact@" in step.get("uses", ""))
         self.assertEqual(download["with"]["artifact-ids"], "${{ needs.compile-wasm.outputs.test_inputs }}")
         # The Linux runner cannot install an uncached Node version in its shared tool cache.
-        self.assertIn('cp "$EMSDK_NODE" "$inputs/emsdk-node"', stage["run"])
         setup_node = next(step for step in consumer["steps"] if "actions/setup-node@" in step.get("uses", ""))
         self.assertEqual(setup_node["if"], "matrix.runtime == 'browser'")
         self.assertEqual(setup_node["with"]["node-version-file"], "build/wasm_inferencing/Debug/browser.version")
         commands = "\n".join(step.get("run", "") for step in consumer["steps"])
-        self.assertIn("chmod +x emsdk-node", commands)
-        self.assertIn('"./emsdk-node"', commands)
+        self.assertIn("chmod +x wasm-node", commands)
         self.assertNotIn("build.py", commands)
         self.assertIn("--no-tests=error", commands)
         self.assertIn("update_ctest_path.py", commands)
@@ -589,6 +587,69 @@ class TestWorkflowAndActionWiring(unittest.TestCase):
         self.assertIn(
             "inputs.build_config == 'Debug' && 'success' || 'skipped'", gate["steps"][0]["env"]["EXPECTED_TEST_RESULT"]
         )
+
+    @unittest.skipUnless(shutil.which("bash"), "Bash is required for the Wasm launcher fixture")
+    def test_wasm_node_launcher_matches_cmake_selection(self):
+        jobs = yaml.safe_load(
+            (ROOT / ".github/workflows/linux-wasm-ci-build-and-test-workflow.yml").read_text(encoding="utf-8")
+        )["jobs"]
+        stage = next(
+            s["run"] for s in jobs["compile-wasm"]["steps"] if "--wasm_run_tests_in_browser" in s.get("run", "")
+        )
+        run = next(s["run"] for s in jobs["test-wasm"]["steps"] if "ctest --build-config" in s.get("run", ""))
+        # Exercise the workflow up to browser reconfiguration and CTest invocation.
+        stage = stage.split("python ./tools/ci_build/build.py")[0]
+        run = run.split("ctest --build-config")[0].replace("${{ matrix.runtime }}", "node")
+        fixture = r"""
+export GITHUB_WORKSPACE="$PWD" RUNNER_TEMP="$PWD" PATH="$PWD/bin:$PATH"
+mkdir -p bin "external sdk" cmake/external/emsdk build/wasm_inferencing/Debug
+printf '#!/bin/sh\necho system\n' > bin/node
+chmod +x bin/node
+printf '#!/bin/sh\necho sdk\n' > cmake/external/emsdk/node
+printf '#!/bin/sh\necho external\n' > "external sdk/node"
+export EMSDK_NODE="$PWD/cmake/external/emsdk/node"
+case "$mode" in
+  sdk) launcher="$EMSDK_NODE" ;;
+  external) launcher="$PWD/external sdk/node" ;;
+  fallback) unset EMSDK_NODE; launcher=node ;;
+  *) launcher=node ;;
+esac
+for target in onnxruntime_test_all onnxruntime_provider_test; do
+  for ext in js wasm data; do echo data > "build/wasm_inferencing/Debug/$target.$ext"; done
+  if [[ "$mode" == mixed && "$target" == onnxruntime_provider_test ]]; then launcher="$EMSDK_NODE"; fi
+  echo "add_test($target \"$launcher\" \"$target.js\")" >> build/wasm_inferencing/Debug/CTestTestfile.cmake
+done
+"""
+        relocate = """
+cd "$inputs"
+if [[ "$mode" == swapped ]]; then
+  echo 'add_test(onnxruntime_test_all "/bin/npm" "test" "--" "--entry=onnxruntime_test_all")' > node.cmake
+fi
+python() { :; }
+"""
+        for mode, expected in (
+            ("sdk", "sdk"),
+            ("external", "external"),
+            ("relaxed", "system"),
+            ("fallback", "system"),
+            ("swapped", None),
+            ("mixed", None),
+        ):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as td:
+                script = fixture + stage + relocate + run + "\n./wasm-node"
+                result = subprocess.run(
+                    ["bash", "-ec", script],
+                    cwd=td,
+                    env={**os.environ, "mode": mode},
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                if expected is None:
+                    self.assertNotEqual(result.returncode, 0)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), expected)
 
     def test_browser_suites_have_matching_build_and_execution_conditions(self):
         jobs = yaml.safe_load((ROOT / ".github/workflows/windows-web-ci-workflow.yml").read_text(encoding="utf-8"))[
