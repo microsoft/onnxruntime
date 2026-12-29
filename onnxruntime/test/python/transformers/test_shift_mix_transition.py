@@ -111,7 +111,9 @@ def _make_feeds(rng, elem_type, rows, hidden, groups, first=False, last=False):
 
 @unittest.skipUnless(_has_cuda(), "CUDA execution provider is not available")
 class TestShiftMixTransition(unittest.TestCase):
-    def _session(self, feeds, elem_type, block, constant_weights, outputs=None, **provider_options):
+    def _session(
+        self, feeds, elem_type, block, constant_weights, outputs=None, rows_per_block=None, **provider_options
+    ):
         """A session that casts the inputs and outputs of the operator from and to float32, and its feeds."""
         names = ["block_output", "finish_mix", "residual", "norm_weight", "mix_weight", "base_mix"]
         while names[-1] not in feeds:
@@ -134,10 +136,15 @@ class TestShiftMixTransition(unittest.TestCase):
                 inputs.append(helper.make_tensor_value_info(name + "_f32", TensorProto.FLOAT, value.shape))
                 nodes.append(helper.make_node("Cast", [name + "_f32"], [name], to=elem_type))
                 run_feeds[name + "_f32"] = value
+        op_inputs = [name if name in feeds else "" for name in names]
+        if rows_per_block is not None:
+            op_inputs += [""] * (6 - len(op_inputs)) + ["rows_per_block"]
+            inputs.append(helper.make_tensor_value_info("rows_per_block", TensorProto.INT64, [1]))
+            run_feeds["rows_per_block"] = np.array([rows_per_block], dtype=np.int64)
         nodes.append(
             helper.make_node(
                 "ShiftMixTransition",
-                [name if name in feeds else "" for name in names],
+                op_inputs,
                 outputs,
                 domain="com.microsoft",
                 block_length=block,
@@ -258,6 +265,16 @@ class TestShiftMixTransition(unittest.TestCase):
                             continue
                         for name, value in zip(requested, session.run(None, run_feeds), strict=True):
                             np.testing.assert_array_equal(value, everything[name], err_msg=name)
+
+    def test_rows_per_block_overrides_the_attribute(self):
+        rng = np.random.default_rng(4)
+        elem_type = TensorProto.BFLOAT16
+        for last in (False, True):  # the last transition of a graph has no mix
+            feeds = _make_feeds(rng, elem_type, 8, 512, 8, last=last)
+            got = self._run(feeds, elem_type, 16, constant_weights=True, rows_per_block=4)
+            want = self._run(feeds, elem_type, 4, constant_weights=True)
+            for x, y in zip(got, want, strict=True):
+                np.testing.assert_array_equal(x, y)
 
     def test_large_norm_weights(self):
         # The normalized row times these weights fits in bfloat16; the row times the weights would overflow float32.

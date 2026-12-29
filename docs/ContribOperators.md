@@ -9195,7 +9195,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Normalization epsilon.</dd>
 </dl>
 
-#### Inputs (4 - 6)
+#### Inputs (4 - 7)
 
 <dl>
 <dt><tt>block_output</tt> (optional) : T</dt>
@@ -9210,6 +9210,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Shape (H, 4 * G).</dd>
 <dt><tt>base_mix</tt> (optional) : T</dt>
 <dd>Shape (1, 1, 4, G, H / G).</dd>
+<dt><tt>rows_per_block</tt> (optional) : tensor(int64)</dt>
+<dd>Rows per draft block, one value in CPU memory. Overrides block_length, so that one graph computes blocks of several lengths.</dd>
 </dl>
 
 #### Outputs (1 - 3)
