@@ -559,6 +559,20 @@ TEST(CausalConvWithStateTest, PackedChannelsRejectsUnsupportedCpu) {
   }
 }
 
+TEST(CausalConvWithStateTest, CpuRejectsStateLengthAboveIntMax) {
+  // (4 - 1) * 1431655766 exceeds INT_MAX and would wrap to 2 if narrowed to int.
+  OpTester test("CausalConvWithState", 1, kMSDomain);
+  test.AddShapeToTensorData(false);
+  test.AddAttribute<int64_t>("dilation", 1431655766);
+  test.AddInput<float>("input", {1, 1, 1}, {1.0f});
+  test.AddInput<float>("weight", {1, 1, 4}, {1.0f, 1.0f, 1.0f, 1.0f});
+  test.AddOutput<float>("output", {1, 1, 1}, {0.0f});
+  test.AddOutput<float>("present", {1, 1, 2}, {0.0f, 0.0f});
+  std::vector<std::unique_ptr<IExecutionProvider>> providers;
+  providers.push_back(DefaultCpuExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectFailure, "state length must be <= INT_MAX", {}, nullptr, &providers);
+}
+
 TEST(CausalConvWithStateTest, EmptyTrailingStateUpdateOutputIsOmitted) {
   OpTester test("CausalConvWithState", 1, kMSDomain);
   test.AddAttribute<std::string>("activation", "none");

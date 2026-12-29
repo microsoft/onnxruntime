@@ -10,6 +10,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 using onnxruntime::concurrency::ThreadPool;
@@ -272,7 +273,10 @@ Status CausalConvWithState<T>::Compute(OpKernelContext* context) const {
     const int64_t L = channels_last_ ? input_shape[1] : input_shape[2];
     const int64_t K = weight_shape[2];
     const int64_t dilation = dilation_;
-    const int64_t pad = (K - 1) * dilation;
+    ORT_RETURN_IF_NOT(K >= 1, "CausalConvWithState kernel size must be >= 1");
+    ORT_RETURN_IF_NOT(K - 1 <= std::numeric_limits<int>::max() / dilation,
+                      "CausalConvWithState state length must be <= INT_MAX");
+    const int pad = static_cast<int>((K - 1) * dilation);
 
     // ==== Allocate outputs ====
     Tensor* output_tensor = context->Output(0, input_shape);
@@ -282,12 +286,12 @@ Status CausalConvWithState<T>::Compute(OpKernelContext* context) const {
     TensorShape state_shape;
     if (channels_last_) {
       ORT_RETURN_IF_ERROR(causal_conv_with_state_helper::CheckInputsChannelsLast(
-          state_window_, input_shape, static_cast<int>(pad), past_state_tensor, state_shape,
+          state_window_, input_shape, pad, past_state_tensor, state_shape,
           "CausalConvWithState"));
     } else {
       ORT_RETURN_IF_ERROR(causal_conv_with_state_helper::CheckInputs(
           state_window_, static_cast<int>(batch_size), static_cast<int>(channels),
-          static_cast<int>(pad), past_state_tensor, state_shape, "CausalConvWithState"));
+          pad, past_state_tensor, state_shape, "CausalConvWithState"));
     }
     Tensor* present_state_tensor = context->Output(1, state_shape);
     float* present_data = present_state_tensor->MutableData<float>();
