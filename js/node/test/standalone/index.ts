@@ -54,23 +54,21 @@ describe('Standalone Process Tests', () => {
     assert.ok(!stderr.includes('std::__1::system_error'));
   };
 
-  const runMocha = async ({ earlyExit, grep }: { earlyExit?: boolean; grep?: string } = {}) => {
+  const runMocha = async (options: { earlyExit?: boolean; reporter?: string; args?: string[] } = {}) => {
     // The fixture needs predictable test selection and spec output regardless of the parent run.
-    const args = [
+    const mochaArgs = [
       path.join(__dirname, 'mocha-failures.js'),
       '--no-config',
       '--no-package',
       '--reporter',
-      'spec',
+      options.reporter ?? 'spec',
       '--no-color',
+      ...(options.args ?? []),
     ];
-    if (grep) {
-      args.push('--grep', grep);
-    }
-    return runTest(args, require.resolve('mocha/bin/mocha.js'), {
+    return runTest(mochaArgs, require.resolve('mocha/bin/mocha.js'), {
       ...process.env,
       MOCHA_OPTIONS: undefined,
-      ORT_TEST_EARLY_EXIT: earlyExit ? '1' : undefined,
+      ORT_TEST_EARLY_EXIT: options.earlyExit ? '1' : undefined,
     });
   };
 
@@ -93,12 +91,22 @@ describe('Standalone Process Tests', () => {
     assert.match(stderr, /Mocha exited before the Node.js test suite finished/);
   });
 
-  it('allows an empty Mocha selection without reporting an early exit', async () => {
-    const result = await runMocha({ grep: '^$' });
-    assertNormalExit(result);
-    assert.match(result.stdout, /0 passing/);
-    assert.doesNotMatch(result.stderr, /Mocha exited before the Node.js test suite finished/);
+  it('fails if the reporter throws after printing the summary', async () => {
+    const { code, stdout, stderr } = await runMocha({ reporter: path.join(__dirname, 'throwing-reporter.js') });
+    assert.match(stdout, /2 failing/);
+    assert.strictEqual(code, 1, stdout + stderr);
+    assert.match(stderr, /Mocha exited before the Node.js test suite finished/);
   });
+
+  for (const failZero of [false, true]) {
+    it(`preserves Mocha's empty selection behavior ${failZero ? 'with' : 'without'} --fail-zero`, async () => {
+      const args = failZero ? ['--grep', '^$', '--fail-zero'] : ['--grep', '^$'];
+      const { code, stdout, stderr } = await runMocha({ args });
+      assert.strictEqual(code, failZero ? 1 : 0, stdout + stderr);
+      assert.match(stdout, /0 passing/);
+      assert.doesNotMatch(stderr, /Mocha exited before the Node.js test suite finished/);
+    });
+  }
 
   it('should handle normal process exit', async () => {
     const result = await runTest([]);
