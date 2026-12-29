@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
 #include <bit>
 
 #include "core/providers/webgpu/nn/layer_norm.h"
@@ -250,8 +251,14 @@ Status RunSkipLayerNormProgram(ComputeContext& context,
     // A short row fits in one pass with one vector per lane. Wider rows amortize the reduction
     // over several vectors per lane, as in standalone RMSNorm.
     const uint32_t width = hidden_size / components;
-    const uint32_t threads = width <= WORKGROUP_SIZE ? std::bit_ceil(width) : LayerNormProgram::GetThreadsPerRow(width);
-    const uint32_t rows = LayerNormProgram::kMultiRowWorkgroupSize / threads;
+    const uint32_t preferred_threads =
+        width <= WORKGROUP_SIZE ? std::bit_ceil(width) : LayerNormProgram::GetThreadsPerRow(width);
+    // Compatibility devices can limit each dimension and the total independently.
+    // The tree reduction requires a power-of-two lane count, but rows are independent.
+    const auto& limits = context.DeviceLimits();
+    const uint32_t budget = std::min(LayerNormProgram::kMultiRowWorkgroupSize, limits.maxComputeInvocationsPerWorkgroup);
+    const uint32_t threads = std::bit_floor(std::min({preferred_threads, limits.maxComputeWorkgroupSizeX, budget}));
+    const uint32_t rows = std::min(budget / threads, limits.maxComputeWorkgroupSizeY);
     program.SetDispatchGroupSize(CeilDiv(norm_count, rows)).SetWorkgroupSize(threads, rows);
   } else {
     program.SetDispatchGroupSize(norm_count);

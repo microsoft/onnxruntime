@@ -172,6 +172,47 @@ TEST(LayerNorm_WebGPU, SkipSimplifiedLayerNormResidualChain) {
 }
 #endif
 
+TEST(LayerNorm_WebGPU, SkipSimplifiedLayerNormLowWorkgroupLimits) {
+#if defined(ORT_USE_EP_API_ADAPTERS)
+  GTEST_SKIP() << "Workgroup limit test options require the native test factory.";
+#else
+  // Cap invocations for packed rows and X independently for a wide row.
+  for (int64_t width : {960, 3072, 4}) {
+    SCOPED_TRACE(width);
+    WebGpuExecutionProviderTestOptions options{};
+    if (width == 3072) {
+      options.max_compute_workgroup_size_x = 128;
+    } else {
+      options.max_compute_invocations_per_workgroup = 128;
+    }
+    auto provider = WebGpuExecutionProviderWithTestOptions(options);
+    if (!provider) {
+      GTEST_SKIP() << "WebGPU EP test options are not available";
+    }
+
+    // Leave a partial last group even when a single lane handles the entire row.
+    const int64_t rows = width == 4 ? 129 : 5;
+    const TensorShapeVector shape{rows, width};
+    std::vector<float> input(rows * width), skip(rows * width);
+    for (size_t i = 0; i < input.size(); ++i) {
+      input[i] = i % 3 == 0 ? -1.0f : 1.0f;
+      skip[i] = -0.5f * input[i];
+    }
+
+    SessionOptions session_options;
+    ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    OpTester test("SkipSimplifiedLayerNormalization", 1, kMSDomain);
+    // The residual has magnitude 0.5, so its mean square plus epsilon is exactly one.
+    test.AddAttribute("epsilon", 0.75f);
+    test.AddInput<float>("input", shape, input);
+    test.AddInput<float>("skip", shape, skip);
+    test.AddInput<float>("gamma", {width}, std::vector<float>(width, 2.0f));
+    test.AddOutput<float>("output", shape, input);
+    test.Config(session_options).ConfigEp(std::move(provider)).RunWithConfig();
+  }
+#endif
+}
+
 // `with_stats` adds Mean and InvStdDev, or only InvStdDev for SimplifiedLayerNormalization.
 template <typename T, typename V>
 void RunLayerNormTest(bool simplified, bool has_bias, bool with_stats) {
