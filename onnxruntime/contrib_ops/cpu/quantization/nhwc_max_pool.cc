@@ -49,6 +49,10 @@ Status NhwcMaxPool<T8Bits>::Compute(OpKernelContext* context) const {
   // Compute the output size and effective padding for this pooling operation.
   TensorShapeVector output_dims({N});
   TensorShapeVector pads = pool_attrs_.pads;
+  // The kernel volume sizes the indirection buffer of pointers, so cap it at what that buffer can hold.
+  constexpr int64_t max_kernel_size = static_cast<int64_t>(
+      std::min<uint64_t>(std::numeric_limits<size_t>::max() / sizeof(const T8Bits*),
+                         static_cast<uint64_t>(std::numeric_limits<int64_t>::max())));
   int64_t kernel_size = 1;
   int64_t input_image_size = 1;
   int64_t output_image_size = 1;
@@ -56,6 +60,8 @@ Status NhwcMaxPool<T8Bits>::Compute(OpKernelContext* context) const {
     int64_t kernel = pool_attrs_.kernel_shape[dim];
     int64_t input_dim = input_shape[dim + 1];
 
+    ORT_RETURN_IF_NOT(kernel <= max_kernel_size / kernel_size,
+                      "kernel_shape volume exceeds the supported range");
     kernel_size *= kernel;
     input_image_size *= input_dim;
 
