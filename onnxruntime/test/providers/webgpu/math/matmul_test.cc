@@ -643,6 +643,7 @@ TEST_F(WebGpuMatMulGemvTest, SmallKNAutomaticallySelectsPointwiseConv) {
 
 TEST_F(WebGpuMatMulGemvTest, SmallKNGuardFallbacks) {
   Run({64, 17}, 17, 20, false);
+  Run({64, 16}, 16, 21, false);
   Run({2, 64, 16}, 16, 20, false, /*force_gemv=*/false, /*batched_weights=*/true);
 }
 
