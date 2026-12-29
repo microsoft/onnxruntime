@@ -202,10 +202,10 @@ Status Dequantize8Bits(
     T* output,
     const uint8_t* quant_data,
     const T* scales_data,
-    const ZeroT* zero_points,    // Shape: [N, K_blocks] or [N * K_blocks]
+    const ZeroT* zero_points,  // Shape: [N, K_blocks] or [N * K_blocks]
     const int32_t* reorder_idx,
-    int k,                       // Original dimension before padding
-    int n,                       // Other dimension
+    int k,  // Original dimension before padding
+    int n,  // Other dimension
     int block_size,
     cudaStream_t stream) {
   ORT_ENFORCE(k % block_size == 0, "k must be a multiple of block_size");  // K shall be padded to multiple of block_size.
