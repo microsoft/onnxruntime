@@ -8,6 +8,8 @@ VERS_1.0 {
     OrtCudaMoEPacked*;
     OrtCudaMatMulPacked*;
     OrtCudaDecodeActiveRowsRunConfigKey;
+    OrtCudaMoeEnsureFreeVram;
+    OrtCudaMoeRestoreVram;
     OrtCudaMoeSetDeviceElasticReclaimBytes;
     OrtCudaMoeTrySetDeviceElasticReclaimBytes;
     _binary_*;

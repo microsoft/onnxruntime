@@ -6594,6 +6594,58 @@ with tempfile.TemporaryDirectory() as directory:
             del sess_sub
             del sess_ref
 
+    def test_v4_free_vram_exports_evict_and_restore_elastic_experts(self):
+        # OrtCudaMoeEnsureFreeVram evicts experts only while less than the requested memory is usable, and
+        # OrtCudaMoeRestoreVram brings them back. Outputs must not change.
+        num_experts, hidden_size, inter_size, elastic_slots = 16, 1024, 1024, 8
+        slot_bytes = 2 * hidden_size * inter_size  # a little more: 4-bit FC1 (2 x I x H) and FC2 (H x I), and scales
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model_path = _build_canonical_nvfp4_qmoe_model(
+                tmpdir, num_layers=2, num_experts=num_experts, hidden_size=hidden_size, inter_size=inter_size, seed=91
+            )
+            sess = self._make_session(
+                model_path,
+                {
+                    "session.moe.offload.mode": "required",
+                    "session.moe.offload.placement": "static",
+                    "session.moe.offload.device_expert_bytes": str(2 * 13 * slot_bytes),
+                    "session.moe.offload.elastic_reclaim_bytes": str(2 * elastic_slots * slot_bytes),
+                },
+                prefer_plugin=True,
+            )
+            # The library that runs the session: other tests load further ones of the same name.
+            plugin = self._selected_plugin_device(True)
+            if plugin is not None:
+                lib_path = plugin.ep_metadata["library_path"]
+            else:
+                name = "onnxruntime_providers_cuda.dll" if sys.platform == "win32" else "libonnxruntime_providers_cuda.so"
+                lib_path = os.path.join(os.path.dirname(os.path.abspath(ort.__file__)), "capi", name)
+            lib = ctypes.CDLL(lib_path)
+
+            def call(name, free_bytes, device_id=0):
+                fn = getattr(lib, name)
+                fn.argtypes = [ctypes.c_int, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64)]
+                fn.restype = ctypes.c_int
+                evicted = ctypes.c_uint64(1)
+                return fn(device_id, free_bytes, ctypes.byref(evicted)), evicted.value
+
+            rng = np.random.default_rng(92)
+            x = rng.standard_normal((4, hidden_size), dtype=np.float32) * 0.5
+            router = rng.standard_normal((4, num_experts), dtype=np.float32) * 2.0
+            expected = self._run_bf16(sess, x, router)
+            more_than_the_gpu_has = 1 << 50
+
+            self.assertEqual(call("OrtCudaMoeEnsureFreeVram", 0, device_id=-1), (2, 0))  # ORT_INVALID_ARGUMENT
+            self.assertEqual(call("OrtCudaMoeEnsureFreeVram", 0), (0, 0))
+            status, evicted = call("OrtCudaMoeEnsureFreeVram", more_than_the_gpu_has)
+            self.assertEqual(status, 1)  # ORT_FAIL: the experts cannot free that much
+            self.assertGreaterEqual(evicted, elastic_slots * slot_bytes)
+            self._assert_parity(expected, self._run_bf16(sess, x, router), "evicted")
+            self.assertEqual(call("OrtCudaMoeEnsureFreeVram", 0), (0, evicted))
+            self.assertEqual(call("OrtCudaMoeRestoreVram", more_than_the_gpu_has), (0, evicted))
+            self.assertEqual(call("OrtCudaMoeRestoreVram", 0), (0, 0))
+            self._assert_parity(expected, self._run_bf16(sess, x, router), "restored")
+
     def test_v4_elastic_reclaim_api_symbols_in_cuda_provider_libraries(self):
         # Verify OrtCudaMoeTrySetDeviceElasticReclaimBytes (OrtErrorCode return) and
         # OrtCudaMoeSetDeviceElasticReclaimBytes (uint64_t return) can be loaded and invoked
