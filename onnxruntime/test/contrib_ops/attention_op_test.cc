@@ -2668,6 +2668,23 @@ TEST(ContribOpAttentionTest, DISABLED_Attention_Mask1D_Fp16_B2_FusedNoPadding) {
   }
 }
 
+TEST(ContribOpAttentionTest, PresentRejectsUnequalQkAndVHeadSizes) {
+  OpTester tester("Attention", 1, kMSDomain);
+  tester.AddAttribute<int64_t>("num_heads", 1);
+  tester.AddAttribute<std::vector<int64_t>>("qkv_hidden_sizes", {16, 16, 1});
+  tester.AddInput<float>("input", {1, 1, 4}, std::vector<float>(4, 1.0f));
+  tester.AddInput<float>("weights", {4, 33}, std::vector<float>(132, 1.0f));
+  tester.AddInput<float>("bias", {33}, std::vector<float>(33, 0.0f));
+  tester.AddOutput<float>("output", {1, 1, 1}, {4.0f});
+  tester.AddOutput<float>("present", {2, 1, 1, 1, 1}, {4.0f, 4.0f});
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  tester.Run(OpTester::ExpectResult::kExpectFailure,
+             "Output 'present' requires Q/K head size (16) to equal V head size (1)",
+             {}, nullptr, &execution_providers);
+}
+
 #ifndef ENABLE_TRAINING
 // Prepacking is disabled in full training build so no need to test the feature in a training build.
 TEST(ContribOpAttentionTest, SharedPrepackedWeightsUnequalHiddenSizes) {

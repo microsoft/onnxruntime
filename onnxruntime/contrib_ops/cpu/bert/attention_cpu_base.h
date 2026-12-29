@@ -53,6 +53,10 @@ class AttentionCPUBase : public AttentionBase {
     if (past_sequence_length == 0 && !past_present_share_buffer) {
       if (present_key == nullptr && present_value == nullptr) {
         present = GetPresent(context, past, batch_size, v_head_size, kv_sequence_length, past_sequence_length);
+        // The combined present tensor is sized with H_v but also stores K with H, so they must match.
+        ORT_RETURN_IF(present != nullptr && qk_head_size != 0 && qk_head_size != v_head_size,
+                      "Output 'present' requires Q/K head size (", qk_head_size,
+                      ") to equal V head size (", v_head_size, ")");
       } else if (past_key != nullptr && past_value != nullptr) {
         past_sequence_length = static_cast<int>(past_key->Shape().GetDims()[2]);
       }
