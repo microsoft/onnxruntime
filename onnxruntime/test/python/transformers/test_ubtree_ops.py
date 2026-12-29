@@ -2901,6 +2901,36 @@ class TestUBTreeCudaOps(unittest.TestCase):
         with self.assertRaisesRegex(Exception, "violates topological order"):
             sess.run(None, feeds)
 
+    def _varlen_conv_linear_model(self, C: int, K: int, cap: int, with_tree: bool) -> onnx.ModelProto:
+        ins = ["x", "w", "cu", "", "init", "cap_cnt" if cap else ""] + ([""] * 7 + ["parents"] if with_tree else [])
+        vis = [
+            helper.make_tensor_value_info("x", TensorProto.FLOAT16, ["T", C]),
+            helper.make_tensor_value_info("w", TensorProto.FLOAT16, [C, 1, K]),
+            helper.make_tensor_value_info("cu", TensorProto.INT32, ["B_plus_1"]),
+            helper.make_tensor_value_info("init", TensorProto.FLOAT16, ["B", C, K - 1]),
+        ]
+        outs = [
+            helper.make_tensor_value_info("y", TensorProto.FLOAT16, ["T", C]),
+            helper.make_tensor_value_info("final_state", TensorProto.FLOAT16, ["B", C, K - 1]),
+        ]
+        if cap:
+            vis.append(helper.make_tensor_value_info("cap_cnt", TensorProto.INT32, ["B"]))
+            outs.append(helper.make_tensor_value_info("su", TensorProto.FLOAT16, ["B", cap, C]))
+        if with_tree:
+            vis.append(helper.make_tensor_value_info("parents", TensorProto.INT32, ["T"]))
+        node = helper.make_node(
+            "VarlenCausalConvWithState",
+            ins,
+            [out.name for out in outs],
+            domain="com.microsoft",
+            activation="silu",
+            state_update_capacity=cap,
+        )
+        g = helper.make_graph([node], "conv_linear_tree", vis, outs)
+        return helper.make_model(
+            g, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]
+        )
+
     def test_varlen_causal_conv_linear_steps_ignore_tree_parent_ids(self):
         # A tree-capable graph binds tree_parent_ids on prefill chunks too. An eager step whose sequences are all
         # linear (-2) matches a call without the input, on rows short enough for the unified kernel and long enough
@@ -2909,43 +2939,10 @@ class TestUBTreeCudaOps(unittest.TestCase):
         rng = np.random.default_rng(20266)
         w = (rng.standard_normal((C, 1, K)) * 0.25).astype(np.float16)
 
-        def build_model(with_tree: bool):
-            ins = ["x", "w", "cu", "", "init", "cap_cnt"] + ([""] * 7 + ["parents"] if with_tree else [])
-            vis = [
-                helper.make_tensor_value_info("x", TensorProto.FLOAT16, ["T", C]),
-                helper.make_tensor_value_info("w", TensorProto.FLOAT16, [C, 1, K]),
-                helper.make_tensor_value_info("cu", TensorProto.INT32, ["B_plus_1"]),
-                helper.make_tensor_value_info("init", TensorProto.FLOAT16, ["B", C, K - 1]),
-                helper.make_tensor_value_info("cap_cnt", TensorProto.INT32, ["B"]),
-            ]
-            if with_tree:
-                vis.append(helper.make_tensor_value_info("parents", TensorProto.INT32, ["T"]))
-            node = helper.make_node(
-                "VarlenCausalConvWithState",
-                ins,
-                ["y", "final_state", "su"],
-                domain="com.microsoft",
-                activation="silu",
-                state_update_capacity=cap,
-            )
-            g = helper.make_graph(
-                [node],
-                "conv_linear_tree",
-                vis,
-                [
-                    helper.make_tensor_value_info("y", TensorProto.FLOAT16, ["T", C]),
-                    helper.make_tensor_value_info("final_state", TensorProto.FLOAT16, ["B", C, K - 1]),
-                    helper.make_tensor_value_info("su", TensorProto.FLOAT16, ["B", cap, C]),
-                ],
-            )
-            return helper.make_model(
-                g, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]
-            )
-
-        tree_sess = _make_cuda_session(self.ort, build_model(with_tree=True))
+        tree_sess = _make_cuda_session(self.ort, self._varlen_conv_linear_model(C, K, cap, with_tree=True))
         if tree_sess is None:
             self.skipTest("CUDA EP unavailable")
-        linear_sess = _make_cuda_session(self.ort, build_model(with_tree=False))
+        linear_sess = _make_cuda_session(self.ort, self._varlen_conv_linear_model(C, K, cap, with_tree=False))
         for lengths, captures in (((5, 1), (5, 1)), ((300, 2), (0, 2)), ((1024,), (16,))):
             total = sum(lengths)
             feeds = {
@@ -2958,6 +2955,40 @@ class TestUBTreeCudaOps(unittest.TestCase):
             got = tree_sess.run(None, {**feeds, "parents": np.full(total, -2, dtype=np.int32)})
             for name, value, ref in zip(("y", "final_state", "su"), got, linear_sess.run(None, feeds), strict=True):
                 np.testing.assert_array_equal(value, ref, err_msg=f"lengths={lengths} {name}")
+
+    def test_varlen_causal_conv_linear_steps_with_empty_sequences(self):
+        # Long all-linear (-2) steps run the split prefix/body kernels. A 16-token tile of the body kernel can span
+        # several sequences, and an empty one inside it must not end the tile. The reference is the CPU kernel, since a
+        # CUDA call without tree_parent_ids runs the same kernels. The bound outputs start as NaN, so a row that no
+        # kernel writes cannot pass on a stale value.
+        C, K = 64, 4
+        rng = np.random.default_rng(20267)
+        for cap in (0, 4):
+            model = self._varlen_conv_linear_model(C, K, cap, with_tree=True)
+            cuda_sess = _make_cuda_session(self.ort, model)
+            if cuda_sess is None:
+                self.skipTest("CUDA EP unavailable")
+            cpu_sess = _make_cpu_session(self.ort, model)
+            for lengths in ((100, 0, 100), (0, 100, 0, 0, 5, 0, 60, 0)):
+                with self.subTest(cap=cap, lengths=lengths):
+                    B, T = len(lengths), sum(lengths)
+                    feeds = {
+                        "x": rng.standard_normal((T, C)).astype(np.float16),
+                        "w": (rng.standard_normal((C, 1, K)) * 0.25).astype(np.float16),
+                        "cu": np.concatenate([[0], np.cumsum(lengths)]).astype(np.int32),
+                        "init": rng.standard_normal((B, C, K - 1)).astype(np.float16),
+                        "parents": np.full(T, -2, dtype=np.int32),
+                    }
+                    shapes = {"y": (T, C), "final_state": (B, C, K - 1)}
+                    if cap:
+                        feeds["cap_cnt"] = np.full(B, cap, dtype=np.int32)
+                        shapes["su"] = (B, cap, C)
+                    binding = _CudaGraphBinding(
+                        self.ort, cuda_sess, feeds, {name: (shape, np.float16) for name, shape in shapes.items()}
+                    )
+                    got = binding.run({}, {name: np.full(s, np.nan, dtype=np.float16) for name, s in shapes.items()})
+                    for name, ref in zip(shapes, cpu_sess.run(None, feeds), strict=True):
+                        np.testing.assert_allclose(got[name], ref, rtol=2e-3, atol=2e-3, err_msg=name)
 
     def test_gated_delta_net_linear_steps_ignore_tree_parent_ids(self):
         # A tree-capable graph binds tree_parent_ids on prefill chunks too. Equal-length sequences longer than a tree
