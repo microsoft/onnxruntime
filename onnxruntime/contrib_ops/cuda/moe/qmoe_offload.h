@@ -59,6 +59,11 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   bool CanRunFullGpuFastPath(int64_t rows) const noexcept;
   bool TryGetFullResidentNvfp4View(FullResidentNvfp4View* out) const noexcept;
   bool HasElasticSlab() const noexcept { return vmm_resident_slab_ != nullptr; }
+  // The first slot that a promotion may use, given the slots it wants to protect. With an elastic slab the spare slots
+  // directly follow the permanent core, and a promotion needs one of them.
+  int LimitToPermanentCore(int protected_slots) const noexcept {
+    return vmm_resident_slab_ ? std::min(protected_slots, core_resident_slots_) : protected_slots;
+  }
   Status TryEvictElasticBytes(size_t min_bytes_to_free, size_t& out_freed) const noexcept {
     return TryEvictElasticBytesImpl(min_bytes_to_free, /*logical_target=*/-1, out_freed);
   }

@@ -6646,6 +6646,44 @@ with tempfile.TemporaryDirectory() as directory:
             self.assertEqual(call("OrtCudaMoeRestoreVram", 0), (0, 0))
             self._assert_parity(expected, self._run_bf16(sess, x, router), "restored")
 
+    def test_v4_elastic_tail_does_not_stop_promotions(self):
+        # The free slots that promotions write to follow the permanent core. With an elastic tail of more than a quarter
+        # of the slots they lie below the slots that promotions otherwise leave alone.
+        num_experts, slot_bytes = 32, 13832
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model_path = _build_canonical_nvfp4_qmoe_model(tmpdir, num_layers=1, num_experts=num_experts, top_k=2)
+            reference = self._make_session(model_path, {"session.moe.offload.mode": "disabled"})
+            promotions = {}
+            for elastic_slots in (0, 12):
+                with (
+                    mock.patch.dict(os.environ, {"ORT_QMOE_SHARED_RESIDENT_LOG": "1"}),
+                    _capture_native_stderr() as captured,
+                ):
+                    sess = self._make_session(
+                        model_path,
+                        {
+                            "session.moe.offload.mode": "required",
+                            "session.moe.offload.placement": "adaptive",
+                            "session.moe.offload.device_expert_bytes": str(2 * num_experts * 4 + 24 * slot_bytes),
+                            "session.moe.offload.elastic_reclaim_bytes": str(elastic_slots * slot_bytes),
+                        },
+                    )
+                    rng = np.random.default_rng(93)
+                    for step in range(24):
+                        x = rng.standard_normal((2, 128), dtype=np.float32) * 0.5
+                        router = np.full((2, num_experts), -10.0, dtype=np.float32)
+                        router[:, [28 + step % 2, 30 + step % 2]] = [3.0, 2.0]
+                        self._assert_parity(
+                            self._run_bf16(reference, x, router),
+                            self._run_bf16(sess, x, router),
+                            f"elastic_slots={elastic_slots} step={step}",
+                        )
+                    del sess
+                    gc.collect()
+                promotions[elastic_slots] = _resident_promotions_per_layer(captured[0])[0]
+            self.assertGreater(promotions[0], 0)
+            self.assertGreater(promotions[12], 0)
+
     def test_v4_elastic_reclaim_api_symbols_in_cuda_provider_libraries(self):
         # Verify OrtCudaMoeTrySetDeviceElasticReclaimBytes (OrtErrorCode return) and
         # OrtCudaMoeSetDeviceElasticReclaimBytes (uint64_t return) can be loaded and invoked

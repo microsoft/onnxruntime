@@ -7475,7 +7475,7 @@ bool QMoEOffload::TryPrepareCrossLayerPromotion(CrossLayerPromoRequest* out_req)
 
   // Protect the top 75% of static initial experts when running without a separate host RAM cache.
   const int min_evict_slot = (host_cache_bytes_ == 0 && !host_complement_mode_)
-                                 ? ((base_resident_slots_ * 3) / 4)
+                                 ? LimitToPermanentCore((base_resident_slots_ * 3) / 4)
                                  : 0;
   int active_residents = 0;
   int target_slot = -1;
@@ -9777,9 +9777,10 @@ Status QMoEOffload::PromoteResident(cudaStream_t stream, const InlinedVector<Inl
       if (candidate < 0) break;
 
       const int min_evict_slot = (host_cache_bytes_ == 0 && !host_complement_mode_)
-                                     ? ((resident_slots_ > base_resident_slots_)
-                                            ? base_resident_slots_
-                                            : (resident_slots_ >= 16 ? ((resident_slots_ * 3) / 4) : 0))
+                                     ? LimitToPermanentCore(
+                                           (resident_slots_ > base_resident_slots_)
+                                               ? base_resident_slots_
+                                               : (resident_slots_ >= 16 ? ((resident_slots_ * 3) / 4) : 0))
                                      : 0;
       int target_slot = -1;
       for (int idx = min_evict_slot; idx < resident_slots_ + spare_slots_; ++idx) {
@@ -10083,9 +10084,10 @@ Status QMoEOffload::PromoteResident(cudaStream_t stream, const InlinedVector<Inl
     if (candidate < 0) break;
 
     const int min_evict_slot = (host_cache_bytes_ == 0 && !host_complement_mode_)
-                                   ? ((resident_slots_ > base_resident_slots_)
-                                          ? base_resident_slots_
-                                          : (resident_slots_ >= 16 ? ((resident_slots_ * 3) / 4) : 0))
+                                   ? LimitToPermanentCore(
+                                         (resident_slots_ > base_resident_slots_)
+                                             ? base_resident_slots_
+                                             : (resident_slots_ >= 16 ? ((resident_slots_ * 3) / 4) : 0))
                                    : 0;
     int target_slot = -1;
     int evicted = -1;
