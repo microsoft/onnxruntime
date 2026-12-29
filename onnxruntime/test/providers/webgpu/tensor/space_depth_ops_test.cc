@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/util/include/default_providers.h"
 
@@ -120,6 +121,52 @@ TEST(TensorOpTest, DepthToSpaceTest_WebGPU_CRD2) {
   test.AddOutput<float>("output", {2, 2, 2, 4}, result);
   test.Run();
 }
+
+#ifdef USE_WEBGPU
+template <typename T>
+static void RunDepthToSpaceIntegerTest(const std::string& mode, int opset) {
+  auto webgpu_ep = DefaultWebGpuExecutionProvider();
+  if (webgpu_ep == nullptr) {
+    GTEST_SKIP() << "WebGPU EP is not available.";
+  }
+
+  OpTester test("DepthToSpace", opset);
+  test.AddAttribute<int64_t>("blocksize", 2);
+  test.AddAttribute<std::string>("mode", mode);
+
+  // Include values that cannot be represented exactly in float32 to verify lossless integer handling.
+  std::vector<T> X;
+  if constexpr (std::is_same_v<T, int32_t>) {
+    X = {-16777217, 16777217, -16777219, 16777219, 0, 1, -2, 2147483647};
+  } else {
+    X = {16777217u, 16777219u, 0xFFFFFFF0u, 0xFFFFFFF1u, 0u, 1u, 2u, 0xFFFFFFFFu};
+  }
+
+  std::vector<T> expected;
+  if (mode == "DCR") {
+    expected = {X[0], X[2], X[4], X[6], X[1], X[3], X[5], X[7]};
+  } else {
+    expected = {X[0], X[1], X[2], X[3], X[4], X[5], X[6], X[7]};
+  }
+
+  test.AddInput<T>("input", {1, 8, 1, 1}, X);
+  test.AddOutput<T>("output", {1, 2, 2, 2}, expected);
+
+  SessionOptions options;
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  test.Config(options).ConfigEp(std::move(webgpu_ep)).RunWithConfig();
+}
+
+TEST(TensorOpTest, DepthToSpaceTest_WebGPU_Int32AndUint32) {
+  for (int opset : {11, 13}) {
+    for (const std::string& mode : {"DCR", "CRD"}) {
+      SCOPED_TRACE(MakeString("opset=", opset, ", mode=", mode));
+      RunDepthToSpaceIntegerTest<int32_t>(mode, opset);
+      RunDepthToSpaceIntegerTest<uint32_t>(mode, opset);
+    }
+  }
+}
+#endif  // USE_WEBGPU
 
 }  // namespace test
 }  // namespace onnxruntime

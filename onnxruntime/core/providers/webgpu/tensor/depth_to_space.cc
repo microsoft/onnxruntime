@@ -17,7 +17,7 @@ namespace webgpu {
       end,                                                                  \
       kWebGpuExecutionProvider,                                             \
       (*KernelDefBuilder::Create())                                         \
-          .TypeConstraint("T", WebGpuSupportedFloatTypes()),                \
+          .TypeConstraint("T", WebGpuSupportedNumberTypes()),               \
       DepthToSpace<is_nhwc>);
 
 #define WEBGPU_DEPTH_TO_SPACE_KERNEL(version, domain, is_nhwc) \
@@ -27,7 +27,7 @@ namespace webgpu {
       version,                                                 \
       kWebGpuExecutionProvider,                                \
       (*KernelDefBuilder::Create())                            \
-          .TypeConstraint("T", WebGpuSupportedFloatTypes()),   \
+          .TypeConstraint("T", WebGpuSupportedNumberTypes()),  \
       DepthToSpace<is_nhwc>);
 
 WEBGPU_DEPTH_TO_SPACE_VERSIONED_KERNEL(11, 12, kOnnxDomain, false)
