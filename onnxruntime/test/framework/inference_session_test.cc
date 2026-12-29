@@ -78,6 +78,7 @@
 #include "core/session/inference_session_utils.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "core/session/onnxruntime_run_options_config_keys.h"
+#include "core/session/utils.h"
 #include "dummy_provider.h"
 #include "test/unittest_util/framework_test_utils.h"
 #include "test/capturing_sink.h"
@@ -685,6 +686,127 @@ INSTANTIATE_TEST_SUITE_P(InferenceSession, RunStartFailureTest, ::testing::Bool(
                          [](const ::testing::TestParamInfo<bool>& info) {
                            return info.param ? "LaterProviderThrows" : "LaterProviderReturnsError";
                          });
+
+#if !defined(ORT_MINIMAL_BUILD)
+// An EP given several OrtEpDevice instances (e.g. by automatic EP selection) may run on an accelerator while its
+// inputs and outputs are in plain CPU memory. GetEpDeviceForInputs and GetEpDeviceForOutputs must not return the
+// EP's CPU OrtEpDevice just because the values are in CPU memory.
+TEST(InferenceSessionTests, GetEpDeviceForInputsAndOutputsIgnoresPlainCpuMemory) {
+  const OrtDevice npu_device(OrtDevice::NPU, OrtDevice::MemType::DEFAULT, OrtDevice::VendorIds::NONE, 0);
+  const OrtMemoryInfo npu_memory_info{"TestNpu", OrtDeviceAllocator, npu_device};
+  const OrtMemoryInfo cpu_memory_info{"TestCpu", OrtDeviceAllocator};
+
+  OrtEpDevice npu_ep_device{};
+  npu_ep_device.ep_name = kCpuExecutionProvider;
+  npu_ep_device.device_memory_info = &npu_memory_info;
+  OrtEpDevice cpu_ep_device{};
+  cpu_ep_device.ep_name = kCpuExecutionProvider;
+  cpu_ep_device.device_memory_info = &cpu_memory_info;
+  const OrtEpDevice* selected_ep_devices[] = {&npu_ep_device, &cpu_ep_device};
+
+  auto cpu_ep = std::make_unique<CPUExecutionProvider>(CPUExecutionProviderInfo{});
+  cpu_ep->SetEpDevices(selected_ep_devices);
+
+  SessionOptions so;
+  InferenceSession session{so, GetEnvironment()};
+  ASSERT_STATUS_OK(session.RegisterExecutionProvider(std::move(cpu_ep)));
+  ASSERT_STATUS_OK(session.Load(MODEL_URI));
+  ASSERT_STATUS_OK(session.Initialize());
+
+  InlinedVector<const OrtEpDevice*> ep_devices;
+  ASSERT_STATUS_OK(session.GetEpDeviceForInputs(ep_devices));
+  ASSERT_EQ(ep_devices.size(), size_t{1});
+  EXPECT_EQ(ep_devices[0], &npu_ep_device);
+
+  ASSERT_STATUS_OK(session.GetEpDeviceForOutputs(ep_devices));
+  ASSERT_EQ(ep_devices.size(), size_t{1});
+  EXPECT_EQ(ep_devices[0], &npu_ep_device);
+}
+
+namespace {
+constexpr const char* kTestEpWithDeviceType = "TestEpWithDevice";
+constexpr OrtDevice::VendorId kTestVendorId = 0x1234;
+
+class TestEpWithDevice : public IExecutionProvider {
+ public:
+  explicit TestEpWithDevice(const OrtDevice& device) : IExecutionProvider{kTestEpWithDeviceType, device} {}
+};
+
+OrtEpDevice MakeTestEpDevice(const char* ep_name, const OrtMemoryInfo* device_memory_info,
+                             const OrtMemoryInfo* host_accessible_memory_info = nullptr) {
+  OrtEpDevice ep_device{};
+  ep_device.ep_name = ep_name;
+  ep_device.device_memory_info = device_memory_info;
+  ep_device.host_accessible_memory_info = host_accessible_memory_info;
+  return ep_device;
+}
+}  // namespace
+
+TEST(InferenceSessionTests, GetEpDeviceForSessionValuePrefersValueDeviceThenEpDefaultDevice) {
+  const OrtDevice gpu0(OrtDevice::GPU, OrtDevice::MemType::DEFAULT, kTestVendorId, 0);
+  const OrtDevice gpu1(OrtDevice::GPU, OrtDevice::MemType::DEFAULT, kTestVendorId, 1);
+  const OrtDevice gpu1_host_accessible(OrtDevice::GPU, OrtDevice::MemType::HOST_ACCESSIBLE, kTestVendorId, 1);
+  const OrtDevice npu_shared(OrtDevice::CPU, OrtDevice::MemType::HOST_ACCESSIBLE, kTestVendorId, 0);
+  const OrtDevice plain_cpu;
+  const OrtMemoryInfo gpu0_memory{"Gpu0", OrtDeviceAllocator, gpu0};
+  const OrtMemoryInfo gpu1_host_accessible_memory{"Gpu1HostAccessible", OrtDeviceAllocator, gpu1_host_accessible};
+  const OrtMemoryInfo npu_shared_memory{"NpuShared", OrtDeviceAllocator, npu_shared};
+  const OrtMemoryInfo cpu_memory{"Cpu", OrtDeviceAllocator, plain_cpu};
+
+  // The second GPU and the NPU only register host-accessible memory.
+  const OrtEpDevice gpu0_ep_device = MakeTestEpDevice(kTestEpWithDeviceType, &gpu0_memory);
+  const OrtEpDevice gpu1_ep_device = MakeTestEpDevice(kTestEpWithDeviceType, nullptr, &gpu1_host_accessible_memory);
+  const OrtEpDevice npu_ep_device = MakeTestEpDevice(kTestEpWithDeviceType, nullptr, &npu_shared_memory);
+  const OrtEpDevice cpu_ep_device = MakeTestEpDevice(kTestEpWithDeviceType, &cpu_memory);
+  const OrtEpDevice* selected_ep_devices[] = {&gpu0_ep_device, &gpu1_ep_device, &npu_ep_device, &cpu_ep_device};
+  const gsl::span<const OrtEpDevice* const> no_environment_ep_devices{};
+
+  TestEpWithDevice ep_on_cpu{plain_cpu};
+  ep_on_cpu.SetEpDevices(selected_ep_devices);
+  TestEpWithDevice ep_on_gpu1{gpu1};
+  ep_on_gpu1.SetEpDevices(selected_ep_devices);
+
+  // The device that holds the value, in default or host-accessible memory.
+  EXPECT_EQ(GetEpDeviceForSessionValue(&ep_on_cpu, kTestEpWithDeviceType, no_environment_ep_devices, gpu1),
+            &gpu1_ep_device);
+  EXPECT_EQ(GetEpDeviceForSessionValue(&ep_on_cpu, kTestEpWithDeviceType, no_environment_ep_devices,
+                                       gpu1_host_accessible),
+            &gpu1_ep_device);
+  // CPU memory tagged with a vendor identifies a device.
+  EXPECT_EQ(GetEpDeviceForSessionValue(&ep_on_cpu, kTestEpWithDeviceType, no_environment_ep_devices, npu_shared),
+            &npu_ep_device);
+  // Plain CPU memory does not, so the EP's default device is used, and then the first device.
+  EXPECT_EQ(GetEpDeviceForSessionValue(&ep_on_gpu1, kTestEpWithDeviceType, no_environment_ep_devices, plain_cpu),
+            &gpu1_ep_device);
+  EXPECT_EQ(GetEpDeviceForSessionValue(&ep_on_cpu, kTestEpWithDeviceType, no_environment_ep_devices, plain_cpu),
+            &gpu0_ep_device);
+}
+
+TEST(InferenceSessionTests, GetEpDeviceForSessionValueUsesEnvironmentDevicesForEpWithoutSelectedDevices) {
+  const OrtDevice gpu0(OrtDevice::GPU, OrtDevice::MemType::DEFAULT, kTestVendorId, 0);
+  const OrtDevice gpu1(OrtDevice::GPU, OrtDevice::MemType::DEFAULT, kTestVendorId, 1);
+  const OrtDevice plain_cpu;
+  const OrtMemoryInfo gpu0_memory{"Gpu0", OrtDeviceAllocator, gpu0};
+  const OrtMemoryInfo gpu1_memory{"Gpu1", OrtDeviceAllocator, gpu1};
+
+  const OrtEpDevice other_ep_device = MakeTestEpDevice("OtherEp", &gpu1_memory);
+  const OrtEpDevice gpu0_ep_device = MakeTestEpDevice(kTestEpWithDeviceType, &gpu0_memory);
+  const OrtEpDevice gpu1_ep_device = MakeTestEpDevice(kTestEpWithDeviceType, &gpu1_memory);
+  const OrtEpDevice* environment_ep_devices[] = {&other_ep_device, &gpu0_ep_device, &gpu1_ep_device};
+
+  // EPs created without selected OrtEpDevice instances, e.g. with a legacy API.
+  const TestEpWithDevice ep_on_gpu1{gpu1};
+  const TestEpWithDevice ep_on_cpu{plain_cpu};
+
+  EXPECT_EQ(GetEpDeviceForSessionValue(&ep_on_gpu1, kTestEpWithDeviceType, environment_ep_devices, gpu0),
+            &gpu0_ep_device);
+  EXPECT_EQ(GetEpDeviceForSessionValue(&ep_on_gpu1, kTestEpWithDeviceType, environment_ep_devices, plain_cpu),
+            &gpu1_ep_device);
+  EXPECT_EQ(GetEpDeviceForSessionValue(&ep_on_cpu, kTestEpWithDeviceType, environment_ep_devices, plain_cpu),
+            &gpu0_ep_device);
+  EXPECT_EQ(GetEpDeviceForSessionValue(nullptr, "UnknownEp", environment_ep_devices, plain_cpu), nullptr);
+}
+#endif  // !defined(ORT_MINIMAL_BUILD)
 
 class ProfileEventCapturingSink final : public logging::ISink {
  public:

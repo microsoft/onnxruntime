@@ -525,6 +525,37 @@ TEST(AutoEpSelection, DuplicateEpCustomOpDomainsAreDeduplicatedForSessionCreatio
     Ort::Session session(*ort_env, model, session_options);
   }
 }
+
+// The environment has two OrtEpDevice instances for the EP and only the second one is added to the session. The
+// session must report that OrtEpDevice for its inputs and outputs, not the first OrtEpDevice the environment has for
+// the EP.
+TEST(AutoEpSelection, GetEpDeviceForInputsAndOutputsReturnsSelectedDevice) {
+  constexpr const char* ep_name = "example_ep_duplicate_devices";
+  const Utils::ExamplePluginInfo ep_info{GetSharedLibraryFileName(ORT_TSTR("example_plugin_ep")), ep_name, ep_name};
+  RegisteredEpDeviceUniquePtr registered_ep;
+  ASSERT_NO_FATAL_FAILURE(Utils::RegisterAndGetExampleEp(*ort_env, ep_info, registered_ep));
+
+  std::vector<Ort::ConstEpDevice> ep_devices;
+  for (const Ort::ConstEpDevice& ep_device : ort_env->GetEpDevices()) {
+    if (std::strcmp(ep_device.EpName(), ep_name) == 0) {
+      ep_devices.push_back(ep_device);
+    }
+  }
+  ASSERT_EQ(ep_devices.size(), size_t{2});
+
+  const OrtEpDevice* selected_ep_device = ep_devices[1];
+  Ort::SessionOptions session_options;
+  session_options.AppendExecutionProvider_V2(*ort_env, {ep_devices[1]}, Ort::KeyValuePairs{});
+  Ort::Session session(*ort_env, ORT_TSTR("testdata/mul_1.onnx"), session_options);
+
+  const std::vector<Ort::ConstEpDevice> input_ep_devices = session.GetEpDeviceForInputs();
+  ASSERT_EQ(input_ep_devices.size(), size_t{1});
+  EXPECT_EQ(static_cast<const OrtEpDevice*>(input_ep_devices[0]), selected_ep_device);
+
+  const std::vector<Ort::ConstEpDevice> output_ep_devices = session.GetEpDeviceForOutputs();
+  ASSERT_EQ(output_ep_devices.size(), size_t{1});
+  EXPECT_EQ(static_cast<const OrtEpDevice*>(output_ep_devices[0]), selected_ep_device);
+}
 #endif  // !defined(ORT_MINIMAL_BUILD)
 
 static OrtStatus* ORT_API_CALL PolicyDelegate(_In_ const OrtEpDevice** ep_devices,

@@ -16,6 +16,7 @@ onnxruntime::common::Status CopyStringToOutputArg(std::string_view str, const ch
 struct OrtSessionOptions;
 struct OrtStatus;
 struct OrtPrepackedWeightsContainer;
+struct OrtDevice;
 namespace onnxruntime {
 class InferenceSession;
 class ModelCompilationOptions;
@@ -95,6 +96,18 @@ Status GetVariantSelectionEpInfo(gsl::span<const std::unique_ptr<IExecutionProvi
 // Logs available environment EP devices and the EPs captured for variant selection. Informational only.
 Status PrintAvailableAndSelectedEpInfos(const Environment& env,
                                         std::vector<VariantSelectionEpInfo>& ep_infos);
+
+// Returns the OrtEpDevice for a session input or output that is consumed or produced by a node assigned to the EP
+// `ep_type`, or nullptr if there is none.
+//   - `ep` is the session's execution provider for `ep_type`.
+//   - `environment_ep_devices` are the environment's OrtEpDevice instances. They are used, filtered by EP name, if
+//     `ep` was created without selected OrtEpDevice instances.
+//   - `value_location` is the planned location of the value.
+// Prefers the OrtEpDevice whose memory is on the value's device, then the one whose memory is on the EP's default
+// device, then the first one. Plain CPU memory (no vendor) does not identify a device, so it is not matched.
+const OrtEpDevice* GetEpDeviceForSessionValue(const IExecutionProvider* ep, std::string_view ep_type,
+                                              gsl::span<const OrtEpDevice* const> environment_ep_devices,
+                                              const OrtDevice& value_location);
 
 // Create session for model package workflow.
 OrtStatus* CreateSessionForModelPackage(
