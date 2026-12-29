@@ -51,6 +51,7 @@ using onnxruntime::contrib::cuda::ComputeMatMulNBitsLegacyWorkspacePlan;
 using onnxruntime::contrib::cuda::CheckFpAIntBEligibility;
 using onnxruntime::contrib::cuda::ComputeMatMulNBitsFpAIntBChunkMinRows;
 using onnxruntime::contrib::cuda::ComputeMatMulNBitsPrepackMemoryEstimate;
+using onnxruntime::contrib::cuda::ComputeMatMulNBitsW8A8MinM;
 using onnxruntime::contrib::cuda::EffectiveFpAIntBWorkspaceSm;
 using onnxruntime::contrib::cuda::FpAIntBProfileSafeMCap;
 using onnxruntime::contrib::cuda::kMatMulNBitsWeightNotPrepacked;
@@ -570,6 +571,18 @@ TEST(MatMulNBitsWorkspace, EligibilitySm90PrepackedConstraints) {
   EXPECT_TRUE(CheckDefault(kFp16, 256, 1024, 4, /*block*/ 128, kMatMulNBitsWeightPrepackedSm90, false, 90));
 }
 #endif
+
+// The kernel and both workspace estimates share ComputeMatMulNBitsW8A8MinM. The W8A8 route writes all N columns, so 4-bit
+// nodes with activation="swiglu", whose output has N / 2, must not take it.
+TEST(MatMulNBitsWorkspace, W8A8RouteSkipsFusedSwiGlu) {
+  const auto min_m = [](int64_t nbits, bool swiglu) {
+    return ComputeMatMulNBitsW8A8MinM(/*min_m_env*/ -1, /*device_sm*/ 120, /*packing_sm*/ 80, /*n*/ 256, /*k*/ 1024, nbits,
+                                      /*accuracy_level*/ 0, /*w8a8_prefill*/ "2", /*fused*/ true,
+                                      /*has_zero_points*/ false, /*has_bias*/ false, swiglu);
+  };
+  EXPECT_EQ(min_m(4, /*swiglu*/ false), 512);
+  EXPECT_EQ(min_m(4, /*swiglu*/ true), 0);
+}
 
 // ---------------------------------------------------------------------------
 // Provider-world probe (Major 1). The end-to-end test that proves Level 1 == Level 2 == runtime
