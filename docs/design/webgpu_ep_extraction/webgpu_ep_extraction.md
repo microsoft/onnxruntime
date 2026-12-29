@@ -19,6 +19,24 @@ The WebGPU EP remains optional for native ORT consumers. Core ORT packages shoul
 bundle or depend on the WebGPU plugin package. `onnxruntime-web` is the exception because it must statically link the
 provider into its WebAssembly module.
 
+## Approach
+
+The WebGPU EP builds today in two forms from the same sources: as the built-in EP compiled into ORT, and through the
+EP API adapter as a plugin EP. The extraction has three stages:
+
+1. **Move every consumer to the plugin EP.** `onnxruntime-web` switches to static plugin registration, since it cannot
+   load a dynamic library. Every other package that ships the built-in EP moves to a separate plugin package, or drops
+   WebGPU by explicit decision.
+2. **Code isolation.** Replace the provider's dependencies on ORT internals, including the kernel-authoring types it
+   is written against, so that it builds standalone against the public plugin EP API in `plugin-ep-webgpu/`. After
+   this, the provider can be built only as a plugin EP, so the built-in EP build is removed. This is why stage 1 must
+   finish first.
+3. **Source transfer.** Copy the independently buildable staging root, with its history, to the new repository, and
+   switch ORT to consuming a pinned revision. This waits on test coverage being preserved: generic operator tests
+   through the EP op conformance suite, and provider-specific tests through relocation.
+
+Tests, the repository scaffold, and other preparation proceed alongside these stages.
+
 ## Guiding principles
 
 - Use the public plugin EP interface (`OrtApi`, `OrtEpApi`, `OrtEpFactory`, and `OrtEp`) as the only runtime boundary
@@ -98,23 +116,27 @@ graph LR
     E[provider-isolation:<br/>repository and CI scaffold] --> C
 ```
 
-Code isolation replaces the internal kernel-authoring types the provider is written against, so the WebGPU EP no longer
-depends on the EP API adapter. After that, the provider can be built only as a plugin EP, and the built-in EP build
-goes away. Every consumer must already be off the built-in EP by then: `onnxruntime-web` through static plugin
-registration, and the other consumers through separate plugin packages. Source transfer then waits on the staging root
-being independently buildable.
+The stages are described in [Approach](#approach). Other convergence points between workstreams:
 
-The other convergence points between workstreams:
-
-- Provider isolation identifies private dependencies. A dependency becomes public API work only when an existing
-  public API cannot express a necessary, stable runtime interaction and the proposed addition meets the high bar for
-  a permanent plugin EP API. Such an addition has to ship in an ORT release before the provider can build against it,
-  so it can extend isolation.
+- The plugin EP already uses only the public API at runtime, so most private dependencies are code that provider
+  isolation copies or replaces. The remaining runtime gaps are specific to `onnxruntime-web`, and some may need a new
+  public plugin EP API, which must ship in an ORT release before the provider can build against it.
 - Source transfer waits on two test gates: the `test-conformance` WebGPU parity gate for generic operator tests, and
   the `provider-isolation` gate for provider-specific tests.
 - Built-in EP consumer migration consumes generic plugin loading from ORT and native WebGPU artifacts from the
   provider, and adds the plugin packages its consumers need. Packages added before source transfer move with the rest
   of the plugin packaging.
+
+## Status
+
+Last reviewed: 2026-12-29. Each workstream document has the details.
+
+| Workstream | Status |
+| --- | --- |
+| `plugin-boundary` | In progress. Static plugin registration is implemented, and moving `onnxruntime-web` onto it has started; shipping builds still use the built-in EP. |
+| `provider-isolation` | Not started. |
+| `test-conformance` | In progress. The conformance infrastructure runs in CI, and generic test migration has begun. |
+| `builtin-ep-consumer-migration` | Not started, apart from the macOS NuGet binaries, which no longer include the built-in EP. `onnxruntime-web` is tracked under `plugin-boundary`. |
 
 ## Success criteria
 

@@ -99,7 +99,12 @@ The built-in WebGPU EP remains only as a temporary comparison baseline.
 
 ## Plugin API gap closure
 
-Provider-isolation work will identify uses of private ORT interfaces. Each finding should be resolved by:
+The shared plugin already ships and uses only the public API at runtime: the EP API adapter converts public handles to
+the ORT types the kernels are written against, inside the plugin. The provider's remaining private dependencies are
+mostly code it compiles in, which `provider-isolation` copies or replaces. Runtime gaps are expected mainly where
+`onnxruntime-web` uses the provider in ways native hosts do not.
+
+Each gap should be resolved by:
 
 1. An existing public `OrtApi` or `OrtEpApi` operation.
 2. A public plugin EP API addition when a confirmed gap represents a stable runtime boundary useful beyond WebGPU.
@@ -108,23 +113,22 @@ Provider-isolation work will identify uses of private ORT interfaces. Each findi
 Stable API additions have a high compatibility cost. Convenience helpers and provider implementation details should
 not be moved into ORT's public API merely to simplify extraction.
 
-Likely investigation areas include:
+Known gaps:
 
-- External-data loading in WebAssembly. This is a confirmed gap: the static plugin cannot expose the built-in EP's
-  direct external-initializer loading through the current EP ABI, so GPU-targeted external weights are staged
-  through the WebAssembly heap. #33937 proposed an optional `OrtEp::CreateExternalDataLoader` callback for this and
-  was closed without merging.
-- Graph and model information needed during capability discovery or compilation.
-- Device tensors and externally owned buffers.
-- Reduced-operator configuration.
-- Logging, threading, allocators, and data transfer.
-- Environment and process-global initialization.
-- Setting EP default configuration before a session exists, equivalent to the existing `SetCurrentGpuDeviceId`.
+- **External-data loading in WebAssembly:** the static plugin cannot expose the built-in EP's direct
+  external-initializer loading through the current EP ABI, so GPU-targeted external weights are staged through the
+  WebAssembly heap. #33937 proposed an optional `OrtEp::CreateExternalDataLoader` callback for this and was closed
+  without merging.
+- **Host access to WebGPU devices:** `onnxruntime-web` obtains device handles through a private call into the provider;
+  see [Browser/Wasm bridge](#browserwasm-bridge).
+- **EP default configuration:** the adapter's `Missing parts` section in
+  `onnxruntime/core/providers/webgpu/ep/README.md` records the lack of a way to set EP defaults before a session
+  exists, equivalent to the existing `SetCurrentGpuDeviceId`. The factory reads environment configuration entries, so
+  this matters only for hosts that do not expose environment configuration.
 
-The adapter's own `Missing parts` section in `onnxruntime/core/providers/webgpu/ep/README.md` is authoritative input
-to this inventory rather than speculation. It records two gaps: WebGPU cleanup, which the process-global ownership
-and teardown work covers, and EP default configuration, which is missing for hosts that do not expose environment
-configuration.
+The Windows native static plugin runs the full test suite in CI, but `onnxruntime-web` has run on the static plugin
+only in a local prototype. Moving its shipping builds onto the static plugin, and the provider-isolation dependency
+inventory, may find further gaps.
 
 ## Browser/Wasm bridge
 

@@ -211,7 +211,7 @@ even where native static-plugin test builds can reach them.
 | Windows static plugin, real GPU | Build and tests pass | The static-plugin and built-in EP builds have matching results for their common provider tests. |
 | Windows shared plugin | Build and tests pass | The DLL continues to export the unprefixed entry points required by `EpLibraryPlugin`. |
 | Linux static plugin, GCC | Build passes | Build-only CI covers GCC and Python wheel linkage; GPU execution is not exercised. |
-| Emscripten static plugin | Build passes | Build-only CI and symbol inspection verify linked entry points. A local prototype passed the browser WebGPU suite, but shipping artifacts and blocking CI still use the built-in EP. |
+| Emscripten static plugin | Build passes | Build-only CI and symbol inspection verify linked entry points. A local prototype passed the browser WebGPU suite, but shipping artifacts and browser tests in CI still use the built-in EP. |
 | Minimal build | Rejected at configure time | Prevents a provider from being linked into a binary that omits its registration infrastructure. |
 
 The adapter configuration excludes operator cases that depend on internal WebGPU test infrastructure, in addition
