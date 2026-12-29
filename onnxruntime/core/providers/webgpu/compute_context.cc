@@ -187,9 +187,9 @@ Status PlanPacking(const ProgramBase& program, const wgpu::Limits& limits, uint6
   });
 
   uint64_t remaining = PackSingleSegmentInputs(program, limits, bindings, candidates, false, plan);
-  if (remaining == limit + 1 && !plan.empty()) {
-    // Two small inputs may each fit alongside a larger one but leave no room
-    // for either when packed together. Retry once, keeping the original plan on failure.
+  if (remaining > limit && !plan.empty()) {
+    // Pairing small inputs with larger ones can recover several bindings.
+    // Retry once, keeping the original plan on failure.
     InlinedVector<PackingGroup> retry;
     if (PackSingleSegmentInputs(program, limits, bindings, candidates, true, retry) <= limit) {
       plan = std::move(retry);

@@ -42,10 +42,11 @@ program.AddInput(ProgramInput::NoPack({input, ProgramTensorMetadataDependency::T
 return context.RunProgram(program);
 ```
 
-If packing the smallest inputs together leaves the dispatch one binding
-over budget, the planner retries once in descending size order. For example,
-two 80-byte inputs can each share a 256-byte binding with a 160-byte input.
-Packing the 80-byte inputs together would save only one binding instead of two.
+If packing the smallest inputs first saves bindings but still exceeds the
+limit, the planner retries once in descending size order. For example, six
+80-byte vectors and seven 160-byte matrices plus one output need 14 bindings.
+With a 256-byte binding size, packing the vectors in groups of three leaves
+10 bindings. Pairing each vector with a different matrix brings the count to 8.
 
 If the dispatch still needs one fewer binding, programs that support
 segmented views on every input can opt in with `SupportsSegmentedInputPacking`.

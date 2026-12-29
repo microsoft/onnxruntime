@@ -521,18 +521,25 @@ TEST_F(WebGpuStorageBindingTest, EinsumNumberedSegments) {
 
 TEST_F(WebGpuStorageBindingTest, EinsumMixedInputSizes) {
   // At 16 rows both vectors and one matrix share a binding. At 20 rows
-  // each vector must pair with a different matrix to save two bindings.
-  for (int rows : {16, 20}) {
+  // packing vectors together leaves one or two bindings over budget.
+  for (const auto& [rows, vector_count] : {std::pair{16, 2}, std::pair{20, 2}, std::pair{20, 6}}) {
     SCOPED_TRACE(rows);
+    SCOPED_TRACE(vector_count);
     OpTester test("Einsum", 12);
-    test.AddAttribute("equation", std::string("i,i,ij,ij,ij,ij,ij,ij,ij->i"));
-    test.AddInput<float>("X0", {rows}, std::vector<float>(rows, 2.f));
-    test.AddInput<float>("X1", {rows}, std::vector<float>(rows, 3.f));
-    std::vector<float> expected(rows, 12.f);
+    std::string equation;
+    float product = 1.f;
+    for (int i = 0; i < vector_count; ++i) {
+      equation += "i,";
+      const float factor = static_cast<float>(i + 2);
+      product *= factor;
+      test.AddInput<float>(("X" + std::to_string(i)).c_str(), {rows}, std::vector<float>(rows, factor));
+    }
+    test.AddAttribute("equation", equation + "ij,ij,ij,ij,ij,ij,ij->i");
+    std::vector<float> expected(rows, 2.f * product);
     for (int i = 0; i < 7; ++i) {
       std::vector<float> matrix(rows * 2, 1.f);
       matrix[2 * i + 1] = static_cast<float>(i + 2);
-      expected[i] = 6.f * (1.f + matrix[2 * i + 1]);
+      expected[i] = product * (1.f + matrix[2 * i + 1]);
       test.AddInput<float>(("M" + std::to_string(i)).c_str(), {rows, 2}, matrix);
     }
     test.AddOutput<float>("Y", {rows}, expected);
