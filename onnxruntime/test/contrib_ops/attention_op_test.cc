@@ -1247,8 +1247,9 @@ TEST(ContribOpAttentionTest, RawMaskAttentionBiasLongSequence) {
         } else {
           tester.AddOptionalInputEdge<float>();
         }
+        // With TF32, the default of the CUDA plugin EP, cuBLAS rounds the attention probabilities to 11 significant bits.
         tester.AddOutput<float>("output", {1, total_length, head_size},
-                                std::vector<float>(total_length * head_size, expected));
+                                std::vector<float>(total_length * head_size, expected), false, 0.0f, 0.001f);
         tester.ConfigEp(DefaultCudaExecutionProvider()).RunWithConfig();
       }
     }
