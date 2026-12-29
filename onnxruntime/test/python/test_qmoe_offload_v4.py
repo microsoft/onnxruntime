@@ -6724,6 +6724,47 @@ with tempfile.TemporaryDirectory() as directory:
             self.assertLess(before, 400, "the experts in use were not promoted")
             self.assertEqual(cold_routes(20), before)
 
+    def test_v4_a_prompt_keeps_the_promoted_experts(self):
+        # A decode run right after a prompt is the hand-off, also when the application does not announce it with
+        # ep.cuda.qmoe_prefill_handoff_done. It must not reset the placement to the initial experts.
+        num_experts, slot_bytes, used = 32, 13832, [28, 29]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model_path = _build_canonical_nvfp4_qmoe_model(tmpdir, num_layers=1, num_experts=num_experts, top_k=2)
+
+            def cold_routes(steps_after_prompt: int) -> int:
+                with (
+                    mock.patch.dict(os.environ, {"ORT_QMOE_SHARED_CPU_TIMING": "1"}),
+                    _capture_native_stderr() as captured,
+                ):
+                    sess = self._make_session(
+                        model_path,
+                        {
+                            "session.moe.offload.mode": "required",
+                            "session.moe.offload.placement": "adaptive",
+                            "session.moe.offload.device_expert_bytes": str(2 * num_experts * 4 + 24 * slot_bytes),
+                        },
+                    )
+                    rng = np.random.default_rng(95)
+
+                    def run(rows, router):
+                        self._run_bf16(sess, rng.standard_normal((rows, 128), dtype=np.float32) * 0.5, router)
+
+                    decode_router = np.full((2, num_experts), -10.0, dtype=np.float32)
+                    decode_router[:, used] = [3.0, 2.0]
+                    for _ in range(200):
+                        run(2, decode_router)
+                    if steps_after_prompt:
+                        run(512, rng.standard_normal((512, num_experts), dtype=np.float32))
+                    for _ in range(steps_after_prompt):
+                        run(2, decode_router)
+                    del sess
+                    gc.collect()
+                return _cpu_path_route_rows(captured[0])[0][2]
+
+            before = cold_routes(0)
+            self.assertLess(before, 400, "the experts in use were not promoted")
+            self.assertEqual(cold_routes(20), before)
+
     def test_v4_elastic_reclaim_api_symbols_in_cuda_provider_libraries(self):
         # Verify OrtCudaMoeTrySetDeviceElasticReclaimBytes (OrtErrorCode return) and
         # OrtCudaMoeSetDeviceElasticReclaimBytes (uint64_t return) can be loaded and invoked

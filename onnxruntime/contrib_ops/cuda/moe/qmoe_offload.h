@@ -97,7 +97,7 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
       int device_id, int64_t layer_index, int pass_idx, int num_passes, int runner_num_experts,
       cudaStream_t exec_stream);
   friend void FinalizeQMoEPrefillAndSeedDecode(int device_id, cudaStream_t stream,
-                                               const void* caller_scope);
+                                               const void* caller_scope, bool decode_follows_prompt);
   friend void UnregisterQMoEDenseLayerHostWeights(int device_id, int64_t layer_index, const uint8_t* fc1_w);
 
  private:

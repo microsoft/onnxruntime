@@ -2916,7 +2916,8 @@ void EndQMoEPrefillDmaPassDequant(int device_id, int pass_idx, cudaStream_t exec
   state.buffered_pass[cur_buf] = -1;
 }
 
-void FinalizeQMoEPrefillAndSeedDecode(int device_id, cudaStream_t stream, const void* caller_scope) {
+void FinalizeQMoEPrefillAndSeedDecode(int device_id, cudaStream_t stream, const void* caller_scope,
+                                      bool decode_follows_prompt) {
   auto& state = DevicePrefillDmaState::ForDevice(device_id);
   std::unique_lock<std::mutex> lock(state.mutex);
   if (caller_scope != nullptr && state.active_session_scope != nullptr &&
@@ -2933,7 +2934,8 @@ void FinalizeQMoEPrefillAndSeedDecode(int device_id, cudaStream_t stream, const 
   const int64_t total_tokens = state.total_prefill_tokens_accum;
   const bool in_warmup = IsInQMoEWarmup(caller_scope);
   auto* run_controls = RunControlsOf(caller_scope);
-  const bool handoff_done = run_controls != nullptr && run_controls->ConsumeHandoffDone();
+  const bool handoff_requested = run_controls != nullptr && run_controls->ConsumeHandoffDone();
+  const bool handoff_done = handoff_requested || decode_follows_prompt;
   const bool aborted_previous_prefill =
       !handoff_done && (stream != nullptr) && (state.prefill_active || !state.lent_layers.empty());
   bool is_new_turn_reset = aborted_previous_prefill && !in_warmup;
@@ -7777,7 +7779,8 @@ Status QMoEOffload::StepBetweenRuns(cudaStream_t stream) const {
       const int next_prompt_tokens = QMoEPrefillTotalTokens(session_controller_.get(), 0);
       g_step_prefill_remaining_tokens.store(std::max(0, next_prompt_tokens), std::memory_order_release);
     }
-    FinalizeQMoEPrefillAndSeedDecode(device_id_, stream, session_controller_.get());
+    FinalizeQMoEPrefillAndSeedDecode(device_id_, stream, session_controller_.get(),
+                                     !new_turn_env && !deterministic_replay_);
   }
   const int64_t rem_prefill = g_step_prefill_remaining_tokens.load(std::memory_order_acquire);
   const bool in_step_prefill = (rem_prefill > 0);
@@ -14135,7 +14138,12 @@ Status QMoEOffload::ComputeSharedAsync(OpKernelContext* context, const Tensor* i
       MaybeTrimPostWarmupWorkingSet(session_controller_.get());
     }
     if (g_prefill_dma_active.load(std::memory_order_acquire)) {
-      FinalizeQMoEPrefillAndSeedDecode(device_id_, stream, session_controller_.get());
+      // A decode Run right after a prompt is the hand-off, whether or not the application announced it. Taking it for an
+      // aborted prompt would reset the experts on the GPU to the initial ones after every prompt.
+      const bool new_turn = !IsInQMoEWarmup(session_controller_.get()) &&
+                            ConsumeQMoEPrefillNewTurn(session_controller_.get());
+      FinalizeQMoEPrefillAndSeedDecode(device_id_, stream, session_controller_.get(),
+                                       !new_turn && !deterministic_replay_);
     } else if (!IsInQMoEWarmup(session_controller_.get()) &&
                ConsumeQMoEPrefillNewTurn(session_controller_.get())) {
       FinalizeQMoEPrefillAndSeedDecode(device_id_, stream, session_controller_.get());
