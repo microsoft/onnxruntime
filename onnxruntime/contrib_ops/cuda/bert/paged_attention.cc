@@ -1330,12 +1330,13 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
         PagedGqaDecodeSupported(parameters.num_heads, parameters.kv_num_heads, parameters.head_size,
                                 parameters.block_size);
     const bool gqa_shape_eligible = gqa_shape_or_tree_eligible && tree_parent_ids == nullptr;
-    // Tree speculative verification of up to 16 tokens per sequence on the split-KV GQA kernel, which reads each
-    // token's ancestors and depth from tree_parent_ids, so sliding-window layers stay on it too (XQA declines a tree
-    // with a local window).
+    // Tree speculative verification of up to 32 tokens per sequence (the bits of the kernel's ancestor mask) on the split-KV
+    // GQA kernel, which reads each token's ancestors and depth from tree_parent_ids, so sliding-window layers stay on it too
+    // (XQA declines a tree with a local window).
+    constexpr int kGqaMaxTreeQueryLen = 32;
     const bool gqa_tree_step = gqa_shape_or_tree_eligible && tree_parent_ids != nullptr && parameters.is_causal &&
                                (kIsInt8Cache || std::is_same_v<TCACHE, uint8_t>) && has_metadata_bounds &&
-                               max_query_len_bound > 1 && max_query_len_bound <= 16;
+                               max_query_len_bound > 1 && max_query_len_bound <= kGqaMaxTreeQueryLen;
     const bool gqa_without_xqa =
         gqa_shape_eligible && ((std::is_same_v<TCACHE, uint8_t> && !int4_xqa_eligible) ||
                                (kIsInt8Cache && !quantized_xqa_eligible));
@@ -1577,14 +1578,15 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
       use_xqa_decode = (xqa_smem_ok != 0);
       use_xqa_spec_dec = use_xqa_decode && use_xqa_spec_dec;
     }
-    // Decode and causal speculative verification (up to 16 query tokens per request) with a 16-row query group per KV
+    // Decode and causal speculative verification (up to 16 query tokens per request, or a tree of 32) with a 16-row query group per KV
     // head: the split-KV tensor-core kernel replaces XQA (and its semaphore fill, speculative mask and V-scale / gate
     // epilogue) inside the XQA decode path. The split count depends on static shapes only.
     bool use_gqa_decode = false;
     PagedGqaDecodePlan gqa_decode_plan;
     if constexpr (std::is_same_v<T, BFloat16> && (kIsInt8Cache || std::is_same_v<TCACHE, uint8_t>)) {
       use_gqa_decode = use_xqa_decode && enable_gqa_decode_ &&
-                       (use_xqa_spec_dec ? (parameters.is_causal && max_query_len_bound <= 16) : max_query_len == 1) &&
+                       (use_xqa_spec_dec ? (parameters.is_causal && (gqa_tree_step || max_query_len_bound <= 16))
+                                         : max_query_len == 1) &&
                        (tree_parent_ids == nullptr || gqa_tree_step) && parameters.softcap == 0.0f &&
                        !parameters.use_smooth_softmax &&
                        v_quant_type_ == KVQuantizationType::PER_CHANNEL &&
