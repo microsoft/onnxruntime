@@ -99,7 +99,7 @@ punctuation) that make CSV quoting fragile.
 ```
 # ort_cuda_gemm_tactic_cache	v1
 # table	matmulnbits_fpa_intb
-# tactic_selection_version	7
+# tactic_selection_version	8
 # device_name	NVIDIA A100-SXM4-80GB
 # sm	80
 # multiprocessor_count	108
@@ -206,7 +206,8 @@ rejects older selections made before the streaming-L2 decode profiler and its ne
 version 5 rejects selections made before the `tensor_core_gemv` key column existed, version 6 those
 made before the `swiglu` column, and version 7 those made before the `short_scales` column, which
 separates nodes whose INT4 scales allow the tensor-core GEMV's one-FMA dequantization (rows without
-these columns are ignored).
+these columns are ignored). Version 8 rejects INT8 selections for up to 8 rows that were timed on
+weights resident in the L2 cache.
 Loaded decode variants must still pass the current layout, dtype, quantization, M-bucket, and
 grid-limit checks before they are validated on the device.
 
