@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <limits>
 #include <optional>
 
@@ -18,14 +19,20 @@ enum class RandomDistribution {
   Uniform,
 };
 
+enum class UniformScaleMode : uint32_t {
+  kDirect = 0,       // Finite normal-step span: sample * scale + bias
+  kCenteredInt = 1,  // Overflowing span (high - low == +Inf): centered int sample * step + mid
+  kScaledPow2 = 2,   // Tiny span (< 2^-102): ldexp(sample * (span * 2^64) + (low * 2^64), -64)
+};
+
 class RandomProgram final : public Program<RandomProgram> {
  public:
   explicit RandomProgram(RandomDistribution distribution,
-                         bool use_centered_int = false,
+                         UniformScaleMode scale_mode = UniformScaleMode::kDirect,
                          bool has_zero_replacement = false)
       : Program{distribution == RandomDistribution::Normal ? "RandomNormal" : "RandomUniform"},
         distribution_{distribution},
-        use_centered_int_{use_centered_int},
+        scale_mode_{scale_mode},
         has_zero_replacement_{has_zero_replacement} {}
 
   Status GenerateShaderCode(ShaderHelper& sh) const override;
@@ -46,7 +53,7 @@ class RandomProgram final : public Program<RandomProgram> {
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(RandomProgram);
 
   RandomDistribution distribution_;
-  bool use_centered_int_ = false;
+  UniformScaleMode scale_mode_ = UniformScaleMode::kDirect;
   bool has_zero_replacement_ = false;
 };
 
@@ -78,7 +85,7 @@ class RandomBase {
                        float min_val = -std::numeric_limits<float>::infinity(),
                        float max_val = std::numeric_limits<float>::infinity(),
                        float zero_replacement = 0.0f,
-                       bool use_centered_int = false) const;
+                       UniformScaleMode scale_mode = UniformScaleMode::kDirect) const;
 
   Status ComputeUniform(ComputeContext& context,
                         const TensorShape& shape,

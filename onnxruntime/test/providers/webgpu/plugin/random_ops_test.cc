@@ -52,6 +52,18 @@ void RunOnWebGpu(OpTester& test, std::unique_ptr<IExecutionProvider> provider) {
   test.Config(session_options).ConfigEp(std::move(provider)).RunWithConfig();
 }
 
+void RunOnWebGpuExpectFailure(OpTester& test,
+                              std::unique_ptr<IExecutionProvider> provider,
+                              const std::string& expected_error) {
+  SessionOptions session_options;
+  session_options.graph_optimization_level = TransformerLevel::Default;
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  test.Config(session_options)
+      .Config(OpTester::ExpectResult::kExpectFailure, expected_error)
+      .ConfigEp(std::move(provider))
+      .RunWithConfig();
+}
+
 void AddLikeInput(OpTester& test, LikeInputType input_type, const std::vector<int64_t>& dims) {
   const size_t size = static_cast<size_t>(TensorShape(dims).Size());
   switch (input_type) {
@@ -287,11 +299,14 @@ void RunUniformCases(gsl::span<const UniformCase> cases, bool fp16_subnormals_pr
           }
         }
         EXPECT_GT(subnormal_count, 0u);
+      }
 
+      if (expected_size >= 8 && span >= 16.0 * approx_ulp &&
+          (!has_fp16_subnormal_ftz_distortion || fp16_subnormals_preserved)) {
         std::vector<float> sorted = values;
         std::sort(sorted.begin(), sorted.end());
         const size_t distinct_count = static_cast<size_t>(std::unique(sorted.begin(), sorted.end()) - sorted.begin());
-        EXPECT_GT(distinct_count, 64u);
+        EXPECT_GT(distinct_count, std::min<size_t>(expected_size / 2u, 64u));
       }
 
       if (tc.low < 0.0f && tc.high > 0.0f && expected_size >= 128 &&
@@ -374,6 +389,7 @@ TEST(WebGpuRandomTest, RandomNormalAndLikeFP16) {
 }
 
 TEST(WebGpuRandomTest, RandomUniformAndLike) {
+  const float tiny_base = std::ldexp(1.0f, -102);
   const std::vector<UniformCase> cases = {
       {"Uniform_FP32_Vectorized_Opset7", 7, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {256, 256}, 0.0f, 10.0f, 123.0f},
       {"Uniform_FP32_Vectorized_Opset22", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {256, 256}, -8.0f, 4.0f, 456.0f},
@@ -396,6 +412,10 @@ TEST(WebGpuRandomTest, RandomUniformAndLike) {
       {"UniformLike_FP32_OverflowSpan_Unaligned", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {4095}, -2e38f, 2e38f, 107.0f},
       {"Uniform_FP32_OverflowSpan_AsymmetricMax", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {4096}, -std::numeric_limits<float>::max(), 1e38f, 108.0f},
       {"UniformLike_FP32_OverflowSpan_FullRange", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {4095}, -std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), 109.0f},
+      // Small-span regressions where `span * 2^-24` would underflow to FP32 subnormal and flush to zero on FTZ GPUs.
+      {"Uniform_FP32_SmallSpan", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {16}, tiny_base, 1.5f * tiny_base, 107.0f},
+      {"UniformLike_FP32_SmallSpan_Unaligned", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {15}, -1.5f * tiny_base, -tiny_base, 107.0f},
+      {"Uniform_FP32_SmallSpan_Large", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {4096}, tiny_base, 1.5f * tiny_base, 107.0f},
   };
   RunUniformCases(cases);
 }
@@ -428,8 +448,48 @@ TEST(WebGpuRandomTest, RandomUniformAndLikeFP16) {
       {"UniformLike_FP16_SubnormalToZero_Unaligned", 22, LikeInputType::kFloat16, std::nullopt, TensorProto::FLOAT16, {4095}, -std::ldexp(1.0f, -14), 0.0f, 107.0f},
       {"Uniform_FP16_PositiveSubnormalLower", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {4096}, std::ldexp(1.0f, -20), std::ldexp(1.0f, -13), 107.0f},
       {"UniformLike_FP16_PositiveSubnormalLower_Unaligned", 22, LikeInputType::kFloat16, std::nullopt, TensorProto::FLOAT16, {4095}, std::ldexp(1.0f, -20), std::ldexp(1.0f, -13), 107.0f},
+      // Empty outputs remain valid even when the interval contains no finite FLOAT16 value.
+      {"Uniform_FP16_Empty_NoValidHalf", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {0, 4}, 1.0001f, 1.0002f, 107.0f},
+      {"UniformLike_FP16_Empty_AboveMax", 22, LikeInputType::kFloat16, std::nullopt, TensorProto::FLOAT16, {0, 3}, 70000.0f, 80000.0f, 107.0f},
   };
   RunUniformCases(cases, fp16_subnormals_preserved);
+
+  // Nonempty FLOAT16 outputs whose interval contains no finite half must fail cleanly.
+  struct InvalidFp16Case {
+    const char* name;
+    bool is_like;
+    std::vector<int64_t> dims;
+    float low;
+    float high;
+  };
+  const std::vector<InvalidFp16Case> invalid_cases = {
+      {"Uniform_FP16_NoValidHalf", false, {16}, 1.0001f, 1.0002f},
+      {"UniformLike_FP16_NoValidHalf", true, {15}, 1.0001f, 1.0002f},
+      {"Uniform_FP16_AboveMax", false, {16}, 70000.0f, 80000.0f},
+      {"UniformLike_FP16_AboveMax", true, {15}, 70000.0f, 80000.0f},
+      {"Uniform_FP16_BelowMin", false, {16}, -80000.0f, -70000.0f},
+      {"UniformLike_FP16_BelowMin", true, {15}, -80000.0f, -70000.0f},
+  };
+  for (const auto& tc : invalid_cases) {
+    SCOPED_TRACE(tc.name);
+    // Check provider availability before constructing OpTester because ~BaseTester() traps in Debug builds if unrun.
+    auto provider = CreateWebGpuProvider(/*enable_int64=*/false);
+    if (!provider) {
+      GTEST_SKIP() << "WebGPU execution provider is not available.";
+    }
+    OpTester test(tc.is_like ? "RandomUniformLike" : "RandomUniform", 22);
+    test.AddAttribute("low", tc.low);
+    test.AddAttribute("high", tc.high);
+    test.AddAttribute("seed", 107.0f);
+    if (tc.is_like) {
+      AddLikeInput(test, LikeInputType::kFloat16, tc.dims);
+    } else {
+      test.AddAttribute<int64_t>("dtype", static_cast<int64_t>(TensorProto::FLOAT16));
+      test.AddAttribute("shape", tc.dims);
+    }
+    AddDummyOutput(test, TensorProto::FLOAT16, tc.dims);
+    RunOnWebGpuExpectFailure(test, std::move(provider), "contains no finite FLOAT16 value");
+  }
 }
 
 TEST(WebGpuRandomTest, SeedDeterminismVectorScalarEquivalenceAndRunProgression) {

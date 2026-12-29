@@ -83,13 +83,16 @@ float StepUpFloat16(MLFloat16 value) noexcept {
   return MLFloat16::FromBits(static_cast<uint16_t>(bits + 1u)).ToFloat();
 }
 
+constexpr int kSmallSpanShift = 64;
+
 struct UniformParams {
   float scale;
   float bias;
   float min_val;
   float max_val;
   float zero_replacement;
-  bool use_centered_int;
+  UniformScaleMode scale_mode;
+  bool has_valid_fp16_range;
 };
 
 UniformParams ComputeUniformParams(float low, float high, int32_t dtype) noexcept {
@@ -99,23 +102,21 @@ UniformParams ComputeUniformParams(float low, float high, int32_t dtype) noexcep
       /*min_val=*/-std::numeric_limits<float>::infinity(),
       /*max_val=*/std::numeric_limits<float>::infinity(),
       /*zero_replacement=*/0.0f,
-      /*use_centered_int=*/false,
+      /*scale_mode=*/UniformScaleMode::kDirect,
+      /*has_valid_fp16_range=*/true,
   };
   if (!std::isfinite(low) || !std::isfinite(high) || !(low < high)) {
     return params;
   }
 
   const float span = high - low;
-  if (std::isfinite(span)) {
-    params.use_centered_int = false;
-    params.scale = span;
-    params.bias = low;
-  } else {
+  const float min_direct_span = std::ldexp(std::numeric_limits<float>::min(), 24);  // 2^-102
+  if (!std::isfinite(span)) {
     // D3D12 disables IEEE strictness (`d3d_disable_ieee_strictness`), emitting `fast` math flags in DXIL
     // that allow driver compilers to reassociate `(1 - u) * low + u * high` into `low + u * (high - low)`,
     // overflowing `high - low` to +Inf. Center the 24-bit sample in integer arithmetic instead so the
     // float path is a single FMA `sample * step + mid` with no reassociable terms.
-    params.use_centered_int = true;
+    params.scale_mode = UniformScaleMode::kCenteredInt;
     const double low_d = static_cast<double>(low);
     const double high_d = static_cast<double>(high);
     const float mid = static_cast<float>(0.5 * (low_d + high_d));
@@ -127,6 +128,18 @@ UniformParams ComputeUniformParams(float low, float high, int32_t dtype) noexcep
     }
     params.scale = step;
     params.bias = mid;
+  } else if (span < min_direct_span) {
+    // Guard small spans against D3D12 fast-math reassociation of `(r >> 8u) * 2^-24 * span` into
+    // `(r >> 8u) * (span * 2^-24)`, where `span * 2^-24 < FLT_MIN` flushes to zero on FTZ GPUs.
+    // Since `span < 2^-102` implies `|low|, |high| < 2^-78`, scaling both by `2^64` is exact and
+    // keeps `span * 2^64 * 2^-24 >= 2^-109 >> FLT_MIN`.
+    params.scale_mode = UniformScaleMode::kScaledPow2;
+    params.scale = std::ldexp(span, kSmallSpanShift);
+    params.bias = std::ldexp(low, kSmallSpanShift);
+  } else {
+    params.scale_mode = UniformScaleMode::kDirect;
+    params.scale = span;
+    params.bias = low;
   }
 
   float min_normal = std::numeric_limits<float>::min();
@@ -134,6 +147,7 @@ UniformParams ComputeUniformParams(float low, float high, int32_t dtype) noexcep
     constexpr float kMaxF16 = 65504.0f;
     constexpr float kMinF16 = -65504.0f;
     min_normal = MLFloat16::FromBits(0x0400u).ToFloat();  // 2^-14
+    params.has_valid_fp16_range = false;
     if (low <= kMaxF16 && high > kMinF16) {
       const MLFloat16 low_f16(low);
       const float cand_min = (low_f16.IsFinite() && low_f16.ToFloat() >= low)
@@ -146,7 +160,11 @@ UniformParams ComputeUniformParams(float low, float high, int32_t dtype) noexcep
       if (cand_min <= cand_max) {
         params.min_val = cand_min;
         params.max_val = cand_max;
+        params.has_valid_fp16_range = true;
       }
+    }
+    if (!params.has_valid_fp16_range) {
+      return params;
     }
   } else {
     params.min_val = (low == 0.0f) ? 0.0f : low;
@@ -157,12 +175,15 @@ UniformParams ComputeUniformParams(float low, float high, int32_t dtype) noexcep
   // clamped outputs can actually reach the subnormal band (-min_normal, +min_normal),
   // and a normal representable replacement exists within [low, high).
   constexpr float kMaxUnitSample = 1.0f - (1.0f / 16777216.0f);
-  const float max_upper_clamped =
-      params.use_centered_int
-          ? params.max_val
-          : std::fmin(params.max_val,
-                      std::fmax(kMaxUnitSample * params.scale + params.bias,
-                                std::fma(kMaxUnitSample, params.scale, params.bias)));
+  float max_upper_clamped = params.max_val;
+  if (params.scale_mode != UniformScaleMode::kCenteredInt) {
+    const float upper_raw = std::fmax(kMaxUnitSample * params.scale + params.bias,
+                                      std::fma(kMaxUnitSample, params.scale, params.bias));
+    const float upper_unscaled = (params.scale_mode == UniformScaleMode::kScaledPow2)
+                                     ? std::ldexp(upper_raw, -kSmallSpanShift)
+                                     : upper_raw;
+    max_upper_clamped = std::fmin(params.max_val, upper_unscaled);
+  }
   if (high <= 0.0f && max_upper_clamped > -min_normal && low <= -min_normal && -min_normal < high) {
     params.zero_replacement = -min_normal;
   } else if (low > 0.0f && params.min_val < min_normal && low <= min_normal && min_normal < high) {
@@ -310,12 +331,16 @@ fn philox4x32_10(counter: vec4<u32>, key_in: vec2<u32>) -> vec4<u32> {
          << "                    radius2 * sin(theta2));\n"
          << "  let out_values = vec4<output_element_t>(z * uniforms.scale + uniforms.bias);\n";
   } else {
-    if (use_centered_int_) {
-      body << "  let sample = vec4<f32>(vec4<i32>(r >> vec4<u32>(8u)) - vec4<i32>(8388608i));\n";
+    if (scale_mode_ == UniformScaleMode::kCenteredInt) {
+      body << "  let sample = vec4<f32>(vec4<i32>(r >> vec4<u32>(8u)) - vec4<i32>(8388608i));\n"
+           << "  let raw = sample * uniforms.scale + uniforms.bias;\n";
+    } else if (scale_mode_ == UniformScaleMode::kScaledPow2) {
+      body << "  let sample = vec4<f32>(r >> vec4<u32>(8u)) * (1.0 / 16777216.0);\n"
+           << "  let raw = ldexp(sample * uniforms.scale + uniforms.bias, vec4<i32>(-" << kSmallSpanShift << "i));\n";
     } else {
-      body << "  let sample = vec4<f32>(r >> vec4<u32>(8u)) * (1.0 / 16777216.0);\n";
+      body << "  let sample = vec4<f32>(r >> vec4<u32>(8u)) * (1.0 / 16777216.0);\n"
+           << "  let raw = sample * uniforms.scale + uniforms.bias;\n";
     }
-    body << "  let raw = sample * uniforms.scale + uniforms.bias;\n";
     body << "  let clamped = min(max(raw, vec4<f32>(uniforms.min_val)), vec4<f32>(uniforms.max_val));\n";
     if (has_zero_replacement_) {
       body << "  let converted = vec4<output_element_t>(clamped);\n"
@@ -371,7 +396,7 @@ Status RandomBase::ComputeRandom(ComputeContext& context,
                                  float min_val,
                                  float max_val,
                                  float zero_replacement,
-                                 bool use_centered_int) const {
+                                 UniformScaleMode scale_mode) const {
   ORT_RETURN_IF_NOT(dtype == ONNX_NAMESPACE::TensorProto_DataType_FLOAT ||
                         dtype == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16,
                     "WebGPU Random operators only support FLOAT and FLOAT16 output types, got: ", dtype);
@@ -402,9 +427,9 @@ Status RandomBase::ComputeRandom(ComputeContext& context,
   const uint32_t offset_hi = static_cast<uint32_t>(offset >> 32);
 
   const bool has_zero_replacement = (distribution == RandomDistribution::Uniform) && (zero_replacement != 0.0f);
-  RandomProgram program{distribution, use_centered_int, has_zero_replacement};
+  RandomProgram program{distribution, scale_mode, has_zero_replacement};
   if (distribution == RandomDistribution::Uniform) {
-    program.CacheHint(use_centered_int ? 1 : 0, has_zero_replacement ? 1 : 0);
+    program.CacheHint(static_cast<uint32_t>(scale_mode), has_zero_replacement ? 1 : 0);
   }
   if (output_size % 4u == 0u) {
     program.AddOutput({output_tensor,
@@ -438,9 +463,14 @@ Status RandomBase::ComputeUniform(ComputeContext& context,
                                   float low,
                                   float high) const {
   const UniformParams params = ComputeUniformParams(low, high, dtype);
+  if (shape.Size() > 0 && !params.has_valid_fp16_range) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                           "WebGPU RandomUniform interval [", low, ", ", high,
+                           ") contains no finite FLOAT16 value.");
+  }
   return ComputeRandom(context, shape, dtype, RandomDistribution::Uniform,
                        params.scale, params.bias, params.min_val, params.max_val,
-                       params.zero_replacement, params.use_centered_int);
+                       params.zero_replacement, params.scale_mode);
 }
 
 RandomNormal::RandomNormal(const OpKernelInfo& info)
