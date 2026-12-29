@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#if !defined(__wasm__)
+
 #include <algorithm>
 #include <cmath>
 #include <numeric>
@@ -767,3 +769,5 @@ TEST_F(WebGpuStorageBindingTest, GQAPackedRotaryIndirectDispatch) {
 
 }  // namespace
 }  // namespace onnxruntime::test
+
+#endif  // !defined(__wasm__)

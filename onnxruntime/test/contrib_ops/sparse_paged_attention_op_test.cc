@@ -732,8 +732,10 @@ TEST(SparsePagedAttention, WebGpu_SelectedMainAtStorageBufferLimit) {
   }
 
   OpTester tester("SparsePagedAttention", 1, kMSDomain);
-  AddCommonInputs(tester, 2.0f);
-  tester.AddOutput<MLFloat16>("output", {1, kHeadSize}, HalfVector(2.0f));
+  // A missing packed slot_mapping offset reads block_table[0] and selects the stale value in slot 0.
+  AddCacheProbeInputs(tester, /*current_value*/ 7.0f, /*cached_value_at_slot0*/ 5.0f,
+                      /*slot_mapping_value*/ 1);
+  tester.AddOutput<MLFloat16>("output", {1, kHeadSize}, HalfVector(7.0f));
   std::vector<std::unique_ptr<IExecutionProvider>> providers;
   providers.push_back(std::move(ep));
   tester.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
