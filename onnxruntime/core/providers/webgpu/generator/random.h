@@ -22,7 +22,7 @@ enum class RandomDistribution {
 enum class UniformScaleMode : uint32_t {
   kDirect = 0,       // Finite normal-step span: sample * scale + bias
   kCenteredInt = 1,  // Overflowing span (high - low == +Inf): centered int sample * step + mid
-  kScaledPow2 = 2,   // Tiny span (< 2^-102): ldexp(sample * (span * 2^64) + (low * 2^64), -64)
+  kScaledPow2 = 2,   // Tiny span (< 2^-102): bitcast-unscale(sample * (span * 2^64) + (low * 2^64), -64)
 };
 
 class RandomProgram final : public Program<RandomProgram> {
@@ -86,6 +86,12 @@ class RandomBase {
                        float max_val = std::numeric_limits<float>::infinity(),
                        float zero_replacement = 0.0f,
                        UniformScaleMode scale_mode = UniformScaleMode::kDirect) const;
+
+  Status ComputeNormal(ComputeContext& context,
+                       const TensorShape& shape,
+                       int32_t dtype,
+                       float mean,
+                       float scale) const;
 
   Status ComputeUniform(ComputeContext& context,
                         const TensorShape& shape,
