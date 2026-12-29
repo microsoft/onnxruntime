@@ -1709,13 +1709,14 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
       }
 
       if constexpr (std::is_same_v<T, BFloat16>) {
-        // 17..32 rows of a narrow projection: the tensor-core GEMV's three- and four-row-tile kernels beat every CUTLASS
-        // tactic there, and the tactic profiler only weighs the GEMV up to 16 rows.
-        if (sm_ == 90 && nbits_ == 4 && m > 16 && m <= 32 && tensor_core_gemv_ && !bias_data && !swiglu_ &&
+        // 17..32 rows: the tensor-core GEMV's three- and four-row-tile kernels beat every CUTLASS tactic there, and the tactic
+        // profiler only weighs the GEMV up to 16 rows.
+        if (sm_ == 90 && nbits_ == 4 && m > 16 && m <= 32 && tensor_core_gemv_ && !bias_data &&
             !has_zero_points_ && FpAIntBPackingSmForKernel() == 80 && !ctx->GetUseDeterministicCompute()) {
           onnxruntime::llm::kernels::fpA_intB_gemv::Params params(
               a_data, nullptr, fpA_intB_weight, fpA_intB_scale_buffer_.get(), nullptr, nullptr, out_data, 1.f, m, n, k,
               static_cast<int>(block_size_), cuda_kernel_type);
+          params.swiglu = swiglu_;
           params.constant_weights = is_prepacked_weight_ || b_is_constant_;
           params.short_scales = short_scales_;
           params.device_sm = sm_;

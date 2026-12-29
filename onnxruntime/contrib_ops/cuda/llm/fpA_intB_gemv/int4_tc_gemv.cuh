@@ -295,91 +295,96 @@ __global__ void __launch_bounds__(KWarps * 32, MinBlocks) Int4TcGemvKernel(
     }
   }
 
-  __shared__ float4 partial[ColTiles * RowTiles][KWarps][32];
+  // The sums of the warps, in rounds of as many tiles as fit into 48 KB, which is all that a block has on most devices.
+  constexpr int kTiles = ColTiles * RowTiles;
+  constexpr int kRound = Splits > 1 || kTiles <= 96 / KWarps ? kTiles : 64 / KWarps;
+  __shared__ float4 partial[kRound][KWarps][32];
 #pragma unroll
-  for (int c = 0; c < ColTiles; ++c) {
+  for (int first = 0; first < kTiles; first += kRound) {
+    if (first > 0) __syncthreads();
 #pragma unroll
-    for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
-      const float* v = acc[c][row_tile];
-      partial[c * RowTiles + row_tile][warp][lane] = make_float4(v[0], v[1], v[2], v[3]);
+    for (int i = first; i < first + kRound && i < kTiles; ++i) {
+      const float* v = acc[i / RowTiles][i % RowTiles];
+      partial[i - first][warp][lane] = make_float4(v[0], v[1], v[2], v[3]);
     }
-  }
-  __syncthreads();
-  const auto block_sum = [&](int tile) {
-    float4 sum = partial[tile][0][lane];
+    __syncthreads();
+    const auto block_sum = [&](int slot) {
+      float4 sum = partial[slot][0][lane];
 #pragma unroll
-    for (int i = 1; i < KWarps; ++i) {
-      const float4 p = partial[tile][i][lane];
-      sum.x += p.x;
-      sum.y += p.y;
-      sum.z += p.z;
-      sum.w += p.w;
-    }
-    return sum;
-  };
-#if __CUDA_ARCH__ >= 900
-  if constexpr (Splits > 1) {
-    // Every rank publishes its block sums. Rank 0 reads them after the first cluster barrier; the other ranks wait at
-    // the second one, so their shared memory stays alive until rank 0 is done with it.
-    for (int tile = warp; tile < ColTiles * RowTiles; tile += KWarps) partial[tile][0][lane] = block_sum(tile);
-    cooperative_groups::this_cluster().sync();
-    if (cooperative_groups::this_cluster().block_rank() != 0) {
-      cooperative_groups::this_cluster().sync();
-      return;
-    }
-  }
-#endif
-  for (int tile = warp; tile < ColTiles * RowTiles; tile += KWarps) {
-    float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
-    if constexpr (Splits > 1) {
-#if __CUDA_ARCH__ >= 900
-      sum = partial[tile][0][lane];
-#pragma unroll
-      for (int r = 1; r < Splits; ++r) {
-        const float4 p = *cooperative_groups::this_cluster().map_shared_rank(&partial[tile][0][lane], r);
+      for (int j = 1; j < KWarps; ++j) {
+        const float4 p = partial[slot][j][lane];
         sum.x += p.x;
         sum.y += p.y;
         sum.z += p.z;
         sum.w += p.w;
       }
-#endif
-    } else {
-      sum = block_sum(tile);
-    }
-    const int col = column + 16 * (tile / RowTiles);
-    const int row = (tile % RowTiles) * 8 + 2 * t;
-    if (swiglu) {
-      // Blocks of 4 gate and 4 up columns: lane g < 4 holds gate columns g and g + 8 of this 16-column tile, and lane
-      // g + 4 (16 lanes up) the matching up columns. Output columns 4 j + i are half-width rows of n / 2.
-      const float up_x = __shfl_xor_sync(0xffffffffu, sum.x, 16);
-      const float up_y = __shfl_xor_sync(0xffffffffu, sum.y, 16);
-      const float up_z = __shfl_xor_sync(0xffffffffu, sum.z, 16);
-      const float up_w = __shfl_xor_sync(0xffffffffu, sum.w, 16);
-      if (g < 4) {
-        const int half_n = n / 2;
-        const int ocol = (col - g) / 2 + g;
-        const auto act = [](float gate, float up) {
-          return Ops<T>::Out(onnxruntime::contrib::cuda::SwiGluActivation<T>(Ops<T>::Round(gate), Ops<T>::Round(up),
-                                                                             0.f, 1.f, 0.f));
-        };
-        if (row < m) {
-          out[static_cast<int64_t>(row) * half_n + ocol] = act(sum.x, up_x);
-          out[static_cast<int64_t>(row) * half_n + ocol + 4] = act(sum.z, up_z);
-        }
-        if (row + 1 < m) {
-          out[static_cast<int64_t>(row + 1) * half_n + ocol] = act(sum.y, up_y);
-          out[static_cast<int64_t>(row + 1) * half_n + ocol + 4] = act(sum.w, up_w);
-        }
+      return sum;
+    };
+#if __CUDA_ARCH__ >= 900
+    if constexpr (Splits > 1) {
+      // Every rank publishes its block sums. Rank 0 reads them after the first cluster barrier; the other ranks wait at
+      // the second one, so their shared memory stays alive until rank 0 is done with it.
+      for (int i = warp; i < kRound; i += KWarps) partial[i][0][lane] = block_sum(i);
+      cooperative_groups::this_cluster().sync();
+      if (cooperative_groups::this_cluster().block_rank() != 0) {
+        cooperative_groups::this_cluster().sync();
+        return;
       }
-      continue;
     }
-    if (row < m) {
-      out[static_cast<int64_t>(row) * n + col] = Ops<T>::Out(sum.x);
-      out[static_cast<int64_t>(row) * n + col + 8] = Ops<T>::Out(sum.z);
-    }
-    if (row + 1 < m) {
-      out[static_cast<int64_t>(row + 1) * n + col] = Ops<T>::Out(sum.y);
-      out[static_cast<int64_t>(row + 1) * n + col + 8] = Ops<T>::Out(sum.w);
+#endif
+    for (int i = warp; i < kRound && first + i < kTiles; i += KWarps) {
+      const int tile = first + i;
+      float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
+      if constexpr (Splits > 1) {
+#if __CUDA_ARCH__ >= 900
+        sum = partial[i][0][lane];
+#pragma unroll
+        for (int r = 1; r < Splits; ++r) {
+          const float4 p = *cooperative_groups::this_cluster().map_shared_rank(&partial[i][0][lane], r);
+          sum.x += p.x;
+          sum.y += p.y;
+          sum.z += p.z;
+          sum.w += p.w;
+        }
+#endif
+      } else {
+        sum = block_sum(i);
+      }
+      const int col = column + 16 * (tile / RowTiles);
+      const int row = (tile % RowTiles) * 8 + 2 * t;
+      if (swiglu) {
+        // Blocks of 4 gate and 4 up columns: lane g < 4 holds gate columns g and g + 8 of this 16-column tile, and lane
+        // g + 4 (16 lanes up) the matching up columns. Output columns 4 j + i are half-width rows of n / 2.
+        const float up_x = __shfl_xor_sync(0xffffffffu, sum.x, 16);
+        const float up_y = __shfl_xor_sync(0xffffffffu, sum.y, 16);
+        const float up_z = __shfl_xor_sync(0xffffffffu, sum.z, 16);
+        const float up_w = __shfl_xor_sync(0xffffffffu, sum.w, 16);
+        if (g < 4) {
+          const int half_n = n / 2;
+          const int ocol = (col - g) / 2 + g;
+          const auto act = [](float gate, float up) {
+            return Ops<T>::Out(onnxruntime::contrib::cuda::SwiGluActivation<T>(Ops<T>::Round(gate), Ops<T>::Round(up),
+                                                                               0.f, 1.f, 0.f));
+          };
+          if (row < m) {
+            out[static_cast<int64_t>(row) * half_n + ocol] = act(sum.x, up_x);
+            out[static_cast<int64_t>(row) * half_n + ocol + 4] = act(sum.z, up_z);
+          }
+          if (row + 1 < m) {
+            out[static_cast<int64_t>(row + 1) * half_n + ocol] = act(sum.y, up_y);
+            out[static_cast<int64_t>(row + 1) * half_n + ocol + 4] = act(sum.w, up_w);
+          }
+        }
+        continue;
+      }
+      if (row < m) {
+        out[static_cast<int64_t>(row) * n + col] = Ops<T>::Out(sum.x);
+        out[static_cast<int64_t>(row) * n + col + 8] = Ops<T>::Out(sum.z);
+      }
+      if (row + 1 < m) {
+        out[static_cast<int64_t>(row + 1) * n + col] = Ops<T>::Out(sum.y);
+        out[static_cast<int64_t>(row + 1) * n + col + 8] = Ops<T>::Out(sum.w);
+      }
     }
   }
 #if __CUDA_ARCH__ >= 900
@@ -518,24 +523,31 @@ bool LaunchInt4TcGemv(const Params& p, KernelType type, cudaStream_t stream) {
   return p.m <= 8 ? LaunchTcGemvRows<T, 1>(p, stream) : LaunchTcGemvRows<T, 2>(p, stream);
 }
 
-// 17..32 rows of a narrow, mid-K projection: a speculative drafter projects its query block together with the context rows
-// of the last step (q/k/v, N = 6144, K = 6656). H200, us at 24 / 32 rows: 13.8 / 17.7, against about 30 for the profiled
-// CUTLASS tactic; wider projections are not faster than CUTLASS above 16 rows. At K = 2048 .. 4096 a step reads fewer
-// activations, and 17..24 rows are faster up to N = 16384 (17 rows at K = 2048, N = 12352: about 7 us less than the CUTLASS
-// tactic). False without launching when the shape or the parameters are unsupported.
+// 17..32 rows on SM 9.0, with three or four row tiles: large draft trees, and the q/k/v of a drafter that projects the context
+// rows of the last step together with its draft block. H200, us at 24 / 32 rows; the four projections of a Muse Glimmer layer
+// take 131 / 158 us together, against about 220 / 235 us with the profiled CUTLASS tactics. A small K leaves the columns too
+// little work per activation and stays with CUTLASS. False without launching when the shape or the parameters are unsupported.
 template <typename T>
 bool LaunchInt4TcGemvWide(const Params& p, KernelType type, cudaStream_t stream) {
-  if (!SupportedInt4TcGemv(p, type) || p.device_sm != 90 || p.m <= 16 || p.m > 32 || p.n % 64 || p.k >= 16384 ||
-      p.swiglu) {
-    return false;
+  if (!SupportedInt4TcGemv(p, type) || p.device_sm != 90 || p.m <= 16 || p.m > 32 || p.n % 64 || p.k < 2048) return false;
+  const bool three_tiles = p.m <= 24;
+  // Gate/up, N = 39936: 65.9 / 78.7.
+  if (p.n >= 32768) {
+    return three_tiles ? LaunchTcGemv<T, 4, 3, 4, 1, 3>(p, stream) : LaunchTcGemv<T, 8, 4, 4, 1, 1>(p, stream);
   }
-  if (p.k <= 4096 && p.k >= 2048 && p.n >= 4096 && p.n <= 16384 && p.m <= 24) {
-    return LaunchTcGemv<T, 8, 3, 4, 1, 1>(p, stream);
+  if (p.k > 4096 && p.k < 16384) {
+    // Q/K/V/gate, N = 8704: 20.1 / 27.1.
+    if (p.n > 8192) {
+      if (three_tiles && LaunchTcGemvSplit<T, 4, 3, 4, 1, 3, 2>(p, stream)) return true;
+      return three_tiles ? LaunchTcGemv<T, 4, 3, 4, 1, 2>(p, stream) : LaunchTcGemv<T, 4, 4, 4, 1, 2>(p, stream);
+    }
+    // A drafter's q/k/v, N = 6144, K = 6656: 13.8 / 17.7.
+    if (!three_tiles && LaunchTcGemvSplit<T, 4, 4, 4, 1, 2, 2>(p, stream)) return true;
   }
-  // A narrower drafter's q/k/v (K = 2048, N = 4096) at up to 32 rows: 6.7 us, against 15 us for the CUTLASS tactic.
-  if (p.k <= 4096 && p.k >= 2048 && p.n <= 8192) return LaunchTcGemv<T, 8, 4, 2, 1, 1>(p, stream);
-  if (p.k <= 4096 || p.n > 8192) return false;
-  return p.m <= 24 ? LaunchTcGemv<T, 8, 3, 4, 1, 1>(p, stream) : LaunchTcGemvSplit<T, 4, 4, 4, 1, 2, 2>(p, stream);
+  // A narrower drafter's q/k/v, N = 4096, K = 2048, with four row tiles: 6.7.
+  if (!three_tiles && p.k <= 4096 && p.n <= 4096) return LaunchTcGemv<T, 8, 4, 2, 1, 1>(p, stream);
+  // Down, K = 19968: 35.2 / 40.8. O, K = 4096: 9.9 / 11.0.
+  return three_tiles ? LaunchTcGemv<T, 8, 3, 4, 1, 1>(p, stream) : LaunchTcGemv<T, 8, 4, 4, 1, 1>(p, stream);
 }
 
 #endif  // defined(__CUDACC__)

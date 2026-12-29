@@ -443,7 +443,8 @@ TEST_F(Int4TensorCoreGemvTest, ShortScalesDequantizeToTheSameWeights) {
   }
 }
 
-// 17..32 rows of a narrow, mid-K projection (LaunchBf16Int4TcGemvWide): three and four row tiles.
+// 17..32 rows (LaunchBf16Int4TcGemvWide), three and four row tiles, with the tile configurations of a mid-K projection, narrow and
+// wide, of a drafter's narrow one, a gate/up and a deep K.
 TEST_F(Int4TensorCoreGemvTest, WideRowCountsMatchReference) {
   if (prop_.major != 9) {
     GTEST_SKIP() << "The 17..32-row kernels run on SM 9.0";
@@ -455,10 +456,13 @@ TEST_F(Int4TensorCoreGemvTest, WideRowCountsMatchReference) {
       ASSERT_NO_FATAL_FAILURE(ExpectMatchesReference(p, w, rows));
     }
   }
-  Problem narrow(32, 4096, 2048, 16);
-  const std::vector<float> w = ProbeWeights(narrow);
-  for (int rows : {17, 25, 32}) {
-    ASSERT_NO_FATAL_FAILURE(ExpectMatchesReference(narrow, w, rows));
+  for (const Shape& shape : {Shape{4096, 2048}, Shape{8704, 4224}, Shape{32832, 2048}, Shape{512, 16384}}) {
+    SCOPED_TRACE(testing::Message() << "n=" << shape.n << " k=" << shape.k);
+    Problem p(32, shape.n, shape.k, 16);
+    const std::vector<float> w = ProbeWeights(p);
+    for (int rows : {19, 32}) {
+      ASSERT_NO_FATAL_FAILURE(ExpectMatchesReference(p, w, rows));
+    }
   }
   Problem p(32, 512, 1024, 15);
   EXPECT_THROW(Run(p, 32, 0, true), std::runtime_error);  // K is below 2048: left to CUTLASS
@@ -545,17 +549,19 @@ TEST_F(Int4TensorCoreGemvTest, RowResultsDoNotDependOnRowCount) {
 // and two (N = 512) column tiles.
 TEST_F(Int4TensorCoreGemvTest, FusedSwiGluMatchesUnfusedOutputs) {
   for (int n : {480, 512}) {
-    Problem p(16, n, 1024, 6);
+    Problem p(32, n, 2048, 6);
     for (bool tensor_core : {false, true}) {
-      for (int rows : {1, 2, 5, 8, 9, 15, 16}) {
-        if (!tensor_core && rows > 15) {
-          continue;  // the scalar kernel serves at most 15 rows
+      for (int rows : {1, 2, 5, 8, 9, 15, 16, 20, 32}) {
+        if ((!tensor_core && rows > 15) || (rows > 16 && (n % 64 != 0 || prop_.major != 9))) {
+          continue;  // the scalar kernel serves at most 15 rows, and the kernels for more than 16 run on SM 9.0
         }
         SCOPED_TRACE(testing::Message() << "n=" << n << " tensor_core=" << tensor_core << " rows=" << rows);
         const std::vector<bf16> plain = Run(p, rows, 0, tensor_core);
         std::string log;
         const std::vector<bf16> fused = Run(p, rows, 0, tensor_core, kTensorCoreSm, &log, /*swiglu=*/true);
-        EXPECT_EQ(UsedTensorCore(log), tensor_core && rows >= 2) << log;
+        if (rows <= 16) {
+          EXPECT_EQ(UsedTensorCore(log), tensor_core && rows >= 2) << log;
+        }
         int bad = 0;
         for (int t = 0; t < rows; ++t) {
           for (int j = 0; j < n / 8; ++j) {
