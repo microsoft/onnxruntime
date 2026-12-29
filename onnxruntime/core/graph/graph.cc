@@ -6449,36 +6449,49 @@ Status Graph::InlineIfSubgraph(bool condition_value, Node& if_node, const loggin
   }
 
   // Look up nodes that would be providing input to our nodes (implicit and explicit)
-  // and any nodes that take the output of our nodes (used to be If output)
-  // Map of NodeArg name to pair of Node* and input index in the destination node
+  // and any nodes that take the output of our nodes (used to be If output).
   using NodeAndIndex = std::pair<gsl::not_null<Node*>, int>;
-  using ArgNameToNodeMap = InlinedHashMap<std::string_view, NodeAndIndex>;
-  ArgNameToNodeMap input_args;
-  // Map of NodeArg name to pair of Node* and output index in the source node.
-  ArgNameToNodeMap output_args;
+  // Map of NodeArg name to the Node* that produces it and the output index in that node.
+  InlinedHashMap<std::string_view, NodeAndIndex> output_args;
+  // Map of NodeArg name to every existing node that consumes it, with the input index in that node.
+  // Implicit inputs (values read by a node's subgraphs) use the slots after the explicit inputs,
+  // as in Graph::BuildConnections.
+  InlinedHashMap<std::string_view, InlinedVector<NodeAndIndex>> input_args;
 
-  auto map_defs = [](Node& node, ArgNameToNodeMap& map, bool input) {
-    const auto defs = (input) ? node.InputDefs() : node.OutputDefs();
-    map.reserve(map.size() + defs.size());
+  auto map_outputs = [&output_args](Node& node) {
     int arg_pos = -1;
-    for (auto* node_arg : defs) {
+    for (auto* node_arg : node.OutputDefs()) {
       ++arg_pos;
       if (node_arg->Exists()) {
-        map.emplace(node_arg->Name(), std::make_pair(&node, arg_pos));
+        output_args.emplace(node_arg->Name(), std::make_pair(&node, arg_pos));
       }
     }
   };
 
-  const bool is_this_main_graph = (parent_graph_ == nullptr);
-  // Map the inputs and outputs of the If node to the nodes in the graph to inline.
-  if (!is_this_main_graph) {
-    for (auto& node : Nodes()) {
-      if (node.Index() == if_node.Index()) {
-        continue;
-      }
-      map_defs(node, input_args, true);
-      map_defs(node, output_args, false);
+  // Calls fn(node_arg, input slot) for each explicit and implicit input of the node.
+  auto for_each_input = [](const Node& node, const auto& fn) {
+    int arg_pos = -1;
+    for (const auto* node_arg : node.InputDefs()) {
+      ++arg_pos;
+      fn(*node_arg, arg_pos);
     }
+    for (const auto* node_arg : node.ImplicitInputDefs()) {
+      ++arg_pos;
+      fn(*node_arg, arg_pos);
+    }
+  };
+
+  // Map the inputs and outputs of the If node to the nodes in the graph to inline.
+  for (auto& node : Nodes()) {
+    if (node.Index() == if_node.Index()) {
+      continue;
+    }
+    for_each_input(node, [&input_args, &node](const NodeArg& node_arg, int arg_pos) {
+      if (node_arg.Exists()) {
+        input_args[node_arg.Name()].emplace_back(&node, arg_pos);
+      }
+    });
+    map_outputs(node);
   }
 
   auto* non_existing_arg = &GetOrCreateNodeArg(std::string(), nullptr);
@@ -6565,11 +6578,8 @@ Status Graph::InlineIfSubgraph(bool condition_value, Node& if_node, const loggin
     new_node.SetSinceVersion(node->SinceVersion());
     new_node.op_ = node->op_;
 
-    if (!is_this_main_graph) {
-      map_defs(new_node, input_args, true);
-      map_defs(new_node, output_args, false);
-      new_nodes.push_back(&new_node);
-    }
+    map_outputs(new_node);
+    new_nodes.push_back(&new_node);
 
     if (node->ContainsSubgraph()) {
       auto& subgraphs = node->MutableSubgraphs();
@@ -6607,32 +6617,27 @@ Status Graph::InlineIfSubgraph(bool condition_value, Node& if_node, const loggin
   }
 
   // Let's rebuild local connections, so next time a GraphViewer is able to perform topological sort.
-  // We only need to do so if this graph is not the main graph, because the main graph is going to resolve
-  // and it is not possible to inline the same nodes again.
-  if (!is_this_main_graph) {
-    for (auto* node : new_nodes) {
-      int arg_pos = -1;
-      for (auto* input_def : node->InputDefs()) {
-        ++arg_pos;
-        auto hit = output_args.find(input_def->Name());
-        if (hit != output_args.cend()) {
-          // The input to this node is an output from a previous node in this graph.
-          // Create relationship between this node (node), and the node providing the output (output_node).
-          const auto& [producer, src_idx] = hit->second;
-          AddEdge(producer->Index(), node->Index(), src_idx, arg_pos);
-        }
+  // This is needed in the main graph too: the transformer that inlined the If (e.g. constant folding) keeps
+  // working on this graph before it is resolved, and a producer whose only remaining consumers are the
+  // inlined nodes must not look unused, or it may be removed.
+  for (auto* node : new_nodes) {
+    // Edges from the producers of this node's inputs, including the values its subgraphs read.
+    // The producer is an existing node or an inlined node that comes earlier in topological order.
+    for_each_input(*node, [this, &output_args, node](const NodeArg& node_arg, int arg_pos) {
+      auto hit = output_args.find(node_arg.Name());
+      if (hit != output_args.cend()) {
+        const auto& [producer, src_idx] = hit->second;
+        AddEdge(producer->Index(), node->Index(), src_idx, arg_pos);
       }
+    });
 
-      // Check if any of the outputs for inlined nodes are inputs to other nodes in the graph.
-      // (outputs of If node)
-      arg_pos = -1;
-      for (auto& output_def : node->OutputDefs()) {
-        ++arg_pos;
-        auto hit = input_args.find(output_def->Name());
-        if (hit != input_args.cend()) {
-          // The output of this node is an input to another node in this graph.
-          // Create relationship between this node (node), and the node using the input (input_node).
-          const auto& [consumer, dst_idx] = hit->second;
+    // Edges to every existing node that consumes one of this node's outputs (outputs of the If node).
+    int arg_pos = -1;
+    for (const auto* output_def : node->OutputDefs()) {
+      ++arg_pos;
+      auto hit = input_args.find(output_def->Name());
+      if (hit != input_args.cend()) {
+        for (const auto& [consumer, dst_idx] : hit->second) {
           AddEdge(node->Index(), consumer->Index(), arg_pos, dst_idx);
         }
       }
