@@ -662,6 +662,29 @@ class TestTensorQuantOverridesOption(unittest.TestCase):
 
         self.assertIn("option(s) [reduce_range] are invalid with 'scale' and 'zero_point'", str(context.exception))
 
+    def test_override_validation_channel_mismatch_message(self):
+        """
+        Test that the error names the tensor and the channel override that doesn't match the first one.
+        """
+        with self.assertRaises(ValueError) as context:
+            self.perform_qdq_quantization(
+                "model_validation.onnx",
+                extra_options={
+                    "TensorQuantOverrides": {
+                        "WGT": [
+                            {"quant_type": QuantType.QInt8, "axis": 0},
+                            {"quant_type": QuantType.QUInt8, "axis": 0},
+                        ]
+                    }
+                },
+                per_channel=True,
+            )
+
+        self.assertIn(
+            "Channel quantization types for tensor 'WGT' do not match at index 1.",
+            str(context.exception),
+        )
+
     def test_get_qnn_qdq_config_sigmoid(self):
         """
         Test that the QNN-specific configs override the scale and zero-point of 16-bit Sigmoid.
