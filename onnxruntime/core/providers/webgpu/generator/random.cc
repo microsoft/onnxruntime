@@ -3,7 +3,6 @@
 
 #include "core/providers/webgpu/generator/random.h"
 
-#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -52,8 +51,7 @@ float StepDownFloat16(MLFloat16 value) noexcept {
     return MLFloat16::FromBits(kNegMinSubnormalBits).ToFloat();
   }
   if ((bits & kSignMask) == 0u) {
-    const uint16_t prev_bits = static_cast<uint16_t>(bits - 1u);
-    return (prev_bits == 0u) ? 0.0f : MLFloat16::FromBits(prev_bits).ToFloat();
+    return MLFloat16::FromBits(static_cast<uint16_t>(bits - 1u)).ToFloat();
   }
   if (bits >= kMinFiniteBits) {
     return MLFloat16::FromBits(kMinFiniteBits).ToFloat();
@@ -91,7 +89,7 @@ struct UniformParams {
   float min_val;
   float max_val;
   float zero_replacement;
-  bool use_lerp;
+  bool use_centered_int;
 };
 
 UniformParams ComputeUniformParams(float low, float high, int32_t dtype) noexcept {
@@ -101,7 +99,7 @@ UniformParams ComputeUniformParams(float low, float high, int32_t dtype) noexcep
       /*min_val=*/-std::numeric_limits<float>::infinity(),
       /*max_val=*/std::numeric_limits<float>::infinity(),
       /*zero_replacement=*/0.0f,
-      /*use_lerp=*/false,
+      /*use_centered_int=*/false,
   };
   if (!std::isfinite(low) || !std::isfinite(high) || !(low < high)) {
     return params;
@@ -109,13 +107,26 @@ UniformParams ComputeUniformParams(float low, float high, int32_t dtype) noexcep
 
   const float span = high - low;
   if (std::isfinite(span)) {
-    params.use_lerp = false;
+    params.use_centered_int = false;
     params.scale = span;
     params.bias = low;
   } else {
-    params.use_lerp = true;
-    params.scale = high;
-    params.bias = low;
+    // D3D12 disables IEEE strictness (`d3d_disable_ieee_strictness`), emitting `fast` math flags in DXIL
+    // that allow driver compilers to reassociate `(1 - u) * low + u * high` into `low + u * (high - low)`,
+    // overflowing `high - low` to +Inf. Center the 24-bit sample in integer arithmetic instead so the
+    // float path is a single FMA `sample * step + mid` with no reassociable terms.
+    params.use_centered_int = true;
+    const double low_d = static_cast<double>(low);
+    const double high_d = static_cast<double>(high);
+    const float mid = static_cast<float>(0.5 * (low_d + high_d));
+    float step = static_cast<float>(std::ldexp(high_d - low_d, -24));
+    while (step > 0.0f &&
+           (!std::isfinite(-std::ldexp(step, 23) + mid) ||
+            !std::isfinite(std::ldexp(step, 23) + mid))) {
+      step = std::nextafter(step, 0.0f);
+    }
+    params.scale = step;
+    params.bias = mid;
   }
 
   float min_normal = std::numeric_limits<float>::min();
@@ -130,7 +141,7 @@ UniformParams ComputeUniformParams(float low, float high, int32_t dtype) noexcep
                                  : StepUpFloat16(low_f16);
       const MLFloat16 high_f16(high);
       const float cand_max = (high_f16.IsFinite() && high_f16.ToFloat() < high)
-                                 ? ((high_f16.ToFloat() == 0.0f) ? 0.0f : high_f16.ToFloat())
+                                 ? high_f16.ToFloat()
                                  : StepDownFloat16(high_f16);
       if (cand_min <= cand_max) {
         params.min_val = cand_min;
@@ -142,9 +153,17 @@ UniformParams ComputeUniformParams(float low, float high, int32_t dtype) noexcep
     params.max_val = std::nextafter(high, low);
   }
 
-  // Only replace values that flush to zero on FTZ GPUs when 0 is excluded from [low, high)
+  // Only replace values that flush to zero on FTZ GPUs when 0 is excluded from [low, high),
+  // clamped outputs can actually reach the subnormal band (-min_normal, +min_normal),
   // and a normal representable replacement exists within [low, high).
-  if (high <= 0.0f && params.max_val > -min_normal && low <= -min_normal && -min_normal < high) {
+  constexpr float kMaxUnitSample = 1.0f - (1.0f / 16777216.0f);
+  const float max_upper_clamped =
+      params.use_centered_int
+          ? params.max_val
+          : std::fmin(params.max_val,
+                      std::fmax(kMaxUnitSample * params.scale + params.bias,
+                                std::fma(kMaxUnitSample, params.scale, params.bias)));
+  if (high <= 0.0f && max_upper_clamped > -min_normal && low <= -min_normal && -min_normal < high) {
     params.zero_replacement = -min_normal;
   } else if (low > 0.0f && params.min_val < min_normal && low <= min_normal && min_normal < high) {
     params.zero_replacement = min_normal;
@@ -291,12 +310,12 @@ fn philox4x32_10(counter: vec4<u32>, key_in: vec2<u32>) -> vec4<u32> {
          << "                    radius2 * sin(theta2));\n"
          << "  let out_values = vec4<output_element_t>(z * uniforms.scale + uniforms.bias);\n";
   } else {
-    body << "  let u = vec4<f32>(r >> vec4<u32>(8u)) * (1.0 / 16777216.0);\n";
-    if (use_lerp_) {
-      body << "  let raw = (vec4<f32>(1.0) - u) * uniforms.bias + u * uniforms.scale;\n";
+    if (use_centered_int_) {
+      body << "  let sample = vec4<f32>(vec4<i32>(r >> vec4<u32>(8u)) - vec4<i32>(8388608i));\n";
     } else {
-      body << "  let raw = u * uniforms.scale + uniforms.bias;\n";
+      body << "  let sample = vec4<f32>(r >> vec4<u32>(8u)) * (1.0 / 16777216.0);\n";
     }
+    body << "  let raw = sample * uniforms.scale + uniforms.bias;\n";
     body << "  let clamped = min(max(raw, vec4<f32>(uniforms.min_val)), vec4<f32>(uniforms.max_val));\n";
     if (has_zero_replacement_) {
       body << "  let converted = vec4<output_element_t>(clamped);\n"
@@ -352,7 +371,7 @@ Status RandomBase::ComputeRandom(ComputeContext& context,
                                  float min_val,
                                  float max_val,
                                  float zero_replacement,
-                                 bool use_lerp) const {
+                                 bool use_centered_int) const {
   ORT_RETURN_IF_NOT(dtype == ONNX_NAMESPACE::TensorProto_DataType_FLOAT ||
                         dtype == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16,
                     "WebGPU Random operators only support FLOAT and FLOAT16 output types, got: ", dtype);
@@ -383,9 +402,9 @@ Status RandomBase::ComputeRandom(ComputeContext& context,
   const uint32_t offset_hi = static_cast<uint32_t>(offset >> 32);
 
   const bool has_zero_replacement = (distribution == RandomDistribution::Uniform) && (zero_replacement != 0.0f);
-  RandomProgram program{distribution, use_lerp, has_zero_replacement};
+  RandomProgram program{distribution, use_centered_int, has_zero_replacement};
   if (distribution == RandomDistribution::Uniform) {
-    program.CacheHint(use_lerp ? 1 : 0, has_zero_replacement ? 1 : 0);
+    program.CacheHint(use_centered_int ? 1 : 0, has_zero_replacement ? 1 : 0);
   }
   if (output_size % 4u == 0u) {
     program.AddOutput({output_tensor,
@@ -421,7 +440,7 @@ Status RandomBase::ComputeUniform(ComputeContext& context,
   const UniformParams params = ComputeUniformParams(low, high, dtype);
   return ComputeRandom(context, shape, dtype, RandomDistribution::Uniform,
                        params.scale, params.bias, params.min_val, params.max_val,
-                       params.zero_replacement, params.use_lerp);
+                       params.zero_replacement, params.use_centered_int);
 }
 
 RandomNormal::RandomNormal(const OpKernelInfo& info)

@@ -269,10 +269,15 @@ void RunUniformCases(gsl::span<const UniformCase> cases, bool fp16_subnormals_pr
           (tc.expected_dtype == TensorProto::FLOAT16)
               ? std::max(std::ldexp(1.0, -24), std::ldexp(max_abs, -10))
               : std::max(static_cast<double>(std::numeric_limits<float>::denorm_min()), std::ldexp(max_abs, -23));
-      const bool is_fp16_subnormal_only =
-          (tc.expected_dtype == TensorProto::FLOAT16) && (max_abs <= std::ldexp(1.0, -14));
+      const double fp16_min_normal = std::ldexp(1.0, -14);
+      const double fp16_subnormal_overlap =
+          (tc.expected_dtype == TensorProto::FLOAT16)
+              ? std::max(0.0, std::min(high_d, fp16_min_normal) - std::max(low_d, -fp16_min_normal))
+              : 0.0;
+      const bool has_substantial_fp16_subnormals = (span > 0.0) && (fp16_subnormal_overlap >= 0.1 * span);
+      const bool has_fp16_subnormal_ftz_distortion = (span > 0.0) && (fp16_subnormal_overlap >= 0.01 * span);
 
-      if (is_fp16_subnormal_only && fp16_subnormals_preserved && expected_size >= 1024) {
+      if (has_substantial_fp16_subnormals && fp16_subnormals_preserved && expected_size >= 1024) {
         const float min_normal = std::ldexp(1.0f, -14);
         size_t subnormal_count = 0;
         for (float v : values) {
@@ -305,7 +310,7 @@ void RunUniformCases(gsl::span<const UniformCase> cases, bool fp16_subnormals_pr
       }
 
       if (expected_size >= 1024 && span >= 16.0 * approx_ulp &&
-          (!is_fp16_subnormal_only || fp16_subnormals_preserved)) {
+          (!has_fp16_subnormal_ftz_distortion || fp16_subnormals_preserved)) {
         double sum = 0.0;
         for (float v : values) {
           sum += static_cast<double>(v);
@@ -385,9 +390,12 @@ TEST(WebGpuRandomTest, RandomUniformAndLike) {
       {"UniformLike_Empty", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {2, 0}, 0.0f, 1.0f, 104.0f},
       // Endpoint regression ensuring scaled/rounded results never hit the excluded upper bound `high`.
       {"Uniform_FP32_AdjacentBounds", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {4096}, 1.0f, std::nextafter(1.0f, 2.0f), 105.0f},
+      {"Uniform_FP32_NegativeToZero", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {4096}, -1.0f, 0.0f, 106.0f},
       // Overflow-span regressions where `high - low` exceeds FLT_MAX while both bounds are finite.
       {"Uniform_FP32_OverflowSpan", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {4096}, -2e38f, 2e38f, 107.0f},
       {"UniformLike_FP32_OverflowSpan_Unaligned", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {4095}, -2e38f, 2e38f, 107.0f},
+      {"Uniform_FP32_OverflowSpan_AsymmetricMax", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {4096}, -std::numeric_limits<float>::max(), 1e38f, 108.0f},
+      {"UniformLike_FP32_OverflowSpan_FullRange", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {4095}, -std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), 109.0f},
   };
   RunUniformCases(cases);
 }
@@ -418,7 +426,8 @@ TEST(WebGpuRandomTest, RandomUniformAndLikeFP16) {
       // Subnormal-preservation and FTZ-safe zero-exclusion regressions.
       {"Uniform_FP16_SubnormalToZero", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {4096}, -std::ldexp(1.0f, -14), 0.0f, 107.0f},
       {"UniformLike_FP16_SubnormalToZero_Unaligned", 22, LikeInputType::kFloat16, std::nullopt, TensorProto::FLOAT16, {4095}, -std::ldexp(1.0f, -14), 0.0f, 107.0f},
-      {"Uniform_FP16_PositiveSubnormalLower", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {4096}, std::ldexp(1.0f, -20), 1.0f, 107.0f},
+      {"Uniform_FP16_PositiveSubnormalLower", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {4096}, std::ldexp(1.0f, -20), std::ldexp(1.0f, -13), 107.0f},
+      {"UniformLike_FP16_PositiveSubnormalLower_Unaligned", 22, LikeInputType::kFloat16, std::nullopt, TensorProto::FLOAT16, {4095}, std::ldexp(1.0f, -20), std::ldexp(1.0f, -13), 107.0f},
   };
   RunUniformCases(cases, fp16_subnormals_preserved);
 }

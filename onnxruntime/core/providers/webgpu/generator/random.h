@@ -21,11 +21,11 @@ enum class RandomDistribution {
 class RandomProgram final : public Program<RandomProgram> {
  public:
   explicit RandomProgram(RandomDistribution distribution,
-                         bool use_lerp = false,
+                         bool use_centered_int = false,
                          bool has_zero_replacement = false)
       : Program{distribution == RandomDistribution::Normal ? "RandomNormal" : "RandomUniform"},
         distribution_{distribution},
-        use_lerp_{use_lerp},
+        use_centered_int_{use_centered_int},
         has_zero_replacement_{has_zero_replacement} {}
 
   Status GenerateShaderCode(ShaderHelper& sh) const override;
@@ -46,7 +46,7 @@ class RandomProgram final : public Program<RandomProgram> {
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(RandomProgram);
 
   RandomDistribution distribution_;
-  bool use_lerp_ = false;
+  bool use_centered_int_ = false;
   bool has_zero_replacement_ = false;
 };
 
@@ -78,7 +78,7 @@ class RandomBase {
                        float min_val = -std::numeric_limits<float>::infinity(),
                        float max_val = std::numeric_limits<float>::infinity(),
                        float zero_replacement = 0.0f,
-                       bool use_lerp = false) const;
+                       bool use_centered_int = false) const;
 
   Status ComputeUniform(ComputeContext& context,
                         const TensorShape& shape,
