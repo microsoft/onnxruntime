@@ -1443,7 +1443,13 @@ class PlannerImpl {
                   OrtValueIndex input_arg_index{};
                   if (value_map.GetIdx(p_input_arg->Name(), input_arg_index).IsOK() &&
                       allocation_plan[input_arg_index].alloc_kind == AllocKind::kAllocate) {
-                    if (value_consumer_map[input_arg_index].size() == 1 && SameSize(*p_input_arg, *p_output_arg)) {
+                    // A single consumer node may read this value in multiple slots. Allow a mutable
+                    // alias only when the candidate is the node's sole use of the value.
+                    const auto& implicit_args = node->ImplicitInputDefs();
+                    if (value_consumer_map[input_arg_index].size() == 1 &&
+                        std::count(input_args.begin(), input_args.end(), p_input_arg) == 1 &&
+                        std::find(implicit_args.begin(), implicit_args.end(), p_input_arg) == implicit_args.end() &&
+                        SameSize(*p_input_arg, *p_output_arg)) {
                       allocation_plan[output_idx_global].alloc_kind = AllocKind::kReuse;
                       allocation_plan[output_idx_global].reused_buffer = input_arg_index;
                       value_consumer_map[input_arg_index].insert(value_consumer_map[output_idx_global].begin(),

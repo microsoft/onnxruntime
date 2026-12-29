@@ -4,6 +4,7 @@
 #include <cmath>
 #include <array>
 #include <algorithm>
+#include <cstdio>
 #include <type_traits>
 
 #include "gtest/gtest.h"
@@ -17,6 +18,7 @@
 #include "test/util/include/default_providers.h"
 #include "test/util/include/test_environment.h"
 #if defined(USE_WEBGPU) && !defined(ORT_MINIMAL_BUILD) && !defined(ENABLE_TRAINING_CORE)
+#include "test/util/include/file_util.h"
 #include "test/util/include/inference_session_wrapper.h"
 #include "test/util/include/test_utils.h"
 #include "test/unittest_util/graph_transform_test_builder.h"
@@ -214,6 +216,87 @@ TEST(LayerNorm_WebGPU, SkipSimplifiedLayerNormResidualChain) {
     VerifyOutput(builder.output_names_[i], expected[i].Get<Tensor>(), actual[i].Get<Tensor>(), 1e-5f);
   }
 }
+
+#if defined(ORT_ENABLE_STREAM) && !defined(__wasm__)
+TEST(LayerNorm_WebGPU, SkipSimplifiedLayerNormMultiStreamRepeatedInput) {
+  // Two nonempty streams on the same device select the multi-stream reuse planner.
+  PathString config = ORT_TSTR("webgpu_skip_rms_norm_streams_XXXXXX");
+  FILE* file = nullptr;
+  ASSERT_NO_FATAL_FAILURE(CreateTestFile(file, config));
+  ScopedFileDeleter cleanup{config};
+  const int written = std::fputs(R"({"type":"DeviceBasedPartitioner","devices":["1","1"],
+                                    "streams":[["produce","norm","consume"],["other"]]})",
+                                 file);
+  ASSERT_EQ(std::fclose(file), 0);
+  ASSERT_GE(written, 0);
+  SessionOptions options;
+  options.graph_optimization_level = TransformerLevel::Default;
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kNodePartitionConfigFile, ToUTF8String(config).c_str()));
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+
+  for (bool consume_sum : {false, true}) {
+    for (bool repeated : {false, true}) {
+      SCOPED_TRACE(MakeString("consume_sum=", consume_sum, ", repeated=", repeated));
+      auto ep = DefaultWebGpuExecutionProvider();
+      if (!ep) {
+        GTEST_SKIP() << "WebGPU execution provider is not available.";
+      }
+      Model model("SkipRMSNorm", false, ModelMetaData(), PathString(), IOnnxRuntimeOpSchemaRegistryList(),
+                  {{kOnnxDomain, 17}, {kMSDomain, 1}}, {}, DefaultLoggingManager().DefaultLogger());
+      auto& graph = model.MainGraph();
+      ModelTestBuilder builder(graph);
+      auto* x = builder.MakeInput<float>({2, 4}, std::vector<float>(8, 1.0f));
+      auto* s = builder.MakeInput<float>({2, 4}, std::vector<float>(8, -3.0f));
+      auto* gamma = builder.MakeInitializer<float>({4}, {1, 2, 3, 4});
+      auto* t = builder.MakeIntermediate();
+      auto* intermediate = builder.MakeIntermediate();
+      graph.AddNode("produce", "Neg", "", {x}, {t});
+      // Only the intermediate can reuse t. Output 0 can reuse skip, output 3 can reuse input.
+      std::vector<NodeArg*> outputs{intermediate};
+      if (consume_sum) {
+        auto* unused = builder.MakeOptionalTensor();
+        outputs = {builder.MakeOutput(), unused, unused, intermediate};
+      }
+      auto* input = repeated || consume_sum ? t : s;
+      auto* skip = repeated || !consume_sum ? t : s;
+      graph.AddNode("norm", "SkipSimplifiedLayerNormalization", "", {input, skip, gamma}, outputs, nullptr, kMSDomain)
+          .AddAttribute("epsilon", 0.0f);
+      graph.AddNode("consume", "Neg", "", {intermediate}, {builder.MakeOutput()});
+      graph.AddNode("other", "Neg", "", {s}, {builder.MakeOutput()});
+      builder.SetGraphOutputs();
+      ASSERT_STATUS_OK(graph.Resolve());
+      const auto data = model.ToProto().SerializeAsString();
+      InferenceSessionWrapper session(options, GetEnvironment());
+      ASSERT_STATUS_OK(session.RegisterExecutionProvider(std::move(ep)));
+      ASSERT_STATUS_OK(session.Load(data.data(), static_cast<int>(data.size())));
+      ASSERT_STATUS_OK(session.Initialize());
+
+      const auto& state = session.GetSessionState();
+      const auto& plan = *state.GetExecutionPlan();
+      ASSERT_EQ(plan.execution_plan.size(), 2u);
+      OrtValueIndex source, target;
+      ASSERT_STATUS_OK(state.GetOrtValueNameIdxMap().GetIdx(t->Name(), source));
+      ASSERT_STATUS_OK(state.GetOrtValueNameIdxMap().GetIdx(intermediate->Name(), target));
+      const auto& allocation = plan.GetAllocationPlan()[target];
+      ASSERT_EQ(allocation.alloc_kind == AllocKind::kReuse && allocation.reused_buffer == source, !repeated);
+
+      std::vector<OrtValue> results;
+      ASSERT_STATUS_OK(session.Run(builder.feeds_, builder.output_names_, &results));
+      ASSERT_EQ(results.size(), builder.output_names_.size());
+      for (int i = 0; i < 8; ++i) {
+        const float scale = static_cast<float>(1 + i % 4);
+        if (consume_sum) {
+          EXPECT_FLOAT_EQ(results[0].Get<Tensor>().Data<float>()[i], -scale);
+          EXPECT_FLOAT_EQ(results[1].Get<Tensor>().Data<float>()[i], repeated ? 2.0f : 4.0f);
+        } else {
+          EXPECT_FLOAT_EQ(results[0].Get<Tensor>().Data<float>()[i], scale);
+        }
+        EXPECT_FLOAT_EQ(results.back().Get<Tensor>().Data<float>()[i], 3.0f);
+      }
+    }
+  }
+}
+#endif
 #endif
 
 TEST(LayerNorm_WebGPU, SkipSimplifiedLayerNormLowWorkgroupLimits) {
