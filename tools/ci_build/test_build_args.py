@@ -232,6 +232,16 @@ class BuildArgsTest(unittest.TestCase):
                     f"-Donnxruntime_ENABLE_CLANG_CL_ADDRESS_SANITIZER={'ON' if use_clang_cl else 'OFF'}", command
                 )
 
+    def test_fuzz_testing_is_turned_off_explicitly(self):
+        # Build trees that were configured with --fuzz_testing keep the cached option otherwise.
+        for fuzz_testing in (True, False):
+            with self.subTest(fuzz_testing=fuzz_testing):
+                arguments = ["--config", "RelWithDebInfo", "--build_shared_lib", "--use_full_protobuf"]
+                if fuzz_testing:
+                    arguments += ["--fuzz_testing", "--enable_address_sanitizer"]
+                command = self._generate_windows_build_tree(*arguments)
+                self.assertIn(f"-Donnxruntime_FUZZ_TEST={'ON' if fuzz_testing else 'OFF'}", command)
+
     def test_compiler_cache_defaults_to_ccache(self):
         args = self._parse("--use_cache", platform_name="linux")
         self.assertEqual(args.cache_tool, "ccache")

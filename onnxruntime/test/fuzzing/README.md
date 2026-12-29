@@ -24,15 +24,15 @@ python tools\ci_build\build.py --config RelWithDebInfo --build_dir build\fuzz --
 ```
 
 ONNX Runtime and ONNX are compiled with sanitizer coverage, so libFuzzer gets feedback from the code inside
-`onnxruntime.dll`.
+`onnxruntime.dll`. The build copies the compiler's AddressSanitizer runtime DLL next to the fuzzers, so they run without
+a Visual Studio environment.
 
 To build with clang-cl instead, add `--use_clang_cl --compile_no_warning_as_error` and use an LLVM release whose
 AddressSanitizer runtime works on current Windows, such as the one `.github/actions/setup-clang-cl` installs. Set the
 `LLVMInstallDir` and `LLVMToolsVersion` environment variables to it and pass
 `--cmake_extra_defines CMAKE_GENERATOR_INSTANCE=<Visual Studio 2022 installation>`. Use a short build directory such as
 `C:\b\fuzz`: the ClangCL toolset nests source paths in object file paths, which otherwise exceed the Windows path length
-limit. The build copies clang's AddressSanitizer runtime DLL next to the fuzzers, so they run without a Visual Studio
-environment. clang-cl builds collect edge coverage only, without comparison tracing, because clang's other coverage
+limit. clang-cl builds collect edge coverage only, without comparison tracing, because clang's other coverage
 instrumentation breaks C++ exception handling on Windows
 ([llvm/llvm-project#212404](https://github.com/llvm/llvm-project/issues/212404)), so the MSVC build fuzzes more
 effectively.
@@ -49,17 +49,16 @@ This writes `.onnx` seeds to `build\fuzz_seeds\onnx` and `.ort` seeds to `build\
 
 ## Running
 
-Run from an environment where the AddressSanitizer runtime DLL that matches the compiler is on `PATH`, such as a
-Visual Studio developer command prompt for MSVC builds:
-
 ```
 python onnxruntime\test\fuzzing\run_libfuzzer.py --fuzzer build\fuzz\RelWithDebInfo\RelWithDebInfo\onnxruntime_libfuzzer_fuzz.exe ^
     --corpus build\fuzz_corpus\onnxruntime_libfuzzer_fuzz --seed_corpus build\fuzz_seeds\onnx ^
-    --artifacts build\fuzz_findings --max_total_time 600 --jobs 4
+    --artifacts build\fuzz_findings\run1 --max_total_time 1800 --jobs 4
 ```
 
 The script fuzzes in libFuzzer fork mode, minimizes the corpus, then reproduces each crash and writes `summary.md`
-with the crashes grouped by sanitizer report. To reproduce one crash, pass its input file to the fuzzer:
+with the crashes grouped by sanitizer report and stack frame. `--artifacts` must be a new or empty directory, so use a
+new one for each run. The first pass over the seed corpus can take about 10 minutes, so give `--max_total_time` well
+over that. To reproduce one crash, pass its input file to the fuzzer:
 
 ```
 onnxruntime_libfuzzer_fuzz.exe crash-<sha1>

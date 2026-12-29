@@ -41,6 +41,10 @@ jobs:
   workspace:
     clean: all
   steps:
+  # The fuzzing build uses the libprotobuf-mutator submodule.
+  - checkout: self
+    submodules: true
+
   - template: templates/jobs/win-ci-prebuild-steps.yml
     parameters:
       EnvSetupScript: $(EnvSetupScript)
@@ -66,12 +70,16 @@ jobs:
       $ErrorActionPreference = 'Stop'
       $sourceDirs = @()
       # The ONNX node tests are single-operator models. Without them, the seeds come only from ONNX Runtime's test data.
-      $onnxVersion = (Select-String -Path cmake\deps.txt -Pattern '^onnx;.*/v(\d+\.\d+\.\d+)\.zip;').Matches[0].Groups[1].Value
-      python tools\python\materialize_onnx_node_tests.py --out "$(Build.BinariesDirectory)\onnx_node_tests" --expected-onnx-version $onnxVersion
-      if ($LASTEXITCODE -eq 0) {
-        $sourceDirs = '--source_dir', "$(Build.BinariesDirectory)\onnx_node_tests"
+      $onnxVersion = Select-String -Path cmake\deps.txt -Pattern '^onnx;.*/v(\d+\.\d+\.\d+)\.zip;'
+      if (-not $onnxVersion) {
+        Write-Host "##vso[task.logissue type=warning]cmake\deps.txt pins no ONNX release; the ONNX node tests are not used as seeds."
       } else {
-        Write-Host "##vso[task.logissue type=warning]Materializing the ONNX node tests failed ($LASTEXITCODE); they are not used as seeds."
+        python tools\python\materialize_onnx_node_tests.py --out "$(Build.BinariesDirectory)\onnx_node_tests" --expected-onnx-version $onnxVersion.Matches[0].Groups[1].Value
+        if ($LASTEXITCODE -eq 0) {
+          $sourceDirs = '--source_dir', "$(Build.BinariesDirectory)\onnx_node_tests"
+        } else {
+          Write-Host "##vso[task.logissue type=warning]Materializing the ONNX node tests failed ($LASTEXITCODE); they are not used as seeds."
+        }
       }
       python onnxruntime\test\fuzzing\prepare_seed_corpus.py --output "$(FuzzStagingDirectory)\seeds" @sourceDirs
       if ($LASTEXITCODE -ne 0) { throw "Preparing the seed corpora failed ($LASTEXITCODE)" }
@@ -87,9 +95,9 @@ jobs:
         Copy-Item "$binDir\$name.exe", "$binDir\$name.pdb" $outDir
       }
       Copy-Item "$binDir\onnxruntime.dll", "$binDir\onnxruntime.pdb" $outDir
-      # The MSVC AddressSanitizer runtime, so the fuzzing jobs do not need a Visual Studio environment.
-      $asanDir = Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64'
-      Copy-Item "$asanDir\clang_rt.asan_dynamic-x86_64.dll", "$asanDir\clang_rt.asan_dynamic-x86_64.pdb" $outDir
+      # The build copies the AddressSanitizer runtime of its compiler next to the fuzzers, so the fuzzing jobs do not
+      # need a Visual Studio environment.
+      Copy-Item "$binDir\clang_rt.asan_dynamic-x86_64.dll", "$binDir\clang_rt.asan_dynamic-x86_64.pdb" $outDir
       Copy-Item onnxruntime\test\fuzzing\run_libfuzzer.py "$(FuzzStagingDirectory)"
     displayName: 'Stage the fuzzers'
     workingDirectory: '$(Build.SourcesDirectory)'
@@ -139,6 +147,8 @@ jobs:
       key: '"fuzz_corpus" | "$(Fuzzer)" | "$(Build.BuildId)"'
       restoreKeys: '"fuzz_corpus" | "$(Fuzzer)"'
       path: '$(Pipeline.Workspace)\corpus'
+      # Crashes make the job succeed with issues, below. Save the corpus anyway.
+      saveOnPartialSuccess: true
 
   # Crashes fail this step but not the job, so that the corpus is still saved. The report job fails the run.
   - powershell: |

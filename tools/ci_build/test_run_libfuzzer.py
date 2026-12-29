@@ -1,0 +1,227 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+# Licensed under the MIT License.
+
+import argparse
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "onnxruntime" / "test" / "fuzzing"))
+
+import run_libfuzzer
+
+
+def _status(job: int, ooms: int = 0, timeouts: int = 0, crashes: int = 0) -> str:
+    return (
+        f"#{job * 100}: cov: 10 ft: 20 corp: 30 exec/s: 40 oom/timeout/crash: {ooms}/{timeouts}/{crashes} "
+        f"time: {job}s job: {job} dft_time: 0"
+    )
+
+
+def _fork_log(*lines: str, exit_code: int = 0) -> str:
+    return "\n".join(["INFO: -fork=4: fuzzing in separate process(s)", *lines, f"INFO: exiting: {exit_code} time: 99s"])
+
+
+_ASAN_REPORT = textwrap.dedent(
+    r"""
+    ==1234==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x12345678 at pc 0x7ff6a1b2c3d4
+    READ of size 4 at 0x12345678 thread T0
+        #0 0x7ff6a1b2c3d4 in Eigen::internal::{function}(float const *) C:\src\eigen\Eigen\src\Core\Packet.h:{line}
+        #1 0x7ff6a1b2c3d5 in std::_Copy_unchecked<float *>(float *, float *) C:\VS\include\xutility:4321
+        #2 0x7ff6a1b2c3d6 in onnxruntime::Foo::Compute(class onnxruntime::OpKernelContext *) const C:\src\ort\foo.cc:42
+        #3 0x7ff6a1b2c3d7 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const *) D:\a\_work\1\s\FuzzerLoop.cpp:636
+        #4 0x7ffdaee9dda6  (C:\Windows\System32\KERNEL32.DLL+0x18002dda6)
+    SUMMARY: AddressSanitizer: heap-buffer-overflow C:\src\eigen\Eigen\src\Core\Packet.h:{line} in Eigen::internal::{function}(float const *)
+    """
+)
+
+_DEADLY_SIGNAL_REPORT = textwrap.dedent(
+    r"""
+    ==5678== ERROR: libFuzzer: deadly signal
+        #0 0x7ff6a1b20001 in __sanitizer_print_stack_trace C:\src\vctools\asan\asan_stack.cpp:87
+        #1 0x7ff6a1b20002 in fuzzer::PrintStackTrace(void) D:\a\_work\1\s\FuzzerUtil.cpp:210
+        #2 0x7ff6a1b20003 in fuzzer::Fuzzer::CrashCallback(void) D:\a\_work\1\s\FuzzerLoop.cpp:231
+        #3 0x7ffdaee90004 in KiUserExceptionDispatcher+0x2e (C:\Windows\SYSTEM32\ntdll.dll+0x1800a3c3e)
+        #4 0x7ff6a1b20005 in onnxruntime::Bar(int) C:\src\ort\bar.cc:7
+    SUMMARY: libFuzzer: deadly signal
+    """
+)
+
+
+class ForkModeTest(unittest.TestCase):
+    def test_counts_every_finished_job_and_the_last_jobs_result(self):
+        # Jobs finish out of order, and the last status line does not count the last job's crash.
+        log = _fork_log(*(_status(job) for job in (1, 2, 3, 5, 6, 7)), _status(4), exit_code=-2147483645)
+        result = run_libfuzzer.parse_fork_mode_log(log)
+        self.assertEqual(result, run_libfuzzer.ForkModeResult(finished_jobs=7, crashes=1))
+        self.assertEqual(run_libfuzzer.fuzzing_errors(result, jobs=4, saved_crash_inputs=1), [])
+
+    def test_last_job_timeout_and_out_of_memory_are_not_crashes(self):
+        for exit_code, expected in (
+            (70, run_libfuzzer.ForkModeResult(finished_jobs=1, timeouts=1)),
+            (71, run_libfuzzer.ForkModeResult(finished_jobs=1, ooms=1)),
+        ):
+            with self.subTest(exit_code=exit_code):
+                self.assertEqual(
+                    run_libfuzzer.parse_fork_mode_log(_fork_log(_status(1), exit_code=exit_code)), expected
+                )
+
+    def test_incomplete_fuzzing(self):
+        self.assertIsNone(run_libfuzzer.parse_fork_mode_log(_status(1)))
+        interrupted = _fork_log(_status(1), "==12== libFuzzer: a child was interrupted; exiting", exit_code=72)
+        self.assertIsNone(run_libfuzzer.parse_fork_mode_log(interrupted))
+        self.assertEqual(
+            run_libfuzzer.fuzzing_errors(None, jobs=4, saved_crash_inputs=0),
+            ["Fuzzing did not complete. See fuzz.log."],
+        )
+
+    def test_no_finished_job_is_an_error(self):
+        result = run_libfuzzer.parse_fork_mode_log(_fork_log())
+        self.assertEqual(result, run_libfuzzer.ForkModeResult())
+        self.assertEqual(
+            run_libfuzzer.fuzzing_errors(result, jobs=4, saved_crash_inputs=0),
+            ["No fuzzing job finished. See fuzz.log."],
+        )
+
+    def test_some_failed_jobs_are_not_an_error(self):
+        result = run_libfuzzer.ForkModeResult(finished_jobs=9, ooms=5)
+        self.assertEqual(run_libfuzzer.fuzzing_errors(result, jobs=4, saved_crash_inputs=0), [])
+
+    def test_every_job_failing_is_an_error(self):
+        result = run_libfuzzer.ForkModeResult(finished_jobs=9, ooms=5, timeouts=4)
+        self.assertEqual(
+            run_libfuzzer.fuzzing_errors(result, jobs=4, saved_crash_inputs=0),
+            ["Every fuzzing job ended in a crash, out-of-memory error or timeout."],
+        )
+
+    def test_crashes_without_saved_inputs_are_an_error(self):
+        result = run_libfuzzer.ForkModeResult(finished_jobs=60, crashes=5)
+        self.assertEqual(
+            run_libfuzzer.fuzzing_errors(result, jobs=4, saved_crash_inputs=0),
+            ["5 fuzzing jobs crashed without saving their input. See fuzz.log."],
+        )
+        self.assertEqual(run_libfuzzer.fuzzing_errors(result, jobs=4, saved_crash_inputs=2), [])
+
+
+class CrashSignatureTest(unittest.TestCase):
+    def test_sanitizer_reports_use_the_first_frame_in_the_code_under_test(self):
+        signatures = {
+            run_libfuzzer.crash_signature(_ASAN_REPORT.format(function=function, line=line))
+            for function, line in (("pload<float>", 12), ("ploadu<float>", 34))
+        }
+        self.assertEqual(
+            signatures,
+            {
+                "AddressSanitizer: heap-buffer-overflow in "
+                "onnxruntime::Foo::Compute(class onnxruntime::OpKernelContext *) const foo.cc:42"
+            },
+        )
+
+    def test_libfuzzer_reports_skip_libfuzzer_and_system_frames(self):
+        self.assertEqual(
+            run_libfuzzer.crash_signature(_DEADLY_SIGNAL_REPORT),
+            "libFuzzer: deadly signal in onnxruntime::Bar(int) bar.cc:7",
+        )
+
+    def test_output_without_a_summary_did_not_reproduce(self):
+        self.assertEqual(
+            run_libfuzzer.crash_signature("Reproduction timed out after 120 seconds."), "did not reproduce"
+        )
+
+
+class DirectoryTest(unittest.TestCase):
+    def test_overlapping_directories(self):
+        root = pathlib.Path(tempfile.gettempdir()) / "fuzz"
+        corpus, artifacts, seeds = root / "corpus", root / "findings", root / "seeds"
+        self.assertIsNone(run_libfuzzer.overlapping_directories(corpus, artifacts, [seeds, seeds]))
+        for overlapping in (
+            (corpus, corpus / "findings", [seeds]),
+            (corpus, artifacts, [root]),
+            (corpus, artifacts, [artifacts]),
+        ):
+            with self.subTest(overlapping=overlapping):
+                self.assertIsNotNone(run_libfuzzer.overlapping_directories(*overlapping))
+
+    def test_minimized_corpus_replaces_the_corpus(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = pathlib.Path(temp_dir)
+            corpus = root / "corpus"
+            corpus.mkdir()
+            for name in ("a", "b"):
+                (corpus / name).write_bytes(name.encode())
+            work_dir = root / "work"
+            work_dir.mkdir()
+
+            def merge(command, cwd, timeout):
+                (pathlib.Path(command[-2]) / "a").write_bytes(b"a")
+                return 0, ""
+
+            args = argparse.Namespace(
+                fuzzer=root / "fuzzer.exe", corpus=corpus, timeout=1, rss_limit_mb=1, merge_timeout=1
+            )
+            with mock.patch.object(run_libfuzzer, "run_with_timeout", side_effect=merge), mock.patch("sys.stdout"):
+                run_libfuzzer.minimize_corpus(args, work_dir)
+            self.assertEqual(sorted(path.name for path in corpus.iterdir()), ["a"])
+            self.assertEqual(sorted(path.name for path in root.iterdir()), ["corpus", "work"])
+
+
+class TriageTest(unittest.TestCase):
+    def test_triage_stops_after_the_time_limit(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = pathlib.Path(temp_dir)
+            crash_inputs = [root / f"crash-{i}" for i in range(3)]
+            for crash in crash_inputs:
+                crash.write_bytes(b"x")
+            args = argparse.Namespace(fuzzer=root / "fuzzer.exe", timeout=1, rss_limit_mb=1, triage_time=10)
+            with (
+                mock.patch.object(run_libfuzzer.time, "monotonic", side_effect=[0, 0, 100]),
+                mock.patch.object(run_libfuzzer, "run_with_timeout", return_value=(1, _DEADLY_SIGNAL_REPORT)) as run,
+            ):
+                groups, untriaged = run_libfuzzer.triage_crashes(args, root, crash_inputs)
+            run.assert_called_once()
+            self.assertEqual(dict(groups), {run_libfuzzer.crash_signature(_DEADLY_SIGNAL_REPORT): crash_inputs[:1]})
+            self.assertEqual(untriaged, crash_inputs[1:])
+            self.assertTrue((root / "crash-0.log").is_file())
+
+
+class RunWithTimeoutTest(unittest.TestCase):
+    def test_timeout_ends_child_processes(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pid_file = pathlib.Path(temp_dir) / "pid"
+            # Like a libFuzzer merge, the command runs the work in a child process.
+            script = (
+                "import pathlib, subprocess, sys\n"
+                "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid))\n"
+                "child.wait()\n"
+            )
+            with self.assertRaises(subprocess.TimeoutExpired):
+                run_libfuzzer.run_with_timeout([sys.executable, "-c", script], pathlib.Path(temp_dir), timeout=5)
+            child_pid = int(pid_file.read_text())
+            deadline = time.monotonic() + 10
+            while _process_exists(child_pid) and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertFalse(_process_exists(child_pid))
+
+
+def _process_exists(pid: int) -> bool:
+    if os.name == "nt":
+        tasks = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"], capture_output=True, text=True, check=True
+        )
+        return f'"{pid}"' in tasks.stdout
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+if __name__ == "__main__":
+    unittest.main()

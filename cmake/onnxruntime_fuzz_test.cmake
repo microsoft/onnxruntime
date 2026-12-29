@@ -95,6 +95,7 @@ if (onnxruntime_FUZZ_ENABLED)
     set(onnxruntime_LIBFUZZER_HARNESS_COMPILE_OPTIONS)
     set(onnxruntime_LIBFUZZER_HARNESS_LINK_OPTIONS)
     set(onnxruntime_LIBFUZZER_HARNESS_LINK_LIBRARIES)
+    set(onnxruntime_LIBFUZZER_RUNTIME_FILES)
 
     if (WIN32)
         if (CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
@@ -122,6 +123,14 @@ if (onnxruntime_FUZZ_ENABLED)
                     set(onnxruntime_LIBFUZZER_COVERAGE_LINK_LIBRARIES "sancov$<$<CONFIG:Debug>:d>.lib")
                 endif()
                 set(onnxruntime_LIBFUZZER_HARNESS_COMPILE_OPTIONS /fsanitize=fuzzer)
+                # The AddressSanitizer runtime of this compiler is copied next to the fuzzers, so that they run without
+                # a Visual Studio environment. The runtime of another MSVC version fails at startup.
+                cmake_path(GET CMAKE_CXX_COMPILER PARENT_PATH msvc_compiler_dir)
+                file(GLOB onnxruntime_LIBFUZZER_RUNTIME_FILES
+                     "${msvc_compiler_dir}/clang_rt.asan*_dynamic-*.dll" "${msvc_compiler_dir}/clang_rt.asan*_dynamic-*.pdb")
+                if (NOT onnxruntime_LIBFUZZER_RUNTIME_FILES)
+                    message(FATAL_ERROR "The MSVC AddressSanitizer runtime DLL is missing from '${msvc_compiler_dir}'.")
+                endif()
             endif()
         elseif (CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
             if (NOT onnxruntime_ENABLE_CLANG_CL_ADDRESS_SANITIZER)
@@ -186,8 +195,22 @@ if (onnxruntime_FUZZ_ENABLED)
             endforeach()
         endif()
 
+        if (onnxruntime_LIBFUZZER_RUNTIME_FILES)
+            # The harnesses are built next to onnxruntime.dll. One target copies the files, so that harnesses built in
+            # parallel do not write them concurrently.
+            add_custom_target(onnxruntime_libfuzzer_runtime
+                COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:onnxruntime>
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different ${onnxruntime_LIBFUZZER_RUNTIME_FILES}
+                        $<TARGET_FILE_DIR:onnxruntime>
+                VERBATIM)
+            set_target_properties(onnxruntime_libfuzzer_runtime PROPERTIES FOLDER "ONNXRuntimeTest")
+        endif()
+
         function(onnxruntime_add_libfuzzer_executable target_name)
             onnxruntime_add_executable(${target_name} ${ARGN})
+            if (TARGET onnxruntime_libfuzzer_runtime)
+                add_dependencies(${target_name} onnxruntime_libfuzzer_runtime)
+            endif()
             target_include_directories(${target_name} PRIVATE "${SEC_FUZZ_ROOT}/ort_libfuzzer")
             target_compile_options(${target_name} PRIVATE ${onnxruntime_LIBFUZZER_HARNESS_COMPILE_OPTIONS})
             target_link_options(${target_name} PRIVATE ${onnxruntime_LIBFUZZER_HARNESS_LINK_OPTIONS})

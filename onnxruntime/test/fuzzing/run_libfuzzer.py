@@ -7,49 +7,101 @@
 1. Fuzzes in libFuzzer fork mode for --max_total_time seconds. New coverage-increasing inputs are added to --corpus,
    and fuzzing continues after crashes, out-of-memory errors and timeouts.
 2. Minimizes --corpus with a libFuzzer merge so that it does not grow without bound across runs.
-3. Reproduces each crash input, groups the inputs by the sanitizer summary, and writes summary.md plus one log per
-   group to --artifacts.
+3. Reproduces each crash input, groups the inputs by the sanitizer report, and writes summary.md plus one log per
+   group to --artifacts, which must be a new or empty directory.
 
-Exits with 1 if fuzzing found a crash or did not complete. Memory exhaustion and timeouts are reported but do not
-fail the run.
+Exits with 1 if fuzzing found a crash, including fuzzing processes that crashed without saving their input, or did not
+complete. Memory exhaustion and timeouts are reported but do not fail the run.
 """
 
 from __future__ import annotations
 
 import argparse
 import collections
+import dataclasses
 import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 _SUMMARY_RE = re.compile(r"^SUMMARY: (.+)$", re.MULTILINE)
+# A sanitizer summary with the location of the error, "<sanitizer>: <error type> <location> in <function>".
+_LOCATED_SUMMARY_RE = re.compile(r"^(\w+: [A-Za-z][\w-]*) .+ in .+$")
 _FRAME_RE = re.compile(r"^\s*#\d+ 0x[0-9a-fA-F]+ in (.+)$", re.MULTILINE)
+# Frames in libFuzzer, the sanitizer runtimes, the C and C++ runtimes and libraries that ONNX Runtime calls into, which
+# do not identify where a crash comes from. Frames of modules without symbols have no " in " and are not matched at all.
+_RUNTIME_FRAME_RE = re.compile(
+    r"^(?:fuzzer::|__sanitizer|__asan|__interceptor|__ubsan|std::|Eigen::|absl::|gsl::|operator (?:new|delete)\b|"
+    r"(?:malloc|calloc|realloc|free|_aligned_malloc|_aligned_free|memcpy|memmove|memset|memcmp|abort|raise|terminate|"
+    r"_invoke_watson|_CxxThrowException|RaiseException)\b)"
+)
+# A frame with only a module and offset, such as "RtlUserThreadStart+0x21 (C:\Windows\SYSTEM32\ntdll.dll+0x18005b2bb)".
+_NO_SOURCE_FRAME_RE = re.compile(r"\+0x[0-9a-fA-F]+\)$")
 _ABSOLUTE_PATH_RE = re.compile(r"(?:[A-Za-z]:)?[\\/](?:[^\\/\s]+[\\/])+")
 # Finding types that libFuzzer writes with -artifact_prefix, other than crashes.
 _NON_CRASH_FINDINGS = ("oom", "timeout", "slow-unit")
 # Sanitizer reports of memory exhaustion rather than memory errors, for example from inputs that make ONNX Runtime
 # allocate a huge tensor. They are reported like libFuzzer's own out-of-memory findings instead of as crashes.
 _MEMORY_EXHAUSTION_RE = re.compile(r"out-of-memory|allocation-size-too-big|rss-limit-exceeded|malloc-limit")
-# libFuzzer's fork mode status line, for example "... oom/timeout/crash: 1/0/2 time: 60s job: 12 dft_time: 0".
-_FORK_STATUS_RE = re.compile(r"oom/timeout/crash: (\d+)/(\d+)/(\d+) time: \d+s job: (\d+)")
+# The status line that libFuzzer's fork mode prints for each fuzzing job that finishes, for example
+# "#1234: cov: 0 ft: 5678 corp: 90 exec/s: 12 oom/timeout/crash: 1/0/2 time: 60s job: 12 dft_time: 0".
+_FORK_STATUS_RE = re.compile(r"oom/timeout/crash: (\d+)/(\d+)/(\d+) time: \d+s job: \d+")
+# The last line that fork mode prints, with the exit code of the last fuzzing job that finished.
+_FORK_EXIT_RE = re.compile(r"^INFO: exiting: (-?\d+) time: \d+s$", re.MULTILINE)
+# libFuzzer's default exit codes for timeouts and out-of-memory errors.
+_TIMEOUT_EXIT_CODE = 70
+_OOM_EXIT_CODE = 71
 
 
-def fork_mode_error(fuzz_log: str, jobs: int) -> str | None:
-    """Returns why fork-mode fuzzing did not work, judging by libFuzzer's last status line, or None if it did."""
+@dataclasses.dataclass
+class ForkModeResult:
+    """What libFuzzer's fork mode reports about its fuzzing jobs."""
+
+    finished_jobs: int = 0
+    ooms: int = 0
+    timeouts: int = 0
+    crashes: int = 0
+
+
+def parse_fork_mode_log(fuzz_log: str) -> ForkModeResult | None:
+    """Returns what fork-mode fuzzing reported, or None if it did not complete."""
+    exit_codes = _FORK_EXIT_RE.findall(fuzz_log)
+    if not exit_codes or "libFuzzer: a child was interrupted" in fuzz_log:
+        return None
     statuses = _FORK_STATUS_RE.findall(fuzz_log)
-    ooms, timeouts, crashes, last_job = (int(value) for value in statuses[-1]) if statuses else (0, 0, 0, 0)
-    # Up to `jobs` jobs may still have been running when fuzzing stopped.
-    finished_jobs = last_job - jobs
-    if finished_jobs <= 0:
-        return "No fuzzing job finished. --max_total_time may be too short for the first pass over the corpus."
-    if finished_jobs > jobs and ooms + timeouts + crashes >= finished_jobs:
-        # For example, because each run ends the process before libFuzzer can save the input.
-        return "Every fuzzing job ended in a crash, out-of-memory error or timeout."
-    return None
+    if not statuses:
+        return ForkModeResult()
+    # libFuzzer prints a job's status line before it counts the job's result, so the counts on the last line do not
+    # include the last job. Its result is the exit code that fork mode exits with.
+    ooms, timeouts, crashes = (int(value) for value in statuses[-1])
+    last_exit_code = int(exit_codes[-1])
+    if last_exit_code == _TIMEOUT_EXIT_CODE:
+        timeouts += 1
+    elif last_exit_code == _OOM_EXIT_CODE:
+        ooms += 1
+    elif last_exit_code != 0:
+        crashes += 1
+    return ForkModeResult(len(statuses), ooms, timeouts, crashes)
+
+
+def fuzzing_errors(result: ForkModeResult | None, jobs: int, saved_crash_inputs: int) -> list[str]:
+    """Returns why fork-mode fuzzing failed or did not work, other than the crashes that it saved inputs for."""
+    if result is None:
+        return ["Fuzzing did not complete. See fuzz.log."]
+    errors = []
+    if result.finished_jobs == 0:
+        errors.append("No fuzzing job finished. See fuzz.log.")
+    elif result.finished_jobs > jobs and result.ooms + result.timeouts + result.crashes >= result.finished_jobs:
+        errors.append("Every fuzzing job ended in a crash, out-of-memory error or timeout.")
+    if result.crashes and not saved_crash_inputs:
+        # For example, __fastfail and heap corruption end the process before libFuzzer can save the input.
+        errors.append(f"{result.crashes} fuzzing jobs crashed without saving their input. See fuzz.log.")
+    return errors
 
 
 def run_and_tee(command: list[str], cwd: pathlib.Path, log_path: pathlib.Path) -> int:
@@ -63,6 +115,45 @@ def run_and_tee(command: list[str], cwd: pathlib.Path, log_path: pathlib.Path) -
             print(line, end="", flush=True)
             log.write(line)
         return process.wait()
+
+
+def run_with_timeout(
+    command: list[str], cwd: pathlib.Path, timeout: float, capture_output: bool = False
+) -> tuple[int, str]:
+    """Returns the exit code and, with capture_output, the combined output of a command.
+
+    On timeout, ends the processes that the command started as well, then raises subprocess.TimeoutExpired.
+    """
+    kwargs = {}
+    if capture_output:
+        kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "text": True, "errors": "replace"}
+    if os.name != "nt":
+        kwargs["start_new_session"] = True
+    with subprocess.Popen(command, cwd=cwd, **kwargs) as process:
+        try:
+            output, _ = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # libFuzzer merges in a child process, which would otherwise keep running and keep cwd in use.
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], check=False, capture_output=True)
+            else:
+                os.killpg(process.pid, signal.SIGKILL)
+            process.communicate()
+            raise
+    return process.returncode, output or ""
+
+
+def overlapping_directories(
+    corpus: pathlib.Path, artifacts: pathlib.Path, seed_corpora: list[pathlib.Path]
+) -> str | None:
+    """Returns an error if the corpus or artifacts directory is the same as, or contains, another directory."""
+    named = [("--corpus", corpus), ("--artifacts", artifacts)] + [("--seed_corpus", seed) for seed in seed_corpora]
+    normalized = [(name, path, pathlib.PurePath(os.path.normcase(path))) for name, path in named]
+    for index, (name, path, normalized_path) in enumerate(normalized[:2]):
+        for other_name, other, normalized_other in normalized[index + 1 :]:
+            if normalized_path.is_relative_to(normalized_other) or normalized_other.is_relative_to(normalized_path):
+                return f"{name} {path} and {other_name} {other} must not be the same directory or contain each other."
+    return None
 
 
 def minimize_corpus(args: argparse.Namespace, work_dir: pathlib.Path) -> None:
@@ -79,38 +170,66 @@ def minimize_corpus(args: argparse.Namespace, work_dir: pathlib.Path) -> None:
     ]
     print(" ".join(command), flush=True)
     try:
-        result = subprocess.run(command, cwd=work_dir, check=False, timeout=args.merge_timeout)
+        exit_code, _ = run_with_timeout(command, work_dir, args.merge_timeout)
     except subprocess.TimeoutExpired:
         print(f"Corpus minimization timed out after {args.merge_timeout} seconds; keeping the corpus as is.")
         return
-    if result.returncode != 0:
-        print(f"Corpus minimization failed with exit code {result.returncode}; keeping the corpus as is.")
+    if exit_code != 0:
+        print(f"Corpus minimization failed with exit code {exit_code}; keeping the corpus as is.")
         return
 
     before = sum(1 for _ in args.corpus.iterdir())
-    shutil.rmtree(args.corpus)
-    shutil.copytree(minimized, args.corpus)
+    # Copy the minimized corpus next to the corpus before replacing it, so that a failure leaves the corpus intact.
+    staging = pathlib.Path(tempfile.mkdtemp(prefix=f"{args.corpus.name}.", dir=args.corpus.parent))
+    previous = staging / "previous"
+    try:
+        shutil.copytree(minimized, staging / "minimized")
+        args.corpus.rename(previous)
+        (staging / "minimized").rename(args.corpus)
+    except OSError as e:
+        if previous.exists() and not args.corpus.exists():
+            previous.rename(args.corpus)
+        print(f"Replacing the corpus with the minimized one failed ({e}); keeping the corpus as is.")
+        return
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
     print(f"Minimized the corpus from {before} to {sum(1 for _ in args.corpus.iterdir())} inputs.")
 
 
+def _is_runtime_frame(frame: str) -> bool:
+    return bool(_RUNTIME_FRAME_RE.match(frame) or _NO_SOURCE_FRAME_RE.search(frame))
+
+
 def crash_signature(output: str) -> str:
+    """Returns the type of a crash and the first stack frame in the code under test, without paths."""
     summaries = _SUMMARY_RE.findall(output)
     if not summaries:
         return "did not reproduce"
-    signature = _ABSOLUTE_PATH_RE.sub("", summaries[-1].strip())
-    if " in " not in signature:
-        # libFuzzer summaries such as "deadly signal" have no location, so add the top stack frame.
-        frames = _FRAME_RE.findall(output)
-        if frames:
-            signature += " in " + _ABSOLUTE_PATH_RE.sub("", frames[0].strip())
-    return signature
+    summary = summaries[-1].strip()
+    # Sanitizer summaries name the top stack frame, which is often in the C++ library, Eigen or a sanitizer
+    # interceptor. libFuzzer's summaries, such as "libFuzzer: deadly signal", name no location at all.
+    located = _LOCATED_SUMMARY_RE.match(summary)
+    if located is None and " in " in summary:
+        return _ABSOLUTE_PATH_RE.sub("", summary)
+    error_type = located.group(1) if located else summary
+    frame = next((frame.strip() for frame in _FRAME_RE.findall(output) if not _is_runtime_frame(frame.strip())), None)
+    if frame is None:
+        return _ABSOLUTE_PATH_RE.sub("", summary)
+    return f"{_ABSOLUTE_PATH_RE.sub('', error_type)} in {_ABSOLUTE_PATH_RE.sub('', frame)}"
 
 
-def triage_crashes(args: argparse.Namespace, work_dir: pathlib.Path) -> dict[str, list[pathlib.Path]]:
+def triage_crashes(
+    args: argparse.Namespace, work_dir: pathlib.Path, crash_inputs: list[pathlib.Path]
+) -> tuple[dict[str, list[pathlib.Path]], list[pathlib.Path]]:
+    """Reproduces crash inputs until --triage_time runs out.
+
+    Returns the reproduced inputs grouped by crash signature, and the inputs that were not reproduced in time.
+    """
     groups: dict[str, list[pathlib.Path]] = collections.defaultdict(list)
-    for crash in sorted(args.artifacts.glob("crash-*")):
-        if crash.suffix == ".log":
-            continue
+    deadline = time.monotonic() + args.triage_time
+    for index, crash in enumerate(crash_inputs):
+        if time.monotonic() > deadline:
+            return groups, crash_inputs[index:]
         command = [
             str(args.fuzzer),
             f"-timeout={args.timeout}",
@@ -119,37 +238,44 @@ def triage_crashes(args: argparse.Namespace, work_dir: pathlib.Path) -> dict[str
             str(crash),
         ]
         try:
-            result = subprocess.run(
-                command,
-                cwd=work_dir,
-                check=False,
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=args.timeout * 4,
-            )
-            output = result.stdout + result.stderr
+            _, output = run_with_timeout(command, work_dir, args.timeout * 4, capture_output=True)
         except subprocess.TimeoutExpired as e:
             output = f"Reproduction timed out after {e.timeout} seconds."
         signature = crash_signature(output)
         if signature not in groups:
             crash.with_name(crash.name + ".log").write_text(output, encoding="utf-8")
         groups[signature].append(crash)
-    return groups
+    return groups, []
 
 
-def write_summary(args: argparse.Namespace, groups: dict[str, list[pathlib.Path]]) -> dict[str, list[pathlib.Path]]:
+def write_summary(
+    args: argparse.Namespace,
+    fuzzing: ForkModeResult | None,
+    errors: list[str],
+    groups: dict[str, list[pathlib.Path]],
+    untriaged: list[pathlib.Path],
+) -> dict[str, list[pathlib.Path]]:
     """Writes summary.md and returns the groups that are crashes rather than memory exhaustion."""
     crashes = {s: inputs for s, inputs in groups.items() if not _MEMORY_EXHAUSTION_RE.search(s)}
     exhaustion = {s: inputs for s, inputs in groups.items() if s not in crashes}
 
     fuzzer_name = args.fuzzer.stem
     lines = [f"# {fuzzer_name} findings", ""]
+    if fuzzing is not None:
+        lines.append(
+            f"- Fuzzing jobs finished: {fuzzing.finished_jobs}; crashed: {fuzzing.crashes}, out of memory: "
+            f"{fuzzing.ooms}, timed out: {fuzzing.timeouts}"
+        )
     lines.append(f"- Crash inputs: {sum(len(i) for i in crashes.values())}, distinct crashes: {len(crashes)}")
     lines.append(f"- Crash inputs that exhausted memory: {sum(len(i) for i in exhaustion.values())} (not failures)")
+    if untriaged:
+        lines.append(f"- Crash inputs not reproduced within --triage_time: {len(untriaged)}")
     for kind in _NON_CRASH_FINDINGS:
         count = sum(1 for _ in args.artifacts.glob(f"{kind}-*"))
         lines.append(f"- {kind} inputs: {count} (not failures)")
+    if errors:
+        lines += ["", "## Errors", ""]
+        lines += [f"- {error}" for error in errors]
     for title, section in (("Crashes", crashes), ("Memory exhaustion", exhaustion)):
         if section:
             lines += ["", f"## {title}"]
@@ -161,14 +287,16 @@ def write_summary(args: argparse.Namespace, groups: dict[str, list[pathlib.Path]
                 f"- Log: {inputs[0].name}.log",
                 "- Inputs: " + ", ".join(i.name for i in inputs),
             ]
+    if untriaged:
+        lines += ["", "## Not reproduced", "", "- Inputs: " + ", ".join(i.name for i in untriaged)]
     summary = "\n".join(lines) + "\n"
     (args.artifacts / "summary.md").write_text(summary, encoding="utf-8")
     print(summary)
 
     # Azure Pipelines annotations.
     if os.environ.get("TF_BUILD"):
-        for signature in crashes:
-            print(f"##vso[task.logissue type=error]{fuzzer_name}: {signature}")
+        for message in [*errors, *crashes]:
+            print(f"##vso[task.logissue type=error]{fuzzer_name}: {message}")
     return crashes
 
 
@@ -189,14 +317,23 @@ def main() -> int:
         help="Read-only seed corpus directory. Can be repeated.",
     )
     parser.add_argument(
-        "--artifacts", required=True, type=pathlib.Path, help="Directory for crash inputs, logs and summary.md."
+        "--artifacts",
+        required=True,
+        type=pathlib.Path,
+        help="New or empty directory for crash inputs, logs and summary.md.",
     )
-    parser.add_argument("--max_total_time", type=int, default=600, help="Seconds to fuzz for. Default: 600.")
+    parser.add_argument("--max_total_time", type=int, default=1800, help="Seconds to fuzz for. Default: 1800.")
     parser.add_argument("--jobs", type=int, default=1, help="Number of fuzzing processes. Default: 1.")
     parser.add_argument("--timeout", type=int, default=30, help="Seconds before an input is a timeout. Default: 30.")
     parser.add_argument("--rss_limit_mb", type=int, default=4096, help="Memory limit per process. Default: 4096.")
     parser.add_argument(
         "--merge_timeout", type=int, default=1800, help="Seconds allowed for corpus minimization. Default: 1800."
+    )
+    parser.add_argument(
+        "--triage_time",
+        type=int,
+        default=900,
+        help="Seconds after which no more crash inputs are reproduced. Default: 900.",
     )
     parser.add_argument("--no_minimize", action="store_true", help="Do not minimize the corpus after fuzzing.")
     parser.add_argument(
@@ -207,11 +344,16 @@ def main() -> int:
     args.fuzzer = args.fuzzer.resolve()
     args.corpus = args.corpus.resolve()
     args.artifacts = args.artifacts.resolve()
+    args.seed_corpus = [seed.resolve() for seed in args.seed_corpus]
+    if error := overlapping_directories(args.corpus, args.artifacts, args.seed_corpus):
+        parser.error(error)
+    if args.artifacts.is_dir() and any(args.artifacts.iterdir()):
+        parser.error(f"--artifacts {args.artifacts} must be a new or empty directory.")
     args.corpus.mkdir(parents=True, exist_ok=True)
     args.artifacts.mkdir(parents=True, exist_ok=True)
 
     # Fuzzed models can refer to external data files relative to the working directory, so run in a scratch one.
-    with tempfile.TemporaryDirectory(prefix="ort_fuzz_") as temp_dir:
+    with tempfile.TemporaryDirectory(prefix="ort_fuzz_", ignore_cleanup_errors=True) as temp_dir:
         work_dir = pathlib.Path(temp_dir)
         command = [
             str(args.fuzzer),
@@ -226,25 +368,29 @@ def main() -> int:
             "-print_final_stats=1",
             *args.libfuzzer_args,
             str(args.corpus),
-            *(str(seed.resolve()) for seed in args.seed_corpus),
+            *(str(seed) for seed in args.seed_corpus),
         ]
         exit_code = run_and_tee(command, work_dir, args.artifacts / "fuzz.log")
-        fuzz_log = (args.artifacts / "fuzz.log").read_text(encoding="utf-8")
-        # Fork mode exits with the exit code of the last crashing job, even with -ignore_crashes, so a missing
-        # completion message is what indicates that fuzzing itself failed, for example because a DLL is missing.
-        fuzzing_completed = "INFO: exiting:" in fuzz_log
-        if not fuzzing_completed:
+        # Fork mode exits with the exit code of the last fuzzing job, even with -ignore_crashes, so the log tells
+        # whether fuzzing worked, rather than the exit code.
+        fuzzing = parse_fork_mode_log((args.artifacts / "fuzz.log").read_text(encoding="utf-8"))
+        if fuzzing is None:
             print(f"Fuzzing did not complete (exit code {exit_code}).")
-        elif error := fork_mode_error(fuzz_log, args.jobs):
-            print(error)
-            fuzzing_completed = False
+        elif 0 < fuzzing.finished_jobs <= args.jobs:
+            print(
+                f"Only {fuzzing.finished_jobs} fuzzing jobs finished. --max_total_time may be too short for the "
+                "first pass over the corpus."
+            )
+        crash_inputs = sorted(path for path in args.artifacts.glob("crash-*") if path.suffix != ".log")
+        errors = fuzzing_errors(fuzzing, args.jobs, len(crash_inputs))
 
         if not args.no_minimize:
             minimize_corpus(args, work_dir)
 
-        crashes = write_summary(args, triage_crashes(args, work_dir))
+        groups, untriaged = triage_crashes(args, work_dir, crash_inputs)
+        crashes = write_summary(args, fuzzing, errors, groups, untriaged)
 
-    return 0 if fuzzing_completed and not crashes else 1
+    return 0 if not errors and not crashes and not untriaged else 1
 
 
 if __name__ == "__main__":

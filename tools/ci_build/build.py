@@ -1216,6 +1216,9 @@ def generate_build_tree(
             "-Donnxruntime_FUZZ_TEST=ON",
             "-Donnxruntime_USE_FULL_PROTOBUF=ON",
         ]
+    else:
+        # Turn the fuzzers and their coverage instrumentation off in build trees that were configured with them.
+        cmake_args.append("-Donnxruntime_FUZZ_TEST=OFF")
 
     if args.enable_lazy_tensor:
         import torch  # noqa: PLC0415
