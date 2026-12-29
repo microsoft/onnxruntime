@@ -697,6 +697,9 @@ python() { :; }
         self.assertTrue(steps[shader - 1]["run"].endswith(" webgpu-ep"))
         self.assertIn("Debug", steps[shader]["if"])
         self.assertTrue(any("test:e2e" in step.get("run", "") and "Release" in step["if"] for step in steps))
+        # A failure during npm package publication must also preserve passing browser suites.
+        self.assertEqual(steps[-1].get("uses"), "./.github/actions/save-test-resume-state")
+        self.assertEqual(steps[-1]["if"], "failure()")
 
     def test_restore_action_validates_download_outcome_and_malformed_state(self):
         action = yaml.safe_load(

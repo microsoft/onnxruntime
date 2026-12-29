@@ -394,13 +394,6 @@ jobs:
         run: npm run test:e2e -- --browser=Chrome_default
         working-directory: ${{ github.workspace }}\js\web
 
-      - name: Save test resume state on failure
-        if: failure()
-        uses: ./.github/actions/save-test-resume-state
-        with:
-          job_key: ${{ inputs.job_name }}_build_onnxruntime_web
-          state_file: ${{ runner.temp }}/test-resume/test-resume-state.json
-
       - name: Create artifacts directory
         if: ${{ inputs.build_config == 'Release' }}
         shell: cmd
@@ -437,6 +430,13 @@ jobs:
               echo ------------------- END %%~nxi -------------------
             )
           )
+
+      - name: Save test resume state on failure
+        if: failure()
+        uses: ./.github/actions/save-test-resume-state
+        with:
+          job_key: ${{ inputs.job_name }}_build_onnxruntime_web
+          state_file: ${{ runner.temp }}/test-resume/test-resume-state.json
 
   test_onnxruntime_web_webnn:
     needs: prepare_onnxruntime_web
