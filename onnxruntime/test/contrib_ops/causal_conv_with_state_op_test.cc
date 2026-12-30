@@ -573,6 +573,19 @@ TEST(CausalConvWithStateTest, CpuRejectsStateLengthAboveIntMax) {
   test.Run(OpTester::ExpectResult::kExpectFailure, "state length must be <= INT_MAX", {}, nullptr, &providers);
 }
 
+TEST(CausalConvWithStateTest, ShapeInferenceRejectsStateLengthAboveIntMax) {
+  // Same overflow as above, but with static shapes so shape inference rejects it before the kernel runs.
+  OpTester test("CausalConvWithState", 1, kMSDomain);
+  test.AddAttribute<int64_t>("dilation", 1431655766);
+  test.AddInput<float>("input", {1, 1, 1}, {1.0f});
+  test.AddInput<float>("weight", {1, 1, 4}, {1.0f, 1.0f, 1.0f, 1.0f});
+  test.AddOutput<float>("output", {1, 1, 1}, {0.0f});
+  test.AddOutput<float>("present", {1, 1, 2}, {0.0f, 0.0f});
+  std::vector<std::unique_ptr<IExecutionProvider>> providers;
+  providers.push_back(DefaultCpuExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectFailure, "invalid receptive field", {}, nullptr, &providers);
+}
+
 TEST(CausalConvWithStateTest, CpuRejectsBatchSizeAboveIntMax) {
   // A batch of 2^32 + 1 would wrap to 1 if narrowed to int; L = 0 keeps the input empty.
   constexpr int64_t batch_size = (int64_t{1} << 32) + 1;
