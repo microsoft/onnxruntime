@@ -111,12 +111,13 @@ def _make_feeds(rng, elem_type, rows, hidden, groups, first=False, last=False):
 
 @unittest.skipUnless(_has_cuda(), "CUDA execution provider is not available")
 class TestShiftMixTransition(unittest.TestCase):
-    def _session(self, feeds, elem_type, block, constant_weights, **provider_options):
+    def _session(self, feeds, elem_type, block, constant_weights, outputs=None, **provider_options):
         """A session that casts the inputs and outputs of the operator from and to float32, and its feeds."""
         names = ["block_output", "finish_mix", "residual", "norm_weight", "mix_weight", "base_mix"]
         while names[-1] not in feeds:
             names.pop()
-        outputs = ["output", "residual_out"] + (["finish_mix_out"] if "mix_weight" in feeds else [])
+        if outputs is None:
+            outputs = ["output", "residual_out"] + (["finish_mix_out"] if "mix_weight" in feeds else [])
         nodes, inputs, initializers, run_feeds = [], [], [], {}
         for name in names:
             if name not in feeds:
@@ -143,8 +144,9 @@ class TestShiftMixTransition(unittest.TestCase):
                 epsilon=_EPSILON,
             )
         )
-        nodes += [helper.make_node("Cast", [name], [name + "_f32"], to=TensorProto.FLOAT) for name in outputs]
-        graph_outputs = [helper.make_tensor_value_info(name + "_f32", TensorProto.FLOAT, None) for name in outputs]
+        requested = [name for name in outputs if name]
+        nodes += [helper.make_node("Cast", [name], [name + "_f32"], to=TensorProto.FLOAT) for name in requested]
+        graph_outputs = [helper.make_tensor_value_info(name + "_f32", TensorProto.FLOAT, None) for name in requested]
         graph = helper.make_graph(nodes, "shift_mix_transition", inputs, graph_outputs, initializers)
         model = helper.make_model(
             graph, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]
@@ -236,6 +238,26 @@ class TestShiftMixTransition(unittest.TestCase):
                     got = [_cuda_value_to_numpy(value, like) for value, like in zip(outputs, want, strict=True)]
                     self._check(got, want, elem_type)
                     del binding, session
+
+    def test_optional_outputs(self):
+        rng = np.random.default_rng(3)
+        rows, hidden, groups = 8, 512, 8
+        shapes = {"output": [rows, hidden], "residual_out": [rows, hidden], "finish_mix_out": [rows, 2, hidden]}
+        for elem_type in (TensorProto.BFLOAT16, TensorProto.FLOAT16):
+            for first, last in ((False, False), (True, False), (False, True)):
+                feeds = _make_feeds(rng, elem_type, rows, hidden, groups, first, last)
+                everything = dict(zip(shapes, self._run(feeds, elem_type, rows, True), strict=False))
+                for outputs in (("output",), ("output", "", "finish_mix_out")):
+                    with self.subTest(elem_type=elem_type, first=first, last=last, outputs=outputs):
+                        session, run_feeds = self._session(feeds, elem_type, rows, True, outputs)
+                        requested = [name for name in outputs if name]
+                        self.assertEqual([o.shape for o in session.get_outputs()], [shapes[name] for name in requested])
+                        if last and "finish_mix_out" in outputs:
+                            with self.assertRaisesRegex(Exception, "finish_mix_out requires mix_weight"):
+                                session.run(None, run_feeds)
+                            continue
+                        for name, value in zip(requested, session.run(None, run_feeds), strict=True):
+                            np.testing.assert_array_equal(value, everything[name], err_msg=name)
 
     def test_large_norm_weights(self):
         # The normalized row times these weights fits in bfloat16; the row times the weights would overflow float32.
