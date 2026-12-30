@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -596,6 +597,29 @@ TEST(ContribOpLinearAttentionTest, CPURejectsBatchSizeAboveIntMax) {
   tester.AddOptionalInputEdge<float>();
   tester.AddOutput<float>("output", {batch_size, 0, 1}, {});
   tester.AddOutput<float>("present_state", {1, 1, 1, 1}, {0.0f});
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  tester.Run(OpTester::ExpectResult::kExpectFailure, "batch size and sequence length must be <= INT_MAX", {},
+             nullptr, &execution_providers);
+}
+
+TEST(ContribOpLinearAttentionTest, CPURejectsSequenceLengthAboveIntMax) {
+  // B = 0 keeps the inputs empty while T = INT_MAX + 1 exceeds the sequence length limit.
+  constexpr int64_t seq_len = int64_t{std::numeric_limits<int>::max()} + 1;
+  OpTester tester("LinearAttention", 1, onnxruntime::kMSDomain);
+  tester.AddShapeToTensorData(false);
+  tester.AddAttribute<std::string>("update_rule", "linear");
+  tester.AddAttribute<int64_t>("q_num_heads", 1);
+  tester.AddAttribute<int64_t>("kv_num_heads", 1);
+  tester.AddInput<float>("query", {0, seq_len, 1}, {});
+  tester.AddInput<float>("key", {0, seq_len, 1}, {});
+  tester.AddInput<float>("value", {0, seq_len, 1}, {});
+  tester.AddOptionalInputEdge<float>();
+  tester.AddOptionalInputEdge<float>();
+  tester.AddOptionalInputEdge<float>();
+  tester.AddOutput<float>("output", {0, seq_len, 1}, {});
+  tester.AddOutput<float>("present_state", {0, 1, 1, 1}, {});
 
   std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
   execution_providers.push_back(DefaultCpuExecutionProvider());
