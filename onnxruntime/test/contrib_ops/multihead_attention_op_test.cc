@@ -731,6 +731,42 @@ TEST(MultiHeadAttentionTest, CudaMask1DKeySeqLenStartSanitizesNegativeAndDescend
 
 #endif
 
+TEST(MultiHeadAttentionTest, PresentValueUsesValueHeadSizeWithoutPast) {
+  constexpr int64_t batch_size = 1;
+  constexpr int64_t sequence_length = 2;
+  constexpr int64_t num_heads = 2;
+  constexpr int64_t qk_head_size = 1;
+  constexpr int64_t v_head_size = 3;
+
+  OpTester tester("MultiHeadAttention", 1, onnxruntime::kMSDomain);
+  tester.AddAttribute<int64_t>("num_heads", num_heads);
+
+  // A zero query gives uniform attention, so each output row is the per-head mean of the value rows.
+  tester.AddInput<float>("query", {batch_size, sequence_length, num_heads * qk_head_size},
+                         std::vector<float>(sequence_length * num_heads * qk_head_size, 0.0f));
+  tester.AddInput<float>("key", {batch_size, sequence_length, num_heads * qk_head_size},
+                         {1.0f, 10.0f, 2.0f, 20.0f});
+  tester.AddInput<float>("value", {batch_size, sequence_length, num_heads * v_head_size},
+                         {1.0f, 2.0f, 3.0f, 10.0f, 20.0f, 30.0f,
+                          3.0f, 4.0f, 5.0f, 30.0f, 40.0f, 50.0f});
+
+  tester.AddOutput<float>("output", {batch_size, sequence_length, num_heads * v_head_size},
+                          {2.0f, 3.0f, 4.0f, 20.0f, 30.0f, 40.0f,
+                           2.0f, 3.0f, 4.0f, 20.0f, 30.0f, 40.0f});
+  tester.AddOutput<float>("present_key", {batch_size, num_heads, sequence_length, qk_head_size},
+                          {1.0f, 2.0f, 10.0f, 20.0f});
+  tester.AddOutput<float>("present_value", {batch_size, num_heads, sequence_length, v_head_size},
+                          {1.0f, 2.0f, 3.0f, 3.0f, 4.0f, 5.0f,
+                           10.0f, 20.0f, 30.0f, 30.0f, 40.0f, 50.0f});
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  if (auto cuda_ep = DefaultCudaExecutionProvider()) {
+    execution_providers.push_back(std::move(cuda_ep));
+  }
+  tester.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
 TEST(MultiHeadAttentionTest, CacheIndirectionBatchBeamNotDivisibleByNumBeams) {
   // num_beams = 2 does not evenly divide batch_beam_size = 3.
   // cache_indirection dim 0 is a valid-looking 1 (= 3 / 2 with truncating division),

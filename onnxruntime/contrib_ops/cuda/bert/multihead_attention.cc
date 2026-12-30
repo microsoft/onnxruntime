@@ -161,7 +161,10 @@ Status MultiHeadAttention<T, QK>::ComputeInternal(OpKernelContext* context) cons
       parameters.batch_size, parameters.num_heads, parameters.max_sequence_length, parameters.head_size};
   TensorShape present_shape(present_dims);
   Tensor* present_key = context->Output(1, present_shape);
-  Tensor* present_value = context->Output(2, present_shape);
+  std::vector<int64_t> present_value_dims{
+      parameters.batch_size, parameters.num_heads, parameters.max_sequence_length, parameters.v_head_size};
+  TensorShape present_value_shape(present_value_dims);
+  Tensor* present_value = context->Output(2, present_value_shape);
 
   std::vector<int64_t> output_qk_dims{
       parameters.batch_size, parameters.num_heads, parameters.sequence_length, parameters.total_sequence_length};
