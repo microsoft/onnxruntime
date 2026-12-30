@@ -15,16 +15,16 @@ using onnxruntime::webgpu::ComputeContext;
 
 class SkipLayerNormProgram final : public Program<SkipLayerNormProgram> {
  public:
-  SkipLayerNormProgram(bool hasBeta, bool hasBias, float epsilon, uint32_t hidden_size, bool has_input_skip_bias_sum, bool simplified, bool split_hidden_dim) : Program{"SkipLayerNorm"} {
-    epsilon_ = epsilon;
-    hasBeta_ = hasBeta;
-    hasBias_ = hasBias;
-    epsilon_ = epsilon;
-    hidden_size_ = hidden_size;
-    has_input_skip_bias_sum_ = has_input_skip_bias_sum;
-    simplified_ = simplified;
-    split_hidden_dim_ = split_hidden_dim;
-  }
+  SkipLayerNormProgram(bool has_beta, bool has_bias, bool has_input_skip_bias_sum, bool simplified,
+                       bool split_hidden_dim, bool reuse_input, bool reuse_skip)
+      : Program{"SkipLayerNorm"},
+        hasBeta_{has_beta},
+        hasBias_{has_bias},
+        has_input_skip_bias_sum_{has_input_skip_bias_sum},
+        simplified_{simplified},
+        split_hidden_dim_{split_hidden_dim},
+        reuse_input_{reuse_input},
+        reuse_skip_{reuse_skip} {}
 
   Status GenerateShaderCode(ShaderHelper& sh) const override;
 
@@ -32,16 +32,17 @@ class SkipLayerNormProgram final : public Program<SkipLayerNormProgram> {
       {"components", ProgramUniformVariableDataType::Uint32},
       {"hidden_size", ProgramUniformVariableDataType::Uint32},
       {"epsilon", ProgramUniformVariableDataType::Float32},
-      {"skip_size", ProgramUniformVariableDataType::Uint32});
+      {"skip_size", ProgramUniformVariableDataType::Uint32},
+      {"norm_count", ProgramUniformVariableDataType::Uint32});
 
  private:
   bool hasBeta_;
   bool hasBias_;
-  float epsilon_;
-  uint32_t hidden_size_;
   bool has_input_skip_bias_sum_;
   bool simplified_;
   bool split_hidden_dim_;
+  bool reuse_input_;
+  bool reuse_skip_;
 };
 
 template <bool simplified>

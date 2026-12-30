@@ -55,6 +55,13 @@ class MultiHeadAttentionFusion : public GraphTransformer {
       : GraphTransformer("MultiHeadAttentionFusion", compatible_execution_providers) {
   }
 
+  gsl::span<const std::string_view> GetRequiredOpTypes() const override {
+    static constexpr std::array<std::string_view, 1> kOps = {"Softmax"};
+    return kOps;
+  }
+
+  bool CanPreFilterByCompatibleExecutionProviders() const override { return true; }
+
   Status ApplyImpl(Graph& graph, bool& modified, int graph_level, const logging::Logger& logger) const override;
 };
 

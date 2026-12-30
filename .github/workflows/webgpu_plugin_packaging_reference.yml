@@ -74,7 +74,7 @@ jobs:
           path: ${{ runner.temp }}/vcpkg-binary-cache
 
       - name: Use NuGet 6.x
-        uses: nuget/setup-nuget@d105a947828025cd7a980103c35ba2bfae586d0f # v2.0.2
+        uses: nuget/setup-nuget@fd55a6f3b34392fa83fde1454582407d8c714123 # v4.0
         with:
           nuget-version: "6.x"
 

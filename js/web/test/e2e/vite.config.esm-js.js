@@ -5,6 +5,7 @@ const path = require('node:path');
 const { defineConfig } = require('vite');
 
 module.exports = defineConfig({
+  base: './',
   build: {
     outDir: path.resolve(__dirname, 'dist/vite_esm_js'),
     emptyOutDir: true,

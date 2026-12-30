@@ -74,6 +74,11 @@ interface BuildDefinitions {
    * The value is valid only when it's an ESM build.
    */
   readonly ENABLE_BUNDLE_WASM_JS: boolean;
+  /**
+   * defines whether the current build output is a standalone dedicated worker bundle (`ort-wasm-worker-*.min.mjs`)
+   * rather than a main-thread bundle.
+   */
+  readonly IS_WORKER_BUNDLE: boolean;
 
   // #endregion
 
@@ -93,31 +98,28 @@ interface BuildDefinitions {
   /**
    * placeholder for the bundle filename.
    *
-   * This is used for bundler compatibility fix when using Webpack with `import.meta.url` inside ESM module.
-   *
-   * The default behavior of some bundlers (eg. Webpack) is to rewrite `import.meta.url` to the file local path at
-   * compile time. This behavior will break the following code:
-   * ```js
-   * new Worker(new URL(import.meta.url), { type: 'module' });
-   * ```
-   *
-   * This is because the `import.meta.url` will be rewritten to a local path, so the line above will be equivalent to:
-   * ```js
-   * new Worker(new URL('file:///path/to/your/file.js'), { type: 'module' });
-   * ```
-   *
-   * This will cause the browser fails to load the worker script.
-   *
-   * To fix this, we need to align with how the bundlers deal with `import.meta.url`:
-   * ```js
-   * new Worker(new URL('path-to-bundle.mjs', import.meta.url), { type: 'module' });
-   * ```
-   *
-   * This will make the browser load the worker script correctly.
-   *
-   * Since we have multiple bundle outputs, we need to define this placeholder in the build definitions.
+   * Used when non-bundled ESM builds are consumed by bundlers (e.g., Webpack) that rewrite `import.meta.url` to a
+   * compile-time `file:` URI.
    */
   readonly BUNDLE_FILENAME: string;
+  /**
+   * placeholder for the companion dedicated worker bundle filename (e.g. `ort-wasm-worker-webgpu.min.mjs`) used by
+   * bundled ESM builds (`ENABLE_BUNDLE_WASM_JS`), or `undefined` for non-bundled builds.
+   */
+  readonly WORKER_FILENAME: string | undefined;
+  /**
+   * placeholder for the relative URL specifier to the companion dedicated worker bundle
+   * (e.g. `./ort-wasm-worker-webgpu.min.mjs`), kept as a single string literal so bundlers (Vite, Webpack 5, Parcel)
+   * statically recognize
+   * `new Worker(new URL('./ort-wasm-worker-....min.mjs', import.meta.url), { type: 'module', ... })`.
+   */
+  readonly WORKER_RELATIVE_URL: string | undefined;
+  /**
+   * placeholder for the per-bundle proxy worker name (e.g. `ort-wasm-proxy-worker-webgpu`) used as a static string
+   * literal in `new Worker(new URL(...), { type: 'module', name: ... })` so Webpack emits distinct worker chunks when
+   * multiple ORT entry points are imported in the same app.
+   */
+  readonly PROXY_WORKER_NAME: string | undefined;
 }
 
 declare const BUILD_DEFS: BuildDefinitions;

@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include <array>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -1997,6 +1998,86 @@ TEST_F(PlannerTest, MultiStream2NodesSameStreamConsumedBy1NodeInDifferentStream)
 #endif
 
 #if !defined(__wasm__) && defined(ORT_ENABLE_STREAM)
+TEST_F(PlannerTest, MultiStreamInPlaceCandidates) {
+  auto cpu_kernel = [](const char* name) {
+    KernelDefBuilder builder;
+    builder.SetName(name).Provider(kCpuExecutionProvider).SinceVersion(1, 10);
+    return builder;
+  };
+  auto add = cpu_kernel("Add").MayInplace(0, 0).MayInplace(1, 0).Build();
+  auto reshape = cpu_kernel("Reshape").Alias(-1, 0).Alias(0, -1).Alias(0, 0).Build();
+  auto identity = cpu_kernel("Identity").VariadicAlias(0, 0).Build();
+  auto sum = cpu_kernel("Sum").Build();
+  auto split = cpu_kernel("Split").MayInplace(0, 0).MayInplace(0, 1).Build();
+
+  // Keep the independent branches on one CPU stream and use a second stream to select the multi-stream planner.
+  std::array<std::vector<std::string>, 2> streams;
+  auto node = [&](KernelDef& kernel, std::vector<NodeArg*> inputs, std::vector<NodeArg*> outputs, size_t stream = 0) {
+    streams[stream].push_back(outputs.front()->Name());
+    AddNode(kernel, streams[stream].back(), inputs, outputs);
+  };
+  Arg("x")->SetShape(Shape{4}.value);
+  SetTensorType<int64_t>("shape");
+  Arg("shape")->SetShape(Shape{1}.value);
+  for (const auto* name : {"repeat", "shared", "exclusive", "first", "second"}) {
+    node(*GetStdKernel(), {Arg("x")}, {Arg(name)});
+  }
+  node(*add, {Arg("repeat"), Arg("repeat")}, {Arg("repeated_sum")});
+  for (const auto* name : {"shared", "exclusive"}) {
+    auto* view = Arg(std::string(name) + "_view");
+    view->SetShape(Shape{4}.value);
+    node(*reshape, {Arg(name), Arg("shape")}, {view});
+  }
+  node(*add, {Arg("shared_view"), Arg("shared")}, {Arg("shared_sum")});
+  node(*add, {Arg("exclusive_view"), Arg("x")}, {Arg("exclusive_sum")});
+  node(*identity, {Arg("second")}, {Arg("second_view")});
+  node(*add, {Arg("first"), Arg("second_view")}, {Arg("choice")});
+  // A variadic alias cannot reuse a graph input. Its separately allocated output is reusable.
+  node(*identity, {Arg("x")}, {Arg("copy")});
+  node(*add, {Arg("copy"), Arg("x")}, {Arg("copy_sum")});
+  node(*sum, {Arg("repeated_sum"), Arg("shared_sum"), Arg("exclusive_sum"), Arg("choice"), Arg("copy_sum")},
+       {Arg("out")});
+
+  // Both outputs have the same shape as the input. The first has no consumer to extend its lifetime.
+  Arg("empty")->SetShape(Shape{0}.value);
+  node(*GetStdKernel(), {Arg("empty")}, {Arg("source")});
+  node(*split, {Arg("source")}, {Arg("unused"), Arg("used")});
+  node(*GetStdKernel(), {Arg("used")}, {Arg("split_out")});
+  node(*GetStdKernel(), {Arg("x")}, {Arg("other")}, 1);
+  GetGraph().SetOutputs({Arg("out"), Arg("split_out"), Arg("other")});
+
+  const json partition{{"type", "DeviceBasedPartitioner"}, {"devices", {"0", "0"}}, {"streams", streams}};
+  PathString config = ORT_TSTR("planner_inplace_streams_XXXXXX");
+  FILE* file = nullptr;
+  ASSERT_NO_FATAL_FAILURE(CreateTestFile(file, config));
+  ScopedFileDeleter cleanup{config};
+  const int written = std::fputs(partition.dump().c_str(), file);
+  ASSERT_EQ(std::fclose(file), 0);
+  ASSERT_GE(written, 0);
+  SetNodePartitionConfigFilePath(ToUTF8String(config).c_str());
+  CreatePlan({}, false);
+  const auto& state = GetState();
+  const auto& plan = *state.GetExecutionPlan();
+  ASSERT_EQ(plan.execution_plan.size(), 2u);
+  auto backing = [&](const char* name) {
+    OrtValueIndex index;
+    ORT_THROW_IF_ERROR(state.GetOrtValueNameIdxMap().GetIdx(name, index));
+    const auto& allocation = plan.allocation_plan[index];
+    return allocation.alloc_kind == AllocKind::kReuse ? allocation.reused_buffer : index;
+  };
+  EXPECT_NE(backing("repeated_sum"), backing("repeat"));
+  EXPECT_EQ(backing("shared_view"), backing("shared"));
+  EXPECT_NE(backing("shared_sum"), backing("shared"));
+  EXPECT_EQ(backing("exclusive_view"), backing("exclusive"));
+  EXPECT_EQ(backing("exclusive_sum"), backing("exclusive"));
+  EXPECT_EQ(backing("second_view"), backing("second"));
+  EXPECT_EQ(backing("choice"), backing("first"));
+  EXPECT_NE(backing("copy"), backing("x"));
+  EXPECT_EQ(backing("copy_sum"), backing("copy"));
+  EXPECT_EQ(backing("unused"), backing("source"));
+  EXPECT_NE(backing("used"), backing("source"));
+}
+
 TEST_F(PlannerTest, ParaPlanCreation) {
   TypeProto graph_in_type;
   graph_in_type.mutable_tensor_type()->set_elem_type(TensorProto_DataType_FLOAT);

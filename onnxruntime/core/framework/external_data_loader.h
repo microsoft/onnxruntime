@@ -337,9 +337,7 @@ class IExternalDataLoader {
 
 enum class ExternalDataLoadType {
   CPU = 0,
-#if defined(USE_JSEP) || defined(USE_WEBGPU)
   WEBGPU_BUFFER = 1,
-#endif
 };
 
 // Entry point for loading external data implementation using inline JavaScript.

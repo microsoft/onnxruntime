@@ -367,10 +367,9 @@ __global__ void doActivationKernel(T* output, const GemmOutputType* gemm_result,
       const int64_t num_elems_in_col = inter_size / ACTIVATION_ELEM_PER_THREAD;
       assert(gated_off % ACTIVATION_ELEM_PER_THREAD == 0);
       const int64_t gated_off_vec = gated_off / ACTIVATION_ELEM_PER_THREAD;
-      // Chunked GEGLU is [gate | up]; preserve the legacy SwiGLU chunk order.
-      const int64_t gate_offset =
-          gated && activation_params.activation_type == ActivationType::Geglu ? 0 : gated_off_vec;
-      const int64_t linear_offset = gated_off_vec - gate_offset;
+      // Chunked gated layouts are [gate | linear], as in doGatedActivationKernel and moe.cc's [fc1 | fc3] packing.
+      const int64_t gate_offset = 0;
+      const int64_t linear_offset = gated_off_vec;
 
       ActFn<ComputeElem> fn{};
       constexpr bool IsSiLu = std::is_same_v<ActFn<float>, cutlass::epilogue::thread::SiLu<float>>;

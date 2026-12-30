@@ -29,7 +29,7 @@ void EyeLikeImpl(
     T* output_data,
     size_t diag_count) {
   constexpr int block_size = 256;
-  int blocksPerGrid = (int)(ceil(static_cast<float>(diag_count) / block_size));
+  int blocksPerGrid = static_cast<int>(CeilDiv(diag_count, block_size));
   CUDA_LONG N = static_cast<CUDA_LONG>(diag_count);
 
   _EyeLikeKernel<<<blocksPerGrid, block_size, 0, stream>>>(offset, stripe, output_data, N);

@@ -165,12 +165,20 @@ export function assertDataEqual(
     case 'int16':
     case 'uint32':
     case 'int32':
-    case 'uint64':
-    case 'int64':
     case 'bool':
     case 'string':
       assert.deepStrictEqual(actual, expected);
       break;
+
+    case 'uint64':
+    case 'int64': {
+      const ArrayType = type === 'int64' ? BigInt64Array : BigUint64Array;
+      assert(actual instanceof ArrayType);
+      assert(expected instanceof ArrayType);
+      // Mocha can format bigint values in arrays, but JSON serialization of BigInt typed arrays throws.
+      assert.deepStrictEqual([...actual], [...expected]);
+      break;
+    }
 
     default:
       throw new Error('type not implemented or not supported');
@@ -206,7 +214,7 @@ export function loadTensorFromFile(pbFile: string): Tensor {
     // string
     return new Tensor(
       'string',
-      tensorProto.stringData.map((i) => i.toString()),
+      tensorProto.stringData.map((bytes) => Buffer.from(bytes).toString('utf8')),
       dims,
     );
   } else {

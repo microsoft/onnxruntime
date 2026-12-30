@@ -220,6 +220,12 @@ jobs:
           path: ${{ runner.temp }}/${{ inputs.build_config }}/${{ inputs.build_config }}/vcpkg-manifest-install.log
           if-no-files-found: ignore
 
+      - name: Free build artifacts before saving CCache
+        if: ${{ success() && github.ref == 'refs/heads/main' }}
+        shell: bash
+        run: |
+          rm -rf "${{ runner.temp }}/${{ inputs.build_config }}"
+
       - name: Save CCache
         if: ${{ success() && github.ref == 'refs/heads/main' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

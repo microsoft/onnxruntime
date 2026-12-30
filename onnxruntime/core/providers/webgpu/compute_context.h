@@ -65,6 +65,20 @@ class ComputeContextBase {
     return op_kernel_.Node().OpType();
   }
 
+  template <typename NodeT>
+  static bool NodeHasInput(const NodeT& node, size_t index) {
+    if constexpr (requires { node.InputExists(index); }) {
+      return node.InputExists(index);
+    } else {
+      const auto& input_defs = node.InputDefs();
+      return index < input_defs.size() && input_defs[index] != nullptr && input_defs[index]->Exists();
+    }
+  }
+
+  inline bool NodeInputExists(size_t index) const {
+    return NodeHasInput(op_kernel_.Node(), index);
+  }
+
   //
   // Get various information from the WebGPU context.
   //
@@ -143,6 +157,16 @@ class ComputeContextBase {
   }
 
   //
+  // Create GPU tensor.
+  //
+  // This method creates a tensor of the given data type and shape, using the WebGPU allocator.
+  // The tensor owns the underlying WebGPU storage buffer.
+  // In the plugin, the temp-space allocator is the existing Session device allocator,
+  // not an Env shared allocator or a new allocator created for each tensor.
+  //
+  Tensor CreateGPUTensor(MLDataType data_type, const TensorShape& shape);
+
+  //
   // Run a compute shader program.
   //
   inline Status RunProgram(const ProgramBase& program) {
@@ -161,6 +185,11 @@ class ComputeContextBase {
   WebGpuContext& webgpu_context_;
   const WebGpuExecutionProvider& ep_;
   const OpKernel& op_kernel_;
+  OpKernelContext* kernel_context_{nullptr};
+
+ private:
+  friend class WebGpuContext;
+  Status RunWithPackedInputs(const ProgramBase& program, uint64_t bindings);
 };
 
 //
@@ -176,11 +205,14 @@ class ComputeContext final : public ComputeContextBase {
 
   ~ComputeContext() = default;
 
+  // Check a later dispatch before an earlier one modifies caller-owned state.
+  Status ValidateStorageBindings(const ProgramBase& program) const;
+
   //
   // Get the kernel context.
   //
   inline OpKernelContext& KernelContext() {
-    return kernel_context_;
+    return *kernel_context_;
   }
 
   //
@@ -188,14 +220,14 @@ class ComputeContext final : public ComputeContextBase {
   //
   template <typename T = onnxruntime::Tensor>
   inline const T* Input(int index) const {
-    return kernel_context_.Input<T>(index);
+    return kernel_context_->Input<T>(index);
   }
 
   //
   // Get input count.
   //
   inline int InputCount() const {
-    return kernel_context_.InputCount();
+    return kernel_context_->InputCount();
   }
 
   //
@@ -203,14 +235,14 @@ class ComputeContext final : public ComputeContextBase {
   //
   template <typename TensorShapeType>
   inline Tensor* Output(int index, TensorShapeType&& shape) {
-    return kernel_context_.Output(index, std::forward<TensorShapeType>(shape));
+    return kernel_context_->Output(index, std::forward<TensorShapeType>(shape));
   }
 
   //
   // Get output count.
   //
   inline int OutputCount() const {
-    return kernel_context_.OutputCount();
+    return kernel_context_->OutputCount();
   }
 
   //
@@ -222,19 +254,9 @@ class ComputeContext final : public ComputeContextBase {
   template <typename TensorShapeType>
   Tensor CreateCPUTensor(MLDataType data_type, TensorShapeType&& shape) {
     AllocatorPtr allocator;
-    ORT_THROW_IF_ERROR(kernel_context_.GetTempSpaceCPUAllocator(&allocator));
+    ORT_THROW_IF_ERROR(kernel_context_->GetTempSpaceCPUAllocator(&allocator));
     return {data_type, std::forward<TensorShapeType>(shape), allocator};
   }
-
-  //
-  // Create GPU tensor.
-  //
-  // This method creates a tensor of the given data type and shape, using the WebGPU allocator.
-  // The tensor owns the underlying WebGPU storage buffer.
-  // In the plugin, the temp-space allocator is the existing Session device allocator,
-  // not an Env shared allocator or a new allocator created for each tensor.
-  //
-  Tensor CreateGPUTensor(MLDataType data_type, const TensorShape& shape);
 
   //
   // Copy data from a tensor to another tensor.
@@ -252,9 +274,6 @@ class ComputeContext final : public ComputeContextBase {
     WGPUBuffer buffer = reinterpret_cast<WGPUBuffer>(dst.MutableDataRaw());
     webgpu_context_.ClearBuffer(buffer, dst.SizeInBytes(), ep_.Recording());
   }
-
- private:
-  OpKernelContext& kernel_context_;
 };
 
 }  // namespace webgpu

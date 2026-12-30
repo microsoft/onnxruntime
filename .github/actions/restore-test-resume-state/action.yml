@@ -1,0 +1,116 @@
+name: Restore Test Resume State
+description: >-
+  Restore the immediately preceding attempt's test-resume-state.json artifact when rerunning a failed GitHub
+  Actions job (github.run_attempt > 1). Always fails closed: if the download fails, the artifact is missing, or
+  the state does not match ORT_TEST_BUILD_ARTIFACT_ID, the job proceeds with a full test run.
+inputs:
+  job_key:
+    description: Stable identifier for the test job / matrix leg (used in the artifact name and state validation).
+    required: true
+  state_file:
+    description: Destination path for test-resume-state.json.
+    required: true
+outputs:
+  restored:
+    description: "'true' if the previous attempt's resume state file was downloaded and validated, else 'false'."
+    value: ${{ steps.check.outputs.restored }}
+runs:
+  using: composite
+  steps:
+    - name: Compute previous attempt resume artifact name
+      id: prev
+      shell: python
+      env:
+        JOB_KEY: ${{ inputs.job_key }}
+        RUN_ATTEMPT: ${{ github.run_attempt }}
+        STATE_FILE: ${{ inputs.state_file }}
+        DISABLE_RESUME: ${{ env.ORT_DISABLE_TEST_RESUME }}
+      run: |
+        import os
+        import re
+        import shutil
+        from pathlib import Path
+
+        state_file = Path(os.environ["STATE_FILE"].replace("\\", "/"))
+        state_dir = state_file.parent
+        staging_dir = state_dir / ".resume-download"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        state_file.unlink(missing_ok=True)
+        shutil.rmtree(staging_dir, ignore_errors=True)
+
+        disable = os.environ.get("DISABLE_RESUME", "").strip().lower() in {"1", "true", "yes", "on"}
+        attempt_raw = os.environ.get("RUN_ATTEMPT", "1").strip()
+        attempt = int(attempt_raw) if attempt_raw.isdigit() else 1
+
+        should_download = "false"
+        artifact_name = ""
+        if disable:
+            print("Test resume disabled via ORT_DISABLE_TEST_RESUME.")
+        elif not os.environ.get("ORT_TEST_BUILD_ARTIFACT_ID"):
+            print("Build artifact ID unavailable. Running all test units.")
+        elif attempt > 1:
+            safe_key = re.sub(r"[^A-Za-z0-9._-]", "-", os.environ["JOB_KEY"])
+            should_download = "true"
+            artifact_name = f"test-resume-{safe_key}-attempt-{attempt - 1}"
+
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+            f.write(f"state_file={state_file.as_posix()}\n")
+            f.write(f"staging_dir={staging_dir.as_posix()}\n")
+            f.write(f"should_download={should_download}\n")
+            f.write(f"artifact_name={artifact_name}\n")
+
+    - name: Download previous attempt resume state artifact
+      id: download
+      if: steps.prev.outputs.should_download == 'true'
+      continue-on-error: true
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: ${{ steps.prev.outputs.artifact_name }}
+        path: ${{ steps.prev.outputs.staging_dir }}
+
+    - name: Validate and restore previous attempt resume state
+      id: check
+      shell: python
+      env:
+        JOB_KEY: ${{ inputs.job_key }}
+        RUN_ATTEMPT: ${{ github.run_attempt }}
+        STATE_FILE: ${{ steps.prev.outputs.state_file }}
+        STAGING_DIR: ${{ steps.prev.outputs.staging_dir }}
+        DOWNLOAD_OUTCOME: ${{ steps.download.outcome }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        import importlib.util
+        import os
+        import shutil
+        from pathlib import Path
+
+        state_file = Path(os.environ["STATE_FILE"].replace("\\", "/"))
+        staging_dir = Path(os.environ["STAGING_DIR"])
+        attempt_raw = os.environ.get("RUN_ATTEMPT", "1").strip()
+        run_attempt = int(attempt_raw) if attempt_raw.isdigit() else 1
+        download_outcome = os.environ.get("DOWNLOAD_OUTCOME", "").strip()
+
+        restored = "false"
+        if download_outcome == "success" and staging_dir.is_dir() and run_attempt > 1:
+            candidate = staging_dir / state_file.name
+            if candidate.is_file():
+                helper_path = Path(os.environ["ACTION_PATH"].replace("\\", "/")).resolve().parents[2] / "tools" / "ci_build" / "test_resume.py"
+                spec = importlib.util.spec_from_file_location("ort_test_resume", helper_path)
+                if spec is not None and spec.loader is not None:
+                    test_resume = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(test_resume)
+                    os.environ["GITHUB_RUN_ATTEMPT"] = str(run_attempt)
+                    loaded = test_resume.load_resume_state(
+                        candidate,
+                        expected_job_key=os.environ["JOB_KEY"],
+                    )
+                    if loaded is not None:
+                        shutil.copy2(candidate, state_file)
+                        restored = "true"
+                        print(f"Restored test resume state from attempt {run_attempt - 1}: {state_file}")
+
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+            f.write(f"restored={restored}\n")
+        if restored != "true":
+            print("No valid prior test resume state available; running full test suite.")

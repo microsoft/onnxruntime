@@ -607,6 +607,26 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
                     geo, 1, seq_len, elem_type, 7, transpose, activation, with_bias=False, capture_counts=[capture]
                 )
 
+    def test_split_engine_reads_packed_convolution_output(self):
+        # Automatic selection takes the split engine only on some devices, so ask for it. A copy of the packed convolution
+        # output would give the same results, so the log has to show what the engine read.
+        if _cuda_sm() < 80:
+            self.skipTest("the split engine needs an SM 8.0 device")
+        geo = _Geometry(2, 6)
+        for elem_type, bf16_precision in (
+            (TensorProto.BFLOAT16, "bf16"),
+            (TensorProto.BFLOAT16, "fp32"),
+            (TensorProto.FLOAT16, "fp32"),
+        ):
+            with self.subTest(elem_type=elem_type, bf16_precision=bf16_precision):
+                env = {"ORT_GDN_PLAN": "chunked_split", "ORT_GDN_BF16_PRECISION": bf16_precision}
+                with mock.patch.dict(os.environ, env), _logged_routes() as routes:
+                    feeds, got = self._compare(geo, 1, 1088, elem_type, 0, True, "sigmoid", with_bias=False)
+                self.assertEqual(routes, [("chunked_split", "packed")])
+                output, state = _numpy_reference(geo, feeds, elem_type, True, "sigmoid")
+                np.testing.assert_allclose(got["output_f32"], output, rtol=2e-2, atol=2e-2)
+                np.testing.assert_allclose(got["present_recurrent_state"], state, rtol=1e-2, atol=2e-3)
+
     def test_other_shapes_match_composition(self):
         with self.subTest(case="prefill"):
             self._compare(_Geometry(2, 6), 1, 37, TensorProto.BFLOAT16, 7, True, "sigmoid", with_bias=False)

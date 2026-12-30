@@ -4,6 +4,7 @@
 #pragma once
 
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -59,6 +60,9 @@ class GraphTransformer;
 class IExecutionProvider;
 class IOBinding;
 struct Notification;
+namespace lora {
+class LoraAdapter;
+}
 
 void reset_saturation_count();
 
@@ -802,12 +806,43 @@ class InferenceSession {
   // IsGraphCaptured(). Note that EPs typically need at most two runs to capture a graph (e.g., CUDA EP).
   static constexpr int kMaxGraphCaptureRunAttempts = 8;
 
+  // Binding and asynchronous runs do not insert adapter inputs.
+  [[nodiscard]] common::Status Run(const RunOptions& run_options, gsl::span<const std::string> feed_names,
+                                   gsl::span<const OrtValue> feeds, gsl::span<const std::string> output_names,
+                                   std::vector<OrtValue>* p_fetches,
+                                   const std::vector<OrtDevice>* p_fetches_device_info, bool use_lora_cache);
+
+  [[nodiscard]] common::Status Run(const RunOptions& run_options,
+                                   gsl::span<const char* const> feed_names,
+                                   gsl::span<const OrtValue* const> feeds,
+                                   gsl::span<const char* const> fetch_names,
+                                   gsl::span<OrtValue*> fetches, bool use_lora_cache);
+
   // Internal implementation of Run() with graph capture recursion depth tracking.
   [[nodiscard]] common::Status RunImpl(const RunOptions& run_options, gsl::span<const std::string> feed_names,
                                        gsl::span<const OrtValue> feeds, gsl::span<const std::string> output_names,
                                        std::vector<OrtValue>* p_fetches,
                                        const std::vector<OrtDevice>* p_fetches_device_info,
-                                       int graph_capture_depth);
+                                       int graph_capture_depth, bool use_lora_cache);
+
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+  bool HasWebGpuLoraAllocator(const OrtDevice& device) const;
+  void PruneExpiredLoraInputs();
+
+  struct LoraFeedCopy {
+    const lora::LoraAdapter* adapter;
+    std::weak_ptr<const int> token;
+    size_t feed_index;
+  };
+
+  void PrepareLoraFeeds(const RunOptions& run_options, gsl::span<const std::string> feed_names,
+                        gsl::span<const OrtValue> feeds, InlinedVector<OrtValue>& prepared_feeds,
+                        InlinedVector<LoraFeedCopy>& pending_copies,
+                        InlinedHashMap<size_t, OrtValue>& retained_device_feeds);
+  void CacheCopiedLoraFeeds(gsl::span<const std::string> feed_names,
+                            const InlinedHashMap<size_t, OrtValue>& retained_device_feeds,
+                            gsl::span<const LoraFeedCopy> pending_copies);
+#endif  // !defined(ORT_DISABLE_LORA_INPUT_CACHE)
 
   void SetLoggingManager(const SessionOptions& session_options,
                          const Environment& session_env);
@@ -932,6 +967,21 @@ class InferenceSession {
   // Immutable state for each op in the model. Shared by all executors.
   // It has a dependency on execution_providers_.
   std::unique_ptr<SessionState> session_state_;
+
+#if !defined(ORT_DISABLE_LORA_INPUT_CACHE)
+  bool enable_lora_input_cache_ = false;
+
+  struct CachedAdapterInputs {
+    std::weak_ptr<const int> token;
+    uint64_t last_used_seq = 0;
+    std::unordered_map<std::string, OrtValue> device_values;
+  };
+  static constexpr size_t kMaxCachedLoraAdapters = 2;
+  uint64_t lora_input_cache_use_seq_ = 0;
+  std::mutex lora_input_cache_mutex_;
+  // Destroy cached device tensors before session_state_ and its execution providers.
+  std::unordered_map<const lora::LoraAdapter*, CachedAdapterInputs> lora_input_cache_;
+#endif  // !defined(ORT_DISABLE_LORA_INPUT_CACHE)
 
   // Threadpools per session. These are initialized and used for the entire duration of the session
   // when use_per_session_threads is true.

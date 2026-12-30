@@ -71,19 +71,27 @@ class MatMulNaiveProgram final : public Program<MatMulNaiveProgram> {
 
 class MatMulGemvProgram final : public Program<MatMulGemvProgram> {
  public:
-  MatMulGemvProgram() : Program{"MatMulGemv"} {}
+  MatMulGemvProgram(const Activation& activation, bool has_bias)
+      : Program{"MatMulGemv"}, activation_(activation), has_bias_(has_bias) {}
 
   static constexpr uint32_t kWorkgroupSizeX = 1;
   static constexpr uint32_t kWorkgroupSizeY = 128;
+  static constexpr uint32_t kSmallKWorkgroupSizeY = 32;
   static_assert(kWorkgroupSizeY != 0 && (kWorkgroupSizeY & (kWorkgroupSizeY - 1)) == 0,
                 "MatMulGemvProgram requires kWorkgroupSizeY to be a non-zero power of two "
                 "because the WGSL reduction loop halves workgroup_size_y each iteration.");
+  static_assert(kSmallKWorkgroupSizeY != 0 && (kSmallKWorkgroupSizeY & (kSmallKWorkgroupSizeY - 1)) == 0);
 
   Status GenerateShaderCode(ShaderHelper& shader) const override;
 
   WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"K", ProgramUniformVariableDataType::Uint32},
                                           {"N", ProgramUniformVariableDataType::Uint32},
-                                          {"M", ProgramUniformVariableDataType::Uint32});
+                                          {"M", ProgramUniformVariableDataType::Uint32},
+                                          WEBGPU_PROGRAM_ACTIVATION_UNIFORM_VARIABLES);
+
+ private:
+  const Activation activation_;
+  const bool has_bias_;
 };
 
 }  // namespace webgpu

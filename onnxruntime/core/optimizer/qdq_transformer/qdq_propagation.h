@@ -16,6 +16,11 @@ namespace onnxruntime {
 */
 class QDQPropagationTransformer : public GraphTransformer {
  public:
+  gsl::span<const std::string_view> GetRequiredOpTypes() const override {
+    static constexpr std::array<std::string_view, 2> kOps = {"QuantizeLinear", "DequantizeLinear"};
+    return kOps;
+  }
+
   QDQPropagationTransformer(const InlinedHashSet<std::string_view>& compatible_execution_providers = {}) noexcept
       : GraphTransformer("QDQPropagationTransformer", compatible_execution_providers) {
   }

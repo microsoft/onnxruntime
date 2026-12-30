@@ -77,7 +77,7 @@ Status ScatterNDImpl(
     return Status::OK();
 
   // Parallelize on number of indices
-  int blocksPerGrid = static_cast<int>(ceil(static_cast<float>(num_indices) / GridDim::maxThreadsPerBlock));
+  int blocksPerGrid = static_cast<int>(CeilDiv(num_indices, GridDim::maxThreadsPerBlock));
 
   switch (element_size) {
     case sizeof(int8_t):
@@ -228,7 +228,7 @@ Status _ScatterNDType(
     const size_t num_updates_elements,
     ScatterNDReduction reduction) {
   // Parallelize on number of indices
-  int blocksPerGrid = static_cast<int>(ceil(static_cast<float>(num_indices) / GridDim::maxThreadsPerBlock));
+  int blocksPerGrid = static_cast<int>(CeilDiv(num_indices, GridDim::maxThreadsPerBlock));
 
   switch (reduction) {
     case ScatterNDReduction::Add:
