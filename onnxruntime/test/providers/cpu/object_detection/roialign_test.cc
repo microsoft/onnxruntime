@@ -896,10 +896,12 @@ TEST(RoiAlignTest, SamplingGridTooLarge) {
   // With sampling_ratio = 2^31 the bin grid (2^62) fits in int64_t, but scaling by a pooled
   // dimension of 4 does not, covering both pooled-dimension multiplications. With a 1x1 output the
   // 2^62 entries fit in int64_t (and size_t on 64-bit) but exceed the PreCalc vector's max_size().
+  // Finite ROI coordinates spanning -3e38..3e38 give an infinite extent even with a fixed sampling_ratio.
   constexpr int64_t kLargeSamplingRatio = int64_t{1} << 31;
   const std::vector<TestCase> cases{
       {std::numeric_limits<int64_t>::max(), {3.f, 3.f, 4.f, 4.f}, 1, 1},
       {0, {0.f, 0.f, 3e38f, 3e38f}, 1, 1},
+      {2, {-3e38f, -3e38f, 3e38f, 3e38f}, 1, 1},
       {kLargeSamplingRatio, {0.f, 0.f, 1.f, 1.f}, 1, 4},
       {kLargeSamplingRatio, {0.f, 0.f, 1.f, 1.f}, 4, 1},
       {kLargeSamplingRatio, {0.f, 0.f, 1.f, 1.f}, 1, 1},

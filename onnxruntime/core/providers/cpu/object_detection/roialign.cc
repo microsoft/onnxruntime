@@ -160,6 +160,11 @@ static void PreCalcForBilinearInterpolate(const int64_t height, const int64_t wi
 
 template <typename T>
 bool TryGetBinGridSize(int64_t sampling_ratio, T roi_extent, int64_t pooled_extent, int64_t& grid_size) {
+  // Finite ROI coordinates can still give an infinite extent, which makes the sample positions NaN.
+  if (!std::isfinite(roi_extent)) {
+    return false;
+  }
+
   if (sampling_ratio > 0) {
     grid_size = sampling_ratio;
     return true;
@@ -176,7 +181,7 @@ bool TryGetBinGridSize(int64_t sampling_ratio, T roi_extent, int64_t pooled_exte
 }
 
 // Number of PreCalc entries written by PreCalcForBilinearInterpolate. Negative grid sizes produce no samples.
-// The count must also fit the vector that holds them, so its constructor cannot throw inside the thread pool.
+// The count must also fit the vector that holds them; allocation failure is handled where the vector is sized.
 template <typename T>
 bool TryGetPreCalcSize(int64_t roi_bin_grid_h, int64_t roi_bin_grid_w, int64_t pooled_height, int64_t pooled_width,
                        size_t& pre_calc_size) {
@@ -246,7 +251,14 @@ Status RoiAlignForward(const TensorShape& output_shape, const T* bottom_data, fl
 
       // we want to precalculate indices and weights shared by all channels,
       // this is the key point of optimization
-      std::vector<PreCalc<T>> pre_calc(pre_calc_size);
+      std::vector<PreCalc<T>> pre_calc;
+      ORT_TRY {
+        pre_calc.resize(pre_calc_size);
+      }
+      ORT_CATCH(const std::exception&) {
+        grid_too_large.store(true, std::memory_order_relaxed);
+        continue;
+      }
       PreCalcForBilinearInterpolate(height, width, pooled_height, pooled_width, roi_bin_grid_h, roi_bin_grid_w,
                                     roi_start_h, roi_start_w, bin_size_h, bin_size_w, roi_bin_grid_h,
                                     roi_bin_grid_w, pre_calc);
