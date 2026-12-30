@@ -522,6 +522,11 @@ def _check_transitions(geo, capacity, count, got, want, delta_tolerance):
         offset += capacity * width
 
 
+def _sigmoid(x):
+    e = np.exp(-np.abs(x))  # does not overflow for large negative x
+    return np.where(x > 0, 1.0, e) / (1.0 + e)
+
+
 def _numpy_reference(geo, feeds, elem_type, transpose, activation, scale=None):
     """The composition in float64, rounding to T where the ops do."""
     f64 = {k: np.asarray(v, dtype=np.float64) for k, v in feeds.items()}
@@ -545,7 +550,7 @@ def _numpy_reference(geo, feeds, elem_type, transpose, activation, scale=None):
     for t in range(seq_len):
         window = history[:, geo.state_length + t - (k_taps - 1) : geo.state_length + t + 1, :]
         conv[:, t, :] = np.einsum("bkc,ck->bc", window, weight) + bias
-    conv = conv / (1.0 + np.exp(-conv))
+    conv = conv * _sigmoid(conv)
     conv = _round(conv.astype(np.float32), elem_type).astype(np.float64)
     q = conv[..., : geo.key_width].reshape(batch, seq_len, geo.hk, geo.dk)
     k = conv[..., geo.key_width : 2 * geo.key_width].reshape(batch, seq_len, geo.hk, geo.dk)
@@ -554,7 +559,7 @@ def _numpy_reference(geo, feeds, elem_type, transpose, activation, scale=None):
     k = k / np.sqrt(np.sum(k * k, axis=-1, keepdims=True) + 1e-12)
     softplus = np.logaddexp(0.0, gates[..., : geo.hv] + dt_bias)
     decay = np.exp(-np.exp(a_log) * softplus)
-    beta = 1.0 / (1.0 + np.exp(-gates[..., geo.hv :]))
+    beta = _sigmoid(gates[..., geo.hv :])
     scale = scale if scale is not None else 1.0 / np.sqrt(geo.dk)
     group = geo.hv // geo.hk
     core = np.zeros((batch, seq_len, geo.hv, geo.dv))
@@ -572,7 +577,7 @@ def _numpy_reference(geo, feeds, elem_type, transpose, activation, scale=None):
         core = core.reshape(batch, seq_len, geo.hk, group, geo.dv).transpose(0, 1, 3, 2, 4)
     core = core.reshape(batch, seq_len, geo.hv, geo.dv)
     zz = z.reshape(batch, seq_len, geo.hv, geo.dv)
-    gate = 1.0 / (1.0 + np.exp(-zz))
+    gate = _sigmoid(zz)
     if activation in ("silu", "swish"):
         gate = zz * gate
     normed = core / np.sqrt(np.mean(core * core, axis=-1, keepdims=True) + 1e-6) * norm_w * gate
@@ -861,19 +866,45 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
         np.testing.assert_allclose(got["present_recurrent_state"], state, rtol=1e-2, atol=5e-3)
 
     def test_bf16_prompt_with_vanishing_queries_and_keys(self):
-        # SiLU(-32) is about -4e-13, far below the epsilon of the L2 normalization, so the tokens neither read nor write
-        # the state. A sigmoid that stops at 2^-30 would turn these queries and keys into ones of ordinary size.
+        # SiLU(-32) is about -4e-13, far below the epsilon of the L2 normalization, and SiLU(-3e38) is 0, so the tokens
+        # neither read nor write the state. A sigmoid that stops at 2^-30, or for -3e38 at 2^-150, would turn these queries
+        # and keys into ones of ordinary size.
         geo, seq_len, capacity, bf16 = _Geometry(2, 4), 40, 8, TensorProto.BFLOAT16
         args = (geo, 1, seq_len, bf16, capacity, True, "sigmoid", True, True, False)
+        session = self._bf16_session(_build_model(*args, fused=True))
         feeds = _make_feeds(geo, 1, seq_len, bf16, capacity, True, True, False, np.random.default_rng(9))
         feeds["conv_weight_f32"][: 2 * geo.key_width] = 0
-        feeds["conv_bias_f32"][: 2 * geo.key_width] = -32
-        got = self._run(self._bf16_session(_build_model(*args, fused=True)), feeds)
-        output, state = _numpy_reference(geo, feeds, bf16, True, "sigmoid")
-        np.testing.assert_allclose(got["output_f32"], output, rtol=0, atol=1e-3)
-        np.testing.assert_allclose(got["present_recurrent_state"], state, rtol=1e-2, atol=1e-5)
-        keys = got["recurrent_state_update"][0][capacity * geo.hv :][: capacity * geo.key_width]
-        np.testing.assert_allclose(keys, -32 * np.exp(-32.0) * 1e6, rtol=1e-2)
+        for bias, key in ((-32, -32 * np.exp(-32.0) * 1e6), (-3e38, 0)):
+            with self.subTest(bias=bias):
+                feeds["conv_bias_f32"][: 2 * geo.key_width] = bias
+                got = self._run(session, feeds)
+                output, state = _numpy_reference(geo, feeds, bf16, True, "sigmoid")
+                np.testing.assert_allclose(got["output_f32"], output, rtol=0, atol=1e-3)
+                np.testing.assert_allclose(got["present_recurrent_state"], state, rtol=1e-2, atol=1e-5)
+                keys = got["recurrent_state_update"][0][capacity * geo.hv :][: capacity * geo.key_width]
+                np.testing.assert_allclose(keys, key, rtol=1e-2)
+
+    def test_bf16_prompt_with_extreme_gates(self):
+        # A closed gate undoes products that overflow without it. A NaN gives a NaN, and a NaN gate only one in its own
+        # channel, although the kernel divides four channels at a time.
+        geo, seq_len, bf16 = _Geometry(2, 4), 40, TensorProto.BFLOAT16
+        for activation, closed in (("sigmoid", -89), ("silu", -93)):
+            with self.subTest(activation=activation):
+                feeds = _make_feeds(geo, 1, seq_len, bf16, 0, False, True, False, np.random.default_rng(13))
+                projected = feeds["projected_f32"][0]
+                z = projected[:, geo.conv_channels :]
+                z[:, 1::8] = -3e38
+                z[::3, 2::8] = np.nan
+                # The activated gate times this weight is about 0.7 or -1.1.
+                z[:, 3::8] = closed
+                feeds["norm_weight_f32"][3::8] = 3e38
+                # A channel of the first key head, at the start of a chunk: its value heads are NaN from this token on.
+                projected[16, geo.key_width + 5] = np.nan
+                args = (geo, 1, seq_len, bf16, 0, True, activation, False, True, False)
+                got = self._run(self._bf16_session(_build_model(*args, fused=True)), feeds)
+                output, state = _numpy_reference(geo, feeds, bf16, True, activation)
+                np.testing.assert_allclose(got["output_f32"], output, rtol=3e-2, atol=3e-2)
+                np.testing.assert_allclose(got["present_recurrent_state"], state, rtol=1e-2, atol=5e-3)
 
     def test_bf16_prompt_with_unaligned_state_updates(self):
         # The prompt kernel stores captured keys 16 bytes at a time; for another address the composition takes over.

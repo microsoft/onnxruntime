@@ -76,13 +76,14 @@ __device__ __forceinline__ void MultiplyBySigmoid(const float (&x)[4], float (&y
 #pragma unroll
   for (int c = 0; c < 4; ++c) {
     // The denominator 1 + 2^z with z = n + f. To keep the product of four denominators finite, n counts up to 30 in it.
-    // Beyond that the sigmoid is 2^-z up to a rounding error, so the rest of the power of two goes to y.
-    const float z = fminf(fmaxf(-x[c] * reg16::kLog2E, -60.0f), 150.0f);
+    // Beyond that the sigmoid is 2^-z up to a rounding error, so the rest of the power of two goes to y; it is 0 at the
+    // upper limit of z. The limits also keep a NaN out of the shared reciprocal, so it goes to its own y, too.
+    const float z = fminf(fmaxf(-x[c] * reg16::kLog2E, -60.0f), 157.0f);
     const float shifted = z + 12582912.0f;  // rounds to an integer in the low mantissa bits
     const float f = z - (shifted - 12582912.0f);
     const int n = __float_as_int(shifted) - 0x4B400000;
     const int in_denominator = min(n, 30);
-    y[c] *= __int_as_float((127 + in_denominator - n) << 23);
+    y[c] *= isnan(x[c]) ? x[c] : __int_as_float((127 + in_denominator - n) << 23);
     float e = 1.321867248e-03f;
     e = fmaf(e, f, 9.671697938e-03f);
     e = fmaf(e, f, 5.550892952e-02f);
@@ -395,11 +396,14 @@ __device__ __forceinline__ void NormalizeChunk(const Params<BF16>& p, PromptShar
       float gate[4];
       Unpack4(z[r0 + i], gate);
       float y[4];
+      // |row * inv_rms| is at most sqrt(kHeadSize) < 16. With the sigmoid factor first, and the scale for the SiLU gate, no
+      // product overflows unless the result does.
+      constexpr float kScale = kSilu ? 16.0f : 1.0f;
 #pragma unroll
-      for (int c = 0; c < 4; ++c) {
-        y[c] = row[c] * inv_rms * weight[c] * (kSilu ? gate[c] : 1.0f);
-      }
+      for (int c = 0; c < 4; ++c) y[c] = row[c] * (inv_rms * (1.0f / kScale));
       MultiplyBySigmoid(gate, y);
+#pragma unroll
+      for (int c = 0; c < 4; ++c) y[c] = y[c] * (kSilu ? gate[c] : 1.0f) * weight[c] * kScale;
       if (chunk0 + r0 + i < p.seq_len) {
         *reinterpret_cast<uint2*>(p.output + ((token0 + r0 + i) * p.num_heads_v + head) * kHeadSize + lane * 4) =
             make_uint2(reg16::PackBf16x2(y[0], y[1]), reg16::PackBf16x2(y[2], y[3]));
