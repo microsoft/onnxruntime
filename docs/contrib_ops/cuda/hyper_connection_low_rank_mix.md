@@ -44,6 +44,9 @@ cuBLAS path; `pre_output` and `post_gate` differ by rounding, because fewer inte
 use `tanh.approx`, whose absolute error on an H200 gives them at most 4e-6; only gates below about 1e-3 lose relative
 precision to it beyond BF16 rounding.
 
+The operator checks once per device that the SM 9.0 image of the kernels loads and that they get their shared memory;
+otherwise the other prefill paths run. A run that uses the path says so in a VERBOSE log message.
+
 `norm_scale` is folded into the weights. `norm_scale * down` is rounded to BF16, which changes each hc8 down weight by at
 most 2^-9 of it, less than half the bound of the hc8 rounding itself (1/254 of the largest weight of its group of 32).
 `norm_scale * inject_weight` is kept exactly as the sum of two BF16 numbers. Because the streams are multiplied before

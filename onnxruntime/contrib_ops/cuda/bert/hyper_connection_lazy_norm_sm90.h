@@ -32,10 +32,13 @@ inline bool HyperConnectionLazyNormWeightsInRange(double norm_scale_amax, double
   return norm_scale_amax * norm_scale_amax * std::max(inject_column_squares, kHc8DownColumnSquares) <= 0x1p124;
 }
 
+// Whether the path supports this problem and its kernels can run on the current device, which device_prop describes. An
+// SM 9.0 device is not enough: the image of the kernels may lack SM 9.0 code or fail to load.
 bool CanUseHyperConnectionLazyNorm(const cudaDeviceProp& device_prop, const HyperConnectionLowRankMixConfig& config);
 
 size_t HyperConnectionLazyNormScratchBytes(const HyperConnectionLowRankMixConfig& config);
 
+// Requires that CanUseHyperConnectionLazyNorm, which also prepares the kernels, returned true on this device.
 // tensors.streams_out must be set when the prologue inputs are. All tensors and the scratch must be 16-byte aligned.
 cudaError_t LaunchHyperConnectionLazyNorm(const cudaDeviceProp& device_prop, cudaStream_t stream,
                                           const HyperConnectionLowRankMixConfig& config,

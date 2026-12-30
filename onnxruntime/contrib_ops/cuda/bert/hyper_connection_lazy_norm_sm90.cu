@@ -29,6 +29,7 @@
 #include <cstdint>
 
 #include "contrib_ops/cuda/bert/xqa/gmma.cuh"
+#include "core/providers/cuda/cuda_per_device_flag.h"
 
 namespace onnxruntime::contrib::cuda {
 namespace {
@@ -605,8 +606,27 @@ __global__ void __launch_bounds__(kWarpgroups * 128, 1)
 }
 
 template <typename Kernel>
-cudaError_t AllowDynamicSharedMemory(Kernel kernel, size_t bytes) {
-  return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes));
+bool AllowDynamicSharedMemory(Kernel kernel, size_t bytes) {
+  return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)) ==
+         cudaSuccess;
+}
+
+// Whether the current device loaded the SM 9.0 code of all kernels and grants them their shared memory. The limits stay
+// set, so the launches need no setup that could fail.
+bool PrepareKernels() {
+  static onnxruntime::cuda::CudaPerDeviceFlag ready;
+  return ready.Get([](int /*device*/) {
+    const bool ok = onnxruntime::cuda::KernelImagesAtLeast(90, HcLazyImagesKernel, HcLazyDownKernel<true>,
+                                                           HcLazyDownKernel<false>, HcLazyCombineKernel,
+                                                           HcLazyUpKernel) &&
+                    AllowDynamicSharedMemory(HcLazyDownKernel<true>, sizeof(DownShared)) &&
+                    AllowDynamicSharedMemory(HcLazyDownKernel<false>, sizeof(DownShared)) &&
+                    AllowDynamicSharedMemory(HcLazyUpKernel, sizeof(UpShared));
+    if (!ok) {
+      static_cast<void>(cudaGetLastError());
+    }
+    return ok;
+  });
 }
 
 }  // namespace
@@ -615,7 +635,7 @@ bool CanUseHyperConnectionLazyNorm(const cudaDeviceProp& device_prop, const Hype
   return device_prop.major == 9 && device_prop.minor == 0 && config.branches == kBranches &&
          config.hidden == kHidden && config.rank == kRank && config.rows >= kHyperConnectionLazyNormMinRows &&
          (config.rows + 255) / 256 <= device_prop.maxGridSize[1] &&
-         std::max(sizeof(DownShared), sizeof(UpShared)) <= device_prop.sharedMemPerBlockOptin;
+         std::max(sizeof(DownShared), sizeof(UpShared)) <= device_prop.sharedMemPerBlockOptin && PrepareKernels();
 }
 
 size_t HyperConnectionLazyNormScratchBytes(const HyperConnectionLowRankMixConfig& config) {
@@ -636,15 +656,6 @@ cudaError_t LaunchHyperConnectionLazyNorm(const cudaDeviceProp& device_prop, cud
   float* inv_rms = reinterpret_cast<float*>(scratch + layout.inv_rms);
 
   const bool post_mix = tensors.prev_block_output != nullptr;
-  cudaError_t error = post_mix ? AllowDynamicSharedMemory(HcLazyDownKernel<true>, sizeof(DownShared))
-                               : AllowDynamicSharedMemory(HcLazyDownKernel<false>, sizeof(DownShared));
-  if (error == cudaSuccess) {
-    error = AllowDynamicSharedMemory(HcLazyUpKernel, sizeof(UpShared));
-  }
-  if (error != cudaSuccess) {
-    return error;
-  }
-
   HcLazyImagesKernel<<<kImageBlocks, 256, 0, stream>>>(
       tensors.down_q8, static_cast<const half*>(tensors.down_scale_f16), tensors.up_q8,
       static_cast<const half*>(tensors.up_scale_f16), tensors.norm_scale, tensors.inject_weight, down_image,

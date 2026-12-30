@@ -383,6 +383,14 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
         tensors.down_q8 != nullptr && tensors.up_q8 != nullptr &&
         HyperConnectionLazyNormWeightsInRange(norm_scale_amax_, inject_column_squares_) &&
         CanUseHyperConnectionLazyNorm(device_prop, config)) {
+      constexpr const char* kReceipt = "HyperConnectionLowRankMix: using the SM 9.0 lazy RMSNorm prefill kernels";
+#ifdef BUILD_CUDA_EP_AS_PLUGIN
+      // The plugin's LOGS_DEFAULT keeps the severity that the default logger had when the library was registered.
+      const auto logger = context->GetLogger();
+      ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, kReceipt);
+#else
+      LOGS(context->Logger(), VERBOSE) << kReceipt;
+#endif
       if (has_prologue && tensors.streams_out == nullptr) {
         // The up kernel reads the post-mixed streams back.
         streams_scratch = GetScratchBuffer<T>(rows * static_cast<size_t>(features), GetComputeStream(context));

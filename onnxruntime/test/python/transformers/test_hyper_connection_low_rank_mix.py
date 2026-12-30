@@ -75,6 +75,7 @@ HALF_TYPES = (TP.FLOAT16, TP.BFLOAT16) if has_bf16_support() else (TP.FLOAT16,)
 IO_TYPES = (TP.FLOAT, *HALF_TYPES)
 HC8_W8A8_OPTION = "ep.cuda.hyper_connection_hc8_w8a8_down_prefill"
 WEIGHT_NAMES = ("norm_scale", "down_weight", "up_weight", "inject_weight")
+LAZY_NORM_RECEIPT = "HyperConnectionLowRankMix: using the SM 9.0 lazy RMSNorm prefill kernels"
 
 
 def hc8_session(model, fused_up, w8a8_down, *, deterministic=False):
@@ -97,6 +98,19 @@ def lazy_norm_session(model, lazy_norm, fused_up):
     if fused_up is not None:
         so.add_session_config_entry("ep.cuda.hyper_connection_hc8_fused_up", fused_up)
     return ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
+
+
+def run_with_lazy_norm_receipt(session, feeds):
+    """Runs the session; returns the outputs and whether the log of the run says that the lazy pre-norm kernels ran."""
+    run_options = ort.RunOptions()
+    run_options.log_severity_level = 0
+    messages = []
+    ort.set_default_logger_callback(lambda *record: messages.append(record[-1]))
+    try:
+        outputs = session.run(None, feeds, run_options)
+    finally:
+        ort.set_default_logger_callback(None)
+    return outputs, any(LAZY_NORM_RECEIPT in message for message in messages)
 
 
 @functools.cache
@@ -319,6 +333,12 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
         # The prologue is a single fp32 operation with one rounding: it matches exactly (up to fma contraction).
         np.testing.assert_allclose(streams_out, exp_streams.numpy(), rtol=rtol, atol=atol, err_msg="streams_out " + msg)
         return pre, gate, streams_out
+
+    def _run_lazy_norm(self, session, feeds, expected=True):
+        """Runs the session and checks that the lazy pre-norm kernels ran, or with expected=False that they did not."""
+        outputs, ran = run_with_lazy_norm_receipt(session, feeds)
+        self.assertEqual(ran, expected, "the lazy pre-norm kernels " + ("did not run" if expected else "ran"))
+        return outputs
 
     def test_real_shape(self):
         for io_elem in IO_TYPES:
@@ -656,20 +676,18 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
                     inputs = {**make_inputs(dtype, rows, C, H, R, prologue, seed=rows), **weights}
                     feeds = {k: v.numpy() for k, v in inputs.items() if k not in WEIGHT_NAMES}
                     expected = reference({**inputs, **ref_weights}, dtype, C, H, ATTRS)
-                    actual = default.run(None, feeds)
-                    cublas = off.run(None, feeds)
+                    actual = self._run_lazy_norm(default, feeds, expected=rows >= 1024)
+                    cublas = self._run_lazy_norm(off, feeds, expected=False)
                     for a, e in zip(actual, expected, strict=True):
                         np.testing.assert_allclose(a, e.numpy(), rtol=rtol, atol=atol)
                     np.testing.assert_array_equal(actual[2], cublas[2])
-                    # The rounding differs from the cuBLAS path exactly when the lazy path runs.
-                    self.assertEqual(np.array_equal(actual[0], cublas[0]), rows < 1024)
                     if rows >= 1024:
-                        for a, e in zip(over_fused_up.run(None, feeds), actual, strict=True):
+                        for a, e in zip(self._run_lazy_norm(over_fused_up, feeds), actual, strict=True):
                             np.testing.assert_array_equal(a, e)
 
             # The kernels need the post-mixed streams even when the node does not output them.
             two_outputs = lazy_norm_session(without_streams_out(model).SerializeToString(), None, None)
-            for a, e in zip(two_outputs.run(None, feeds), actual[:2], strict=True):
+            for a, e in zip(self._run_lazy_norm(two_outputs, feeds), actual[:2], strict=True):
                 np.testing.assert_array_equal(a, e)
 
         with self.assertRaisesRegex(Exception, "ep.cuda.hyper_connection_lazy_norm"):
@@ -691,9 +709,8 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
         streams[70, 3000] = np.inf
         streams[1023, 8191] = -np.inf
         streams[9] = 0.0
-        actual = lazy_norm_session(model, None, None).run(None, {"streams": streams})
+        actual = self._run_lazy_norm(lazy_norm_session(model, None, None), {"streams": streams})
         cublas = lazy_norm_session(model, "0", None).run(None, {"streams": streams})
-        self.assertFalse(np.array_equal(actual[0], cublas[0], equal_nan=True), "the lazy path did not run")
         for a, e in zip(actual, cublas, strict=True):
             np.testing.assert_allclose(a, e, rtol=rtol, atol=atol, equal_nan=True)
         self.assertEqual(np.unique(np.nonzero(~np.isfinite(actual[0]))[0]).tolist(), [5, 70, 1023])
@@ -714,9 +731,7 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
         model = build_model(TP.BFLOAT16, C, H, R, False, attrs, weights=weights).SerializeToString()
         streams = make_inputs(dtype, 1024, C, H, R, False, seed=51)["streams"].numpy()
         streams[:512] = 1.0
-        actual = lazy_norm_session(model, None, None).run(None, {"streams": streams})
-        cublas = lazy_norm_session(model, "0", None).run(None, {"streams": streams})
-        self.assertFalse(np.array_equal(actual[0], cublas[0]), "the lazy path did not run")
+        actual = self._run_lazy_norm(lazy_norm_session(model, None, None), {"streams": streams})
         # Each pair of features adds (129/128)^2 - 130/128 = 2^-14 to the gate input, which is 0.25 in all; rounding
         # norm_scale * inject_weight to BF16 would lose these terms and give sigmoid(0).
         np.testing.assert_array_equal(actual[1][:512], np.float32(0.5625))  # BF16 sigmoid(0.25)
@@ -758,7 +773,7 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
                     attrs["reduction_scale"] = 2.0**100
                 weights = {**base, **overrides}
                 model = build_model(TP.BFLOAT16, C, H, R, False, attrs, weights=weights).SerializeToString()
-                actual = lazy_norm_session(model, None, None).run(None, {"streams": streams})
+                actual = self._run_lazy_norm(lazy_norm_session(model, None, None), {"streams": streams}, expected=False)
                 cublas = lazy_norm_session(model, "0", None).run(None, {"streams": streams})
                 for a, e in zip(actual, cublas, strict=True):
                     np.testing.assert_array_equal(a, e)
@@ -778,7 +793,7 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
             "norm_scale": base["norm_scale"].numpy(),
         }
         serialized = model.SerializeToString()
-        actual = lazy_norm_session(serialized, None, None).run(None, feeds)
+        actual = self._run_lazy_norm(lazy_norm_session(serialized, None, None), feeds, expected=False)
         for a, e in zip(actual, lazy_norm_session(serialized, "0", None).run(None, feeds), strict=True):
             np.testing.assert_array_equal(a, e)
 
@@ -807,9 +822,8 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
                 attrs = {**ATTRS, "reduction_scale": reduction_scale}
                 weights = {**base, "norm_scale": norm_scale}
                 model = build_model(TP.BFLOAT16, C, H, R, False, attrs, weights=weights).SerializeToString()
-                actual = lazy_norm_session(model, None, None).run(None, {"streams": streams})
+                actual = self._run_lazy_norm(lazy_norm_session(model, None, None), {"streams": streams})
                 cublas = lazy_norm_session(model, "0", None).run(None, {"streams": streams})
-                self.assertFalse(np.array_equal(actual[0][512:], cublas[0][512:]), "the lazy path did not run")
                 np.testing.assert_array_equal(actual[0][:256], np.float32(0.0))
                 np.testing.assert_allclose(actual[0][256:512], cublas[0][256:512], rtol=rtol, atol=atol)
                 self.assertFalse(np.isnan(actual[0]).any())
