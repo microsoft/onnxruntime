@@ -20,7 +20,7 @@
 // Thread-local reusable buffers to reduce allocation overhead across tiles.
 struct KaiTlsBuffersQgemm {
     std::vector<std::byte> lhs_packed;
-    std::vector<const std::byte*> lhs_base_table;
+    std::vector<std::byte*> lhs_base_table;
 };
 static thread_local KaiTlsBuffersQgemm g_kai_tls_qgemm;
 
@@ -165,22 +165,44 @@ ArmKleidiAI::MlasDynamicQGemmBatch(
     }
     g_kai_tls_qgemm.lhs_base_table.resize(BatchN);
     // Capture the shared batch table pointer so worker threads use the same backing storage.
-    const std::byte** tls_lhs_base = g_kai_tls_qgemm.lhs_base_table.data();
+    std::byte** tls_lhs_base = g_kai_tls_qgemm.lhs_base_table.data();
     // B batches require no packing.
     // We have already decided the matmul variant we are using before having values for M, N, and K.
-    MlasTrySimpleParallel(ThreadPool, BatchN, [&](ptrdiff_t batch_idx) {
-
-        std::byte* lhs = nullptr;
-        if (DataParams[batch_idx].Workspace && DataParams[batch_idx].WorkspaceSize >= LhsPackedStride) {
-            lhs = static_cast<std::byte*>(DataParams[batch_idx].Workspace);
-        } else {
-            lhs = &(LhsPackedData[LhsPackedStride * batch_idx]);
-        }
+    const auto lhs_buffer = [&](size_t batch_idx) {
+        const auto& params = DataParams[batch_idx];
+        return (params.Workspace && params.WorkspaceSize >= LhsPackedStride)
+                   ? static_cast<std::byte*>(params.Workspace)
+                   : LhsPackedData + LhsPackedStride * batch_idx;
+    };
+    const auto pack_lhs = [&](size_t batch_idx, size_t m_start, size_t m_count) {
+        const auto& params = DataParams[batch_idx];
         KLEIDIAI_KERNEL_LOG("kai_run_lhs_quant_pack_qai8dxp_f32"
-                            << " M=" << Shape.M << " K=" << Shape.K << " mr=" << mr << " kr=" << kr << " sr=" << sr << " m_idx_start=0");
-        kai_run_lhs_quant_pack_qai8dxp_f32(Shape.M, Shape.K, mr, kr, sr, 0, DataParams[batch_idx].A, DataParams[batch_idx].lda * sizeof(float), lhs);
-        tls_lhs_base[batch_idx] = lhs;
-    });
+                            << " M=" << m_count << " K=" << Shape.K << " mr=" << mr << " kr=" << kr << " sr=" << sr << " m_idx_start=0");
+        kai_run_lhs_quant_pack_qai8dxp_f32(
+            m_count, Shape.K, mr, kr, sr, 0,
+            params.A + m_start * params.lda, params.lda * sizeof(float),
+            tls_lhs_base[batch_idx] + kai_get_lhs_packed_offset_lhs_quant_pack_qai8dxp_f32(m_start, Shape.K, mr, kr, sr));
+    };
+    for (size_t batch_idx = 0; batch_idx < BatchN; ++batch_idx) {
+        tls_lhs_base[batch_idx] = lhs_buffer(batch_idx);
+    }
+
+    if (BatchN == 1) {
+        // Rows are quantized independently, so one matrix can be packed in blocks
+        // of whole mr-row panels without changing the packed bytes.
+        const size_t panels = MlasDivRoundup(Shape.M, mr);
+        const size_t threads = std::min(static_cast<size_t>(MlasGetMaximumThreadCount(ThreadPool)), panels);
+        const size_t rows_per_block = MlasDivRoundup(panels, threads) * mr;
+        const size_t blocks = MlasDivRoundup(Shape.M, rows_per_block);
+        MlasTrySimpleParallel(ThreadPool, static_cast<ptrdiff_t>(blocks), [&](ptrdiff_t block) {
+            const size_t m_start = static_cast<size_t>(block) * rows_per_block;
+            pack_lhs(0, m_start, std::min(rows_per_block, Shape.M - m_start));
+        });
+    } else {
+        MlasTrySimpleParallel(ThreadPool, static_cast<ptrdiff_t>(BatchN), [&](ptrdiff_t batch_idx) {
+            pack_lhs(static_cast<size_t>(batch_idx), 0, Shape.M);
+        });
+    }
 
     // Tile iteration dimensions.
     std::array<size_t, 3> dim;
