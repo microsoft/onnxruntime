@@ -341,6 +341,41 @@ class TestCalibrateMinMaxCalibrator(unittest.TestCase):
         model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset_version)])
         onnx.save(model, test_model_path)
 
+    def test_moving_average_float16_overflow(self):
+        model_dir = Path(self._tmp_model_dir.name)
+        model_path = model_dir / "moving_average.onnx"
+        graph = helper.make_graph(
+            [helper.make_node("Identity", ["input"], ["output"])],
+            "moving_average",
+            [helper.make_tensor_value_info("input", TensorProto.FLOAT16, [1, 2])],
+            [helper.make_tensor_value_info("output", TensorProto.FLOAT16, [1, 2])],
+        )
+        onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)]), model_path)
+        calibrater = create_calibrator(
+            model_path,
+            ["Identity"],
+            str(model_dir / "augmented_moving_average.onnx"),
+            extra_options={"moving_average": True, "averaging_constant": 0.25},
+        )
+        reader = TestDataReader()
+        values = np.array([[40000, 48000]], dtype=np.float16)
+        # The sum overflows float16 even though the mean is representable.
+        reader.input_data_list = [values, values]
+        calibrater.collect_data(reader)
+        low, high = calibrater.compute_data()["input"].range_value
+        np.testing.assert_array_equal(low, [40000])
+        np.testing.assert_array_equal(high, [48000])
+
+        # The difference between successive ranges also exceeds float16.
+        reader.rewind()
+        reader.input_data_list = [-values]
+        calibrater.collect_data(reader)
+        low, high = calibrater.compute_data()["input"].range_value
+        self.assertEqual(low.dtype, np.float16)
+        self.assertEqual(high.dtype, np.float16)
+        np.testing.assert_array_equal(low, [18000])
+        np.testing.assert_array_equal(high, [26000])
+
     def test_compute_data(self):
         test_model_path = Path(self._tmp_model_dir.name).joinpath("./test_model_4.onnx")
         self.construct_test_compute_data_model(test_model_path.as_posix())
