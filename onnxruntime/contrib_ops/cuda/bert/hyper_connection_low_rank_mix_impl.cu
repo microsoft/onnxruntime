@@ -3717,7 +3717,8 @@ Status LaunchHyperConnectionLowRankMixFused(const cudaDeviceProp& device_prop, c
             return LaunchFusedHc8Tc8<2048, 256>(use_pdl, stream, tensors, partial, inv_rms, down, up);
           }
         }
-        if (g.splits == 8 && (g.partial_stride & 3) == 0 && (reinterpret_cast<uintptr_t>(partial) & 15u) == 0) {
+        if (g.splits == 8 && (g.partial_stride & 3) == 0 && (reinterpret_cast<uintptr_t>(partial) & 15u) == 0 &&
+            !config.require_hc8_cluster) {
           if (config.hidden == 2560) {
             if (cudaFuncGetAttributes(&tc8_attr, HcDownTc8Hc8Kernel<true, 2560, 320>) == cudaSuccess &&
                 tc8_attr.ptxVersion >= 80) {
@@ -3730,6 +3731,10 @@ Status LaunchHyperConnectionLowRankMixFused(const cudaDeviceProp& device_prop, c
           (void)cudaGetLastError();
         }
       }
+    }
+    if (config.require_hc8_cluster) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
+                             "ORT_TEST_ONLY_HC_REQUIRE_HC8_CLUSTER=1 but the cluster kernels were not dispatched");
     }
     if (config.rows == 1) {
       return LaunchFusedRows<T, 1>(use_pdl, stream, config, tensors, g, partial, inv_rms, down, up);

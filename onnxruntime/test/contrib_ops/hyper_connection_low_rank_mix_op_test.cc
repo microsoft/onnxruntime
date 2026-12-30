@@ -368,15 +368,19 @@ TEST(HyperConnectionLowRankMixTest, FusedBFloat16Hc8DecodeRank256) {
 }
 
 // Forces each hc8 decode launch path instead of the one the GPU selects by default: the non-cluster Tc8Hc8 kernels
-// (SM80+) and the cluster Hc8Tc8 kernels (SM90+ except SM121). ORT_TEST_ONLY_HC_REQUIRE_TC8 fails a run that falls
-// back to the generic kernels. Prefill rows above the fused limit run the cuBLAS fallback on the dequantized hc8
-// weights; every path is checked against the same hc8 reference.
+// (SM80+) and the cluster Hc8Tc8 kernels (SM90+). ORT_TEST_ONLY_HC_REQUIRE_TC8 fails a run that falls back to the
+// generic kernels, ORT_TEST_ONLY_HC_REQUIRE_HC8_CLUSTER one that runs anything but the cluster kernels. Prefill rows
+// above the fused limit run the cuBLAS fallback on the dequantized hc8 weights; every path is checked against the same
+// hc8 reference.
 TEST(HyperConnectionLowRankMixTest, Hc8DecodeLaunchPathsAndCublasPrefill) {
   if (!CudaHasBF16Support()) {
     GTEST_SKIP() << "BFloat16 requires CUDA compute capability 8.0 or higher";
   }
-  const int arch = GetCudaArchitecture();
-  const bool cluster_capable = arch >= 900 && !(arch / 100 == 12 && arch % 100 >= 10);
+#if defined(HAS_SM90_OR_LATER)
+  const bool cluster_capable = GetCudaArchitecture() >= 900;
+#else
+  const bool cluster_capable = false;
+#endif
   const std::pair<int64_t, int64_t> shapes[] = {{2560, 320}, {2048, 256}};
   for (const auto& [hidden, rank] : shapes) {
     for (bool prologue : {false, true}) {
@@ -387,7 +391,8 @@ TEST(HyperConnectionLowRankMixTest, Hc8DecodeLaunchPathsAndCublasPrefill) {
         RunHc8Problem(8, hidden, rank, prologue, seed);
       }
       if (cluster_capable) {
-        ScopedEnvironmentVariables env_vars({{"ORT_HC8_NONCLUSTER", "0"}, {"ORT_TEST_ONLY_HC_REQUIRE_TC8", "1"}});
+        ScopedEnvironmentVariables env_vars({{"ORT_HC8_NONCLUSTER", "0"},
+                                             {"ORT_TEST_ONLY_HC_REQUIRE_HC8_CLUSTER", "1"}});
         RunHc8Problem(8, hidden, rank, prologue, seed);
       }
       RunHc8Problem(11, hidden, rank, prologue, seed);
