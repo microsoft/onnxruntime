@@ -37,6 +37,7 @@ bool LaunchPrepackedRows(const Params& p, cudaStream_t stream) {
   using T = nv_bfloat16;
   using Codes = PrepackedCodes;
   constexpr int kWideBlocks = RowTiles == 4 ? 2 : 3;  // per SM; the registers of four row tiles leave room for two
+  constexpr int kBlocks = RowTiles == 4 ? 1 : 2;
   const bool wide_tiles = p.n % 64 == 0;
   // Gate/up: 41.7 / 48.0 / 60.3 / 73.6 us.
   if (p.n >= 32768 && wide_tiles) {
@@ -50,7 +51,7 @@ bool LaunchPrepackedRows(const Params& p, cudaStream_t stream) {
   }
   // O 6.2 / 8.4 / 9.4 / 11.0 us, down 23.9 / 30.5 / 34.7 / 40.5 us.
   if (RowTiles > 2 && wide_tiles) return Launch<T, Codes, 8, RowTiles, 4, 1, 1>(p, stream);
-  if (p.n % 32 == 0) return Launch < T, Codes, 8, RowTiles, 2, 1, RowTiles == 4 ? 1 : 2 > (p, stream);
+  if (p.n % 32 == 0) return Launch<T, Codes, 8, RowTiles, 2, 1, kBlocks>(p, stream);
   return RowTiles > 2 ? Launch<T, Codes, 8, RowTiles, 1, 1, 2>(p, stream)
                       : Launch<T, Codes, 8, RowTiles, 1, 4, 2>(p, stream);
 }

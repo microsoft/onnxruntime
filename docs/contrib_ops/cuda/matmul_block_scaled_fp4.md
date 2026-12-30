@@ -105,26 +105,26 @@ words = codes.view("<u4").reshape(N // 4, 4, K // 128, 16).transpose(0, 2, 1, 3)
 prepacked = (spread(words & 0xFFFF) | spread(words >> 16) << 2).reshape(N, K // 8).view("u1")
 ```
 
-H200, a layer of a 6656-wide model (weights streamed from DRAM), all projections together:
+H200, the four projections of a layer with 6656 columns (q/k/v 6656 to 8704, o 4096 to 6656, gate/up 6656 to 2 x 19968 with
+SwiGLU, down 19968 to 6656), BF16, weights streamed from DRAM:
 
 | Rows | default order | prepacked | INT4, blocks of 32 |
 | ---: | ---: | ---: | ---: |
-| 8 | 103 us | 86 us | 85 us |
-| 16 | 122 us | 103 us | 104 us |
+| 8 | 111 us | 89 us | 91 us |
+| 16 | 133 us | 113 us | 107 us |
 
-The decoded weights are identical, and the sums are rounded in another order. Devices with less memory bandwidth per compute
-read as many bytes in both orders. Prepacked
-weights with FP16 activations, or with more than 32 rows, are dequantized as in the default order. The general GEMV of
-section 4 and the native SM120 path do not support them.
+The decoded weights are identical, and the sums are rounded in another order. Both orders read the same number of bytes, so
+the gain is smaller on GPUs that wait for their memory. Prepacked weights with FP16 activations, with a bias or with more than
+128 rows are dequantized as in the default order. The general GEMV of section 4 and the native SM120 path do not support them.
 
 ---
 
 ## 3. Dispatch Chain
 
 `MatMulBlockQuantizedFp4Weight::ComputeImpl` tries the cheapest applicable path first. Before all of them comes the
-tensor-core decode kernel (matmul_block_scaled_fp4_decode.cuh) for `M <= 16`, or `M <= 32` with prepacked weights and BF16
-activations, on SM80 and later with `K % 128 == 0`, `N % 16 == 0` and no bias; `ORT_FP4_DECODE_GEMV=0` turns it off for
-weights in the default order. Then:
+tensor-core decode kernel (matmul_block_scaled_fp4_decode.cuh) for `M <= 16`, or with prepacked weights and BF16 activations
+for `M <= 128` in passes of up to 32 rows, on SM80 and later with `K % 128 == 0`, `N % 16 == 0` and no bias;
+`ORT_FP4_DECODE_GEMV=0` turns it off for weights in the default order. Then:
 
 ```mermaid
 flowchart TD
