@@ -211,25 +211,89 @@ std::string BuildInt8MatMulNBitsModel(int64_t n, int64_t k, const std::vector<ui
 }  // namespace
 
 #if USE_FPA_INTB_GEMM
-TEST(MatMulNBitsFpAIntBLayout, W8A8PreservesNonFiniteProjection) {
-  if (GetCudaArchitecture() != 1200 && GetCudaArchitecture() != 890) {
-    GTEST_SKIP() << "W8A8 prefill requires SM 12.0 or SM 8.9";
-  }
-  auto ep = DefaultCudaExecutionProvider();
-  if (!ep) GTEST_SKIP() << "CUDA EP is unavailable";
+namespace {
 
-  constexpr int64_t kRows = 512;
+constexpr int64_t kW8A8Rows = 512;
+
+// Runs A[512, kK] through an 8-bit node with block size 32 on the W8A8 route, with cuBLAS and, on SM 12.x, with the
+// fused kernel. ORT_FPA_INTB_W8A8_MIN_M turns the route on for every device. Finite outputs may differ from `expected`
+// by rel_error; NaN and infinities have to match.
+template <typename T>
+void ExpectW8A8Output(const std::vector<T>& a, const std::vector<uint8_t>& b, const std::vector<T>& scales,
+                      const std::vector<T>& expected, float rel_error) {
+  constexpr int64_t kBlockSize = 32;
+  for (const bool fused : {false, true}) {
+    if (fused && GetCudaArchitecture() / 100 != 12) {
+      continue;
+    }
+    SCOPED_TRACE(fused ? "fused" : "cuBLAS");
+    OpTester test("MatMulNBits", 1, kMSDomain);
+    test.AddAttribute<int64_t>("K", kK);
+    test.AddAttribute<int64_t>("N", kN);
+    test.AddAttribute<int64_t>("block_size", kBlockSize);
+    test.AddAttribute<int64_t>("bits", 8);
+    test.AddInput<T>("A", {kW8A8Rows, kK}, a);
+    test.AddInput<uint8_t>("B", {kN, kK / kBlockSize, kBlockSize}, b, true);
+    test.AddInput<T>("scales", {kN, kK / kBlockSize}, scales, true);
+    test.AddOutput<T>("Y", {kW8A8Rows, kN}, expected);
+    test.SetCustomOutputVerifier([](const std::vector<OrtValue>&, const std::string&) {});  // compared below
+
+    SessionOptions options;
+    ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBGemm, "1"));
+    ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsCudaMatMulNBitsW8A8Prefill, "1"));
+    ScopedEnvironmentVariables env{EnvVarMap{{"ORT_FPA_INTB_W8A8_MIN_M", std::to_string(kW8A8Rows)},
+                                             {"ORT_FPA_INTB_W8A8_FUSED", fused ? "1" : "0"},
+                                             {"ORT_FPA_INTB_DEBUG", "1"}}};
+    std::vector<std::unique_ptr<IExecutionProvider>> eps;
+    eps.emplace_back(DefaultCudaExecutionProvider());
+    test.Config(options);
+    test.ConfigEps(std::move(eps));
+    testing::internal::CaptureStdout();
+    test.RunWithConfig();
+    const std::string receipts = testing::internal::GetCapturedStdout();
+    const auto printed = [&](const char* text) { return receipts.find(text) != std::string::npos; };
+    EXPECT_TRUE(printed("kernel=w8a8_int8_tc")) << receipts;
+    // A build without code for the device runs cuBLAS in both cases.
+    const bool no_fused_kernel = printed("no fused kernel in this build");
+#if defined(HAS_SM120_OR_LATER)
+    EXPECT_FALSE(no_fused_kernel && GetCudaArchitecture() == 1200) << receipts;
+#endif
+    EXPECT_EQ(printed("kernel=w8a8_int8_tc fused"), fused && !no_fused_kernel) << receipts;
+
+    const std::vector<OrtValue> fetches = test.GetFetches();
+    ASSERT_EQ(fetches.size(), 1u);
+    const T* actual = fetches[0].Get<Tensor>().Data<T>();
+    size_t mismatches = 0;
+    for (size_t i = 0; i < expected.size(); ++i) {
+      const float want = expected[i].ToFloat();
+      const float got = actual[i].ToFloat();
+      const bool same = std::isnan(want)   ? std::isnan(got)
+                        : std::isinf(want) ? got == want
+                                           : std::abs(got - want) <= rel_error * std::abs(want);
+      if (!same && ++mismatches <= 8) {
+        ADD_FAILURE() << "row " << i / kN << " column " << i % kN << ": expected " << want << ", got " << got;
+      }
+    }
+    EXPECT_EQ(mismatches, 0u);
+  }
+}
+
+// A weight of 8 * overflowing_scale is infinite in T although the scale is finite.
+template <typename T>
+void TestW8A8NonFiniteProjection(float overflowing_scale) {
+  constexpr int64_t kRows = kW8A8Rows;
   constexpr int64_t kBlockSize = 32;
   constexpr int64_t kGroups = kK / kBlockSize;
-  const MLFloat16 zero(0.0f);
-  const MLFloat16 nan(std::numeric_limits<float>::quiet_NaN());
-  const MLFloat16 inf(std::numeric_limits<float>::infinity());
-  std::vector<MLFloat16> a(kRows * kK, zero);
+  const T zero(0.0f);
+  const T nan(std::numeric_limits<float>::quiet_NaN());
+  const T inf(std::numeric_limits<float>::infinity());
+  std::vector<T> a(kRows * kK, zero);
   std::fill_n(a.begin(), kK, nan);
   a[kK] = nan;
   // The large activation has zero weight in ordinary columns; the unit activations are rounded away by W8A8.
-  std::fill_n(a.begin() + 2 * kK, kBlockSize, MLFloat16(1.0f));
-  a[2 * kK] = MLFloat16(1024.0f);
+  std::fill_n(a.begin() + 2 * kK, kBlockSize, T(1.0f));
+  a[2 * kK] = T(1024.0f);
   a[3 * kK] = a[3 * kK + 1] = inf;
   a[4 * kK + 1] = inf;
   std::vector<uint8_t> b(kN * kK, 136);
@@ -239,43 +303,84 @@ TEST(MatMulNBitsFpAIntBLayout, W8A8PreservesNonFiniteProjection) {
   // Column 1 gives the two infinite activations opposite signs; columns 4 and 5 have infinite weights.
   b[kK] = b[4 * kK] = b[5 * kK] = 136;
   b[kK + 1] = 120;
-  std::vector<MLFloat16> scales(kN * kGroups, MLFloat16(1.0f));
+  std::vector<T> scales(kN * kGroups, T(1.0f));
   std::fill_n(scales.begin() + 2 * kGroups, kGroups, nan);
   scales[3 * kGroups + 2] = nan;
   scales[4 * kGroups] = inf;
-  scales[5 * kGroups] = MLFloat16(16384.0f);
-  std::vector<MLFloat16> expected(kRows * kN, zero);
+  scales[5 * kGroups] = T(overflowing_scale);
+  std::vector<T> expected(kRows * kN, zero);
   std::fill_n(expected.begin(), 2 * kN, nan);
   for (int64_t row = 2; row < kRows; ++row) {
     std::fill_n(expected.begin() + row * kN + 2, 4, nan);
   }
-  expected[2 * kN + 1] = MLFloat16(8192.0f);
+  expected[2 * kN + 1] = T(8192.0f);
   expected[2 * kN + 4] = expected[2 * kN + 5] = inf;
   std::fill_n(expected.begin() + 3 * kN, kN, nan);
   std::fill_n(expected.begin() + 4 * kN, kN, inf);
-  expected[4 * kN + 1] = MLFloat16(-std::numeric_limits<float>::infinity());
+  expected[4 * kN + 1] = T(-std::numeric_limits<float>::infinity());
   std::fill_n(expected.begin() + 4 * kN + 2, 4, nan);
+  ExpectW8A8Output<T>(a, b, scales, expected, 0.0f);
+}
 
-  OpTester test("MatMulNBits", 1, kMSDomain);
-  test.AddAttribute<int64_t>("K", kK);
-  test.AddAttribute<int64_t>("N", kN);
-  test.AddAttribute<int64_t>("block_size", kBlockSize);
-  test.AddAttribute<int64_t>("bits", 8);
-  test.AddInput<MLFloat16>("A", {kRows, kK}, a);
-  test.AddInput<uint8_t>("B", {kN, kK / kBlockSize, kBlockSize}, b, true);
-  test.AddInput<MLFloat16>("scales", {kN, kK / kBlockSize}, scales, true);
-  test.AddOutput<MLFloat16>("Y", {kRows, kN}, expected);
+}  // namespace
 
-  SessionOptions options;
-  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
-  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBGemm, "1"));
-  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsCudaMatMulNBitsW8A8Prefill, "1"));
-  ScopedEnvironmentVariables env{EnvVarMap{{"ORT_FPA_INTB_W8A8_MIN_M", "512"}}};
-  std::vector<std::unique_ptr<IExecutionProvider>> eps;
-  eps.emplace_back(std::move(ep));
-  test.Config(options);
-  test.ConfigEps(std::move(eps));
-  test.RunWithConfig();
+TEST(MatMulNBitsFpAIntBLayout, W8A8PreservesNonFiniteProjection) {
+  if (!HasCudaEnvironment(800)) GTEST_SKIP() << "fpA_intB W8A8 test requires SM80+";
+  TestW8A8NonFiniteProjection<MLFloat16>(16384.0f);
+  TestW8A8NonFiniteProjection<BFloat16>(0x1p126f);
+}
+
+// BF16 rows and columns whose maxima are near both ends of the FP32 range. Their scales are finite, but 127 / maximum
+// overflows for the smallest maxima, and the INT32 sum times a large row scale does even where the column scale brings
+// the result back into range. NaN and infinite rows and columns stay what they are next to them.
+TEST(MatMulNBitsFpAIntBLayout, W8A8KeepsFiniteBf16ResultsOfExtremeScales) {
+  if (!HasCudaEnvironment(800)) GTEST_SKIP() << "fpA_intB W8A8 test requires SM80+";
+  constexpr int64_t kBlockSize = 32;
+  constexpr int64_t kGroups = kK / kBlockSize;
+  constexpr float kNan = std::numeric_limits<float>::quiet_NaN();
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  const std::array<int, 7> row_exponents{0, 120, 110, 100, -100, -124, -131};
+  const std::array<int, 7> column_exponents{0, -120, -110, -130, 100, 110, 120};
+
+  std::vector<BFloat16> a(kW8A8Rows * kK);
+  for (int64_t row = 0; row < kW8A8Rows; ++row) {
+    const int exponent = row_exponents[static_cast<size_t>(row) % row_exponents.size()];
+    for (int64_t k = 0; k < kK; ++k) {
+      a[row * kK + k] = BFloat16(std::ldexp(k % 2 == 0 ? 1.0f : 0.25f, exponent));
+    }
+  }
+  a[(kW8A8Rows - 2) * kK + 5] = BFloat16(kNan);
+  a[(kW8A8Rows - 1) * kK + 5] = BFloat16(kInf);
+
+  // Weights of 8 or -8 times a power of two. In every eighth column they alternate, so that finite rows give 0.
+  std::vector<uint8_t> b(kN * kK);
+  std::vector<BFloat16> scales(kN * kGroups);
+  for (int64_t column = 0; column < kN; ++column) {
+    const int exponent = column_exponents[static_cast<size_t>(column) % column_exponents.size()];
+    std::fill_n(scales.begin() + column * kGroups, kGroups, BFloat16(std::ldexp(1.0f, exponent - 3)));
+    for (int64_t k = 0; k < kK; ++k) {
+      const bool negative = column % 8 == 7 ? k % 4 >= 2 : column % 3 == 1;
+      b[column * kK + k] = negative ? 120 : 136;
+    }
+  }
+  scales[(kN - 3) * kGroups + 1] = BFloat16(kNan);
+  scales[(kN - 2) * kGroups + 1] = BFloat16(kInf);
+
+  std::vector<BFloat16> expected(kW8A8Rows * kN);
+  for (int64_t row = 0; row < kW8A8Rows; ++row) {
+    for (int64_t column = 0; column < kN; ++column) {
+      double sum = 0.0;
+      for (int64_t k = 0; k < kK; ++k) {
+        sum += static_cast<double>(a[row * kK + k].ToFloat()) *
+               ((b[column * kK + k] - 128) * static_cast<double>(scales[column * kGroups + k / kBlockSize].ToFloat()));
+      }
+      const bool overflow = std::abs(sum) > std::numeric_limits<float>::max();
+      expected[row * kN + column] = BFloat16(overflow ? std::copysign(kInf, static_cast<float>(sum > 0 ? 1 : -1))
+                                                      : static_cast<float>(sum));
+    }
+  }
+  // INT8 rounds the values of a quarter of the maximum by 0.8%, and BF16 the result by up to 0.4%.
+  ExpectW8A8Output<BFloat16>(a, b, scales, expected, 0.01f);
 }
 #endif
 

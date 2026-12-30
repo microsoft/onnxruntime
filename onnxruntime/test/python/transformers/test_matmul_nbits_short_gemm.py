@@ -486,10 +486,31 @@ def _w8a8_fused_worker():
                     a = _bf16_values(rng.standard_normal((m, k)))[0]
                     a[m // 2] = 0
                     np.testing.assert_array_equal(fused.run(None, {"A": a})[0], reference.run(None, {"A": a})[0])
+
+    # BF16 rows and columns with maxima from subnormal to nearly infinite, next to zero, infinite and NaN ones.
+    n, k, m = 320, 512, 700
+    blocks = k // BLOCK_SIZE
+    nibbles = rng.integers(0, 16, (n, blocks, BLOCK_SIZE), dtype=np.uint8)
+    bytes4 = nibbles[..., ::2] | (nibbles[..., 1::2] << 4)
+    scales = np.ldexp(rng.uniform(0.5, 1.0, (n, blocks)), rng.integers(-130, 123, (n, 1)))
+    scales[0], scales[1, 1], scales[2, 2] = 0, np.inf, np.nan
+    scales, scale_bits = _bf16_values(scales)
+    a = _bf16_values(np.ldexp(rng.standard_normal((m, k)), rng.integers(-133, 124, (m, 1))))[0]
+    a[0], a[1, 1], a[2, 2] = 0, -np.inf, np.nan
+    for label, weights, bits, option in (("int8", nibbles + 120, 8, "1"), ("int4", bytes4, 4, "2")):
+        print(f"CASE wide {label}", flush=True)
+        reference = create("0", n, k, nibbles + 120, scale_bits, 0, "1").run(None, {"A": a})[0]
+        fused = create("1", n, k, weights, scale_bits, 0, option, bits=bits).run(None, {"A": a})[0]
+        np.testing.assert_array_equal(fused, reference)
+    # An output whose terms cannot add up to more than FP32 holds is finite.
+    with np.errstate(invalid="ignore"):
+        dequantized = (nibbles.astype(np.float64).reshape(n, k) - 8) * np.repeat(scales, BLOCK_SIZE, axis=1)
+        largest = np.abs(a.astype(np.float64)) @ np.abs(dequantized).T
+        assert np.isfinite(reference[largest < 2.0**126]).all()
+
     # 4-bit weights do not take the route without the option value "2".
     print("CASE int4 option 1", flush=True)
-    session = create("1", *common[0], bytes4, *common[1], "1", bits=4, **common[2])
-    session.run(None, {"A": a})
+    create("1", n, k, bytes4, scale_bits, 0, "1", bits=4).run(None, {"A": a})
     print("DONE", flush=True)
 
 
@@ -595,11 +616,11 @@ class TestMatMulNBitsW8A8Prefill(unittest.TestCase):
             self.skipTest("requires an SM 12.x CUDA device")
         self.assertIn("DONE", result.stdout)
         cases = result.stdout.split("CASE ")[1:]
-        self.assertEqual(len(cases), 4 * len(W8A8_FUSED_SHAPES) + 1)
-        for case, (_, _, rows) in zip(cases[:-1], [s for s in W8A8_FUSED_SHAPES for _ in range(4)], strict=True):
+        row_counts = [len(rows) for _, _, rows in W8A8_FUSED_SHAPES for _ in range(4)] + [1, 1]
+        for case, runs in zip(cases[:-1], row_counts, strict=True):
             # One receipt of each route per row count.
-            self.assertEqual(case.count(W8A8_FUSED_RECEIPT), len(rows), case)
-            self.assertEqual(case.count(W8A8_RECEIPT), 2 * len(rows), case)
+            self.assertEqual(case.count(W8A8_FUSED_RECEIPT), runs, case)
+            self.assertEqual(case.count(W8A8_RECEIPT), 2 * runs, case)
         self.assertNotIn(W8A8_RECEIPT, cases[-1])
 
     def _run_w8a8_cases(self, worker_arg, min_m, cases):

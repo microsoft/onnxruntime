@@ -22,9 +22,10 @@ namespace {
 using common::LoadGlobal32;
 using common::StoreGlobal32;
 using fpA_intB_gemv::dequant::Convert;
+using fpA_intB_gemv::dequant::Int8Range;
 using fpA_intB_gemv::dequant::LoadWeights;
-using fpA_intB_gemv::dequant::QuantizeFloatToInt8;
 using fpA_intB_gemv::dequant::RequantChunkToInt8x16;
+using fpA_intB_gemv::dequant::RowScale;
 using fpA_intB_gemv::dequant::WordMaxAbsSigned;
 
 constexpr int kWarpRows = 64;     // rows and columns of the output a warp computes at a time
@@ -171,13 +172,13 @@ __global__ void __launch_bounds__(kQuantizeThreads) QuantizeWeightsKernel(Kernel
     const float rounded = Convert<T>::Round(column_max);
     args.column_scales[column] = isfinite(rounded) ? column_max * (1.0f / 127.0f) : rounded;
   }
-  const float inverse = column_max > 0.0f && isfinite(column_max) ? 127.0f / column_max : 0.0f;
+  const Int8Range range(column_max);
 
   int8_t* target = args.weights_i8 + PieceOffset(column / kTileColumns, 0, steps, kColumnPieceBytes) +
                    (column % kTileColumns >> 3) * kUnitBytes + lane * 16;
   const auto store = [&](int step, const uint4& codes, float scale) {
     *reinterpret_cast<uint4*>(target + static_cast<size_t>(step) * kColumnPieceBytes) =
-        RequantChunkToInt8x16(codes, inverse != 0.0f ? scale * inverse : 0.0f);
+        RequantChunkToInt8x16(codes, range.inverse != 0.0f ? range(scale) : 0.0f);
   };
   if (cache) {
 #pragma unroll
@@ -200,22 +201,15 @@ __device__ __forceinline__ uint32_t MaxU16x2(uint32_t a, uint32_t b) {
   return result;
 }
 
-// round(value * inverse) of four values as INT8. For |x| <= 2^22, x + 1.5 * 2^23 rounds x to an integer, ties to even,
-// and has its two's complement in the low bits. The inverse of a maximum below 127 / FLT_MAX is infinite; those products
-// need the clamp.
+// Four values as INT8 codes. For |x| <= 2^22, x + 1.5 * 2^23 rounds x to an integer, ties to even, and has its two's
+// complement in the low bits.
 template <typename T>
-__device__ __forceinline__ uint32_t QuantizeRowValues(uint32_t values01, uint32_t values23, float inverse) {
-  const float products[4] = {__fmul_rn(Convert<T>::ToFloat(static_cast<uint16_t>(values01 & 0xFFFFu)), inverse),
-                             __fmul_rn(Convert<T>::ToFloat(static_cast<uint16_t>(values01 >> 16)), inverse),
-                             __fmul_rn(Convert<T>::ToFloat(static_cast<uint16_t>(values23 & 0xFFFFu)), inverse),
-                             __fmul_rn(Convert<T>::ToFloat(static_cast<uint16_t>(values23 >> 16)), inverse)};
-  uint32_t codes[4];
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    codes[i] = isfinite(inverse) ? __float_as_uint(__fadd_rn(products[i], 12582912.0f))
-                                 : static_cast<uint32_t>(QuantizeFloatToInt8(products[i]));
-  }
-  return __byte_perm(__byte_perm(codes[0], codes[1], 0x0040), __byte_perm(codes[2], codes[3], 0x0040), 0x5410);
+__device__ __forceinline__ uint32_t QuantizeRowValues(uint32_t values01, uint32_t values23, const Int8Range& range) {
+  const auto code = [&](uint32_t bits) {
+    return __float_as_uint(__fadd_rn(range(Convert<T>::ToFloat(static_cast<uint16_t>(bits))), 12582912.0f));
+  };
+  return __byte_perm(__byte_perm(code(values01 & 0xFFFFu), code(values01 >> 16), 0x0040),
+                     __byte_perm(code(values23 & 0xFFFFu), code(values23 >> 16), 0x0040), 0x5410);
 }
 
 // Rows to one INT8 scale per row. A block handles 16 rows: lane = (row pair, 16 values), warp = K step. The values and
@@ -294,15 +288,13 @@ __global__ void __launch_bounds__(kQuantizeThreads) QuantizeRowsKernel(KernelArg
   for (int i = 0; i < kWarpStride; ++i) {
     magnitudes = MaxU16x2(magnitudes, warp_magnitudes[i][row_in_block]);
   }
-  float inverse[2];
-#pragma unroll
-  for (int half = 0; half < 2; ++half) {
-    const float row_max = Convert<T>::ToFloat(static_cast<uint16_t>((magnitudes >> (16 * half)) & 0xFFFFu));
-    if (warp == 0 && chunk == 0) {
-      args.row_scales[first_row + row_in_block + 8 * half] = row_max * (1.0f / 127.0f);
-    }
-    inverse[half] = row_max > 0.0f && isfinite(row_max) ? 127.0f / row_max : 0.0f;
+  const float row_max[2] = {Convert<T>::ToFloat(static_cast<uint16_t>(magnitudes & 0xFFFFu)),
+                            Convert<T>::ToFloat(static_cast<uint16_t>(magnitudes >> 16))};
+  if (warp == 0 && chunk == 0) {
+    args.row_scales[first_row + row_in_block] = row_max[0] * (1.0f / 127.0f);
+    args.row_scales[first_row + row_in_block + 8] = row_max[1] * (1.0f / 127.0f);
   }
+  const Int8Range ranges[2] = {Int8Range(row_max[0]), Int8Range(row_max[1])};
 
   int8_t* target = args.rows_i8 + PieceOffset(first_row / kTileRows, 0, steps, kRowPieceBytes) +
                    (first_row % kTileRows >> 4) * 2 * kUnitBytes + lane * 16;
@@ -310,10 +302,10 @@ __global__ void __launch_bounds__(kQuantizeThreads) QuantizeRowsKernel(KernelArg
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
       *reinterpret_cast<uint4*>(target + static_cast<size_t>(step) * kRowPieceBytes + h * kUnitBytes) =
-          make_uint4(QuantizeRowValues<T>(words[0][4 * h], words[0][4 * h + 1], inverse[0]),
-                     QuantizeRowValues<T>(words[1][4 * h], words[1][4 * h + 1], inverse[1]),
-                     QuantizeRowValues<T>(words[0][4 * h + 2], words[0][4 * h + 3], inverse[0]),
-                     QuantizeRowValues<T>(words[1][4 * h + 2], words[1][4 * h + 3], inverse[1]));
+          make_uint4(QuantizeRowValues<T>(words[0][4 * h], words[0][4 * h + 1], ranges[0]),
+                     QuantizeRowValues<T>(words[1][4 * h], words[1][4 * h + 1], ranges[1]),
+                     QuantizeRowValues<T>(words[0][4 * h + 2], words[0][4 * h + 3], ranges[0]),
+                     QuantizeRowValues<T>(words[1][4 * h + 2], words[1][4 * h + 3], ranges[1]));
     }
   };
   if constexpr (CachedSteps > 0) {
@@ -730,14 +722,14 @@ __global__ void __launch_bounds__(kThreads, 1) MultiplyKernel(KernelArgs args) {
       const int m = half_tile >> 1;
       const int half = half_tile & 1;
       const int row = first_row + half_tile * 8 + (lane >> 2);
-      const float row_scale = row_scales[half_tile];
-      finite = finite && (row >= args.num_rows || isfinite(row_scale));
+      const RowScale scale_sum(row_scales[half_tile]);
+      finite = finite && (row >= args.num_rows || isfinite(row_scales[half_tile]));
       T* target = static_cast<T*>(args.output) + static_cast<size_t>(row) * args.n + first_column;
       uint32_t pairs[kWarpColumns / 8];
 #pragma unroll
       for (int c = 0; c < kWarpColumns / 8; ++c) {
-        pairs[c] = Convert<T>::Pack(static_cast<float>(sums[m][c][2 * half]) * row_scale * column_scales[c].x,
-                                    static_cast<float>(sums[m][c][2 * half + 1]) * row_scale * column_scales[c].y);
+        pairs[c] = Convert<T>::Pack(scale_sum(sums[m][c][2 * half], column_scales[c].x),
+                                    scale_sum(sums[m][c][2 * half + 1], column_scales[c].y));
       }
       // Lane `part` gets tiles 2 * part and 2 * part + 1.
 #pragma unroll

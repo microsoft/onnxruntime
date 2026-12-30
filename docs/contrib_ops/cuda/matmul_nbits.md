@@ -1214,6 +1214,12 @@ for one INT8 scale per output column and one per row:
 3. `Y = float(sum) * row_scale * column_scale`, rounded once. The INT32 sums are
    exact for `K <= 133144`.
 
+No finite result is lost to an intermediate value, also at the ends of the BF16
+range: a row scale of `2^96` or more is multiplied last, because `sum * row_scale`
+could overflow before a small column scale brings the product back, and rows and
+columns with a maximum below `2^-64` are multiplied by `2^64` before
+`127 / maximum` is computed.
+
 **Eligibility.** Symmetric weights in the SM80 layout, no bias, `N % 16 == 0`,
 `K % 64 == 0`, `M >= 512` (`ORT_FPA_INTB_W8A8_MIN_M`; the default is off on SM 12.1
 and other devices). INT8 activations have to be allowed: `accuracy_level = 4`, or
@@ -1423,6 +1429,14 @@ present. `ComputeInternal` then:
   `Fp8PrefillOptionAcceptsOnlyZeroOrOne` checks the option validation, and
   `MatMulNBitsWorkspace.Fp8PrefillScratchAgreementAcrossLevels` (CUDA EP internal tests)
   that the Level-1 estimate, the Level-2 declaration and the runtime request agree.
+- W8A8 prefill (§6.10): `TestMatMulNBitsW8A8Prefill` in
+  [test_matmul_nbits_short_gemm.py](../../../onnxruntime/test/python/transformers/test_matmul_nbits_short_gemm.py)
+  checks by the `ORT_FPA_INTB_DEBUG` output which kernel runs for each option value, at
+  511 and 512 rows and with tensors at offsets of 2 to 32 bytes, and that the fused
+  kernel returns the bits of the cuBLAS route (SM 12.x). `MatMulNBitsFpAIntBLayout.W8A8*`
+  covers BF16 scales near both ends of the range, infinities and NaN, and
+  `MatMulNBitsWorkspace.*W8A8*` (CUDA EP internal tests) the estimates.
+  `ORT_FPA_INTB_W8A8_MIN_M` lets the cuBLAS route run on every SM 8.0+ device.
 - GEMV profiling baselines and methodology are recorded in
   [qmoe_gemv_experiments.md](qmoe_gemv_experiments.md) and, for small-`M`
   MatMulNBits GEMV, in
