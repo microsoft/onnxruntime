@@ -416,12 +416,6 @@ Status Lstm::ComputeStepwise(ComputeContext& context) const {
     return context.RunProgram(prog);
   };
 
-  // Check if the cell program would exceed storage buffer limits (max 10).
-  // Base bindings: x, w, r, h_prev, c_prev (5 inputs) + h_new, c_new (2 outputs) = 7.
-  int cell_bindings = 7 + (B != nullptr ? 1 : 0) + (P != nullptr ? 1 : 0) + (has_seq_lens ? 1 : 0) + (has_Y ? 1 : 0);
-  bool split_y = (cell_bindings > 10) && has_Y;
-  bool cell_has_Y = has_Y && !split_y;
-
   for (int dir = 0; dir < num_directions; dir++) {
     std::string fa = ActivationToWgslFn(activations_[dir * 3 + 0]);
     std::string ga = ActivationToWgslFn(activations_[dir * 3 + 1]);
@@ -434,6 +428,16 @@ Status Lstm::ComputeStepwise(ComputeContext& context) const {
     Tensor C_a = context.CreateGPUTensor(state_dtype, state_shape);
     Tensor H_b = context.CreateGPUTensor(state_dtype, state_shape);
     Tensor C_b = context.CreateGPUTensor(state_dtype, state_shape);
+
+    // Reserve both pairs of state buffers and all segments of the optional sequence output.
+    const auto& limits = context.DeviceLimits();
+    const auto segments = [&limits](const Tensor* tensor) -> uint64_t {
+      return tensor ? GetStorageBufferSegmentCount(tensor->SizeInBytes(), limits.maxStorageBufferBindingSize) : 0;
+    };
+    const uint64_t cell_bindings = segments(X) + segments(W) + segments(R) + 4 * segments(&H_a) +
+                                   segments(B) + segments(P) + segments(sequence_lens) + segments(Y);
+    const bool split_y = has_Y && cell_bindings > limits.maxStorageBuffersPerShaderStage;
+    const bool cell_has_Y = has_Y && !split_y;
 
     // Initialize H_a / C_a with zeros or initial state
     if (initial_h != nullptr) {

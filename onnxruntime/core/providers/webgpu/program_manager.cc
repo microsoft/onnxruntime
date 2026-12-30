@@ -112,12 +112,13 @@ Status ProgramManager::NormalizeDispatchGroupSize(uint32_t& x, uint32_t& y, uint
   return detail::NormalizeDispatchGroupSize(x, y, z, webgpu_context_.DeviceLimits().maxComputeWorkgroupsPerDimension);
 }
 
-Status ProgramManager::CalculateSegmentsForInputsAndOutputs(const ProgramBase& program, std::vector<uint32_t>& inputs_segments, std::vector<uint32_t>& outputs_segments) const {
+uint64_t ProgramManager::CalculateSegmentsForInputsAndOutputs(const ProgramBase& program, std::vector<uint32_t>& inputs_segments, std::vector<uint32_t>& outputs_segments) const {
   inputs_segments.resize(program.Inputs().size(), 0);
   outputs_segments.resize(program.Outputs().size(), 0);
 
   const uint64_t maxStorageBufferBindingSize = webgpu_context_.DeviceLimits().maxStorageBufferBindingSize;
 
+  uint64_t bindings = 0;
   // Inputs
   for (size_t i = 0; i < program.Inputs().size(); ++i) {
     if (program.InputBufferOwner(i) != i) {
@@ -126,6 +127,7 @@ Status ProgramManager::CalculateSegmentsForInputsAndOutputs(const ProgramBase& p
     const auto& input = program.Inputs()[i];
     inputs_segments[i] =
         input.tensor ? GetStorageBufferSegmentCount(input.tensor->SizeInBytes(), maxStorageBufferBindingSize) : 1;
+    bindings += inputs_segments[i];
   }
   // Outputs
   for (size_t i = 0; i < program.Outputs().size(); ++i) {
@@ -135,8 +137,9 @@ Status ProgramManager::CalculateSegmentsForInputsAndOutputs(const ProgramBase& p
     const auto& output = program.Outputs()[i];
     outputs_segments[i] =
         output.tensor ? GetStorageBufferSegmentCount(output.tensor->SizeInBytes(), maxStorageBufferBindingSize) : 1;
+    bindings += outputs_segments[i];
   }
-  return Status::OK();
+  return bindings;
 }
 
 namespace {
