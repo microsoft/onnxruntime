@@ -576,24 +576,25 @@ TEST(MoeExpertCountingTest, CudaQMoEPackedIntGemv) {
   }
 }
 
-#if defined(USE_FP8_QMOE)
-// Up to 8 FP8 rows run whole experts in a fused kernel and return before the other routes.
-TEST(MoeExpertCountingTest, CudaQMoEFusedFp8) {
+// Up to 8 FP8 rows and, on SM 12.x, NVFP4 prompts run whole experts in fused kernels and return before the other routes.
+void TestFusedQMoECounting(bool nvfp4) {
   auto provider = DefaultCudaExecutionProvider();
   if (!provider) {
     GTEST_SKIP() << "CUDA execution provider is unavailable.";
   }
-  if (GetCudaArchitecture() < 800) {
-    GTEST_SKIP() << "The fused kernel requires compute capability 8.0 or newer.";
+  if (GetCudaArchitecture() < (nvfp4 ? 1200 : 800)) {
+    GTEST_SKIP() << "The fused kernel requires compute capability " << (nvfp4 ? "12.0" : "8.0") << " or newer.";
   }
   if (provider->GetOrtEp() != nullptr) {
     GTEST_SKIP() << "MoE expert counting is not supported by the CUDA plugin execution provider.";
   }
-  ScopedEnvironmentVariables env_vars{{{"ORT_ENABLE_QMOE_KERNEL_DEBUG_INFO", "1"}}};
+  ScopedEnvironmentVariables env_vars{
+      {{"ORT_ENABLE_QMOE_KERNEL_DEBUG_INFO", "1"}, {"ORT_ENABLE_NVFP4_FUSED_PREFILL", "1"}}};
   auto options = CountingOptions();
   ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
 
-  constexpr int64_t rows = 4, hidden = 2048, inter = 512, block_size = 16;
+  const int64_t rows = nvfp4 ? 64 : 4;
+  constexpr int64_t hidden = 2048, inter = 512, block_size = 16;
   ModelProto model;
   model.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
   auto* opset = model.add_opset_import();
@@ -604,12 +605,20 @@ TEST(MoeExpertCountingTest, CudaQMoEFusedFp8) {
   SetValue(*graph.add_input(), "input", TensorProto_DataType_FLOAT16, {rows, hidden});
   SetValue(*graph.add_input(), "router", TensorProto_DataType_FLOAT16, {rows, kExperts});
   SetValue(*graph.add_output(), "output", TensorProto_DataType_FLOAT16, {rows, hidden});
-  // The blocks of FP8 weights span block_size rows as well.
-  const auto scale_type = TensorProto_DataType_FLOAT16;
-  AddZeroInitializer(graph, "w1", TensorProto_DataType_FLOAT8E4M3FN, {kExperts, 2 * inter, hidden}, 1);
-  AddZeroInitializer(graph, "w2", TensorProto_DataType_FLOAT8E4M3FN, {kExperts, hidden, inter}, 1);
-  AddZeroInitializer(graph, "s1", scale_type, {kExperts, 2 * inter / block_size, hidden / block_size}, 2);
-  AddZeroInitializer(graph, "s2", scale_type, {kExperts, hidden / block_size, inter / block_size}, 2);
+  if (nvfp4) {
+    const auto scale_type = TensorProto_DataType_FLOAT8E4M3FN;
+    AddZeroInitializer(graph, "w1", TensorProto_DataType_UINT8, {kExperts, hidden, inter}, 1);
+    AddZeroInitializer(graph, "w2", TensorProto_DataType_UINT8, {kExperts, inter, hidden / 2}, 1);
+    AddZeroInitializer(graph, "s1", scale_type, {kExperts, 2 * inter, hidden / block_size}, 1);
+    AddZeroInitializer(graph, "s2", scale_type, {kExperts, hidden, inter / block_size}, 1);
+  } else {
+    // The blocks of FP8 weights span block_size rows as well.
+    const auto scale_type = TensorProto_DataType_FLOAT16;
+    AddZeroInitializer(graph, "w1", TensorProto_DataType_FLOAT8E4M3FN, {kExperts, 2 * inter, hidden}, 1);
+    AddZeroInitializer(graph, "w2", TensorProto_DataType_FLOAT8E4M3FN, {kExperts, hidden, inter}, 1);
+    AddZeroInitializer(graph, "s1", scale_type, {kExperts, 2 * inter / block_size, hidden / block_size}, 2);
+    AddZeroInitializer(graph, "s2", scale_type, {kExperts, hidden / block_size, inter / block_size}, 2);
+  }
   auto* node = graph.add_node();
   node->set_name("fused_moe");
   node->set_op_type("QMoE");
@@ -617,14 +626,29 @@ TEST(MoeExpertCountingTest, CudaQMoEFusedFp8) {
   for (const char* input : {"input", "router", "w1", "s1", "", "w2", "s2"}) {
     node->add_input(input);
   }
+  if (nvfp4) {
+    for (int i = node->input_size(); i < 15; ++i) {
+      node->add_input("");
+    }
+    for (const char* name : {"g1", "g2"}) {
+      node->add_input(name);
+      auto* tensor = graph.add_initializer();
+      tensor->set_name(name);
+      tensor->set_data_type(TensorProto_DataType_FLOAT);
+      tensor->add_dims(kExperts);
+      for (int64_t expert = 0; expert < kExperts; ++expert) {
+        tensor->add_float_data(1.0f);
+      }
+    }
+  }
   node->add_output("output");
-  for (const auto& [name, value] : {std::pair{"k", int64_t{1}}, {"expert_weight_bits", int64_t{8}}, {"block_size", block_size}, {"swiglu_fusion", int64_t{1}}}) {
+  for (const auto& [name, value] : {std::pair{"k", int64_t{1}}, {"expert_weight_bits", int64_t{nvfp4 ? 4 : 8}}, {"block_size", block_size}, {"swiglu_fusion", int64_t{1}}}) {
     auto* attribute = node->add_attribute();
     attribute->set_name(name);
     attribute->set_type(AttributeProto_AttributeType_INT);
     attribute->set_i(value);
   }
-  for (const auto& [name, value] : {std::pair{"activation_type", "swiglu"}, {"quant_type", "fp8"}}) {
+  for (const auto& [name, value] : {std::pair{"activation_type", "swiglu"}, {"quant_type", nvfp4 ? "nvfp4" : "fp8"}}) {
     auto* attribute = node->add_attribute();
     attribute->set_name(name);
     attribute->set_type(AttributeProto_AttributeType_STRING);
@@ -655,11 +679,18 @@ TEST(MoeExpertCountingTest, CudaQMoEFusedFp8) {
   const std::string diagnostics = testing::internal::GetCapturedStdout();
   ASSERT_STATUS_OK(status);
   // The other routes count the same experts.
-  EXPECT_NE(diagnostics.find("Route=fp8_fused_gemv "), std::string::npos) << diagnostics;
+  EXPECT_NE(diagnostics.find(nvfp4 ? "Route=nvfp4_fused_prefill " : "Route=fp8_fused_gemv "), std::string::npos)
+      << diagnostics;
   InlinedVector<double> counters;
   ASSERT_STATUS_OK(state->GetCounters(session.GetSessionState().GetKernel(0), counters));
   EXPECT_EQ(counters, (InlinedVector<double>{0.1, 0, 0.1, 0}));
 }
+
+#if defined(USE_FP8_QMOE)
+TEST(MoeExpertCountingTest, CudaQMoEFusedFp8) { TestFusedQMoECounting(false); }
+#endif
+#if defined(USE_FP4_QMOE) && defined(HAS_SM120_OR_LATER)
+TEST(MoeExpertCountingTest, CudaQMoEFusedNvfp4) { TestFusedQMoECounting(true); }
 #endif
 #endif
 
