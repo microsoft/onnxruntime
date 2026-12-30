@@ -536,8 +536,8 @@ bool LaunchInt4TcGemvWide(const Params& p, KernelType type, cudaStream_t stream)
       (three_tiles ? LaunchTcGemvSplit<T, 4, 3, 4, 1, 1, 4>(p, stream) : LaunchTcGemvSplit<T, 4, 4, 4, 1, 1, 4>(p, stream))) {
     return true;
   }
-  // LM head of a drafter, N = 147456, K = 2048, FP16: 64.2 / 106.
-  if (p.n >= 65536) return three_tiles ? LaunchTcGemv<T, 2, 3, 4, 1, 6>(p, stream) : LaunchTcGemv<T, 2, 4, 4, 1, 6>(p, stream);
+  // LM head of a drafter, N = 147456, K = 2048, FP16: 64.2 at 24 rows. At 32 rows it takes 106 and a CUTLASS GEMM 103.
+  if (p.n >= 65536) return three_tiles && LaunchTcGemv<T, 2, 3, 4, 1, 6>(p, stream);
   // Gate/up, N = 39936: 65.9 / 78.7.
   if (p.n >= 32768) {
     return three_tiles ? LaunchTcGemv<T, 4, 3, 4, 1, 3>(p, stream) : LaunchTcGemv<T, 8, 4, 4, 1, 1>(p, stream);
