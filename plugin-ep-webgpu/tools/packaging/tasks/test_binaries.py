@@ -107,6 +107,25 @@ class TargetPlatformTest(unittest.TestCase):
                 binaries._check_target_platform(host, target)
 
 
+class BuildBinariesExtraArgsTest(unittest.TestCase):
+    def test_rejects_build_py_phase_options(self):
+        for arg in ("--update", "--build", "--clean", "--test", "--gen_doc"):
+            with self.subTest(arg=arg), tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+                with (
+                    unittest.mock.patch.object(binaries, "get_host_platform", return_value="linux-x64"),
+                    self.assertRaisesRegex(PackagingError, f"can't include {arg}"),
+                ):
+                    binaries.build_binaries(
+                        root / "build_info",
+                        root / "build",
+                        root / "binaries",
+                        root / "ort",
+                        ["--use_vcpkg_ms_internal_asset_cache", arg],
+                    )
+                self.assertFalse((root / "binaries").exists())
+
+
 class BuildBinariesCrossCompileTest(unittest.TestCase):
     def test_builds_host_tablegen_between_configure_and_build(self):
         with tempfile.TemporaryDirectory() as temp_dir:

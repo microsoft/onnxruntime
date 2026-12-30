@@ -146,7 +146,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
             "\n"
             "The task builds only the plugin EP target and its dependencies. Arguments after -- are passed to build.py,\n"
             "e.g. options that depend on the CI environment. The task's own options, such as the config and the plugin\n"
-            "EP version, take precedence over them.\n"
+            "EP version, take precedence over them. The task runs the build.py phases itself, so build.py phase options\n"
+            "such as --update and --build aren't allowed.\n"
             "\n"
             "The target platform defaults to the host platform. Cross-compiling is supported for:\n"
             + "".join(f"  {target} on {host}\n" for host, target in CROSS_COMPILE_PLATFORMS)

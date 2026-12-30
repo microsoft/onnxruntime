@@ -38,6 +38,19 @@ _CROSS_COMPILERS = {("win-x64", "win-arm64"): _binaries_windows.cross_compile_ar
 # Supported (host platform, target platform) pairs for cross-compiling.
 CROSS_COMPILE_PLATFORMS = tuple(_CROSS_COMPILERS)
 
+# build.py's phase options, which select the build phases to run.
+_BUILD_PY_PHASE_ARGS = ("--update", "--build", "--clean", "--test", "--gen_doc")
+
+
+def _check_extra_build_py_args(extra_build_py_args: Sequence[str]) -> None:
+    """Raise PackagingError if `extra_build_py_args` contains build.py phase options."""
+    phase_args = [arg for arg in extra_build_py_args if arg in _BUILD_PY_PHASE_ARGS]
+    if phase_args:
+        raise PackagingError(
+            f"build-binaries runs the build.py phases itself, so build.py arguments can't include "
+            f"{', '.join(phase_args)}."
+        )
+
 
 def _check_target_platform(host_platform: str, target_platform: str) -> None:
     """Raise PackagingError if binaries for `target_platform` can't be built on `host_platform`."""
@@ -202,6 +215,7 @@ def build_binaries(
     host_platform = get_host_platform()
     platform_id = target_platform or host_platform
     _check_target_platform(host_platform, platform_id)
+    _check_extra_build_py_args(extra_build_py_args)
     info = read_build_info(build_info_dir / BUILD_INFO_FILENAME).with_platform(platform_id)
     output_dir = binaries_dir / platform_id
     prepare_output_dir(output_dir)
