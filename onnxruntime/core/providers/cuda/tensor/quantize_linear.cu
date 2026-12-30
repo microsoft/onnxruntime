@@ -3,8 +3,6 @@
 
 #include "quantize_linear.cuh"
 
-#include <limits>
-
 #include "core/providers/cuda/cu_inc/common.cuh"
 
 #if defined(CUDA_VERSION) && CUDA_VERSION >= 11080
@@ -35,11 +33,23 @@ __device__ __forceinline__ int ExtractInt4FromByte<int8_t>(int8_t byte, int inde
   return (static_cast<int>(((byte >> (index << 2)) & 0x0f)) << shift) >> shift;
 }
 
+// Clamp in the scaled domain. Converting to int first can overflow either
+// during conversion or when adding a nonzero zero point. Round before the
+// addition so an odd zero point does not change ties-to-even rounding.
+template <int Min, int Max>
+__device__ __forceinline__ int RoundAndSaturate(float scaled, int zero_point) {
+  if (isnan(scaled)) {
+    return zero_point;
+  }
+  const float lower = static_cast<float>(Min - zero_point);
+  const float upper = static_cast<float>(Max - zero_point);
+  return __float2int_rn(fminf(fmaxf(scaled, lower), upper)) + zero_point;
+}
+
 template <>
 struct RoundStd<float, int8_t> {
   __device__ __forceinline__ int8_t operator()(float v, float scale, int8_t zero_point) const {
-    int value = __float2int_rn(v / scale) + zero_point;
-    return static_cast<int8_t>(max(std::numeric_limits<int8_t>::min(), min(std::numeric_limits<int8_t>::max(), value)));
+    return static_cast<int8_t>(RoundAndSaturate<-128, 127>(v / scale, zero_point));
   }
 };
 
@@ -51,10 +61,8 @@ struct RoundStdInt4<float, int8_t> {
                                                float scale1,
                                                int zp0,
                                                int zp1) const {
-    int value0 = __float2int_rn(v0 / scale0) + zp0;
-    int value1 = __float2int_rn(v1 / scale1) + zp1;
-    int value0_clip = max(-8, min(7, value0));
-    int value1_clip = max(-8, min(7, value1));
+    const int value0_clip = RoundAndSaturate<-8, 7>(v0 / scale0, zp0);
+    const int value1_clip = RoundAndSaturate<-8, 7>(v1 / scale1, zp1);
     return static_cast<int8_t>((value0_clip & 0x0f) | ((value1_clip & 0x0f) << 4));
   }
 };
@@ -62,8 +70,7 @@ struct RoundStdInt4<float, int8_t> {
 template <>
 struct RoundStd<float, uint8_t> {
   __device__ __forceinline__ uint8_t operator()(float v, float scale, uint8_t zero_point) const {
-    int value = __float2int_rn(v / scale) + zero_point;
-    return static_cast<uint8_t>(max(std::numeric_limits<uint8_t>::min(), min(std::numeric_limits<uint8_t>::max(), value)));
+    return static_cast<uint8_t>(RoundAndSaturate<0, 255>(v / scale, zero_point));
   }
 };
 
@@ -75,10 +82,8 @@ struct RoundStdInt4<float, uint8_t> {
                                                 float scale1,
                                                 int zp0,
                                                 int zp1) const {
-    int value0 = __float2int_rn(v0 / scale0) + zp0;
-    int value1 = __float2int_rn(v1 / scale1) + zp1;
-    int value0_clip = max(0, min(15, value0));
-    int value1_clip = max(0, min(15, value1));
+    const int value0_clip = RoundAndSaturate<0, 15>(v0 / scale0, zp0);
+    const int value1_clip = RoundAndSaturate<0, 15>(v1 / scale1, zp1);
     return static_cast<uint8_t>((value0_clip & 0x0f) | ((value1_clip & 0x0f) << 4));
   }
 };
@@ -156,8 +161,7 @@ struct RoundSat<half, Float8E5M2> {
 template <>
 struct RoundStd<half, int8_t> {
   __device__ __forceinline__ int8_t operator()(half v, half scale, int8_t zero_point) const {
-    int value = __half2int_rn(v / scale) + zero_point;
-    return static_cast<int8_t>(max(std::numeric_limits<int8_t>::min(), min(std::numeric_limits<int8_t>::max(), value)));
+    return static_cast<int8_t>(RoundAndSaturate<-128, 127>(__half2float(v / scale), zero_point));
   }
 };
 
@@ -173,19 +177,16 @@ struct RoundStdInt4<half, int8_t> {
     half2 scale = __halves2half2(scale0, scale1);
     half2 scaled_v = v / scale;
 
-    int value0 = __half2int_rn(__low2half(scaled_v)) + zp0;
-    int value1 = __half2int_rn(__high2half(scaled_v)) + zp1;
-    int value0_clip = max(-8, min(7, value0));
-    int value1_clip = max(-8, min(7, value1));
+    const int value0_clip = RoundAndSaturate<-8, 7>(__half2float(__low2half(scaled_v)), zp0);
+    const int value1_clip = RoundAndSaturate<-8, 7>(__half2float(__high2half(scaled_v)), zp1);
     return static_cast<int8_t>((value0_clip & 0x0f) | ((value1_clip & 0x0f) << 4));
   }
 };
 
 template <>
 struct RoundStd<half, uint8_t> {
-  __device__ __forceinline__ int8_t operator()(half v, half scale, uint8_t zero_point) const {
-    int value = __half2int_rn(v / scale) + zero_point;
-    return static_cast<uint8_t>(max(std::numeric_limits<uint8_t>::min(), min(std::numeric_limits<uint8_t>::max(), value)));
+  __device__ __forceinline__ uint8_t operator()(half v, half scale, uint8_t zero_point) const {
+    return static_cast<uint8_t>(RoundAndSaturate<0, 255>(__half2float(v / scale), zero_point));
   }
 };
 
@@ -201,10 +202,8 @@ struct RoundStdInt4<half, uint8_t> {
     half2 scale = __halves2half2(scale0, scale1);
     half2 scaled_v = v / scale;
 
-    int value0 = __half2int_rn(__low2half(scaled_v)) + zp0;
-    int value1 = __half2int_rn(__high2half(scaled_v)) + zp1;
-    int value0_clip = max(0, min(15, value0));
-    int value1_clip = max(0, min(15, value1));
+    const int value0_clip = RoundAndSaturate<0, 15>(__half2float(__low2half(scaled_v)), zp0);
+    const int value1_clip = RoundAndSaturate<0, 15>(__half2float(__high2half(scaled_v)), zp1);
     return static_cast<uint8_t>((value0_clip & 0x0f) | ((value1_clip & 0x0f) << 4));
   }
 };
