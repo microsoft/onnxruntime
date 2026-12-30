@@ -205,23 +205,31 @@ Status MatMulBlockQuantizedFp4Weight::ComputeImpl(OpKernelContext* context) cons
     return Status::OK();
   }
 
-  // Prepacked weights have no other kernel for few rows, so the switch does not apply to them.
-  if (bias == nullptr && block_size_ == 16 && m_i <= 32 && (weight_prepacked_ || IsFp4DecodeGemvEnabled())) {
+  // Prepacked weights have no other kernel for few rows, so the switch does not apply to them. Up to 128 rows take up to four
+  // passes, each of which reads the packed weights once. The last route below writes the weights as BF16 and reads them again:
+  // a prompt of 64 tokens takes a 30B model 21 ms this way and 43 ms that way on an H200, one of 200 tokens 60 and 50 ms.
+  constexpr int kDecodeRowsPerPass = 32;
+  const int decode_rows = weight_prepacked_ ? 4 * kDecodeRowsPerPass : 16;
+  if (bias == nullptr && block_size_ == 16 && m_i <= decode_rows && (weight_prepacked_ || IsFp4DecodeGemvEnabled())) {
     fp4_decode::Params params;
-    params.act = a->DataRaw();
     params.weight = b->Data<uint8_t>();
     params.scales = weight_scale->Data<uint8_t>();
     params.global_scale = weight_scale_2->Data<float>();
-    params.out = Y->MutableDataRaw();
     params.is_bf16 = std::is_same_v<T, BFloat16>;
-    params.m = m_i;
     params.n = n_i;
     params.k = k_i;
     params.swiglu = swiglu_;
     params.constant_weights = weights_are_constant_;
     params.prepacked = weight_prepacked_;
     params.device_sm = sm_;
-    if (fp4_decode::LaunchDecodeGemv(params, Stream(context))) return Status::OK();
+    int row = 0;
+    for (; row < m_i; row += params.m) {
+      params.m = std::min(m_i - row, kDecodeRowsPerPass);
+      params.act = a->Data<T>() + static_cast<int64_t>(row) * k;
+      params.out = Y->MutableData<T>() + static_cast<int64_t>(row) * (swiglu_ ? n / 2 : n);
+      if (!fp4_decode::LaunchDecodeGemv(params, Stream(context))) break;
+    }
+    if (row >= m_i) return Status::OK();
   }
 
   // The other routes compute the product of all columns, or with `swiglu` of a slice of them, before the activation.
@@ -316,7 +324,7 @@ Status MatMulBlockQuantizedFp4Weight::ComputeImpl(OpKernelContext* context) cons
 #endif
 
   // Dequantize the weights of a slice of columns into a scratch buffer of the activation type and multiply. Wide matrices take
-  // several slices, which bounds the scratch (a [39936, 6656] matrix has 532 MB).
+  // several slices, which bounds the scratch (a [39936, 6656] matrix has 532 MB). Smaller slices are slower on an H200.
   constexpr int64_t kSliceElements = int64_t{64} << 20;
   const int slice = static_cast<int>(std::min<int64_t>(n, std::max<int64_t>(kSliceElements / k / 128, 1) * 128));
   IAllocatorUniquePtr<CudaT> b_dequant = GetScratchBuffer<CudaT>(SafeInt<size_t>(slice) * SafeInt<size_t>(k),
