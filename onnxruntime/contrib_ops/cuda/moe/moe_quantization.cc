@@ -773,7 +773,7 @@ QMoE::QMoE(const OpKernelInfo& op_kernel_info) : CudaKernel(op_kernel_info), MoE
       if (enable_nvfp4_cutlass_gemm_) {
         use_fp4_dequant_fallback_ = false;
       }
-#if defined(ORT_ENABLE_BLOCKQUANT_SM120)
+#if defined(ORT_ENABLE_SM120_KERNELS)
       enable_nvfp4_fused_prefill_ =
           enable_nvfp4_cutlass_gemm_ &&
           onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_ENABLE_NVFP4_FUSED_PREFILL", sm_ == 120) == 1;
@@ -2252,7 +2252,7 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
                               kernel_activation_type == ActivationType::Swiglu) &&
                              moe_params.num_rows <= fp8_max_fused_rows;
   bool use_nvfp4_fused = false;
-#if defined(ORT_ENABLE_BLOCKQUANT_SM120)
+#if defined(ORT_ENABLE_SM120_KERNELS)
   const void* nvfp4_fc1_weights = nullptr;
   const void* nvfp4_fc2_weights = nullptr;
   if (enable_nvfp4_fused_prefill_ && route_native_fp4 && !use_fp4_gemv && !use_fp4_deep_gemm && is_fused_swiglu &&
@@ -2745,7 +2745,7 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
     return Status::OK();
   }
 
-#if defined(ORT_ENABLE_BLOCKQUANT_SM120)
+#if defined(ORT_ENABLE_SM120_KERNELS)
   if (use_nvfp4_fused) {
     namespace ck = onnxruntime::llm::kernels::cutlass_kernels;
     namespace fused = onnxruntime::llm::kernels::moe_nvfp4_prefill;

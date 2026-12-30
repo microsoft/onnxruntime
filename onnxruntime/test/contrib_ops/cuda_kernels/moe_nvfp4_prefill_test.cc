@@ -30,7 +30,7 @@ TEST(MoeNvfp4PrefillTest, IsSupportedOnlyWithAnImageForTheDevice) {
   }
 }
 
-#if defined(ORT_ENABLE_BLOCKQUANT_SM120)
+#if defined(ORT_ENABLE_SM120_KERNELS)
 // QMoE takes the fused kernels if CanLaunch agrees, so its answer has to be what a launch would show. This holds on every
 // device: a build without code for it must say no, even if the caller claims that the device is SM 12.x.
 TEST(MoeNvfp4PrefillTest, CanLaunchTellsWhetherALaunchWorks) {
