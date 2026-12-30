@@ -163,6 +163,12 @@ this interface. Any storage operation, even in one conditional branch,
 requires `const ShaderVariableHelper*`. Passing standalone indices to such
 a binding fails at C++ compilation.
 
+Standalone indices have no storage type, so `.numComponents` expands to
+the sentinel `-1`. This value is invalid as a WGSL `u32` lane count.
+For the lane count, enable `#use .numComponents` and read the property
+from an input or output storage binding. For example, packed Pad's
+`output.numComponents` expands to `4`.
+
 Guard optional indices with a template `#if`, including metadata reads in
 conditions. A WGSL `if` runs after the template has dereferenced the helper.
 Reading `.rank` marks shape and stride as used, which matters when the shader
