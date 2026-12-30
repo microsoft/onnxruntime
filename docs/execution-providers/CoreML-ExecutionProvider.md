@@ -89,7 +89,7 @@ The CoreML EP must be explicitly registered when creating the inference session.
 Ort::Env env = Ort::Env{ORT_LOGGING_LEVEL_ERROR, "Default"};
 Ort::SessionOptions so;
 std::unordered_map<std::string, std::string> provider_options;
-provider_options["ModelFormat"] = std::to_string("MLProgram");
+provider_options["ModelFormat"] = "MLProgram";
 so.AppendExecutionProvider("CoreML", provider_options);
 Ort::Session session(env, model_path, so);
 ```
@@ -136,13 +136,17 @@ providers = [
 ]
 
 session = ort.InferenceSession(model_path, providers=providers)
-outputs = ort_sess.run(None, input_feed)
+outputs = session.run(None, input_feed)
 ```
 
 ### Available Options (NEW API)
 `ModelFormat` can be one of the following values: (`NeuralNetwork` by default )
 - `MLProgram`: Create an MLProgram format model. Requires Core ML 5 or later (iOS 15+ or macOS 12+).
 - `NeuralNetwork`: Create a NeuralNetwork format model. Requires Core ML 3 or later (iOS 13+ or macOS 10.15+).
+
+FP32 model outputs can differ from those of the CPU EP. [Apple's format comparison](https://apple.github.io/coremltools/docs-guides/source/comparing-ml-programs-and-neural-networks.html) explains that Core ML runs neural networks in half precision on the GPU, while ML programs use typed execution and support half and single precision on the GPU.
+If output consistency matters, try `ModelFormat=MLProgram` on a supported platform and compare outputs and latency against the default format and the CPU EP. The impact on accuracy and performance depends on the workload.
+For example, the [reporter of #35125](https://github.com/microsoft/onnxruntime/issues/35125) measured a YOLOX-Nano candidate score of 0.095063 on the CPU EP, 0.100172 with the default CoreML format, and 0.095063 with `MLProgram` (rounded to six decimal places) on a Mac with an M4 chip. Only the default CoreML score crossed the 0.1 threshold.
 
 `MLComputeUnits` can be one of the following values: (`ALL` by default )
 - `CPUOnly`: Limit CoreML to running on CPU only.
