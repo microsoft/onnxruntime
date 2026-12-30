@@ -573,8 +573,9 @@ TEST(CausalConvWithStateTest, CpuRejectsStateLengthAboveIntMax) {
   test.Run(OpTester::ExpectResult::kExpectFailure, "state length must be <= INT_MAX", {}, nullptr, &providers);
 }
 
-TEST(CausalConvWithStateTest, ShapeInferenceRejectsStateLengthAboveIntMax) {
-  // Same overflow as above, but with static shapes so shape inference rejects it before the kernel runs.
+TEST(CausalConvWithStateTest, StaticShapesRejectStateLengthAboveIntMax) {
+  // Same overflow as above, but with static shapes. Shape inference leaves the state length unset,
+  // so the kernel returns an error status instead of aborting in builds without exceptions.
   OpTester test("CausalConvWithState", 1, kMSDomain);
   test.AddAttribute<int64_t>("dilation", 1431655766);
   test.AddInput<float>("input", {1, 1, 1}, {1.0f});
@@ -583,7 +584,7 @@ TEST(CausalConvWithStateTest, ShapeInferenceRejectsStateLengthAboveIntMax) {
   test.AddOutput<float>("present", {1, 1, 2}, {0.0f, 0.0f});
   std::vector<std::unique_ptr<IExecutionProvider>> providers;
   providers.push_back(DefaultCpuExecutionProvider());
-  test.Run(OpTester::ExpectResult::kExpectFailure, "invalid receptive field", {}, nullptr, &providers);
+  test.Run(OpTester::ExpectResult::kExpectFailure, "state length must be <= INT_MAX", {}, nullptr, &providers);
 }
 
 TEST(CausalConvWithStateTest, CpuRejectsBatchSizeAboveIntMax) {
