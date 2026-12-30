@@ -194,6 +194,10 @@ class CutlassFpAIntBGemmRunner : public virtual CutlassFpAIntBGemmRunnerInterfac
 
   void setUseSm90Native(bool use) override { use_sm90_native_ = use; }
 
+  // The SM value dispatch_to_arch selects kernels from, not the CUTLASS arch tag of those kernels
+  // (e.g. 86, 100+ and SM90 compatibility mode all dispatch Sm80 kernels).
+  int getArch() const { return sm_; }
+
  private:
   template <typename EpilogueTag>
   void dispatch_to_arch(ActivationType const* A, WeightType const* B, ScaleZeroType const* weight_scales,

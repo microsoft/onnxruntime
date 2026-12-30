@@ -510,6 +510,12 @@ CutlassFpAIntBGemmRunner<ActivationType, WeightType, QuantOp, ScaleZeroType, Bia
         config_type_param | tkc::CutlassGemmConfig::CandidateConfigTypeParam::WEIGHT_ONLY);
   }
   std::vector<tkc::CutlassGemmConfig> candidateConfigs = get_candidate_configs(sm_, SPLIT_K_LIMIT, config_type_param);
+  if (sm_ == 89) {
+    // filter_and_run_mixed_gemm rejects 2-stage CUTLASS kernels for the Sm89 tag that dispatch_to_arch uses here.
+    std::erase_if(candidateConfigs, [](const tkc::CutlassGemmConfig& config) {
+      return !config.enableCudaKernel && config.stages == 2;
+    });
+  }
   return candidateConfigs;
 }
 

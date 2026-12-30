@@ -33,6 +33,12 @@ inline bool FpAIntBGemvGroupSupported(int device_sm, bool is_bfloat16, int64_t b
   return device_sm != 121 || !is_bfloat16 || bits != 4 || block_size == 64;
 }
 
+// The only block_size the compact fpA_intB kernel set (USE_COMPACT_FPA_INTB_GEMM) carries for each weight bit width.
+// 2-bit needs 64 because one B fragment spans a whole 64-element K tile.
+inline constexpr int64_t FpAIntBCompactBlockSize(int64_t bits) {
+  return bits == 2 ? 64 : 32;
+}
+
 // Returns true iff this build compiled the native SM90 (Hopper TMA/WGMMA) fpA_intB mixed-GEMM
 // kernel, i.e. iff COMPILE_HOPPER_TMA_GEMMS was defined when matmul_nbits.cc was compiled.
 // Pure/host-only: does not touch the GPU and can be called without a CUDA device present.

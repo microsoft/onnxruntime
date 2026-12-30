@@ -29,6 +29,9 @@
 
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <string>
+#include <utility>
 
 // NOTE: do NOT include core/graph/onnx_protobuf.h here. matmul_nbits.h pulls in the CUDA-provider
 // shared-provider bridge (provider_api.h), which defines its own copies of the ONNX enums
@@ -140,16 +143,23 @@ TEST(MatMulNBitsWorkspace, DeterministicTacticsUseSupportedStages) {
 
   class TestProfiler : public WeightOnlyGroupwiseQuantGemmPluginProfiler {
    public:
-    explicit TestProfiler(int arch) {
-      mRunner = std::make_shared<Runner>();
-      mRunner->setArch(arch);
-      setCudaKernelType({}, arch);
+    TestProfiler(int runner_arch, int profiler_arch) : runner_(std::make_shared<Runner>()) {
+      runner_->setArch(runner_arch);
+      mRunner = runner_;
+      setCudaKernelType({}, profiler_arch);
     }
+    int RunnerArch() const { return runner_->getArch(); }
+
+   private:
+    std::shared_ptr<Runner> runner_;
   };
 
-  for (int arch : {75, 80, 86, 89, 90}) {
-    SCOPED_TRACE(arch);
-    TestProfiler profiler(arch);
+  // MatMulNBits gives the profiler the weight packing SM, which is 80 on Ada while the runner targets 89.
+  for (auto [arch, profiler_arch] : {std::pair{75, 75}, {80, 80}, {86, 86}, {89, 89}, {89, 80}, {90, 90}}) {
+    SCOPED_TRACE("runner_arch=" + std::to_string(arch) + " profiler_arch=" + std::to_string(profiler_arch));
+    TestProfiler profiler(arch, profiler_arch);
+    // setArch may pick a different SM than requested, e.g. when the loaded device code predates it.
+    const int runner_arch = profiler.RunnerArch();
     for (int rows : {16, 77}) {
       const auto config = profiler.getDeterministicConfig(rows);
       ASSERT_TRUE(config.has_value());
@@ -166,9 +176,17 @@ TEST(MatMulNBitsWorkspace, DeterministicTacticsUseSupportedStages) {
       } else {
         EXPECT_LT(config->sm_version, 90);
         EXPECT_EQ(config->split_k_factor, 1);
-        EXPECT_GE(config->stages, arch < 89 ? 2 : 3);
-        EXPECT_LE(config->stages, arch < 80 ? 2 : 4);
+        EXPECT_GE(config->stages, runner_arch < 89 ? 2 : 3);
+        EXPECT_LE(config->stages, runner_arch < 80 ? 2 : 4);
       }
+    }
+  }
+
+  Runner sm89_runner;
+  sm89_runner.setArch(89);
+  if (sm89_runner.getArch() == 89) {
+    for (const auto& config : sm89_runner.getConfigs()) {
+      EXPECT_TRUE(config.enableCudaKernel || config.stages != 2) << config.toString();
     }
   }
 }
