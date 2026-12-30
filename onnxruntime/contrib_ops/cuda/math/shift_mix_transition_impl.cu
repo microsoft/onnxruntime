@@ -9,6 +9,8 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include <type_traits>
+
 #include "core/providers/cuda/cu_inc/programmatic_launch.cuh"
 #include "core/providers/cuda/cuda_common.h"
 
@@ -19,20 +21,43 @@ namespace shift_mix {
 
 namespace {
 
+__device__ __forceinline__ unsigned int ToBits(half v) { return __half_as_ushort(v); }
+__device__ __forceinline__ unsigned int ToBits(__nv_bfloat16 v) { return __bfloat16_as_ushort(v); }
+
+template <typename T>
+__device__ __forceinline__ T FromBits(unsigned int bits) {
+  if constexpr (std::is_same_v<T, half>) {
+    return __ushort_as_half(static_cast<unsigned short>(bits));
+  } else {
+    return __ushort_as_bfloat16(static_cast<unsigned short>(bits));
+  }
+}
+
+// kVector values as they are in memory: aligned for one 16-byte access, and packed, which saves registers.
 template <typename T>
 struct Vec {
-  T v[kVector];
+  uint4 words;
+
+  __device__ __forceinline__ T Get(int e) const {
+    const unsigned int word = e < 4 ? (e < 2 ? words.x : words.y) : (e < 6 ? words.z : words.w);
+    return FromBits<T>(word >> (16 * (e % 2)));
+  }
+  __device__ __forceinline__ void Set(int e, T value) {
+    unsigned int& word = e < 4 ? (e < 2 ? words.x : words.y) : (e < 6 ? words.z : words.w);
+    const int shift = 16 * (e % 2);
+    word = (word & ~(0xffffu << shift)) | (ToBits(value) << shift);
+  }
 };
 
 // kAligned: p is on a 16-byte boundary. A tensor bound at an element offset is read and written value by value.
 template <bool kAligned, typename T>
 __device__ __forceinline__ Vec<T> Load(const T* p) {
-  Vec<T> r;
+  Vec<T> r{};
   if constexpr (kAligned) {
-    *reinterpret_cast<uint4*>(&r) = *reinterpret_cast<const uint4*>(p);
+    r.words = *reinterpret_cast<const uint4*>(p);
   } else {
 #pragma unroll
-    for (int e = 0; e < kVector; ++e) r.v[e] = p[e];
+    for (int e = 0; e < kVector; ++e) r.Set(e, p[e]);
   }
   return r;
 }
@@ -40,18 +65,11 @@ __device__ __forceinline__ Vec<T> Load(const T* p) {
 template <bool kAligned, typename T>
 __device__ __forceinline__ void Store(T* p, const Vec<T>& r) {
   if constexpr (kAligned) {
-    *reinterpret_cast<uint4*>(p) = *reinterpret_cast<const uint4*>(&r);
+    *reinterpret_cast<uint4*>(p) = r.words;
   } else {
 #pragma unroll
-    for (int e = 0; e < kVector; ++e) p[e] = r.v[e];
+    for (int e = 0; e < kVector; ++e) p[e] = r.Get(e);
   }
-}
-
-template <typename T>
-__device__ __forceinline__ Vec<T> Zero() {
-  Vec<T> r;
-  *reinterpret_cast<uint4*>(&r) = make_uint4(0u, 0u, 0u, 0u);
-  return r;
 }
 
 template <typename T>
@@ -78,7 +96,7 @@ __global__ void __launch_bounds__(kThreads)
 #pragma unroll
   for (int i = 0; i < kMaxVectors; ++i) {
     const int q = tid + i * kThreads;
-    weight[i] = q < vectors ? Load<kAligned>(norm_weight + q * kVector) : Zero<T>();
+    if (q < vectors) weight[i] = Load<kAligned>(norm_weight + q * kVector);
   }
   onnxruntime::cuda::GridWait();
 
@@ -94,16 +112,16 @@ __global__ void __launch_bounds__(kThreads)
     sum[i] = Load<kAligned>(residual + base + column);
     if (block_output != nullptr) {
       const Vec<T> x = Load<kAligned>(block_output + base + column);
-      const Vec<T> shifted = row % block_length != 0 ? Load<kAligned>(block_output + base - hidden + column) : Zero<T>();
+      const Vec<T> shifted = row % block_length != 0 ? Load<kAligned>(block_output + base - hidden + column) : Vec<T>{};
       const Vec<T> c0 = Load<kAligned>(finish_mix + 2 * base + column);
       const Vec<T> c1 = Load<kAligned>(finish_mix + 2 * base + hidden + column);
 #pragma unroll
       for (int e = 0; e < kVector; ++e) {
-        sum[i].v[e] = static_cast<T>(F(sum[i].v[e]) + F(Mix(x.v[e], c0.v[e], shifted.v[e], c1.v[e])));
+        sum[i].Set(e, static_cast<T>(F(sum[i].Get(e)) + F(Mix(x.Get(e), c0.Get(e), shifted.Get(e), c1.Get(e)))));
       }
     }
 #pragma unroll
-    for (int e = 0; e < kVector; ++e) square += (inverse_width * F(sum[i].v[e])) * F(sum[i].v[e]);
+    for (int e = 0; e < kVector; ++e) square += (inverse_width * F(sum[i].Get(e))) * F(sum[i].Get(e));
     if (residual_out != nullptr) Store<kAligned>(residual_out + base + column, sum[i]);
   }
 #pragma unroll
@@ -119,9 +137,11 @@ __global__ void __launch_bounds__(kThreads)
   for (int i = 0; i < kMaxVectors; ++i) {
     const int q = tid + i * kThreads;
     if (q >= vectors) continue;
-    Vec<T> n;
+    Vec<T> n{};
 #pragma unroll
-    for (int e = 0; e < kVector; ++e) n.v[e] = static_cast<T>(F(weight[i].v[e]) * (F(sum[i].v[e]) * inverse_rms));
+    for (int e = 0; e < kVector; ++e) {
+      n.Set(e, static_cast<T>(F(weight[i].Get(e)) * (F(sum[i].Get(e)) * inverse_rms)));
+    }
     Store<kAligned>(normed + base + q * kVector, n);
   }
 }
@@ -141,7 +161,7 @@ __global__ void __launch_bounds__(kThreads)
     const int q = tid + i * kThreads;
 #pragma unroll
     for (int tap = 0; tap < 4; ++tap) {
-      mix[i][tap] = q < vectors ? Load<kAligned>(base_mix + static_cast<int64_t>(tap) * hidden + q * kVector) : Zero<T>();
+      if (q < vectors) mix[i][tap] = Load<kAligned>(base_mix + static_cast<int64_t>(tap) * hidden + q * kVector);
     }
   }
   onnxruntime::cuda::GridWait();
@@ -153,16 +173,18 @@ __global__ void __launch_bounds__(kThreads)
     if (q >= vectors) continue;
     const int column = q * kVector;
     const Vec<T> x = Load<kAligned>(normed + base + column);
-    const Vec<T> shifted = row % block_length != 0 ? Load<kAligned>(normed + base - hidden + column) : Zero<T>();
+    const Vec<T> shifted = row % block_length != 0 ? Load<kAligned>(normed + base - hidden + column) : Vec<T>{};
 #pragma unroll
     for (int tap = 0; tap < 4; ++tap) {
       const float c = F(projection[static_cast<int64_t>(row) * 4 * groups + tap * groups + column / group_width]);
 #pragma unroll
-      for (int e = 0; e < kVector; ++e) mix[i][tap].v[e] = static_cast<T>(F(mix[i][tap].v[e]) + c);
+      for (int e = 0; e < kVector; ++e) mix[i][tap].Set(e, static_cast<T>(F(mix[i][tap].Get(e)) + c));
     }
-    Vec<T> y;
+    Vec<T> y{};
 #pragma unroll
-    for (int e = 0; e < kVector; ++e) y.v[e] = Mix(x.v[e], mix[i][0].v[e], shifted.v[e], mix[i][1].v[e]);
+    for (int e = 0; e < kVector; ++e) {
+      y.Set(e, Mix(x.Get(e), mix[i][0].Get(e), shifted.Get(e), mix[i][1].Get(e)));
+    }
     Store<kAligned>(output + base + column, y);
     if (finish_mix_out != nullptr) {
       Store<kAligned>(finish_mix_out + 2 * base + column, mix[i][2]);
