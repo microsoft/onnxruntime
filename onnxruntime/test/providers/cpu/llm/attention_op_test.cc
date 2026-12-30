@@ -1331,6 +1331,39 @@ TEST(AttentionTest, Attention4DAttnIsCausalBasic) {
   );
 }
 
+// Reference for a causal attention of one batch. K and V include the past.
+static std::vector<float> CausalAttention(const std::vector<float>& q, const std::vector<float>& k,
+                                          const std::vector<float>& v, int q_num_heads, int kv_num_heads,
+                                          int length, int past_length, int head_size, bool is_3d) {
+  const auto offset = [&](int head, int num_heads, int row, int num_rows) {
+    return (is_3d ? row * num_heads + head : head * num_rows + row) * head_size;
+  };
+  std::vector<float> y(q.size());
+  for (int head = 0; head < q_num_heads; ++head) {
+    for (int row = 0; row < length; ++row) {
+      const int q_offset = offset(head, q_num_heads, row, length);
+      std::vector<double> sum(head_size);
+      double weight_sum = 0;
+      for (int key = 0; key <= past_length + row; ++key) {
+        const int kv_offset = offset(head * kv_num_heads / q_num_heads, kv_num_heads, key, past_length + length);
+        double score = 0;
+        for (int h = 0; h < head_size; ++h) {
+          score += q[q_offset + h] * k[kv_offset + h];
+        }
+        const double weight = std::exp(score / std::sqrt(head_size));
+        weight_sum += weight;
+        for (int h = 0; h < head_size; ++h) {
+          sum[h] += weight * v[kv_offset + h];
+        }
+      }
+      for (int h = 0; h < head_size; ++h) {
+        y[q_offset + h] = static_cast<float>(sum[h] / weight_sum);
+      }
+    }
+  }
+  return y;
+}
+
 // The scores of a causal attention are computed in blocks of rows.
 TEST(AttentionTest, Attention4DAttnIsCausalLongSequence) {
   constexpr int q_num_heads = 2, length = 130, past_length = 3, head_size = 3;
@@ -1338,32 +1371,28 @@ TEST(AttentionTest, Attention4DAttnIsCausalLongSequence) {
   const auto q = random.Uniform<float>(std::vector<int64_t>{q_num_heads, length, head_size}, -1.0f, 1.0f);
   const auto k = random.Uniform<float>(std::vector<int64_t>{past_length + length, head_size}, -1.0f, 1.0f);
   const auto v = random.Uniform<float>(std::vector<int64_t>{past_length + length, head_size}, -1.0f, 1.0f);
-  std::vector<float> y(q.size());
-  for (int row = 0; row < q_num_heads * length; ++row) {
-    std::vector<double> sum(head_size);
-    double weight_sum = 0;
-    for (int key = 0; key <= past_length + row % length; ++key) {
-      double score = 0;
-      for (int h = 0; h < head_size; ++h) {
-        score += q[row * head_size + h] * k[key * head_size + h];
-      }
-      const double weight = std::exp(score / std::sqrt(head_size));
-      weight_sum += weight;
-      for (int h = 0; h < head_size; ++h) {
-        sum[h] += weight * v[key * head_size + h];
-      }
-    }
-    for (int h = 0; h < head_size; ++h) {
-      y[row * head_size + h] = static_cast<float>(sum[h] / weight_sum);
-    }
-  }
 
   constexpr int past_size = past_length * head_size;
   RunTest4D(1, q_num_heads, length, head_size, length, 1, head_size, past_length,
             q, {k.begin() + past_size, k.end()}, {v.begin() + past_size, v.end()}, {}, {},
             {k.begin(), k.begin() + past_size}, {v.begin(), v.begin() + past_size},
             1, -1, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::quiet_NaN(), -1, TensorType::kFloat,
-            y, k, v, {},
+            CausalAttention(q, k, v, q_num_heads, 1, length, past_length, head_size, /*is_3d=*/false), k, v, {},
+            false, true, true);
+}
+
+TEST(AttentionTest, Attention3DAttnIsCausalLongSequence) {
+  constexpr int num_heads = 2, length = 130, head_size = 3;
+  RandomValueGenerator random{1};
+  const std::vector<int64_t> shape{length, num_heads * head_size};
+  const auto q = random.Uniform<float>(shape, -1.0f, 1.0f);
+  const auto k = random.Uniform<float>(shape, -1.0f, 1.0f);
+  const auto v = random.Uniform<float>(shape, -1.0f, 1.0f);
+
+  RunTest3D(1, num_heads, length, head_size, length, num_heads, head_size, 0,
+            q, k, v, {}, {}, {}, {},
+            1, -1, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::quiet_NaN(), -1, TensorType::kFloat,
+            CausalAttention(q, k, v, num_heads, num_heads, length, 0, head_size, /*is_3d=*/true), {}, {}, {},
             false, true, true);
 }
 
