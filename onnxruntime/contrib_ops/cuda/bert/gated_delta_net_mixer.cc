@@ -432,6 +432,7 @@ Status GatedDeltaNetMixer<T>::ComputeInternal(OpKernelContext* context) const {
           ORT_RETURN_IF_ERROR(gdn::LaunchFoldPendingState<CudaT>(desc, pack, Stream(context)));
           p.past_state = p.present_state;
         }
+        LOGS_DEFAULT(VERBOSE) << "GatedDeltaNetMixer: using the fused prompt kernel";
         return mixer::LaunchGatedDeltaNetMixerPrompt(p, Stream(context));
       }
     }
@@ -483,7 +484,8 @@ Status GatedDeltaNetMixer<T>::GetRecurrenceDescriptor(const Layout& layout, gdn:
   desc.fp16_state_guard = fp16_state_guard_;
   desc.sm_major = GetDeviceProp().major;
   desc.sm_minor = GetDeviceProp().minor;
-  return GetBf16Precision(desc.bf16_precision);
+  ORT_RETURN_IF_ERROR(GetBf16Precision(desc.bf16_precision));
+  return Status::OK();
 }
 
 template <typename T>

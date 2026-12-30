@@ -19,7 +19,7 @@ import os
 import re
 import threading
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from unittest import mock
 
 import numpy as np
@@ -595,6 +595,7 @@ def _logged_routes():
 
     def record(_severity, _category, _logid, _location, message):
         routes.extend(re.findall(r"GatedDeltaNetMixer: using the (\w+) engine on (\w+) query, key and value", message))
+        routes.extend(re.findall(r"GatedDeltaNetMixer: using the (fused prompt kernel)", message))
 
     onnxruntime.set_default_logger_callback(record, severity=0)
     try:
@@ -785,6 +786,19 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
         outputs = session.run_with_ort_values(names, values)
         return {name: value.numpy() for name, value in zip(names, outputs, strict=True)}
 
+    @contextmanager
+    def _prompt_route(self, fused=True):
+        """Checks from the log that the prompt chunk run in this context takes the fused prompt kernel, or with fused=False
+        the kernels of the composition. All devices from SM 8.0 on have the shared memory that the fused kernel needs, and
+        default builds have its code, so a fallback there is an error."""
+        if any(d.ep_name == _CUDA for d in onnxruntime.get_ep_devices()):
+            yield  # there is no log to check, see _logged_routes
+            return
+        with _logged_routes() as routes:
+            yield
+        self.assertEqual(len(routes), 1, routes)
+        self.assertEqual(routes[0] == "fused prompt kernel", fused and _cuda_sm() >= 80, routes)
+
     def test_bf16_prompt_matches_numpy_reference(self):
         bf16 = TensorProto.BFLOAT16
         for geo, batch, seq_len, transpose, activation, with_bias, combined, counts in (
@@ -807,15 +821,13 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
                     np.random.default_rng(seq_len),
                     counts,
                 )
-                got = self._run(self._bf16_session(_build_model(*args, fused=True)), feeds)
+                with self._prompt_route():
+                    got = self._run(self._bf16_session(_build_model(*args, fused=True)), feeds)
                 output, state = _numpy_reference(geo, feeds, bf16, transpose, activation)
                 np.testing.assert_allclose(got["output_f32"], output, rtol=3e-2, atol=3e-2)
                 np.testing.assert_allclose(got["present_recurrent_state"], state, rtol=1e-2, atol=5e-3)
                 # The convolution states are copies, and the transitions are those of the composition.
                 want = self._run(self._bf16_session(_build_model(*args, fused=False)), feeds)
-                if _cuda_sm() >= 80:
-                    # The kernel rounds elsewhere than the composition, whose bits a fallback would give.
-                    self.assertFalse(np.array_equal(got["output_f32"], want["output_f32"]))
                 for name in ("present_conv_state_f32", "conv_state_update_f32"):
                     np.testing.assert_array_equal(got[name], want[name], err_msg=name)
                 for b in range(batch):
@@ -842,7 +854,8 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
                 feeds = _make_feeds(geo, 1, seq_len, bf16, 0, False, True, False, np.random.default_rng(3))
                 feeds["a_log"][:] = a_log
                 feeds["past_recurrent_state"] *= state_scale
-                got = self._run(session, feeds)
+                with self._prompt_route():
+                    got = self._run(session, feeds)
                 output, _ = _numpy_reference(geo, feeds, bf16, True, "sigmoid")
                 np.testing.assert_allclose(got["output_f32"], output, rtol=5e-2, atol=5e-2)
 
@@ -860,7 +873,8 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
             decay[resets, head] = 1e8
         decay[:] = _round_bf16(decay)
         args = (geo, 1, seq_len, bf16, 0, True, "sigmoid", False, True, False)
-        got = self._run(self._bf16_session(_build_model(*args, fused=True)), feeds)
+        with self._prompt_route():
+            got = self._run(self._bf16_session(_build_model(*args, fused=True)), feeds)
         output, state = _numpy_reference(geo, feeds, bf16, True, "sigmoid")
         np.testing.assert_allclose(got["output_f32"], output, rtol=3e-2, atol=3e-2)
         np.testing.assert_allclose(got["present_recurrent_state"], state, rtol=1e-2, atol=5e-3)
@@ -877,7 +891,8 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
         for bias, key in ((-32, -32 * np.exp(-32.0) * 1e6), (-3e38, 0)):
             with self.subTest(bias=bias):
                 feeds["conv_bias_f32"][: 2 * geo.key_width] = bias
-                got = self._run(session, feeds)
+                with self._prompt_route():
+                    got = self._run(session, feeds)
                 output, state = _numpy_reference(geo, feeds, bf16, True, "sigmoid")
                 np.testing.assert_allclose(got["output_f32"], output, rtol=0, atol=1e-3)
                 np.testing.assert_allclose(got["present_recurrent_state"], state, rtol=1e-2, atol=1e-5)
@@ -901,7 +916,8 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
                 # A channel of the first key head, at the start of a chunk: its value heads are NaN from this token on.
                 projected[16, geo.key_width + 5] = np.nan
                 args = (geo, 1, seq_len, bf16, 0, True, activation, False, True, False)
-                got = self._run(self._bf16_session(_build_model(*args, fused=True)), feeds)
+                with self._prompt_route():
+                    got = self._run(self._bf16_session(_build_model(*args, fused=True)), feeds)
                 output, state = _numpy_reference(geo, feeds, bf16, True, activation)
                 np.testing.assert_allclose(got["output_f32"], output, rtol=3e-2, atol=3e-2)
                 np.testing.assert_allclose(got["present_recurrent_state"], state, rtol=1e-2, atol=5e-3)
@@ -925,7 +941,8 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
                 binding.bind_output(name, "cuda", 0, np.float32, update.shape, buffer.data_ptr() + 8)
             else:
                 binding.bind_output(name, "cpu")
-        session.run_with_iobinding(binding)
+        with self._prompt_route(fused=False):
+            session.run_with_iobinding(binding)
         for name, value in zip(names, binding.get_outputs(), strict=True):
             if name == "recurrent_state_update":
                 got = _cuda_value_to_numpy(buffer, padded)[2:].reshape(update.shape)
@@ -990,7 +1007,11 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
                 for update_outputs in (True, False):
                     with self.subTest(applied=applied, seq_len=seq_len, capture=capture, update_outputs=update_outputs):
                         session = build(seq_len, pending=True, constant_weights=first, update_outputs=update_outputs)
-                        got = self._run(session, deferred)
+                        route = nullcontext()
+                        if seq_len > capacity:
+                            route = self._prompt_route(fused=elem_type == TensorProto.BFLOAT16 and capacity == 8)
+                        with route:
+                            got = self._run(session, deferred)
                         np.testing.assert_allclose(got["output_f32"], want["output_f32"], rtol=2e-2, atol=2e-2)
                         want_conv = want["present_conv_state_f32"].copy()
                         want_state = want["present_recurrent_state"].copy()
