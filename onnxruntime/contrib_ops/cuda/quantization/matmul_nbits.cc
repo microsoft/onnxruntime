@@ -53,6 +53,40 @@ namespace contrib {
 namespace cuda {
 using namespace onnxruntime::cuda;
 
+#if USE_FPA_INTB_GEMM
+bool HasFusedW8A8Kernel([[maybe_unused]] int device_id, [[maybe_unused]] int device_sm) {
+#if defined(ORT_ENABLE_SM120_KERNELS)
+  return device_sm / 10 == 12 && onnxruntime::llm::kernels::w8a8_prefill::IsAvailable(device_id);
+#else
+  return false;
+#endif
+}
+
+bool UseFusedW8A8([[maybe_unused]] int device_id, [[maybe_unused]] int device_sm, [[maybe_unused]] int64_t n,
+                  [[maybe_unused]] int64_t k, [[maybe_unused]] int64_t block_size) {
+#if defined(ORT_ENABLE_SM120_KERNELS)
+  return n <= std::numeric_limits<int>::max() && k <= std::numeric_limits<int>::max() &&
+         onnxruntime::llm::kernels::w8a8_prefill::IsSupported(static_cast<int>(n), static_cast<int>(k),
+                                                              static_cast<int>(block_size)) &&
+         ParseEnvironmentVariableWithDefault<int>(kW8A8FusedEnvVar, 1) != 0 &&
+         HasFusedW8A8Kernel(device_id, device_sm);
+#else
+  return false;
+#endif
+}
+
+size_t MatMulNBitsW8A8FusedScratchBytes([[maybe_unused]] int64_t m, [[maybe_unused]] int64_t n,
+                                        [[maybe_unused]] int64_t k,
+                                        [[maybe_unused]] const cudaDeviceProp& device_prop) {
+#if defined(ORT_ENABLE_SM120_KERNELS)
+  return onnxruntime::llm::kernels::w8a8_prefill::GetWorkspaceSize(
+      m, static_cast<int>(n), static_cast<int>(k), device_prop.multiProcessorCount, device_prop.integrated != 0);
+#else
+  return 0;
+#endif
+}
+#endif  // USE_FPA_INTB_GEMM
+
 namespace {
 
 #if ORT_MATMUL_NBITS_FP8_PREFILL
@@ -552,7 +586,7 @@ static std::optional<int64_t> StaticLeadingDimProduct(const NodeArg* input_a) {
 }
 
 static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
-    const Node& node, const cudaDeviceProp& device_prop, std::optional<int64_t> m,
+    const Node& node, [[maybe_unused]] int device_id, const cudaDeviceProp& device_prop, std::optional<int64_t> m,
     MatMulNBitsMemoryEstimateOptions options) {
   auto get_attr = [&node](const std::string& name, int64_t default_value) -> int64_t {
     // Iterate rather than use attrs.find(): in the provider-bridge (shared library) build,
@@ -893,16 +927,18 @@ static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
           options.w8a8_prefill.has_value()
               ? std::string{*options.w8a8_prefill}
               : ParseEnvironmentVariableWithDefault<std::string>(kW8A8PrefillEnvVar, "");
-      if (!w8a8_prefill.empty() && w8a8_prefill != "0" && w8a8_prefill != "1") {
+      if (!IsValidW8A8PrefillOption(w8a8_prefill)) {
         return std::nullopt;
       }
+      const bool w8a8_fused = UseFusedW8A8(device_id, device_sm, N, K, block_size);
       const int w8a8_min_m = ComputeMatMulNBitsW8A8MinM(
           ParseEnvironmentVariableWithDefault<int>(kW8A8MinMEnvVar, -1), device_sm, sm, N, K, nbits,
-          get_attr("accuracy_level", 0), w8a8_prefill == "1", has_zero_points, has_bias);
+          get_attr("accuracy_level", 0), w8a8_prefill, w8a8_fused, has_zero_points, has_bias, swiglu);
       if (w8a8_min_m > 0 && (!m.has_value() || *m >= w8a8_min_m)) {
         estimate->runtime_workspace_bytes = std::max(
             *estimate->runtime_workspace_bytes,
-            MatMulNBitsW8A8ScratchBytes(m.value_or(std::numeric_limits<int64_t>::max()), N, K));
+            MatMulNBitsW8A8ScratchBytes(m.value_or(std::numeric_limits<int64_t>::max()), N, K, nbits, w8a8_fused,
+                                        device_prop));
       }
 
       // activation="swiglu" stages up to [rows per launch, N] products next to the GEMM or dequantized weights.
@@ -932,34 +968,34 @@ static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
 }
 
 std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemory(
-    const Node& node, const cudaDeviceProp& device_prop,
+    const Node& node, int device_id, const cudaDeviceProp& device_prop,
     MatMulNBitsMemoryEstimateOptions options) {
   const auto& input_defs = node.InputDefs();
   const NodeArg* input_a = input_defs.empty() ? nullptr : input_defs[0];
   return EstimateMatMulNBitsMemoryImpl(
-      node, device_prop, StaticLeadingDimProduct(input_a), options);
+      node, device_id, device_prop, StaticLeadingDimProduct(input_a), options);
 }
 
 std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemory(
-    const Node& node, gsl::span<const int64_t> input_a_shape, const cudaDeviceProp& device_prop,
+    const Node& node, gsl::span<const int64_t> input_a_shape, int device_id, const cudaDeviceProp& device_prop,
     MatMulNBitsMemoryEstimateOptions options) {
   const auto& input_defs = node.InputDefs();
   const NodeArg* input_a = input_defs.empty() ? nullptr : input_defs[0];
   options.input_shape_is_upper_bound =
       options.input_shape_is_upper_bound && !StaticLeadingDimProduct(input_a).has_value();
   return EstimateMatMulNBitsMemoryImpl(
-      node, device_prop, ComputeMatMulNBitsLeadingDimProduct(input_a_shape), options);
+      node, device_id, device_prop, ComputeMatMulNBitsLeadingDimProduct(input_a_shape), options);
 }
 
 std::optional<size_t> EstimateMatMulNBitsWorkspace(
-    const Node& node, const cudaDeviceProp& device_prop) {
-  const auto estimate = EstimateMatMulNBitsMemory(node, device_prop);
+    const Node& node, int device_id, const cudaDeviceProp& device_prop) {
+  const auto estimate = EstimateMatMulNBitsMemory(node, device_id, device_prop);
   return estimate.has_value() ? estimate->runtime_workspace_bytes : std::nullopt;
 }
 
 std::optional<size_t> EstimateMatMulNBitsWorkspace(
-    const Node& node, gsl::span<const int64_t> input_a_shape, const cudaDeviceProp& device_prop) {
-  const auto estimate = EstimateMatMulNBitsMemory(node, input_a_shape, device_prop);
+    const Node& node, gsl::span<const int64_t> input_a_shape, int device_id, const cudaDeviceProp& device_prop) {
+  const auto estimate = EstimateMatMulNBitsMemory(node, input_a_shape, device_id, device_prop);
   return estimate.has_value() ? estimate->runtime_workspace_bytes : std::nullopt;
 }
 
@@ -1457,9 +1493,10 @@ Status MatMulNBits<T>::DeclareWorkspaceRequirements(
       if (dequant_gemm_min_m_ > 0 && (!has_m || m_or_max >= dequant_gemm_min_m_)) {
         declared_bytes = std::max(declared_bytes, DequantGemmScratchBytes());
       }
-      // The W8A8 route also applies to total M; its scratch grows with M up to one INT32 output chunk.
+      // The W8A8 route also applies to total M; its scratch grows with M up to the rows of one launch.
       if (w8a8_min_m_ > 0 && (!has_m || m_or_max >= w8a8_min_m_)) {
-        declared_bytes = std::max(declared_bytes, MatMulNBitsW8A8ScratchBytes(m_or_max, N_, K_));
+        declared_bytes = std::max(declared_bytes, MatMulNBitsW8A8ScratchBytes(m_or_max, N_, K_, nbits_, w8a8_fused_,
+                                                                              this->GetDeviceProp()));
       }
       // The FP8 prefill route replaces the dequantize + cuBLAS route at the same M; its scratch grows with M up to one
       // chunk of FP8 activation rows.
@@ -1814,28 +1851,53 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
         }
       };
 
-      // SM120+ W8A8 INT8 Tensor Core fast path for large-M (prefill) 8-bit MatMulNBits:
-      // Consumer Blackwell delivers 4x higher INT8 TOPS (CUBLAS_COMPUTE_32I) than BF16 FP32-acc TFLOPS.
-      // Unpack SM80 groupwise INT8 weights once into per-row INT8 + scales, quantize activation rows to INT8,
-      // run chunked cublasGemmEx(CUDA_R_8I -> CUDA_R_32I), and apply the row/col scale epilogue.
+      // W8A8 INT8 Tensor Core fast path for large-M (prefill) MatMulNBits:
+      // Consumer Blackwell delivers 4x higher INT8 TOPS than BF16 FP32-acc TFLOPS.
+      // Unpack SM80 groupwise weights once into INT8 with one scale per output column, quantize activation rows to
+      // INT8, multiply with INT32 sums and apply the row and column scales. SM 12.x keeps the sums in registers; other
+      // devices, and less aligned tensors, run chunked cublasGemmEx(CUDA_R_8I -> CUDA_R_32I) with an epilogue kernel.
       {
-        // quantize_rows_to_int8 needs 16-byte aligned A rows and the epilogue writes 8-byte vectors to Y;
-        // tensors bound at an element offset fall back to the paths below.
-        const bool w8a8_aligned = reinterpret_cast<uintptr_t>(a_data) % 16 == 0 &&
-                                  reinterpret_cast<uintptr_t>(out_data) % 8 == 0;
+        // Tensors bound at an offset that no W8A8 kernel can take fall back to the paths below.
+        const W8A8Kernel w8a8_kernel = SelectW8A8Kernel(w8a8_fused_, nbits_, a_data, out_data);
         // Rounding activations to INT8 is allowed when the node asks for INT8 compute (accuracy_level 4)
-        // or when explicitly opted in via ep.cuda.matmul_nbits_w8a8_prefill=1 on default accuracy_level 0;
+        // or when explicitly opted in via ep.cuda.matmul_nbits_w8a8_prefill on default accuracy_level 0;
         // w8a8_min_m_ is 0 otherwise.
-        if (w8a8_min_m_ > 0 && m >= w8a8_min_m_ && w8a8_aligned && !stream_is_capturing &&
+        if (w8a8_min_m_ > 0 && m >= w8a8_min_m_ && w8a8_kernel != W8A8Kernel::kNone && !stream_is_capturing &&
             !ctx->GetUseDeterministicCompute()) {
           profile_capture_fallback();
+#if defined(ORT_ENABLE_SM120_KERNELS)
+          if (w8a8_kernel == W8A8Kernel::kFused) {
+            namespace fused = onnxruntime::llm::kernels::w8a8_prefill;
+            const cudaDeviceProp& device_prop = this->GetDeviceProp();
+            const size_t scratch_bytes = MatMulNBitsW8A8FusedScratchBytes(m, n, k, device_prop);
+            auto scratch = this->template GetScratchBuffer<uint8_t>(scratch_bytes, this->GetComputeStream(ctx));
+            fused::Params params{};
+            params.input = a_data;
+            params.weights = static_cast<const uint8_t*>(fpA_intB_weight);
+            params.weight_scales = fpA_intB_scale_buffer_.get();
+            params.output = out_data;
+            params.num_rows = static_cast<int>(m);
+            params.n = static_cast<int>(n);
+            params.k = static_cast<int>(k);
+            params.block_size = static_cast<int>(block_size_);
+            params.weight_bits = static_cast<int>(nbits_);
+            params.is_bf16 = std::is_same_v<T, BFloat16>;
+            fused::Launch(params, scratch.get(), device_prop.multiProcessorCount, device_prop.integrated != 0, stream);
+            last_compute_workspace_bytes_.store(scratch_bytes, std::memory_order_relaxed);
+            if (fpA_intB_debug) {
+              std::cout << "[fpA_intB_debug] M=" << m << " N=" << n << " K=" << k << " nbits=" << nbits_
+                        << " block_size=" << block_size_ << " kernel=w8a8_int8_tc fused" << std::endl;
+            }
+            return Status::OK();
+          }
+#endif
           auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t{255u}; };
           const int w8a8_chunk_m = static_cast<int>(MatMulNBitsW8A8ChunkRows(m, n));
           const size_t w_i8_bytes = align256(static_cast<size_t>(n) * k);
           const size_t w_sc_bytes = align256(static_cast<size_t>(n) * sizeof(float));
           const size_t a_i8_bytes = align256(static_cast<size_t>(w8a8_chunk_m) * k);
           const size_t a_sc_bytes = align256(static_cast<size_t>(w8a8_chunk_m) * sizeof(float));
-          const size_t total_scratch = MatMulNBitsW8A8ScratchBytes(m, n, k);
+          const size_t total_scratch = MatMulNBitsW8A8CublasScratchBytes(m, n, k);
           auto scratch = this->template GetScratchBuffer<uint8_t>(total_scratch, this->GetComputeStream(ctx));
           uint8_t* base = scratch.get();
           int8_t* w_i8 = reinterpret_cast<int8_t*>(base);
@@ -1849,7 +1911,11 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
             last_compute_workspace_bytes_.store(total_scratch, std::memory_order_relaxed);
             if (fpA_intB_debug) {
               std::cout << "[fpA_intB_debug] M=" << m << " N=" << n << " K=" << k << " nbits=" << nbits_
-                        << " block_size=" << block_size_ << " kernel=w8a8_int8_tc" << std::endl;
+                        << " block_size=" << block_size_ << " kernel=w8a8_int8_tc"
+                        << (sm_ / 10 == 12 && !HasFusedW8A8Kernel(this->GetDeviceId(), sm_)
+                                ? " (no fused kernel in this build)"
+                                : "")
+                        << std::endl;
             }
             const int32_t i1 = 1;
             const int32_t i0 = 0;

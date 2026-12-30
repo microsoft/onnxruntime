@@ -72,6 +72,18 @@ onnxruntime::Model& OpTester::BuildModel(const std::unordered_map<std::string, i
   return *model_;
 }
 
+std::vector<ONNX_NAMESPACE::AttributeProto> OpTester::AuthoredAttributes() const {
+  // Apply the recorded attribute setters to an unresolved scratch node so schema defaults are not added.
+  Model scratch("authored_attributes", false, DefaultLoggingManager().DefaultLogger());
+  auto& node = scratch.MainGraph().AddNode("node", op_, "", {}, {}, nullptr, Domain());
+  for (const auto& add_attribute : add_attribute_funcs_) {
+    add_attribute(node);
+  }
+  ONNX_NAMESPACE::NodeProto proto;
+  node.ToProto(proto);
+  return {proto.attribute().begin(), proto.attribute().end()};
+}
+
 void OpTester::CreateModelToTest(const ModelOptions& model_options, Model*& model) {
   Status status = Status::OK();
 

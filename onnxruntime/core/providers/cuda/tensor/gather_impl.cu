@@ -65,7 +65,7 @@ void GatherImpl(
     size_t element_size,
     void* output_data,
     const size_t N) {
-  int blocksPerGrid = (int)(ceil(static_cast<float>(N) / GridDim::maxThreadsPerBlock));
+  int blocksPerGrid = static_cast<int>(CeilDiv(N, GridDim::maxThreadsPerBlock));
 
   switch (element_size) {
     case sizeof(int8_t): {

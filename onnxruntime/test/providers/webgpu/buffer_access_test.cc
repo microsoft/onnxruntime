@@ -388,24 +388,24 @@ TEST(WebGpuShaderVariableTest, AtomicWordOffsetsAndMatrixElementOffsetsUseBackin
   EXPECT_EQ(packed.RequiredViewOffsetAlignment(), 1u);
   ShaderVariableHelper uniform_packed("logical", "backing", ProgramVariableDataType::Float16x4,
                                       ShaderUsage::None, TensorShape{4}, 1, 6, true, false, 256, /*is_atomic=*/true);
-  EXPECT_EQ(uniform_packed.AtomicPointer("i"), "&backing[(i) + uniforms.logical_offset * 2u]");
+  EXPECT_EQ(uniform_packed.AtomicPointer("i"), "&backing[(i) + uniforms.logical_view_offset * 2u]");
   ShaderVariableHelper atomic_f16("logical", "backing", ProgramVariableDataType::Float16,
                                   ShaderUsage::None, TensorShape{8}, 1, 4, true, false, 256, /*is_atomic=*/true);
-  EXPECT_EQ(atomic_f16.AtomicPointer("i"), "&backing[(i) + uniforms.logical_offset / 2u]");
+  EXPECT_EQ(atomic_f16.AtomicPointer("i"), "&backing[(i) + uniforms.logical_view_offset / 2u]");
   EXPECT_EQ(atomic_f16.RequiredViewOffsetAlignment(), 2u);
   ShaderVariableHelper matrix("logical", "backing", ProgramVariableDataType::Float16,
                               ShaderUsage::None, TensorShape{256}, 1, 8, false, false, 4096);
   EXPECT_EQ(matrix.SubgroupMatrixLoad("subgroup_matrix_left", "f16", "16", "8", "row_major", "base", "stride"),
-            "subgroupMatrixLoad<subgroup_matrix_left<f16, 16, 8>, row_major>(&backing, (base) + 8u, stride)");
+            "subgroupMatrixLoad<subgroup_matrix_left<f16, 16, 8>, row_major>(&backing, u32(base) + 8u, stride)");
   EXPECT_EQ(matrix.SubgroupMatrixLoad("SgMatLeft", "row_major", "base", "stride"),
-            "subgroupMatrixLoad<SgMatLeft, row_major>(&backing, (base) + 8u, stride)");
+            "subgroupMatrixLoad<SgMatLeft, row_major>(&backing, u32(base) + 8u, stride)");
   EXPECT_EQ(matrix.SubgroupMatrixStore("row_major", "base", "tile", "stride"),
-            "subgroupMatrixStore<row_major>(&backing, (base) + 8u, tile, stride);");
+            "subgroupMatrixStore<row_major>(&backing, u32(base) + 8u, tile, stride);");
   EXPECT_EQ(matrix.RequiredViewOffsetAlignment(), 2u);
   ShaderVariableHelper int8_matrix("logical", "backing", ProgramVariableDataType::Uint32,
                                    ShaderUsage::None, TensorShape{256}, 1, 4, true, false, 4096);
   EXPECT_EQ(int8_matrix.SubgroupMatrixLoad("SgMatLeft", "row_major", "base", "stride"),
-            "subgroupMatrixLoad<SgMatLeft, row_major>(&backing, (base) + uniforms.logical_offset, stride)");
+            "subgroupMatrixLoad<SgMatLeft, row_major>(&backing, u32(base) + uniforms.logical_view_offset, stride)");
   EXPECT_EQ(int8_matrix.RequiredViewOffsetAlignment(), 1u);
 }
 
@@ -431,10 +431,10 @@ TEST(WebGpuShaderVariableTest, PointerOperationsRejectUnsupportedViews) {
   ShaderVariableHelper uniform_unaligned("logical", "backing", ProgramVariableDataType::Float16,
                                          ShaderUsage::None, TensorShape{256}, 1, 1, true, false, 4096,
                                          /*is_atomic=*/true);
-  EXPECT_EQ(uniform_unaligned.AtomicPointer("i"), "&backing[(i) + uniforms.logical_offset / 2u]");
+  EXPECT_EQ(uniform_unaligned.AtomicPointer("i"), "&backing[(i) + uniforms.logical_view_offset / 2u]");
   EXPECT_EQ(uniform_unaligned.RequiredViewOffsetAlignment(), 2u);
   EXPECT_EQ(uniform_unaligned.SubgroupMatrixStore("row_major", "base", "tile", "stride"),
-            "subgroupMatrixStore<row_major>(&backing, (base) + uniforms.logical_offset, tile, stride);");
+            "subgroupMatrixStore<row_major>(&backing, u32(base) + uniforms.logical_view_offset, tile, stride);");
   EXPECT_EQ(uniform_unaligned.RequiredViewOffsetAlignment(), 2u);
 }
 

@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
 #include <cassert>
 #include <cuda_fp16.h>
 #include "core/providers/cuda/cu_inc/common.cuh"
@@ -810,7 +811,8 @@ Status FusedAttentionCutlass(
 
   p.output = data.output;
   p.is_kv_bsnh = true;
-  p.workspace = MemoryEfficientAttentionParams::need_workspace(v_head_size, sizeof(T) == sizeof(float))
+  p.workspace = MemoryEfficientAttentionParams::need_workspace(std::max(qk_head_size, v_head_size),
+                                                               sizeof(T) == sizeof(float))
                     ? PackedAttentionWorkspaceAt(
                           data.workspace, workspace_recipe.backend_workspace_offset_bytes)
                     : nullptr;

@@ -538,11 +538,7 @@ Status ShaderHelper::GenerateSourceCode(std::string& code, std::vector<int>& sha
     uint32_t segments = input->segments_;
     for (uint32_t seg = 0; seg < segments; ++seg) {
       ss << "@group(0) @binding(" << binding_index++ << ") var<storage, read> ";
-      if (seg == 0) {
-        ss << input->storage_name_;
-      } else {
-        ss << input->storage_name_ << seg;  // matches ShaderVariableHelper::Impl (storage name + index)
-      }
+      ss << input->SegmentName(seg);
       ss << ": array<" << input->StorageType() << ">;\n";
     }
   }
@@ -556,11 +552,7 @@ Status ShaderHelper::GenerateSourceCode(std::string& code, std::vector<int>& sha
     uint32_t segments = output->segments_;
     for (uint32_t seg = 0; seg < segments; ++seg) {
       ss << "@group(0) @binding(" << binding_index++ << ") var<storage, read_write> ";
-      if (seg == 0) {
-        ss << output->storage_name_;
-      } else {
-        ss << output->storage_name_ << seg;
-      }
+      ss << output->SegmentName(seg);
       ss << ": array<";
       if (is_atomic) {
         if (output->type_ == ProgramVariableDataType::Float32 || output->type_ == ProgramVariableDataType::Float16x4 || output->type_ == ProgramVariableDataType::Float32x4) {
@@ -698,13 +690,13 @@ Status ShaderHelper::GenerateSourceCode(std::string& code, std::vector<int>& sha
 
     for (size_t i = 0; i < input_vars_.size(); ++i) {
       if (program_.Inputs()[i].is_buffer_view) {
-        append_uniform(MakeString(input_vars_[i]->name_, "_offset"),
+        append_uniform(MakeString(input_vars_[i]->name_, ShaderVariableHelper::kViewOffsetSuffix),
                        ProgramUniformVariableDataType::Uint32, 1);
       }
     }
     for (size_t i = 0; i < output_vars_.size(); ++i) {
       if (program_.Outputs()[i].is_buffer_view) {
-        append_uniform(MakeString(output_vars_[i]->name_, "_offset"),
+        append_uniform(MakeString(output_vars_[i]->name_, ShaderVariableHelper::kViewOffsetSuffix),
                        ProgramUniformVariableDataType::Uint32, 1);
       }
     }

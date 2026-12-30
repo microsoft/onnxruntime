@@ -17,6 +17,9 @@ namespace webgpu {
 
 using namespace onnxruntime::webgpu;
 
+bool UseDP4AKParallel(uint32_t M, uint32_t N, uint32_t K, uint32_t min_M_for_tile_optimization,
+                      bool has_weight_idx_indirect);
+
 // Invocation-local workspace, reusable only by projections of the same input tensor.
 struct DP4AQuantizedInput {
   explicit DP4AQuantizedInput(bool fp32_scales = false) : fp32_scales(fp32_scales) {}

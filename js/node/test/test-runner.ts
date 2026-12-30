@@ -1,11 +1,26 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+import assert from 'assert';
 import * as fs from 'fs-extra';
 import { InferenceSession, Tensor } from 'onnxruntime-common';
 import * as path from 'path';
 
+import { onnx } from './ort-schema/protobuf/onnx';
 import { assertTensorEqual, atol, loadTensorFromFile, rtol, shouldSkipModel } from './test-utils';
+
+async function createSession(modelPath: string, opset: string, model: string): Promise<InferenceSession> {
+  if (opset === 'opset8' && model === 'test_convtranspose_output_shape') {
+    // ONNX 1.3.0 included N and C in this fixture. ONNX 1.22 shape inference requires spatial dimensions only.
+    const proto = onnx.ModelProto.decode(fs.readFileSync(modelPath));
+    const shape = proto.graph?.node?.[0].attribute?.find((attr) => attr.name === 'output_shape');
+    assert(shape?.ints);
+    assert.deepStrictEqual(shape.ints.map(Number), [1, 2, 10, 8]);
+    shape.ints = shape.ints.slice(2);
+    return InferenceSession.create(onnx.ModelProto.encode(proto).finish());
+  }
+  return InferenceSession.create(modelPath);
+}
 
 export function run(testDataRoot: string): void {
   const opsets = fs.readdirSync(testDataRoot);
@@ -61,7 +76,7 @@ export function run(testDataRoot: string): void {
           if (!skipModel) {
             before(async () => {
               try {
-                session = await InferenceSession.create(modelPath);
+                session = await createSession(modelPath, opset, model);
               } catch (e) {
                 // By default ort allows models with opsets from an official onnx release only. If it encounters
                 // a model with opset > than released opset, ValidateOpsetForDomain throws an error and model load

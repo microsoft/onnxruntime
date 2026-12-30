@@ -26,6 +26,7 @@ limitations under the License.
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
 #include <limits>
 
 #include "core/providers/cuda/cu_inc/common.cuh"
@@ -195,7 +196,8 @@ size_t GetAttentionWorkspaceSize(
 #if USE_MEMORY_EFFICIENT_ATTENTION
   if (use_memory_efficient_attention) {
     size_t fmha_buffer_bytes = 0;
-    if (MemoryEfficientAttentionParams::need_workspace(v_head_size, element_size == sizeof(float))) {
+    if (MemoryEfficientAttentionParams::need_workspace(std::max(qk_head_size, v_head_size),
+                                                       element_size == sizeof(float))) {
       fmha_buffer_bytes = batch_size * sequence_length * num_heads * v_head_size * sizeof(float);
     }
 
@@ -592,7 +594,8 @@ Status EfficientAttention(
 
   p.output = data.output;
   p.is_kv_bsnh = data.qkv_format == AttentionQkvFormat::Q_K_V_BSNH;
-  p.workspace = MemoryEfficientAttentionParams::need_workspace(parameters.v_head_size, sizeof(T) == sizeof(float))
+  p.workspace = MemoryEfficientAttentionParams::need_workspace(std::max(parameters.head_size, parameters.v_head_size),
+                                                               sizeof(T) == sizeof(float))
                     ? data.scratch
                     : nullptr;
   p.stream = stream;

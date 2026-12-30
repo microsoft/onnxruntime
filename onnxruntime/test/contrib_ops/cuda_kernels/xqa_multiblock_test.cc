@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <random>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -117,7 +118,8 @@ struct Config {
   int batch = 1;
   int window = -1;  // sliding-window length, or -1 for global attention
   bool sinks = false;
-  int repeats = 100;  // rounds per (split count, sequence length) pair
+  bool random_scores = false;  // random instead of zero Q and K
+  int repeats = 100;           // rounds per (split count, sequence length) pair
 
   int num_heads() const { return kv_heads * group_size; }
   size_t output_elements() const { return static_cast<size_t>(batch) * num_heads() * head_size; }
@@ -160,6 +162,15 @@ Config SlidingWindowSinkConfig() {
   return config;
 }
 
+// The kernel prefetches K into one of two shared-memory buffers while it computes with the other. With distinct keys, a
+// buffer that is overwritten before the whole warp has read it changes the scores. Head size 128 also splits a K tile
+// into several parts.
+Config RandomScoresConfig() {
+  Config config = GroupedQueryConfig();
+  config.random_scores = true;
+  return config;
+}
+
 // A token's tile index modulo four selects the sub-sequence that owns it when four sub-sequences are used, so every
 // partial result has a distinct mean and none equals the full attention result.
 float ValueAt(int batch_index, int kv_head, int token, int channel) {
@@ -182,31 +193,35 @@ size_t HeadCacheOffset(const Config& config, int batch_index, int kv_head) {
   return (static_cast<size_t>(batch_index) * config.kv_heads + kv_head) * kCapacity * config.head_size;
 }
 
-// Q and K are zero, so every logit is zero and the attention weights are uniform over the visible tokens. The output
-// is the mean of V, damped by exp(sink) in the denominator when attention sinks are used.
+// When Q and K are zero, every logit is zero and the attention weights are uniform over the visible tokens: the output is
+// the mean of V, damped by exp(sink) in the denominator when attention sinks are used.
 template <typename T>
-std::vector<double> ExpectedOutput(const Config& config, const std::vector<T>& value, int length,
-                                   const std::vector<float>& sinks) {
+std::vector<double> ExpectedOutput(const Config& config, const std::vector<T>& query, const std::vector<T>& key,
+                                   const std::vector<T>& value, int length, const std::vector<float>& sinks) {
   const int first_token = config.window > 0 ? std::max(0, length - config.window) : 0;
-  const double visible_tokens = static_cast<double>(length - first_token);
   std::vector<double> expected(config.output_elements());
-  std::vector<double> sums(config.head_size);
   for (int batch_index = 0; batch_index < config.batch; ++batch_index) {
-    for (int kv_head = 0; kv_head < config.kv_heads; ++kv_head) {
-      const size_t base = HeadCacheOffset(config, batch_index, kv_head);
-      std::fill(sums.begin(), sums.end(), 0.0);
+    for (int head = 0; head < config.num_heads(); ++head) {
+      const size_t base = HeadCacheOffset(config, batch_index, head / config.group_size);
+      const size_t offset = (static_cast<size_t>(batch_index) * config.num_heads() + head) * config.head_size;
+      double denominator = sinks.empty() ? 0.0 : std::exp(static_cast<double>(sinks[head]));
       for (int token = first_token; token < length; ++token) {
+        const size_t token_offset = base + static_cast<size_t>(token) * config.head_size;
+        double logit = 0.0;
+        if (config.random_scores) {
+          for (int channel = 0; channel < config.head_size; ++channel) {
+            logit += static_cast<double>(static_cast<float>(query[offset + channel])) *
+                     static_cast<float>(key[token_offset + channel]);
+          }
+        }
+        const double weight = std::exp(logit * kScale);
+        denominator += weight;
         for (int channel = 0; channel < config.head_size; ++channel) {
-          sums[channel] += static_cast<float>(value[base + static_cast<size_t>(token) * config.head_size + channel]);
+          expected[offset + channel] += weight * static_cast<float>(value[token_offset + channel]);
         }
       }
-      for (int member = 0; member < config.group_size; ++member) {
-        const int head = kv_head * config.group_size + member;
-        const double denominator = visible_tokens + (sinks.empty() ? 0.0 : std::exp(static_cast<double>(sinks[head])));
-        const size_t offset = (static_cast<size_t>(batch_index) * config.num_heads() + head) * config.head_size;
-        for (int channel = 0; channel < config.head_size; ++channel) {
-          expected[offset + channel] = sums[channel] / denominator;
-        }
+      for (int channel = 0; channel < config.head_size; ++channel) {
+        expected[offset + channel] /= denominator;
       }
     }
   }
@@ -350,8 +365,15 @@ class XqaMultiBlockTest : public ::testing::Test {
     const size_t cache_elements =
         static_cast<size_t>(config.batch) * config.kv_heads * kCapacity * static_cast<size_t>(config.head_size);
     const size_t cache_bytes = cache_elements * sizeof(T);
+    std::vector<T> query(config.output_elements(), static_cast<T>(0.0f));
     std::vector<T> key(cache_elements, static_cast<T>(0.0f));
     std::vector<T> value(cache_elements);
+    if (config.random_scores) {
+      std::mt19937 generator(34942);
+      std::uniform_real_distribution<float> distribution(-1.5f, 1.5f);
+      for (auto& element : query) element = static_cast<T>(distribution(generator));
+      for (auto& element : key) element = static_cast<T>(distribution(generator));
+    }
     for (int batch_index = 0; batch_index < config.batch; ++batch_index) {
       for (int kv_head = 0; kv_head < config.kv_heads; ++kv_head) {
         const size_t base = HeadCacheOffset(config, batch_index, kv_head);
@@ -389,7 +411,6 @@ class XqaMultiBlockTest : public ::testing::Test {
     const size_t output_bytes = config.output_elements() * sizeof(T);
     std::vector<StreamResources> resources(kNumStreams);
     for (auto& stream_resources : resources) {
-      const std::vector<T> query(config.output_elements(), static_cast<T>(0.0f));
       stream_resources.query = DeviceBuffer(output_bytes, query.data());
       stream_resources.output = DeviceBuffer(output_bytes);
       stream_resources.lengths = DeviceBuffer(static_cast<size_t>(config.batch) * sizeof(int));
@@ -448,7 +469,7 @@ class XqaMultiBlockTest : public ::testing::Test {
       for (int length : kLengths) {
         SCOPED_TRACE("length " + std::to_string(length));
         set_length(length);
-        const std::vector<double> expected = ExpectedOutput(config, value, length, sinks);
+        const std::vector<double> expected = ExpectedOutput(config, query, key, value, length, sinks);
         std::vector<T> first_output;
         for (int repeat = 0; repeat < config.repeats; ++repeat) {
           SCOPED_TRACE("repeat " + std::to_string(repeat));
@@ -496,6 +517,8 @@ TEST_F(XqaMultiBlockTest, BFloat16) { Run<__nv_bfloat16>(StressConfig(), false);
 TEST_F(XqaMultiBlockTest, BFloat16GraphReplay) { Run<__nv_bfloat16>(StressConfig(), true); }
 TEST_F(XqaMultiBlockTest, Float16GroupedQueryHeadSize128) { Run<half>(GroupedQueryConfig(), false); }
 TEST_F(XqaMultiBlockTest, BFloat16GroupedQueryHeadSize128) { Run<__nv_bfloat16>(GroupedQueryConfig(), false); }
+TEST_F(XqaMultiBlockTest, Float16RandomScores) { Run<half>(RandomScoresConfig(), false); }
+TEST_F(XqaMultiBlockTest, BFloat16RandomScores) { Run<__nv_bfloat16>(RandomScoresConfig(), false); }
 TEST_F(XqaMultiBlockTest, Float16HeadSize256) { Run<half>(HeadSize256Config(), false); }
 TEST_F(XqaMultiBlockTest, BFloat16HeadSize256GraphReplay) { Run<__nv_bfloat16>(HeadSize256Config(), true); }
 TEST_F(XqaMultiBlockTest, Float16SlidingWindowAttentionSinks) { Run<half>(SlidingWindowSinkConfig(), true); }

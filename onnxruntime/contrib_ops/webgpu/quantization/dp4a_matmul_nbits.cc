@@ -11,8 +11,6 @@ namespace onnxruntime {
 namespace contrib {
 namespace webgpu {
 
-namespace {
-
 // Each K-parallel iteration covers 32 lanes * 32 elements = 1024 K values.
 // For narrow N, conservatively require two iterations to amortize reduction
 // overhead; shorter K benefits more from the tiled kernel's reuse across M.
@@ -21,6 +19,8 @@ bool UseDP4AKParallel(uint32_t M, uint32_t N, uint32_t K, uint32_t min_M_for_til
                       bool has_weight_idx_indirect) {
   return M < min_M_for_tile_optimization || (N <= 32 && K >= 2048) || has_weight_idx_indirect;
 }
+
+namespace {
 
 // One quantization block per column, K wide or padded beyond K by less than K (which also
 // excludes block_size == K * N). Qualcomm's subtile layout has no per-channel variant.

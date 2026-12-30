@@ -109,26 +109,21 @@ Each of these is rejected with an explicit error; none silently changes numerics
 | `rotary_offset != 0` | `NOT_IMPLEMENTED` |
 | `auxiliary_cache_layout` other than `contiguous` | Rejected when the kernel is created |
 | `head_size > 512`, or a head size whose workgroup storage exceeds the device limit | `NOT_IMPLEMENTED` |
-| Configurations needing more storage buffer bindings per stage than the device reports | `NOT_IMPLEMENTED` |
-| An optional (raw-indexed) binding larger than `maxStorageBufferBindingSize` | `NOT_IMPLEMENTED` |
+| A stage still exceeds the device's storage binding limit after eligible inputs are packed | `NOT_IMPLEMENTED` |
 
 ## Limitations
 
 - Joint-source and head-sink modes write FP32 partial softmax states to a scratch
   tensor of `token_count * num_heads * (head_size + 2)` floats and merge them in
   a second pass. Single-source modes without a head sink write directly to the
-  output. When used, the scratch size is validated against
-  `maxStorageBufferBindingSize`.
-- Storage-binding budgets are validated per stage, from the actual binding
-  segments rather than from a tensor count: the WebGPU EP binds any buffer larger
-  than `maxStorageBufferBindingSize` as several consecutive segments, so a large
-  KV cache consumes more than one binding. The main-cache stage binds eight
-  tensors, which is the guaranteed WebGPU minimum for
-  `maxStorageBuffersPerShaderStage`, so any segmented buffer in that stage is
-  rejected up front instead of failing during shader creation. Optional bindings
-  (`selected_indices`, `selected_counts`, `auxiliary_value`, `auxiliary_lengths`,
-  the partial scratch, `head_sink`) are read with raw indexing, which cannot
-  address past the first segment, so they must each fit one binding.
+  output.
+- Each stage counts storage bindings for both inputs and outputs. A buffer
+  larger than `maxStorageBufferBindingSize` consumes multiple bindings. If the
+  total exceeds `maxStorageBuffersPerShaderStage`, the WebGPU EP tries to pack
+  compatible read-only inputs before creating the shader. For example, when
+  separate auxiliary K and V caches each take two bindings, packing
+  `selected_indices` and `selected_counts` together can reduce the total from
+  nine to eight.
 - `cos_cache`/`sin_cache` lengths are not validated against the largest KV
   position actually reached, because that would require reading device-resident
   lengths on the host. WebGPU's robust buffer access makes an out-of-range read

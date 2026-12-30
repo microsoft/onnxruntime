@@ -166,7 +166,7 @@ void PadImpl(
   if (N == 0)  // special case where there's a dim value of 0 in the output shape
     return;
 
-  int blocksPerGrid = (int)(ceil(static_cast<float>(N) / GridDim::maxThreadsPerBlock));
+  int blocksPerGrid = static_cast<int>(CeilDiv(N, GridDim::maxThreadsPerBlock));
   switch (pad_mode) {
     case 0:
       _PadKernel<T, 0><<<blocksPerGrid, GridDim::maxThreadsPerBlock, 0, stream>>>(
@@ -210,7 +210,7 @@ void PadNCHWInputWithPaddingAlongHAndWImpl(
   if (N == 0)  // special case where there's a dim value of 0 in the output shape
     return;
 
-  int blocksPerGrid = (int)(ceil(static_cast<float>(N) / GridDim::maxThreadsPerBlock));
+  int blocksPerGrid = static_cast<int>(CeilDiv(N, GridDim::maxThreadsPerBlock));
   switch (pad_mode) {
     case 0:
       _PadNCHWInputWithPaddingAlongHAndWKernel<T, 0><<<blocksPerGrid, GridDim::maxThreadsPerBlock, 0, stream>>>(

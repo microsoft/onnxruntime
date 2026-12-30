@@ -42,5 +42,8 @@ struct TacticProfilerProblem {
 // Returns the scratch size (bytes) that the tactic profiler of the node allocates to time M bucket `m`.
 size_t GetTacticProfilerScratchBytes(const TacticProfilerProblem& problem, int m);
 
+// contrib::cuda::HasFusedW8A8Kernel: whether the provider has the SM 12.x kernel of the W8A8 route for the device.
+bool HasFusedW8A8Kernel(int device_id, int device_sm);
+
 }  // namespace test
 }  // namespace onnxruntime

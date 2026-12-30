@@ -63,20 +63,23 @@ struct MatMulNBitsMemoryEstimateOptions {
 // This graph-type-free helper is shared by the Level-1 shape wrappers and Level-2 TensorShape path.
 std::optional<int64_t> ComputeMatMulNBitsLeadingDimProduct(gsl::span<const int64_t> input_a_shape);
 
+// device_id is the CUDA device of the execution provider and device_prop its properties. The calling thread may have
+// another device selected: the estimates do not depend on it and leave it selected.
 std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemory(
-    const Node& node, const cudaDeviceProp& device_prop,
+    const Node& node, int device_id, const cudaDeviceProp& device_prop,
     MatMulNBitsMemoryEstimateOptions options = {});
 
 // Compatibility wrappers for callers that need only the runtime workspace component.
-std::optional<size_t> EstimateMatMulNBitsWorkspace(const Node& node, const cudaDeviceProp& device_prop);
+std::optional<size_t> EstimateMatMulNBitsWorkspace(
+    const Node& node, int device_id, const cudaDeviceProp& device_prop);
 
 // Uses an estimation-only input A shape. Set input_shape_is_upper_bound when it was propagated
 // from maximum graph inputs; a canonical static input shape remains exact.
 std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemory(
-    const Node& node, gsl::span<const int64_t> input_a_shape, const cudaDeviceProp& device_prop,
+    const Node& node, gsl::span<const int64_t> input_a_shape, int device_id, const cudaDeviceProp& device_prop,
     MatMulNBitsMemoryEstimateOptions options = {});
 std::optional<size_t> EstimateMatMulNBitsWorkspace(
-    const Node& node, gsl::span<const int64_t> input_a_shape, const cudaDeviceProp& device_prop);
+    const Node& node, gsl::span<const int64_t> input_a_shape, int device_id, const cudaDeviceProp& device_prop);
 
 }  // namespace cuda
 }  // namespace contrib

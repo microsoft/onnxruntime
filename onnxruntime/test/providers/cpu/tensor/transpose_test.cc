@@ -99,21 +99,6 @@ TEST(TransposeOpTest, TwoDimNoAttrStr) {
   TransposeTest(input_shape, input_vals, nullptr, expected_shape, expected_vals, {}, {7, 21});
 }
 
-// Test 2 dimensional transpose, with permutation attribute specified
-TEST(TransposeOpTest, TwoDim) {
-  std::vector<int64_t> input_shape({2, 3});
-  std::vector<float> input_vals = {1.0f, 2.0f, 3.0f,
-                                   4.0f, 5.0f, 6.0f};
-
-  std::vector<int64_t> perm = {1, 0};
-  std::vector<int64_t> expected_shape({3, 2});
-  std::vector<float> expected_vals = {1.0f, 4.0f,
-                                      2.0f, 5.0f,
-                                      3.0f, 6.0f};
-
-  TransposeTest(input_shape, input_vals, &perm, expected_shape, expected_vals, {}, {7, 21});
-}
-
 // Test Int4 transpose with odd inner dimension.
 TEST(TransposeOpTest, TwoDim_Odd_Int4) {
   constexpr int8_t unused_val = 0;

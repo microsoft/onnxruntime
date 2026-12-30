@@ -3547,8 +3547,7 @@ class TestQMoEPostActivationClipping(unittest.TestCase):
         fc2[:, torch.arange(inter), torch.arange(inter)] += 1
         gate = torch.tensor([10.0, 4.0, 0.0, -1.0, -10.0, 2.0, 6.0, 3.0]).repeat(inter // 8)
         up = torch.tensor([2.0, -8.0, 2.0, 6.0, -6.0, 1.0, -1.0, 2.0]).repeat(inter // 8)
-        # Equal chunks avoid legacy Ampere/TMA order differences in the mixed-width dense fallback.
-        linear = gate if fusion == 2 and fc1_bits != fc2_bits else up
+        linear = up
         bias = torch.stack((gate, linear), -1).flatten() if fusion == 1 else torch.cat((gate, linear))
         model = load_model_from_string(
             create_moe_onnx_graph(

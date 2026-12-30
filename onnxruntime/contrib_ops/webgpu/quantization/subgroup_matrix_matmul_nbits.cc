@@ -614,8 +614,7 @@ Status ApplyBatchedSubgroupMatrixQLoRADown(
                         config.componentType == (a->IsDataType<MLFloat16>()
                                                      ? wgpu::SubgroupMatrixComponentType::F16
                                                      : wgpu::SubgroupMatrixComponentType::F32) &&
-                        a->Shape().Size() == static_cast<int64_t>(M) * K &&
-                        context.DeviceLimits().maxStorageBuffersPerShaderStage >= (count == 3 ? 10u : 7u),
+                        a->Shape().Size() == static_cast<int64_t>(M) * K,
                     "Invalid batched subgroup matrix QLoRA down configuration.");
   const TensorShape weight_shape{N, K / 32, 32};
   const TensorShape scale_shape{N, K / 32};
