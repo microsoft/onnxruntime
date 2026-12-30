@@ -65,6 +65,7 @@ struct ConvAttributes {
     if (!status.IsOK()) {
       group = 1;
     }
+    ORT_ENFORCE(group > 0, "group must be positive, got: ", group);
 
 #if false
     // TODO: Re-enable when attributes values are guaranteed to be filled.
