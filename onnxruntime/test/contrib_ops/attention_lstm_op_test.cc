@@ -617,5 +617,38 @@ TEST(AttnLSTMTest, RejectsMemorySizeAboveIntMax) {
   test.Run(OpTester::ExpectResult::kExpectFailure, "Attention memory size is too large");
 }
 
+TEST(AttnLSTMTest, RejectsAttentionLayerSizeAboveIntMax) {
+  // num_batches * attn_layer_size = 2^30 * 2 does not fit in int. seq_length = 0 and memory_depth = 0 keep X and M
+  // empty; the expected outputs are never compared because validation fails first.
+  constexpr int64_t num_batches = int64_t{1} << 30;
+  constexpr int64_t attn_layer_size = 2;
+
+  OpTester test("AttnLSTM", 1, onnxruntime::kMSDomain);
+  test.AddShapeToTensorData(false);
+  test.AddAttribute<std::vector<std::string>>("activations", {"sigmoid", "tanh", "tanh"});
+  test.AddAttribute<std::string>("direction", "forward");
+  test.AddAttribute<int64_t>("hidden_size", 1);
+
+  test.AddInput<float>("X", {0, num_batches, 1}, {});
+  test.AddInput<float>("W", {1, 4, 1 + attn_layer_size}, std::vector<float>(12, 0.1f));
+  test.AddInput<float>("R", {1, 4, 1}, std::vector<float>(4, 0.1f));
+  test.AddOptionalInputEdge<float>();  // B
+  test.AddOptionalInputEdge<int>();    // sequence_lens
+  test.AddOptionalInputEdge<float>();  // initial_h
+  test.AddOptionalInputEdge<float>();  // initial_c
+  test.AddOptionalInputEdge<float>();  // P
+  test.AddInput<float>("QW", {1, 1, 1}, {0.1f});
+  test.AddInput<float>("MW", {1, 0, 1}, {});
+  test.AddInput<float>("V", {1, 1}, {0.1f});
+  test.AddInput<float>("M", {num_batches, 1, 0}, {});
+  test.AddOptionalInputEdge<int>();  // memory_seq_lens
+  test.AddInput<float>("AW", {1, 1, attn_layer_size}, {0.1f, 0.1f});
+
+  test.AddOptionalOutputEdge<float>();  // Y
+  test.AddOutput<float>("Y_h", {1, 1, 1}, {0.0f});
+
+  test.Run(OpTester::ExpectResult::kExpectFailure, "Attention layer size is too large");
+}
+
 }  // namespace test
 }  // namespace onnxruntime
