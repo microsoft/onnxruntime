@@ -4099,6 +4099,8 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
                                : GetScratchBuffer<float>(max_tile_elems, GetComputeStream(context));
   }
 
+  int64_t quantize_once_tiles = 0;
+
   // Route and execute each row tile in order on the same stream. The tile-local top-k metadata and
   // runner workspace are safe to reuse because the next tile's writes are ordered after all kernels
   // from the previous runMoe call. Tactic mutation remains serialized across concurrent QMoE calls.
@@ -4270,6 +4272,7 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
           activation_params,
           fused_routing,
           stream);
+      quantize_once_tiles += active_runner->quantized_tokens_once ? 1 : 0;
     }
 
 #if !defined(BUILD_CUDA_EP_AS_PLUGIN) && !defined(ORT_MINIMAL_BUILD)
@@ -4287,6 +4290,10 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
     if (use_expert_compaction) {
       std::cout << "QMoE " << (use_nvfp4_compaction ? "NVFP4" : "FP8") << " ExpertCapacity=" << runner_num_experts
                 << " DequantWeightBytes=" << dequant_weight_bytes << std::endl;
+    }
+    if (is_nvfp4 && route_native_fp4) {
+      std::cout << "QMoE NVFP4 QuantizeOnceTiles=" << quantize_once_tiles << "/" << row_tile_plan.TileCount()
+                << std::endl;
     }
   }
 
