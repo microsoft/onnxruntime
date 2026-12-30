@@ -46,6 +46,13 @@ def _has_cluster_kernel():
     return major.value >= 9
 
 
+def _fused_kernel(rows, hidden, groups):
+    """Whether a constant mix_weight takes the fused kernel, which has one thread block per group."""
+    sms = ctypes.c_int()
+    _call_driver("cuDeviceGetAttribute", ctypes.byref(sms), 16, _cuda_device())  # MULTIPROCESSOR_COUNT
+    return rows <= 16 and hidden <= 2048 and groups <= sms.value
+
+
 @contextlib.contextmanager
 def _stream_on_two_sms():
     """A stream that is limited to two SMs, on which a cluster of four or eight blocks cannot be launched."""
@@ -72,7 +79,9 @@ def _shift(x, block):
     return shifted
 
 
-def _reference(feeds, elem_type, block):
+def _reference(feeds, elem_type, block, fused=False):
+    """fused: the projection gets the normalized rows before they are rounded, as in the fused kernel."""
+
     def rounded(x):
         return _round(x.astype(np.float32), elem_type)
 
@@ -85,11 +94,12 @@ def _reference(feeds, elem_type, block):
         y = mix(feeds["block_output"], feeds["finish_mix"][:, 0], feeds["finish_mix"][:, 1])
         residual = rounded(residual + y)
     r64 = residual.astype(np.float64)
-    normed = rounded(r64 / np.sqrt(np.mean(r64 * r64, axis=-1, keepdims=True) + _EPSILON) * feeds["norm_weight"])
+    exact = r64 / np.sqrt(np.mean(r64 * r64, axis=-1, keepdims=True) + _EPSILON) * feeds["norm_weight"]
+    normed = rounded(exact)
     if "mix_weight" not in feeds:
         return normed, residual, None
     groups = feeds["mix_weight"].shape[1] // 4
-    projection = rounded(normed.astype(np.float64) @ feeds["mix_weight"].astype(np.float64))
+    projection = rounded((exact if fused else normed.astype(np.float64)) @ feeds["mix_weight"].astype(np.float64))
     c = rounded(projection.reshape(rows, 4, groups, 1) + feeds["base_mix"].reshape(1, 4, groups, hidden // groups))
     c = c.reshape(rows, 4, hidden)
     return mix(normed, c[:, 0], c[:, 1]), residual, c[:, 2:]
@@ -172,7 +182,7 @@ class TestShiftMixTransition(unittest.TestCase):
 
     @contextlib.contextmanager
     def _expect_projection(self, want):
-        """Checks which projection the operator reports: cluster, cuBLAS or None."""
+        """Checks which projection the operator reports: fused, cluster, cuBLAS or None."""
         used = set()
 
         def record(_severity, _category, _logid, _location, message):
@@ -200,24 +210,55 @@ class TestShiftMixTransition(unittest.TestCase):
 
     def test_matches_reference(self):
         rng = np.random.default_rng(0)
-        hidden, groups = 2048, 32
+        groups = 32
         for elem_type in (TensorProto.BFLOAT16, TensorProto.FLOAT16):
-            for rows, block, first, last, constant in (
-                (8, 8, True, False, True),
-                (8, 8, False, False, True),
-                (16, 8, False, False, True),  # two blocks: the shift restarts
-                (16, 16, False, True, True),
-                (8, 8, False, False, False),
+            for hidden, rows, block, first, last, constant in (
+                (2048, 8, 8, True, False, True),
+                (2048, 8, 8, False, False, True),
+                (2048, 16, 8, False, False, True),  # two blocks: the shift restarts
+                (2048, 16, 16, False, True, True),
+                (2048, 8, 8, False, False, False),
+                (4096, 8, 8, False, False, True),
+                (4096, 16, 8, False, False, True),
             ):
                 with self.subTest(
-                    elem_type=elem_type, rows=rows, block=block, first=first, last=last, constant=constant
+                    elem_type=elem_type,
+                    hidden=hidden,
+                    rows=rows,
+                    block=block,
+                    first=first,
+                    last=last,
+                    constant=constant,
                 ):
                     feeds = _make_feeds(rng, elem_type, rows, hidden, groups, first, last)
+                    fused = constant and _fused_kernel(rows, hidden, groups)
                     # The cluster kernel takes up to 8 rows and constant weights.
                     cluster = constant and rows <= 8 and _has_cluster_kernel()
-                    with self._expect_projection(None if last else "cluster" if cluster else "cuBLAS"):
+                    used = "fused" if fused else "cluster" if cluster else "cuBLAS"
+                    with self._expect_projection(None if last else used):
                         got = self._run(feeds, elem_type, block, constant)
-                    self._check(got, _reference(feeds, elem_type, block), elem_type)
+                    self._check(got, _reference(feeds, elem_type, block, fused), elem_type)
+
+    def test_narrow_groups_and_many_rows(self):
+        # More than 16 rows, more groups than SMs and a mix_weight that is not constant take the separate kernels.
+        rng = np.random.default_rng(3)
+        elem_type = TensorProto.BFLOAT16
+        for rows, block, hidden, groups in (
+            (16, 16, 2048, 128),
+            (16, 4, 1536, 96),
+            (12, 6, 512, 64),
+            (16, 16, 2048, 256),
+            (20, 4, 2048, 128),
+            (24, 24, 512, 64),
+            (48, 6, 512, 64),
+        ):
+            feeds = _make_feeds(rng, elem_type, rows, hidden, groups)
+            for constant in (True, False):
+                with self.subTest(rows=rows, block=block, hidden=hidden, groups=groups, constant=constant):
+                    fused = constant and _fused_kernel(rows, hidden, groups)
+                    with self._expect_projection("fused" if fused else "cuBLAS"):
+                        got = self._run(feeds, elem_type, block, constant)
+                    self._check(got, _reference(feeds, elem_type, block, fused), elem_type)
 
     def test_cublas_projection_when_the_cluster_cannot_be_launched(self):
         if not _has_cluster_kernel():
@@ -226,7 +267,7 @@ class TestShiftMixTransition(unittest.TestCase):
         with _stream_on_two_sms() as stream:
             for elem_type in (TensorProto.BFLOAT16, TensorProto.FLOAT16):
                 with self.subTest(elem_type=elem_type):
-                    feeds = _make_feeds(rng, elem_type, 8, 2048, 32)
+                    feeds = _make_feeds(rng, elem_type, 8, 4096, 32)
                     want = _reference(feeds, elem_type, 8)
                     session, run_feeds = self._session(
                         feeds, elem_type, 8, True, user_compute_stream=stream, enable_cuda_graph="1"
