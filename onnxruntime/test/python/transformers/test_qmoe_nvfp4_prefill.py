@@ -5,6 +5,7 @@
 """NVFP4 QMoE on CUDA with a Qwen4 expert geometry: decode windows and prompts against a NumPy reference, and the shared
 expert inputs against the MatMulNBits and GatedAdd they replace. Needs no PyTorch."""
 
+import concurrent.futures
 import contextlib
 import functools
 import os
@@ -15,7 +16,7 @@ import unittest.mock
 
 import numpy as np
 from onnx import TensorProto, helper
-from test_gated_delta_net_mixer import _cuda_value, _cuda_value_to_numpy, _has_cuda, _round_bf16
+from test_gated_delta_net_mixer import _copy_to_cuda_value, _cuda_value, _cuda_value_to_numpy, _has_cuda, _round_bf16
 from test_gguf_packed_ops import _cuda_compute_capability
 
 import onnxruntime
@@ -99,7 +100,16 @@ class _Model:
         self.shared_scales = (rng.uniform(0.5, 1.5, (hidden, inter // 32)) * 2e-4).astype(np.float32)
         self.gate_weight = (rng.standard_normal((hidden, 1)) * 0.02).astype(np.float32)
 
-    def session(self, shared=None, bf16_output=False, leading=("rows",), flat_scales=False, empty_slots=False):
+    def session(
+        self,
+        shared=None,
+        bf16_output=False,
+        leading=("rows",),
+        flat_scales=False,
+        empty_slots=False,
+        prepacking=True,
+        cuda_graph=False,
+    ):
         """shared: None, "fused" (the QMoE inputs) or "separate" (the nodes they replace). leading: the dimensions of x in
         front of the hidden size. empty_slots: name the inputs of the shared expert, but leave them out.
 
@@ -195,7 +205,10 @@ class _Model:
             graph, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]
         )
         model.ir_version = 10
-        return onnxruntime.InferenceSession(model.SerializeToString(), providers=["CUDAExecutionProvider"])
+        options = onnxruntime.SessionOptions()
+        options.add_session_config_entry("session.disable_prepacking", "0" if prepacking else "1")
+        provider = ("CUDAExecutionProvider", {"enable_cuda_graph": "1" if cuda_graph else "0"})
+        return onnxruntime.InferenceSession(model.SerializeToString(), options, providers=[provider])
 
     def feeds(self, rows, shared=False):
         rng = np.random.default_rng(rows)
@@ -290,6 +303,52 @@ class TestQMoENvfp4Prefill(unittest.TestCase):
                     got = (bits.astype(np.uint32) << 16).view(np.float32)
                     np.testing.assert_allclose(got, want, rtol=0, atol=2.0**-7 * np.abs(want).max())
         self.assertEqual(_shared_expert_routes(lines), ["separate"] * len(prompts), lines)
+
+    @_needs_shared_expert
+    def test_shared_expert_without_prepacking(self):
+        # The bits are comparable if the routed experts run the decode kernels. Others, which need not round the same way in
+        # both sessions, take over from 11 rows before SM 8.9 and from 64 rows on SM 12.x.
+        row_counts = (1, 5, 8, 20, 40) if _cuda_compute_capability() >= (8, 9) else (1, 5, 8, 10)
+        prompts = {rows: self.shared_model.feeds(rows, shared=True) for rows in row_counts}
+        session = self.shared_model.session("fused")
+        wants = {rows: session.run(None, feeds)[0] for rows, feeds in prompts.items()}
+        del session
+        with _qmoe_debug_output():
+            session = self.shared_model.session("fused", prepacking=False)
+            # No run may depend on something that another one, which can still be in progress, prepares.
+            with concurrent.futures.ThreadPoolExecutor(len(prompts)) as pool:
+                runs = [(rows, pool.submit(session.run, None, prompts[rows])) for rows in [*prompts] * 8]
+        for rows, run in runs:
+            np.testing.assert_array_equal(run.result()[0], wants[rows], err_msg=f"{rows} rows")
+        with _qmoe_debug_output() as lines:
+            for feeds in prompts.values():
+                session.run(None, feeds)
+        self.assertEqual(_shared_expert_routes(lines), _expected_routes(lines, prompts), lines)
+
+    @_needs_shared_expert
+    def test_shared_expert_in_cuda_graph(self):
+        # On SM 9.0 the fused kernel overlaps the FC2 kernel for one row, but not the one for more rows.
+        eager = self.shared_model.session("fused")
+        for rows, prepacking in ((1, True), (5, False)):
+            with self.subTest(rows=rows, prepacking=prepacking):
+                feeds = self.shared_model.feeds(rows, shared=True)
+                want = eager.run(None, feeds)[0]
+                inputs = {name: _cuda_value(np.zeros_like(value)) for name, value in feeds.items()}
+                output = _cuda_value(np.zeros_like(want))
+                with _qmoe_debug_output() as lines:
+                    session = self.shared_model.session("fused", prepacking=prepacking, cuda_graph=True)
+                    binding = session.io_binding()
+                    for name, value in inputs.items():
+                        binding.bind_ortvalue_input(name, value)
+                    binding.bind_ortvalue_output("y_f32", output)
+                    session.run_with_iobinding(binding)
+                self.assertEqual(set(_shared_expert_routes(lines)), set(_expected_routes(lines, [rows])), lines)
+                for name, value in feeds.items():
+                    _copy_to_cuda_value(inputs[name], value)
+                with _qmoe_debug_output() as lines:
+                    session.run_with_iobinding(binding)
+                self.assertEqual(lines, [], "the second run did not replay the graph")
+                np.testing.assert_array_equal(_cuda_value_to_numpy(output, want), want)
 
     @_needs_shared_expert
     def test_shared_expert_with_flat_scales(self):

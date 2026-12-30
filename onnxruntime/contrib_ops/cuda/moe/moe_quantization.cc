@@ -367,6 +367,38 @@ std::string GetOffloadInputName(const OpKernelInfo& info, size_t slot) {
 #endif
   return {};
 }
+
+// Makes a device current for a scope. The thread that creates a session can have another one current.
+class ScopedCudaDevice {
+ public:
+  explicit ScopedCudaDevice(int device) {
+    CUDA_CALL_THROW(cudaGetDevice(&previous_));
+    CUDA_CALL_THROW(cudaSetDevice(device));
+  }
+  ~ScopedCudaDevice() { static_cast<void>(cudaSetDevice(previous_)); }
+  ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(ScopedCudaDevice);
+
+ private:
+  int previous_ = 0;
+};
+
+// Whether the decode kernels for row-major NVFP4 weights accept these global scales (see IsNvfp4DecodeFastScale).
+bool AreNvfp4DecodeFastScales(const Tensor& global_scales, int device) {
+  const int64_t count = global_scales.Shape().Size();
+  if (count <= 0 || !global_scales.IsDataType<float>()) {
+    return false;
+  }
+  const float* scales = global_scales.Data<float>();
+  std::unique_ptr<float[]> host_scales;
+  if (global_scales.Location().device.Type() != OrtDevice::CPU) {
+    const ScopedCudaDevice device_scope(device);
+    host_scales = std::make_unique<float[]>(static_cast<size_t>(count));
+    CUDA_CALL_THROW(cudaMemcpy(host_scales.get(), scales, static_cast<size_t>(count) * sizeof(float),
+                               cudaMemcpyDeviceToHost));
+    scales = host_scales.get();
+  }
+  return std::all_of(scales, scales + count, onnxruntime::llm::kernels::moe_gemv::IsNvfp4DecodeFastScale);
+}
 }  // namespace
 
 QMoE::QMoE(const OpKernelInfo& op_kernel_info) : CudaKernel(op_kernel_info), MoEBase(op_kernel_info, GetDeviceProp()) {
@@ -406,7 +438,7 @@ QMoE::QMoE(const OpKernelInfo& op_kernel_info) : CudaKernel(op_kernel_info), MoE
     ORT_ENFORCE(gate_weight->Shape() == TensorShape({hidden, 1}),
                 "QMoE: shared_expert_gate_weight must have the shape [hidden_size, 1] for shared_expert_weight ",
                 weight_shape, ", but has ", gate_weight->Shape());
-    shared_expert_hidden_size_ = hidden;
+    PackSharedExpertScales(*scales, narrow<int>(hidden), narrow<int>(blocks));
 #else
     ORT_THROW("QMoE: the shared expert inputs require an ONNX Runtime build with onnxruntime_USE_FPA_INTB_GEMM=ON");
 #endif
@@ -984,6 +1016,12 @@ QMoE::QMoE(const OpKernelInfo& op_kernel_info) : CudaKernel(op_kernel_info), MoE
   if (nvfp4_weights_row_major_) {
     nvfp4_gemv_raw_layout_ = true;
     enable_fp4_gemv_autotune_ = false;
+    // Not in PrePack, so that a session with disabled prepacking runs the same decode kernels.
+    const Tensor* global_scales = nullptr;
+    nvfp4_fc1_decode_scale_eligible_ = op_kernel_info.TryGetConstantInput(15, &global_scales) &&
+                                       AreNvfp4DecodeFastScales(*global_scales, GetDeviceId());
+    nvfp4_fc2_decode_scale_eligible_ = op_kernel_info.TryGetConstantInput(16, &global_scales) &&
+                                       AreNvfp4DecodeFastScales(*global_scales, GetDeviceId());
   }
 
   ORT_ENFORCE(m_moe_runner != nullptr,
@@ -1656,6 +1694,21 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
   return Status::OK();
 }
 
+void QMoE::PackSharedExpertScales([[maybe_unused]] const Tensor& scales, [[maybe_unused]] int hidden,
+                                  [[maybe_unused]] int blocks) {
+#if USE_FPA_INTB_GEMM
+  const ScopedCudaDevice device_scope(GetDeviceId());
+  cudaStream_t stream = nullptr;
+  shared_expert_scales_ =
+      IAllocator::MakeUniquePtr<void>(Info().GetAllocator(OrtMemTypeDefault), scales.SizeInBytes(), true);
+  onnxruntime::llm::kernels::fpA_intB_gemv::launch_transpose_scale_kernel<__nv_bfloat16>(
+      stream, static_cast<const __nv_bfloat16*>(scales.DataRaw()),
+      static_cast<__nv_bfloat16*>(shared_expert_scales_.get()), hidden, blocks);
+  CUDA_CALL_THROW(cudaGetLastError());
+  CUDA_CALL_THROW(cudaStreamSynchronize(stream));
+#endif
+}
+
 Status QMoE::AddSharedExpert([[maybe_unused]] OpKernelContext* context) const {
 #if USE_FPA_INTB_GEMM
   const Tensor* input = context->Input<Tensor>(0);
@@ -1668,7 +1721,6 @@ Status QMoE::AddSharedExpert([[maybe_unused]] OpKernelContext* context) const {
   if (rows == 0) return Status::OK();
   Tensor* output = context->Output(0, input->Shape());
   cudaStream_t stream = Stream(context);
-  ORT_RETURN_IF_NOT(shared_expert_scales_ != nullptr, "QMoE: the shared expert needs prepacking");
   // With expert offload, a GatedAdd behind this node can have taken over the merge of the routed output.
   if (auto controller = GetQMoESessionController();
       controller != nullptr && controller->SharedExpertBridge().HasPending()) {
@@ -3705,7 +3757,7 @@ Status QMoE::ComputeExperts(OpKernelContext* context, bool* shared_expert_done) 
       launch_fc1(fc1_config, !do_tune && fused_route_launched && skip_expand && fp4_gemv_fc1_pdl);
       launch_fc2(fc2_config, fc2_finalize_pdl && fc1_used_decode);
       if constexpr (std::is_same_v<T, __nv_bfloat16>) {
-        if (shared_expert_scales_ != nullptr && fused_route_launched && fc2_finalize_pdl && fc2_used_decode) {
+        if (has_shared_expert_ && fused_route_launched && fc2_finalize_pdl && fc2_used_decode) {
           SharedExpertTailParams tail;
           tail.activation = static_cast<const uint16_t*>(context->Input<Tensor>(21)->DataRaw());
           tail.weight = static_cast<const uint8_t*>(context->Input<Tensor>(22)->DataRaw());
@@ -4878,8 +4930,7 @@ Status QMoE::PrePack(const Tensor& tensor, int input_idx, AllocatorPtr alloc,
                      bool& is_packed, PrePackedWeights* prepacked_weights) {
   ORT_UNUSED_PARAMETER(prepacked_weights);
   is_packed = false;
-  const bool is_shared_expert_scales = has_shared_expert_ && input_idx == 23;
-  if (offload_node_registered_ && !offload_prepack_bypass_ && !is_shared_expert_scales) {
+  if (offload_node_registered_ && !offload_prepack_bypass_) {
     return Status::OK();
   }
   AllocatorPtr gpu_alloc = alloc;
@@ -4896,19 +4947,6 @@ Status QMoE::PrePack(const Tensor& tensor, int input_idx, AllocatorPtr alloc,
       (void)cudaSetDevice(prev_device);
     }
   });
-#if USE_FPA_INTB_GEMM
-  if (is_shared_expert_scales) {
-    const int hidden = narrow<int>(shared_expert_hidden_size_);
-    const int64_t elements = tensor.Shape().Size();
-    cudaStream_t stream = nullptr;
-    shared_expert_scales_ =
-        IAllocator::MakeUniquePtr<void>(gpu_alloc, SafeInt<size_t>(elements) * sizeof(BFloat16), true);
-    onnxruntime::llm::kernels::fpA_intB_gemv::launch_transpose_scale_kernel<__nv_bfloat16>(
-        stream, static_cast<const __nv_bfloat16*>(tensor.DataRaw()),
-        static_cast<__nv_bfloat16*>(shared_expert_scales_.get()), hidden, narrow<int>(elements / hidden));
-    return CUDA_CALL(cudaStreamSynchronize(stream));
-  }
-#endif
   if (has_int3_) {
     if (!enable_int3_tc_prepack_) {
       return Status::OK();
@@ -5279,37 +5317,11 @@ Status QMoE::PrePack(const Tensor& tensor, int input_idx, AllocatorPtr alloc,
              (quant_type_ == "fp4" || quant_type_ == "nvfp4" || quant_type_ == "fp8" || quant_type_ == "wfp4afp8")) {
     ORT_ENFORCE(tensor.IsDataType<float>() && tensor.Shape().NumDimensions() == 1,
                 "QMoE ", quant_type_, " global scales must be 1-D float tensors.");
-    const auto is_nvfp4_decode_scale_eligible = [&](const Tensor& scale_tensor) -> bool {
-      if (quant_type_ != "nvfp4") {
-        return false;
-      }
-      const int64_t count = scale_tensor.Shape().Size();
-      if (count <= 0) {
-        return false;
-      }
-      const float* scales = scale_tensor.Data<float>();
-      std::unique_ptr<float[]> host_scales;
-      if (scale_tensor.Location().device.Type() != OrtDevice::CPU) {
-        host_scales = std::make_unique<float[]>(static_cast<size_t>(count));
-        CUDA_CALL_THROW(cudaMemcpyAsync(host_scales.get(), scales, static_cast<size_t>(count) * sizeof(float),
-                                        cudaMemcpyDeviceToHost, stream));
-        CUDA_CALL_THROW(cudaStreamSynchronize(stream));
-        scales = host_scales.get();
-      }
-      for (int64_t i = 0; i < count; ++i) {
-        if (!onnxruntime::llm::kernels::moe_gemv::IsNvfp4DecodeFastScale(scales[i])) {
-          return false;
-        }
-      }
-      return true;
-    };
     if (input_idx == 15) {
-      nvfp4_fc1_decode_scale_eligible_ = is_nvfp4_decode_scale_eligible(tensor);
       PrePackCopyToGpu(tensor, stream, alloc, packed_fc1_global_scale_, is_packed);
       fp4_fc1_global_scale_e_ = tensor.Shape()[0];
       TryBuildGemvFp4Scales(1, stream, alloc);
     } else {
-      nvfp4_fc2_decode_scale_eligible_ = is_nvfp4_decode_scale_eligible(tensor);
       PrePackCopyToGpu(tensor, stream, alloc, packed_fc2_global_scale_, is_packed);
       fp4_fc2_global_scale_e_ = tensor.Shape()[0];
       TryBuildGemvFp4Scales(2, stream, alloc);

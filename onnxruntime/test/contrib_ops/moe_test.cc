@@ -2151,6 +2151,18 @@ static void RunCudaSharedExpertTest(int64_t rows, bool disable_prepacking, const
            expected_failure, {}, nullptr, &providers);
 }
 
+TEST(MoETest, QMoETest_CUDA_SharedExpert) {
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "CUDA device with compute capability 8.0 or newer is required.";
+  }
+  for (bool disable_prepacking : {false, true}) {
+    for (int64_t rows : {1, 20, 40}) {
+      SCOPED_TRACE(testing::Message() << "disable_prepacking=" << disable_prepacking << " rows=" << rows);
+      RunCudaSharedExpertTest(rows, disable_prepacking, {64, 2, 32}, {64, 2}, {64, 1});
+    }
+  }
+}
+
 TEST(MoETest, QMoETest_CUDA_SharedExpertRejectsInvalidShapes) {
   if (!HasCudaEnvironment(800)) {
     GTEST_SKIP() << "CUDA device with compute capability 8.0 or newer is required.";

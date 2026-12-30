@@ -46,6 +46,9 @@ class QMoE final : public CudaKernel, public MoEBase, public onnxruntime::moe_of
   Status ComputeExperts(OpKernelContext* ctx, bool* shared_expert_done) const;
   // Adds the gated shared expert to the routed output.
   Status AddSharedExpert(OpKernelContext* ctx) const;
+  // Fills shared_expert_scales_ from the initializer [hidden, blocks]. The constructor does this, not PrePack, which a
+  // session can disable. Then Run only reads the scales, also when it is captured or shared by several threads.
+  void PackSharedExpertScales(const Tensor& scales, int hidden, int blocks);
   Status ComputeInt3(OpKernelContext* ctx) const;
   Status PrePack(const Tensor& tensor, int input_idx, AllocatorPtr alloc,
                  bool& is_packed, PrePackedWeights* prepacked_weights) override;
@@ -342,8 +345,7 @@ class QMoE final : public CudaKernel, public MoEBase, public onnxruntime::moe_of
   mutable onnxruntime::llm::kernels::cutlass_kernels::MoeGemmProfiler mGemmProfiler;
   mutable std::mutex mGemmProfilerMutex;
   bool has_shared_expert_ = false;
-  int64_t shared_expert_hidden_size_ = 0;
-  IAllocatorUniquePtr<void> shared_expert_scales_;  // [shared_inter_size / 32, hidden_size], from PrePack
+  IAllocatorUniquePtr<void> shared_expert_scales_;  // [shared_inter_size / 32, hidden_size]
 
   struct Fp4GemvTuneKey {
     bool is_fp16 = false;

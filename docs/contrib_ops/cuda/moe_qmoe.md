@@ -181,8 +181,9 @@ FP4 e2m1 (both MXFP4 and NVFP4) are symmetric formats with no zero-point.
 ### 2.5 Shared expert (inputs 21 to 24)
 
 With these inputs the CUDA kernel adds a gated shared expert to the routed output. It supports BF16
-with INT8 weights of block size 32 and `shared_expert_weight_prepacked=1`. There are two ways to compute
-the shared expert:
+with INT8 weights of block size 32 and `shared_expert_weight_prepacked=1`. The constructor checks the
+shapes of the constant inputs and transposes the scales, so the node does not need `PrePack` and also
+runs with `session.disable_prepacking=1`. There are two ways to compute the shared expert:
 
 | Way | When |
 |-----|------|
@@ -1260,7 +1261,7 @@ By default (`ORT_FP4_GEMV_DECODE_KERNEL=1`), dispatch is restricted to the H200-
 - FP16 or BF16, at most 64 expanded rows, `K % 32 == 0`, `K <= 3072`, even `N <= 3072`, and 16/2/16-byte aligned
   weight/scale/activation pointers,
 - Per-projection table-free scale eligibility (`|global_scale| * 448 < 3.98` for every expert in the projection),
-  recorded independently for FC1 and FC2 during `PrePack`. Projections whose scales exceed this bound stay on
+  checked independently for FC1 and FC2 when the kernel is created. Projections whose scales exceed this bound stay on
   `MoeGemvFp4RawKPackedKernel` by default rather than taking the slower generic `Fp4I2FConverter` branch.
 - When `ORT_NVFP4_GEMV_NATIVE_SCALE=1` is also enabled on `SM90` (see [§9b.3](#9b3-fast-e2m1--halfbf16-decode)),
   FP16 projections with `K <= 1024` (such as Qwen3.8 FC2, `K=640`) and any projection that stays on
