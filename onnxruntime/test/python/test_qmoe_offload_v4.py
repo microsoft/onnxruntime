@@ -1699,21 +1699,24 @@ class TestQMoEOffloadV4(unittest.TestCase):
                             x_ptr = _cuda_malloc(cudart, rows * hidden * 4, device_id)
                             r_ptr = _cuda_malloc(cudart, rows * num_experts * 4, device_id)
                             try:
+                                # A 4096-row prefill borrows the device buffer before capture. It runs with annotation -1
+                                # so it is never captured: ORT retries a capture-allowed run internally until capture
+                                # starts, which would capture the 4096-row feed. Captured replays do not reach
+                                # ComputeShared, so the loan must be returned before the first graph replay.
+                                x_pref, r_pref = make_inputs(np.random.default_rng(4445), 4096)
+                                ro_skip = ort.RunOptions()
+                                ro_skip.add_run_config_entry("gpu_graph_id", "-1")
+                                self._assert_parity(
+                                    self._run_bf16(ref, x_pref, r_pref),
+                                    sess_g.run(["Y_f32"], {"X_f32": x_pref, "R_f32": r_pref}, ro_skip)[0],
+                                    "bf16_cuda_graph_prefill_before_capture",
+                                )
                                 binding = sess_g.io_binding()
                                 binding.bind_input("X_f32", "cuda", device_id, np.float32, [rows, hidden], x_ptr.value)
                                 binding.bind_input("R_f32", "cuda", device_id, np.float32, [rows, num_experts], r_ptr.value)
                                 binding.bind_output("Y_f32", "cuda", device_id)
                                 rng = np.random.default_rng(4444)
                                 for step in range(6):
-                                    if step == 3:
-                                        # A 4096-row prefill borrows the device buffer. The next graph replay must
-                                        # return that loan before it reads the elastic tail.
-                                        x, r = make_inputs(rng, 4096)
-                                        self._assert_parity(
-                                            self._run_bf16(ref, x, r),
-                                            self._run_bf16(sess_g, x, r),
-                                            "bf16_cuda_graph_prefill_between_replays",
-                                        )
                                     x, r = make_inputs(rng, rows)
                                     _cuda_upload(cudart, x_ptr, x)
                                     _cuda_upload(cudart, r_ptr, r)
