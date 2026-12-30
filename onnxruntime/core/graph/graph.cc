@@ -4943,25 +4943,8 @@ std::string Graph::GenerateNodeArgName(const std::string& base_name) {
 std::string Graph::GenerateNodeName(const std::string& base_name) {
   // Define name-checking function for node name.
   // Return true if the input name hasn't been used. Otherwise, return false.
-  auto name_is_ok = [&](const std::string name) {
-    for (auto it = nodes_.begin(); it != nodes_.end(); ++it) {
-      if (*it == nullptr) {
-        continue;
-      }
-      if (it->get()->Name() != name) {
-        continue;
-      }
-      // Find a matched name so we cannot reuse the input name.
-      return false;
-    }
-
-    if (generated_node_names_.find(name) != generated_node_names_.end()) {
-      // Find a matched name so we cannot reuse the input name.
-      return false;
-    }
-
-    // The input name can be reused.
-    return true;
+  auto name_is_ok = [&](const std::string& name) {
+    return node_name_counts_.count(name) == 0 && generated_node_names_.count(name) == 0;
   };
 
   // Start with the input name.
@@ -5001,6 +4984,7 @@ Node& Graph::AddNode(const std::string& name,
 
   const gsl::not_null<Node*> node = AllocateNode();
   node->Init(name, op_type, description, inputs, outputs, attributes, domain);
+  ++node_name_counts_[node->Name()];
   if (0 != op_type.compare(kNoOp)) {
     GraphProtoSyncNeeded(true);
   }
@@ -5030,6 +5014,7 @@ Node& Graph::AddNode(const std::string& name,
 
   const gsl::not_null<Node*> node = AllocateNode();
   node->Init(name, op_type, description, inputs, outputs, std::move(attributes), domain);
+  ++node_name_counts_[node->Name()];
   if (0 != op_type.compare(kNoOp)) {
     GraphProtoSyncNeeded(true);
   }
@@ -6113,6 +6098,12 @@ bool Graph::ReleaseNode(NodeIndex index) {
 
   // index is valid, but the entry may already be empty
   if (nodes_[index] != nullptr) {
+#if !defined(ORT_MINIMAL_BUILD) || defined(ORT_EXTENDED_MINIMAL_BUILD)
+    auto name_count = node_name_counts_.find(nodes_[index]->Name());
+    if (name_count != node_name_counts_.end() && --name_count->second == 0) {
+      node_name_counts_.erase(name_count);
+    }
+#endif
     nodes_[index] = nullptr;
     --num_of_nodes_;
     GraphProtoSyncNeeded(true);
@@ -7155,6 +7146,9 @@ common::Status Graph::LoadFromOrtFormat(const onnxruntime::fbs::Graph& fbs_graph
       ORT_RETURN_IF(node->Index() >= nodes_.size(), "Node index is out of range");
       ORT_RETURN_IF(nodes_[node->Index()] != nullptr,
                     "Duplicate node index ", node->Index(), ". Invalid ORT format model.");
+#if !defined(ORT_MINIMAL_BUILD) || defined(ORT_EXTENDED_MINIMAL_BUILD)
+      ++node_name_counts_[node->Name()];
+#endif
       nodes_[node->Index()] = std::move(node);
       ++num_of_nodes_;
     }
