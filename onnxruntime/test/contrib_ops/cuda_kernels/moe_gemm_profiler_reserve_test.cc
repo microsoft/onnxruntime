@@ -82,6 +82,28 @@ class FailingCUDAAllocator : public CUDAAllocator {
   bool failing_ = false;
 };
 
+constexpr int kNvfp4Experts = 4;
+constexpr int64_t kNvfp4BlockSize = 16;
+constexpr std::pair<int64_t, int64_t> kNvfp4Shapes[] = {{2048, 512}, {512, 2048}};  // hidden_size, inter_size
+
+// Bytes that the profiler reserves for `name` when QMoE profiles a GEMM of its native NVFP4 runner with SwiGLU.
+size_t Nvfp4ProfilerBuffer(const char* name, MoeGemmId::GemmType gemm, int rows, int64_t hidden_size, int64_t inter_size,
+                           int sm) {
+  const auto types = ProfiledGemmTypes({.quant_type = "nvfp4", .is_fp16 = true, .native_fp4 = true});
+  MoeGemmProfiler profiler;
+  profiler.setProfilerParams(kNvfp4Experts, kTopK, hidden_size, inter_size, kNvfp4BlockSize, ActivationType::Swiglu,
+                             /*bias=*/false, /*need_weights=*/true, MOEParallelismConfig{}, sm);
+  const bool is_fc1 = gemm == MoeGemmId::GemmType::Gemm1;
+  const MoeGemmId id(static_cast<int>(is_fc1 ? 2 * inter_size : hidden_size),
+                     static_cast<int>(is_fc1 ? hidden_size : inter_size), types.activation, types.weight, gemm);
+  Runner runner(sm, ActivationType::Swiglu, /*normalize_routing_weights=*/true, /*use_sparse_mixer=*/false);
+  auto backend = profiler.BackendForTesting(&runner, id);
+  EXPECT_TRUE(backend.mOType == DataType::kHALF || backend.mOType == DataType::kBF16)
+      << "FP4 x FP4 GEMMs output FP16 or BF16, not " << static_cast<int>(backend.mOType);
+  backend.mSM = 120;  // The native NVFP4 runner's device. Below SM 9.0 the backend sizes the W4A16 scales instead.
+  return backend.getProfilerWorkspaces(rows, /*is_tma_ws=*/true).at(name).first;
+}
+
 }  // namespace
 
 // Profiling scratch is needed once per (node, M bucket). It must be returned to the device when profiling ends instead
@@ -199,45 +221,49 @@ TEST(MoeGemmProfilerTest, QMoEProfilesTheTypesItsRouteMultiplies) {
   }
 }
 
-// The NVFP4 kernels read one block scale per 16 values of the weights and of the activations, and FC1 has the outputs of
-// both halves of a gated activation. A read past a buffer that is too small need not fault, so this checks the sizes in
-// the backend that the profiler sets up for the FP4 x FP4 GEMMs, as QMoE profiles them for the native NVFP4 runner.
-TEST(MoeGemmProfilerTest, Nvfp4BlockScalesCoverTheirTensors) {
-  using llm::kernels::cutlass_kernels::GemmProfilerBackend;
-  using llm::kernels::cutlass_kernels::TmaWarpSpecializedGroupedGemmInput;
+// The next three tests cover the block scales of the native NVFP4 GEMMs, one per 16 values. A read past a buffer that is
+// too small need not fault, so they check the sizes that the profiler reserves.
+
+// FC1 has the outputs of both halves of the gated activation.
+TEST(MoeGemmProfilerTest, Nvfp4Fc1WeightScalesCoverTheWeights) {
   const int sm = llm::common::getSMVersion();
   if (sm < 80) {
     GTEST_SKIP() << "MoE GEMM requires SM80 or later";
   }
-  constexpr int kExperts = 4;
-  // Enough rows that the padding of the rows of each expert to the scale tile does not hide a short scale buffer.
-  constexpr int kRows = 1024;
-  constexpr int64_t kBlockSize = 16;
-  constexpr int64_t kRoutes = kRows * kTopK;
-  Runner runner(sm, ActivationType::Swiglu, /*normalize_routing_weights=*/true, /*use_sparse_mixer=*/false);
-  // fp4_act_scale_flat holds the scales of the FC1 activations (hidden_size wide) or of the FC2 ones (inter_size wide).
-  constexpr std::pair<int64_t, int64_t> kShapes[] = {{2048, 512}, {512, 2048}};
-  for (const auto& [hidden_size, inter_size] : kShapes) {
-    MoeGemmProfiler profiler;
-    profiler.setProfilerParams(kExperts, kTopK, hidden_size, inter_size, kBlockSize, ActivationType::Swiglu,
-                               /*bias=*/false, /*need_weights=*/true, MOEParallelismConfig{}, sm);
-    const MoeGemmId fc1(static_cast<int>(2 * inter_size), static_cast<int>(hidden_size), DataType::kFP4,
-                        DataType::kFP4, MoeGemmId::GemmType::Gemm1);
-    const MoeGemmId fc2(static_cast<int>(hidden_size), static_cast<int>(inter_size), DataType::kFP4, DataType::kFP4,
-                        MoeGemmId::GemmType::Gemm2);
-    for (const MoeGemmId& id : {fc1, fc2}) {
-      GemmProfilerBackend backend = profiler.BackendForTesting(&runner, id);
-      EXPECT_EQ(backend.mDType, DataType::kFP4);
-      EXPECT_EQ(backend.mScalingType, TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NVFP4);
-      EXPECT_TRUE(backend.mOType == DataType::kHALF || backend.mOType == DataType::kBF16)
-          << "FP4 x FP4 GEMMs output FP16 or BF16, not " << static_cast<int>(backend.mOType);
-      backend.mSM = 120;  // The native NVFP4 runner's device. Below SM 9.0 the backend sizes the W4A16 scales instead.
-      const auto workspaces = backend.getProfilerWorkspaces(kRows, /*is_tma_ws=*/true);
-      EXPECT_GE(workspaces.at("quant_2").first,
-                static_cast<size_t>(kExperts * 2 * inter_size * hidden_size / kBlockSize));
-      EXPECT_GE(workspaces.at("quant_5").first, static_cast<size_t>(kExperts * hidden_size * inter_size / kBlockSize));
-      EXPECT_GE(workspaces.at("fp4_act_scale_flat").first,
-                static_cast<size_t>(kRoutes * std::max(hidden_size, inter_size) / kBlockSize));
+  for (const auto& [hidden_size, inter_size] : kNvfp4Shapes) {
+    EXPECT_GE(Nvfp4ProfilerBuffer("quant_2", MoeGemmId::GemmType::Gemm1, /*rows=*/1, hidden_size, inter_size, sm),
+              static_cast<size_t>(kNvfp4Experts * 2 * inter_size * hidden_size / kNvfp4BlockSize));
+  }
+}
+
+TEST(MoeGemmProfilerTest, Nvfp4Fc2WeightScalesCoverTheWeights) {
+  const int sm = llm::common::getSMVersion();
+  if (sm < 80) {
+    GTEST_SKIP() << "MoE GEMM requires SM80 or later";
+  }
+  for (const auto& [hidden_size, inter_size] : kNvfp4Shapes) {
+    EXPECT_GE(Nvfp4ProfilerBuffer("quant_5", MoeGemmId::GemmType::Gemm2, /*rows=*/1, hidden_size, inter_size, sm),
+              static_cast<size_t>(kNvfp4Experts * hidden_size * inter_size / kNvfp4BlockSize));
+  }
+}
+
+// One buffer holds the scales of the activations that FC1 reads (hidden_size wide) and then those of the activations that
+// it passes to FC2 (inter_size wide). Every expert has whole tiles of 128 rows of scales in it, so a single row needs more
+// than its own scales.
+TEST(MoeGemmProfilerTest, Nvfp4ActivationScalesCoverTheActivations) {
+  const int sm = llm::common::getSMVersion();
+  if (sm < 80) {
+    GTEST_SKIP() << "MoE GEMM requires SM80 or later";
+  }
+  constexpr int64_t kScaleTileRows = 128;
+  for (const auto& [hidden_size, inter_size] : kNvfp4Shapes) {
+    for (const int rows : {1, 1024}) {
+      SCOPED_TRACE(MakeString("hidden_size=", hidden_size, " inter_size=", inter_size, " rows=", rows));
+      const int64_t scale_rows = std::max<int64_t>(rows * kTopK, kNvfp4Experts * kScaleTileRows);
+      EXPECT_GE(Nvfp4ProfilerBuffer("fp4_act_scale_flat", MoeGemmId::GemmType::Gemm1, rows, hidden_size, inter_size, sm),
+                static_cast<size_t>(scale_rows * std::max(hidden_size, inter_size) / kNvfp4BlockSize));
+      EXPECT_GE(Nvfp4ProfilerBuffer("fp4_act_scale_flat", MoeGemmId::GemmType::Gemm2, rows, hidden_size, inter_size, sm),
+                static_cast<size_t>(scale_rows * inter_size / kNvfp4BlockSize));
     }
   }
 }
