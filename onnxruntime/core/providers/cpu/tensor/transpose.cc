@@ -462,9 +462,7 @@ static Status DoTransposeFloat4(const gsl::span<const size_t>& permutations, con
   const TensorShape& shape = input_shape_override ? *input_shape_override : input.Shape();
   if (IsTransposeReshape(permutations, shape.GetDims())) {
     // The element order does not change, so the packed bytes can be copied as-is.
-    if (input.SizeInBytes() > 0) {
-      memcpy(output.MutableDataRaw(), input.DataRaw(), input.SizeInBytes());
-    }
+    CopyCpuTensor(&input, &output);
     return Status::OK();
   }
 
