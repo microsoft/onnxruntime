@@ -35,8 +35,7 @@ A consumer whose built-in EP is replaced is migrated when:
 2. A WebGPU plugin EP package for its ecosystem is released and passes installation and execution tests on the agreed
    platforms.
 3. Its packaging no longer builds the built-in EP.
-4. Public API specific to the WebGPU EP in its binding is deprecated, removed, or reimplemented over plugin
-   registration.
+4. Public API specific to the WebGPU EP in its binding is deprecated.
 5. Existing users have migration documentation and a supported transition period.
 
 The transition period is to be decided per consumer. It may overlap with the built-in EP, shipping both the plugin
@@ -137,7 +136,8 @@ policy, download size, other built-in EPs, and maintenance cost.
 
 The migration must preserve:
 
-- Session creation using the `"webgpu"` provider name or a clearly documented replacement.
+- Session creation on the WebGPU plugin EP after the application registers it, with the change from the `"webgpu"`
+  provider name documented.
 - Existing provider options.
 - GPU-buffer input and output behavior on supported platforms.
 - Node worker behavior and native library lifetime safety.
@@ -162,8 +162,9 @@ Required coverage includes:
 - Java can already register plugin libraries through `OrtEnvironment.registerExecutionProviderLibrary`. Android
   uses the same Java API.
 - `OrtProvider.WEBGPU` and `SessionOptions.addWebGPU()` are public API. `addWebGPU()` appends the EP by name, which
-  works only with the built-in EP. Decide whether to deprecate it or reimplement it over plugin registration and
-  device selection.
+  works only with the built-in EP. Using the plugin EP requires adding its package and registering it, so callers
+  change their code regardless. `addWebGPU()` is deprecated in favor of generic plugin EP registration and device
+  selection. Once the built-in EP is removed, it returns an error.
 - A replacement needs a plugin package for each ecosystem, for example a Maven artifact with the native plugin
   libraries for Java and an AAR for Android.
 - On Android, the application must be able to obtain a file system path to the plugin library for registration,
@@ -184,7 +185,7 @@ package.
 1. **Inventory and decisions:** confirm the consumer inventory and record a disposition for each consumer.
 2. **Binding registration:** add generic plugin registration to bindings that lack it, starting with Node.
 3. **Plugin packages:** create, release, and test a plugin package for each consumer being replaced.
-4. **Public API transition:** deprecate, remove, or reimplement binding API specific to the WebGPU EP.
+4. **Public API transition:** deprecate binding API specific to the WebGPU EP.
 5. **Compatibility validation:** preserve options, buffer interoperability, worker behavior, and diagnostics.
 6. **Release migration:** publish packages and migration documentation, then remove the built-in EP from each
    consumer's packaging.
@@ -222,7 +223,7 @@ parallel.
   - What should the WebGPU EP npm package be named?
   - Should plugin registration be an explicit application call, a package helper side effect, or both?
   - How should plugin loading behave across Node worker environments?
-- Java and Android: should the WebGPU EP be replaced with plugin packages or dropped, and what happens to `addWebGPU()`?
+- Java and Android: should the WebGPU EP be replaced with plugin packages or dropped?
 - macOS native package: should the WebGPU EP be replaced with a native plugin archive or dropped?
 - Which platforms and architectures are required for each replacement package at first release?
 - For each consumer, does the transition period overlap with the built-in EP, and for how many releases? Any overlap

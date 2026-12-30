@@ -254,8 +254,8 @@ and do not transfer with repository history. Record the source ORT repository, e
 script, and path manifest in the WebGPU EP repository so commits can be traced back to their original context.
 
 After the source transfer, issues and pull requests for the provider belong in the WebGPU EP repository. Items open in
-`microsoft/onnxruntime` at transfer time need a disposition: those describing provider behavior move or are refiled,
-while those describing ORT-side integration stay where they are.
+`microsoft/onnxruntime` at transfer time need a disposition. Items that concern the provider are migrated to the
+WebGPU EP repository. Items that concern ORT-side integration stay where they are.
 
 Perform and review a trial history import before the source transfer. Verify representative files with `git log`
 and blame, and confirm that the resulting repository does not contain unrelated or sensitive content.
