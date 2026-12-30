@@ -364,6 +364,8 @@ def snap_zero_point_to_uint8(rmin, rmax, qmin: int = 0, qmax: int = 255, min_rea
     if min_real_range is not None and float(scale) < min_real_range / (qmax_val - qmin_val):
         scale = numpy.array(min_real_range / (qmax_val - qmin_val), dtype=numpy.float32)
 
+    # Keep the snapped zero-point even when the float32 scale would flush to zero.
+    numpy.maximum(scale, numpy.finfo(numpy.float32).tiny, out=scale)
     return zero_point, scale
 
 
