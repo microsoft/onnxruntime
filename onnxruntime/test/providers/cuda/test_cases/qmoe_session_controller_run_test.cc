@@ -519,6 +519,7 @@ TEST(CudaVmmMultiBankBufferTest, AliasedPagesStayOwnedByTheirDonor) {
     std::map<CUmemGenericAllocationHandle, int> releases;  // by created handle
     std::map<CUdeviceptr, CUmemGenericAllocationHandle> mapped;
     CUdeviceptr next_va = 0x10000000ULL;
+    int creates_left = 6;  // mem_create fails after this many calls
     int Live() const {
       int live = 0;
       for (const auto& [handle, count] : releases) live += count == 0;
@@ -547,6 +548,7 @@ TEST(CudaVmmMultiBankBufferTest, AliasedPagesStayOwnedByTheirDonor) {
   api.address_free = [](CUdeviceptr, size_t) -> CUresult { return CUDA_SUCCESS; };
   api.mem_create = [](CUmemGenericAllocationHandle* h, size_t, const CUmemAllocationProp*,
                       unsigned long long) -> CUresult {
+    if (FakeVmmState::Current()->creates_left-- <= 0) return CUDA_ERROR_OUT_OF_MEMORY;
     *h = FakeVmmState::Current()->next_handle++;
     FakeVmmState::Current()->releases[*h] = 0;
     return CUDA_SUCCESS;
@@ -585,6 +587,7 @@ TEST(CudaVmmMultiBankBufferTest, AliasedPagesStayOwnedByTheirDonor) {
   EXPECT_EQ(borrower->GrowToSlotsAliased(5, donors), 5);
   EXPECT_TRUE(donors.empty());
   EXPECT_EQ(borrower->AliasedBytes(), 3 * kGran);
+  EXPECT_EQ(borrower->ForeignHandles().size(), 3u);
   EXPECT_EQ(borrower->MappedBytes(), 2 * kGran);
   EXPECT_EQ(borrower->TailPageHandles().size(), 2u);
   EXPECT_EQ(state.Live(), 6);
@@ -595,6 +598,7 @@ TEST(CudaVmmMultiBankBufferTest, AliasedPagesStayOwnedByTheirDonor) {
   EXPECT_EQ(borrower->ShrinkToSlots(0, &all_unmapped), 2 * kGran);
   EXPECT_TRUE(all_unmapped);
   EXPECT_EQ(borrower->AliasedBytes(), 0u);
+  EXPECT_TRUE(borrower->ForeignHandles().empty());
   EXPECT_EQ(state.Live(), 4);
   EXPECT_EQ(physical->GetStats().committed, 4 * kGran);
 
@@ -603,6 +607,21 @@ TEST(CudaVmmMultiBankBufferTest, AliasedPagesStayOwnedByTheirDonor) {
   borrower.reset();
   EXPECT_EQ(state.Live(), 4);
   EXPECT_EQ(donor->MappedBytes(), 4 * kGran);
+
+  // The first bank borrows all three pages, but the second one gets memory for a single slot. The growth then unmaps the
+  // borrowed pages above that slot, and only the page still borrowed is reported.
+  const size_t two_bank_slot_bytes[2] = {kGran, kGran};
+  borrower = CudaVmmMultiBankBuffer::TryCreateWithApi(api, /*device_id=*/0, two_bank_slot_bytes, /*num_banks=*/2,
+                                                      /*max_slots=*/3, /*min_slots=*/0, account,
+                                                      /*manage_cuda_device=*/false, /*initial_slots=*/0);
+  ASSERT_NE(borrower, nullptr);
+  state.creates_left = 1;
+  donors = tail;
+  EXPECT_EQ(borrower->GrowToSlotsAliased(3, donors), 1);
+  EXPECT_TRUE(donors.empty());
+  EXPECT_EQ(borrower->ForeignHandles(), std::vector<CUmemGenericAllocationHandle>{tail.back()});
+  borrower.reset();
+  EXPECT_EQ(state.Live(), 4);
   donor.reset();
   EXPECT_TRUE(state.mapped.empty());
   for (const auto& [handle, count] : state.releases) EXPECT_EQ(count, 1) << "handle " << handle;

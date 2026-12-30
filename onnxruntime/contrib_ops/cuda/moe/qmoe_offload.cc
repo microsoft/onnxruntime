@@ -4233,6 +4233,7 @@ void QMoEOffload::ReturnStreamLookahead() const {
   // reads ~1.2 GiB from mmapped weights (page-fault bound, ~150 ms) before the first decode token.
   const bool refill = ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_STREAM_LOOKAHEAD_REFILL", 0) != 0;
   const void* scope = session_controller_.get();
+  int returned = 0;
   int refilled = 0;
   {
     std::lock_guard<std::mutex> lock(g_stream_lookahead_mutex);
@@ -4243,18 +4244,19 @@ void QMoEOffload::ReturnStreamLookahead() const {
       // Without the refill, decode promotions fill the returned slots with the experts decode routes to. Without
       // resident promotions nothing would fill them, so they are refilled eagerly.
       node->elastic_restore_empty_ = !refill && node->resident_promotions_ > 0;
+      if (!node->elastic_restore_empty_) ++refilled;
       const auto status = node->TryRestoreElasticBytes(restored, node->elastic_loan_slots_);
       node->elastic_restore_empty_ = false;
       if (!status.IsOK()) {
         std::fprintf(stderr, "QMoEOffload device lookahead return: %s\n", status.ErrorMessage().c_str());
       }
-      ++refilled;
+      ++returned;
     }
   }
   stream_lookahead_->EndReturn();
   if (resident_log_) {
-    std::fprintf(stderr, "QMoEOffload lookahead return released_mib=%.1f layers=%d refill=%d ms=%.2f\n",
-                 static_cast<double>(stream_lookahead_->DeviceAliasedBytes()) / (1 << 20), refilled, int{refill},
+    std::fprintf(stderr, "QMoEOffload lookahead return released_mib=%.1f layers=%d refilled=%d ms=%.2f\n",
+                 static_cast<double>(stream_lookahead_->DeviceAliasedBytes()) / (1 << 20), returned, refilled,
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
   }
 }
@@ -8283,7 +8285,10 @@ Status QMoEOffload::TryRestoreElasticBytes(size_t& out_restored, int target_slot
       owned_layer_cache_->resident_slots = resident_slots_;
       owned_layer_cache_->physical_slots = physical_slots_;
     }
-    if (session_controller_) {
+    // Captured graphs read the slot table and the slab at fixed addresses, so they stay valid when a loan's return gives a
+    // partially resident node its slots back. Dropping them would recapture after every long prompt.
+    const bool graphs_stay_valid = target_slots >= 0 && resident_slots_ < num_experts_;
+    if (session_controller_ && !graphs_stay_valid) {
       session_controller_->BumpGraphGeneration();
     }
     const size_t after_bytes = vmm_resident_slab_->MappedBytes();
