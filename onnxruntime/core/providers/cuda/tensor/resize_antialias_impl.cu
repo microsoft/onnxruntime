@@ -113,6 +113,7 @@ struct AccumTypeCaster<int32_t> {
 
 template <typename T, typename AccumType>
 __global__ void _ComputeInterpolationAtLevel1(
+    bool is_identity,
     int64_t num_channels,
     int64_t input_height, int64_t input_width,
     int64_t output_height, int64_t output_width,
@@ -127,8 +128,7 @@ __global__ void _ComputeInterpolationAtLevel1(
     const int N) {
   CALCULATE_ELEMENTWISE_INDEX_OR_EXIT(id, N);
 
-  // No need to do scale
-  if (output_width == input_width) {
+  if (is_identity) {
     Ydata[id] = Xdata[id];
     return;
   }
@@ -175,6 +175,7 @@ __global__ void _ComputeInterpolationAtLevel1(
 
 template <typename T, typename AccumType>
 __global__ void _ComputeInterpolationAtLevel2(
+    bool is_identity,
     int64_t num_channels,
     int64_t input_height, int64_t input_width,
     int64_t output_height, int64_t output_width,
@@ -190,8 +191,7 @@ __global__ void _ComputeInterpolationAtLevel2(
     const T* Xdata, T* Ydata, int N) {
   CALCULATE_ELEMENTWISE_INDEX_OR_EXIT(id, N);
 
-  // No need to do scale
-  if (output_height == input_height) {
+  if (is_identity) {
     Ydata[id] = Xdata[id];
     return;
   }
@@ -423,6 +423,7 @@ __global__ void _ComputeFusedInterpolation2D_NHWC(
 
 template <typename T, typename AccumType>
 __global__ void _ComputeInterpolationAtLevel3(
+    bool is_identity,
     int64_t input_depth,
     int64_t input_height, int64_t input_width,
     int64_t output_depth,
@@ -439,8 +440,7 @@ __global__ void _ComputeInterpolationAtLevel3(
     const T* Xdata, T* Ydata, int N) {
   CALCULATE_ELEMENTWISE_INDEX_OR_EXIT(id, N);
 
-  // No need to do scale
-  if (input_depth == output_depth) {
+  if (is_identity) {
     Ydata[id] = Xdata[id];
     return;
   }
@@ -948,6 +948,7 @@ void ResizeTrilinearUpsample(
   const fast_divmod div_w_image(narrow<int>(num_channels * input_depth * input_height * output_width));
   // clang-format off
   _ComputeInterpolationAtLevel1<T><<<blocksPerGrid, GridDim::maxThreadsPerBlock, 0, stream>>>(
+      w_scale == 1.0f && input_width == output_width,
       num_channels * input_depth, input_height, input_width, input_height, output_width,
       div_output_width,
       div_w_image,
@@ -964,6 +965,7 @@ void ResizeTrilinearUpsample(
   const fast_divmod div_h_w_image(narrow<int>(num_channels * input_depth * output_height * output_width));
   // clang-format off
   _ComputeInterpolationAtLevel2<T><<<blocksPerGrid, GridDim::maxThreadsPerBlock, 0, stream>>>(
+      h_scale == 1.0f && input_height == output_height,
       num_channels * input_depth, input_height, output_width, output_height, output_width,
       div_output_height,
       div_output_width,
@@ -981,6 +983,7 @@ void ResizeTrilinearUpsample(
   const fast_divmod div_z_h_w_image(narrow<int>(input_depth * output_height * output_width));
   // clang-format off
   _ComputeInterpolationAtLevel3<T><<<blocksPerGrid, GridDim::maxThreadsPerBlock, 0, stream>>>(
+      z_scale == 1.0f && input_depth == output_depth,
       input_depth, output_height, output_width,
       output_depth, output_height, output_width,
       div_output_height,
@@ -1120,6 +1123,7 @@ void ResizeBiLinearUpsample(cudaStream_t stream,
     const fast_divmod div_step_image{narrow<int>(num_channels * input_height * output_width)};
     // clang-format off
     _ComputeInterpolationAtLevel1<T><<<blocksPerGrid, GridDim::maxThreadsPerBlock, 0, stream>>>(
+        w_scale == 1.0f && input_width == output_width,
         num_channels, input_height, input_width, input_height, output_width,
         div_output_width,
         div_step_image,
@@ -1134,6 +1138,7 @@ void ResizeBiLinearUpsample(cudaStream_t stream,
     const fast_divmod div_output_height{narrow<int>(output_height * output_width)};
     // clang-format off
     _ComputeInterpolationAtLevel2<T><<<blocksPerGrid, GridDim::maxThreadsPerBlock, 0, stream>>>(
+        h_scale == 1.0f && input_height == output_height,
         num_channels, input_height, output_width, output_height, output_width,
         div_output_height,
         div_output_width,
@@ -1266,6 +1271,7 @@ void ResizeBicubicUpsample(cudaStream_t stream,
     const fast_divmod div_step_image(narrow<int>(num_channels * input_height * output_width));
     // clang-format off
     _ComputeInterpolationAtLevel1<T><<<blocksPerGridL1, GridDim::maxThreadsPerBlock, 0, stream>>>(
+        w_scale == 1.0f && input_width == output_width,
         num_channels, input_height, input_width, input_height, output_width,
         div_output_width,
         div_step_image,
@@ -1280,6 +1286,7 @@ void ResizeBicubicUpsample(cudaStream_t stream,
     const fast_divmod div_output_height{narrow<int>(output_height * output_width)};
     // clang-format off
     _ComputeInterpolationAtLevel2<T><<<blocksPerGrid, GridDim::maxThreadsPerBlock, 0, stream>>>(
+        h_scale == 1.0f && input_height == output_height,
         num_channels, input_height, output_width, output_height, output_width,
         div_output_height,
         div_output_width,

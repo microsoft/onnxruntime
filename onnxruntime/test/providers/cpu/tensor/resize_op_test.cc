@@ -2718,6 +2718,23 @@ TEST(ResizeOpTest, Antialias_Bilinear_NonUnitScaleWithUnchangedSize) {
                    std::vector<float>{1.0f, 1.0f, 1.0f, 1.1666666f}, Y);
   TestAntialiasing({{"mode", "linear"}, {"output_shape", "{1,1,6,1}"}}, {1, 1, 6, 1}, X,
                    std::vector<float>{1.0f, 1.0f, 1.1666666f, 1.0f}, Y);
+
+  // The CUDA EP has separate kernels for 4-D float, for 4-D integer types and for each axis of 5-D inputs.
+  std::vector<uint8_t> X_uint8 = {0, 40, 80, 120, 160, 200};
+  std::vector<uint8_t> Y_uint8 = {0, 31, 66, 100, 134, 169};
+  // DML truncates the interpolated value instead of rounding it.
+  InlinedVector<std::string_view> excluded_eps = {kDmlExecutionProvider};
+  TestAntialiasing({{"mode", "linear"}, {"output_shape", "{1,1,1,6}"}}, {1, 1, 1, 6}, X_uint8,
+                   std::vector<float>{1.0f, 1.0f, 1.0f, 1.1666666f}, Y_uint8, excluded_eps);
+  TestAntialiasing({{"mode", "linear"}, {"output_shape", "{1,1,6,1}"}}, {1, 1, 6, 1}, X_uint8,
+                   std::vector<float>{1.0f, 1.0f, 1.1666666f, 1.0f}, Y_uint8, excluded_eps);
+
+  TestAntialiasing({{"mode", "linear"}, {"output_shape", "{1,1,1,1,6}"}}, {1, 1, 1, 1, 6}, X,
+                   std::vector<float>{1.0f, 1.0f, 1.0f, 1.0f, 1.1666666f}, Y);
+  TestAntialiasing({{"mode", "linear"}, {"output_shape", "{1,1,1,6,1}"}}, {1, 1, 1, 6, 1}, X,
+                   std::vector<float>{1.0f, 1.0f, 1.0f, 1.1666666f, 1.0f}, Y);
+  TestAntialiasing({{"mode", "linear"}, {"output_shape", "{1,1,6,1,1}"}}, {1, 1, 6, 1, 1}, X,
+                   std::vector<float>{1.0f, 1.0f, 1.1666666f, 1.0f, 1.0f}, Y);
 }
 
 TEST(ResizeOpTest, Antialias_Bilinear_dtype) {

@@ -2565,7 +2565,9 @@ namespace OperatorHelper
             {
                 float scale = m_scales[i];
                 ML_CHECK_VALID_ARGUMENT(scale > FLT_EPSILON, "Scale values should be positive.");
-                m_outputDimensions.push_back(gsl::narrow_cast<uint32_t>(floor(m_inputDimensions[i] * scale)));
+                // Computed in double, as in ONNX shape inference. A float product can round up to the next integer.
+                const double outputSize = std::floor(static_cast<double>(m_inputDimensions[i]) * static_cast<double>(scale));
+                m_outputDimensions.push_back(gsl::narrow_cast<uint32_t>(outputSize));
             }
         }
         else
