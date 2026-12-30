@@ -1176,8 +1176,8 @@ runner covers batches routed away from native.
 
 #### Fused prompt kernel
 
-The grouped-GEMM path passes full-size tensors between its kernels: gather + quantize, FC1, SwiGLU + quantize, FC2. For
-the shapes it supports, `moe_nvfp4_prefill`
+The grouped-GEMM path passes full-size tensors between its kernels: quantize, copy to the experts, FC1, SwiGLU +
+quantize, FC2. For the shapes it supports, `moe_nvfp4_prefill`
 ([moe_nvfp4_prefill_sm120.cu](onnxruntime/contrib_ops/cuda/llm/moe_gemm/moe_nvfp4_prefill_sm120.cu)) replaces them:
 
 1. `QuantizeRowsNvfp4Kernel` quantizes every token once and keeps a single copy of it for all of its experts.
@@ -1194,7 +1194,8 @@ there are no expert biases, and the input is not bound at an element offset. The
 kernels for the device, which the operator looks up before it takes this route: `sm_120a` code runs on SM 12.0 only,
 `sm_121a` code on SM 12.1 only, and `sm_120f` code on both. `ORT_ENABLE_NVFP4_FUSED_PREFILL` is 1 by default on SM 12.0
 and 0 on SM 12.1, where the kernel has not been measured; the debug route name is `nvfp4_fused_prefill`. Whole operator
-on an RTX 5090 (one Qwen4-35B-A3B layer, 256 experts, top-8, tuned grouped GEMM):
+on an RTX 5090 (one Qwen4-35B-A3B layer, 256 experts, top-8, tuned grouped GEMM, measured when the grouped path still
+quantized every routed copy of a token):
 
 | rows | 64 | 256 | 1024 | 4096 | 8192 |
 |---|---:|---:|---:|---:|---:|
@@ -1436,10 +1437,10 @@ Routing between the native and weight-only paths is governed by `ORT_FP4_PREFILL
   dequant fallback (W4A16), keeping the latency-sensitive decode path off the extra activation-quant
   error.
 
-On the native path with a gated activation and `top_k > 1`, row tiles of 64 or more rows quantize every
+On the native grouped-GEMM path with a gated activation and `top_k > 1`, row tiles of 64 or more rows quantize every
 token once (`quantizeRowsNvfp4`) and copy the packed rows to the selected experts
 (`expandPackedNvfp4Rows`); all others quantize each routed copy in `expandInputRowsKernel`. Both give
-the same bits. With `ORT_ENABLE_QMOE_KERNEL_DEBUG_INFO=1` the native path reports
+the same bits. With `ORT_ENABLE_QMOE_KERNEL_DEBUG_INFO=1` the grouped-GEMM path reports
 `QuantizeOnceTiles=<n>/<row tiles>`, the number of row tiles that quantized every token once.
 
 `ORT_ENABLE_NVFP4_CUTLASS_GEMM=0` disables the native path entirely (all shapes route to

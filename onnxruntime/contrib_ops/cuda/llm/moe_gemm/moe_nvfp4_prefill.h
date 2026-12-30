@@ -15,11 +15,11 @@ constexpr size_t kInputAlignment = 16;   // required of the input
 
 // Fused NVFP4 x NVFP4 experts for the QMoE prompt path on SM 12.0 and 12.1.
 //
-// The grouped-GEMM path runs gather + quantize, FC1, SwiGLU + quantize and FC2 as separate kernels that pass full-size
-// tensors through device memory. Here every token is quantized once and one thread block then computes FC1, SwiGLU and
-// FC2 of an expert for up to 64 routes, keeping the activation in shared memory. The rounding points are those of the
-// grouped-GEMM path (FC1 output and activation rounded to the activation type, one MMA chain over K in ascending
-// order), so both paths produce the same bits.
+// The grouped-GEMM path quantizes the tokens, copies them to their experts and runs FC1, SwiGLU + quantize and FC2 in
+// separate kernels that pass full-size tensors through device memory. Here one thread block computes FC1, SwiGLU and
+// FC2 of an expert for up to 64 routes. It reads the quantized tokens without a copy per expert and keeps the activation
+// in shared memory. The rounding points are those of the grouped-GEMM path (FC1 output and activation rounded to the
+// activation type, one MMA chain over K in ascending order), so both paths produce the same bits.
 struct Params {
   const void* input{};                          // [num_rows, hidden_size], BFLOAT16 or FLOAT16
   bool is_fp16{};                               // activation type: FLOAT16 when true, else BFLOAT16
