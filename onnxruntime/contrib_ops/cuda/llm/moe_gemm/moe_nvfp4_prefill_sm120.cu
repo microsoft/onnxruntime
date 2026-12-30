@@ -406,17 +406,27 @@ __device__ __forceinline__ void ComputeTile(const KernelArgs& args, uint8_t* sha
   for (int half = 0; half < N8 / 4; ++half) {
     const int column = half * 32 + (tid >> 3);
     const int chunk = tid & 7;
+    const uint32_t code_target = shared_base + ((chunk >> 1) * kTileRoutes + column) * 32 + (chunk & 1) * 16;
+    const int code_lines = hidden / 2 / kLineBytes;
+    const uint32_t scale_target = shared_base + RowScaleOffset(hidden) + (chunk * kTileRoutes + column) * 16;
+    const int scale_lines = hidden / kBlockValues / kLineBytes;
     if (column < num_routes) {
       const int row = args.permuted_row_to_unpermuted_row[first_route + column] % args.num_rows;
       const uint8_t* source = args.quantized_rows + static_cast<size_t>(row) * QuantizedRowBytes(hidden) + chunk * 16;
-      const uint32_t code_target = shared_base + ((chunk >> 1) * kTileRoutes + column) * 32 + (chunk & 1) * 16;
-      const int code_lines = hidden / 2 / kLineBytes;
       for (int line = 0; line < code_lines; ++line) {
         CopyAsync16(code_target + line * kStageSteps * kTileRoutes * 32, source + line * kLineBytes);
       }
-      const uint32_t scale_target = shared_base + RowScaleOffset(hidden) + (chunk * kTileRoutes + column) * 16;
-      for (int line = 0; line < hidden / kBlockValues / kLineBytes; ++line) {
+      for (int line = 0; line < scale_lines; ++line) {
         CopyAsync16(scale_target + line * 8 * kTileRoutes * 16, source + (code_lines + line) * kLineBytes);
+      }
+    } else {
+      // The MMAs multiply the columns without a route as well. Zeros give them zero activations and scales for FC2.
+      const uint32_t zeros[4] = {0u, 0u, 0u, 0u};
+      for (int line = 0; line < code_lines; ++line) {
+        StoreShared16(code_target + line * kStageSteps * kTileRoutes * 32, zeros);
+      }
+      for (int line = 0; line < scale_lines; ++line) {
+        StoreShared16(scale_target + line * 8 * kTileRoutes * 16, zeros);
       }
     }
   }

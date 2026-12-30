@@ -1935,14 +1935,16 @@ def test_nvfp4_compact_routing_and_bias(onnx_dtype, use_swiglu, row_tile_size, d
     )
 
 
-def _check_fused_prefill(capfd, monkeypatch, onnx_dtype, weights_prepacked, num_experts, runs, overflow=False):
-    """The fused kernel rounds where the grouped GEMM path rounds, so the outputs are the same bits. `runs` holds pairs of
-    row count and row tile size. With `overflow`, FC1 of expert 0 gives token 7 gates of -88 and infinite linear parts."""
-    monkeypatch.setenv("ORT_ENABLE_QMOE_KERNEL_DEBUG_INFO", "1")
-    monkeypatch.delenv("ORT_FORCE_DETERMINISTIC_MOE", raising=False)
-    hidden_size, inter_size, top_k = 2048, 512, 8
-    torch_dtype = torch.float16 if onnx_dtype == TensorProto.FLOAT16 else torch.bfloat16
-    generator = torch.Generator(device=device).manual_seed(5)
+# A shape that the fused NVFP4 prompt kernel supports.
+FUSED_HIDDEN_SIZE, FUSED_INTER_SIZE, FUSED_TOP_K = 2048, 512, 8
+# How many of 65 tokens each expert gets. The kernel cuts them into tiles of 64 and computes a tile of up to 32 at half the
+# width: these experts have no tile, a partial or a full tile of either width, or a second tile with a single token.
+PARTIAL_TILE_ROUTES = [0, 1, 31, 32, 33, 36, 63, 64, 65, 65, 65, 65]
+
+
+def _create_fused_prefill_model(onnx_dtype, weights_prepacked, num_experts, generator, overflow=False):
+    """With `overflow`, FC1 of expert 0 turns a token whose values are all 12 into gates of -88 and infinite linear parts."""
+    hidden_size, inter_size = FUSED_HIDDEN_SIZE, FUSED_INTER_SIZE
 
     def random_bytes(low, high, *shape):
         return torch.randint(low, high, shape, device=device, dtype=torch.uint8, generator=generator)
@@ -1952,7 +1954,7 @@ def _check_fused_prefill(capfd, monkeypatch, onnx_dtype, weights_prepacked, num_
     fc1_global_scale = torch.linspace(0.5, 1.5, num_experts) * 1e-2
     if overflow:
         # Weights times 512 and block scales: 341 x -1, -1.5 and otherwise -2 with 1 (gate), 6 with 448 (linear part).
-        assert weights_prepacked == 1 and torch_dtype == torch.float16
+        assert weights_prepacked == 1 and onnx_dtype == TensorProto.FLOAT16
         gate = torch.full((hidden_size,), 12, device=device, dtype=torch.uint8)
         gate[:341] = 10
         gate[341] = 11
@@ -1963,12 +1965,12 @@ def _check_fused_prefill(capfd, monkeypatch, onnx_dtype, weights_prepacked, num_
         fc1_block_scales[0, 1::2] = 0x7E
         fc1_global_scale[0] = 1 / 512
 
-    model = create_nvfp4_moe_onnx_graph(
+    return create_nvfp4_moe_onnx_graph(
         num_tokens="tokens",
         hidden_size=hidden_size,
         inter_size=inter_size,
         num_experts=num_experts,
-        top_k=top_k,
+        top_k=FUSED_TOP_K,
         onnx_dtype=onnx_dtype,
         fc1_weights=fc1_weights,
         fc2_weights=random_bytes(0, 256, num_experts, inter_size, hidden_size // 2),
@@ -1980,6 +1982,32 @@ def _check_fused_prefill(capfd, monkeypatch, onnx_dtype, weights_prepacked, num_
         weights_prepacked=weights_prepacked,
         plain_swiglu=True,
     )
+
+
+def _logits_for_routes(routes_per_expert, num_tokens, generator):
+    """Router logits that select expert e for exactly routes_per_expert[e] of the tokens."""
+    num_experts = len(routes_per_expert)
+    counts = torch.tensor(routes_per_expert, device=device)
+    experts = torch.repeat_interleave(torch.arange(num_experts, device=device), counts)
+    tokens = torch.arange(len(experts), device=device) % num_tokens
+    logits = torch.full((num_tokens, num_experts), -20.0, device=device)
+    logits[tokens, experts] = torch.rand(len(experts), device=device, generator=generator)
+    selected = logits.topk(FUSED_TOP_K).indices.flatten()
+    assert torch.bincount(selected, minlength=num_experts).tolist() == routes_per_expert
+    return logits
+
+
+def _check_fused_prefill(
+    capfd, monkeypatch, onnx_dtype, weights_prepacked, num_experts, runs, overflow=False, routes_per_expert=None
+):
+    """The fused kernel rounds where the grouped GEMM path rounds, so the outputs are the same bits. `runs` holds pairs of
+    row count and row tile size."""
+    monkeypatch.setenv("ORT_ENABLE_QMOE_KERNEL_DEBUG_INFO", "1")
+    monkeypatch.delenv("ORT_FORCE_DETERMINISTIC_MOE", raising=False)
+    hidden_size = FUSED_HIDDEN_SIZE
+    torch_dtype = torch.float16 if onnx_dtype == TensorProto.FLOAT16 else torch.bfloat16
+    generator = torch.Generator(device=device).manual_seed(5)
+    model = _create_fused_prefill_model(onnx_dtype, weights_prepacked, num_experts, generator, overflow)
     max_tokens = max(num_tokens for num_tokens, _ in runs)
     inputs = torch.randn(max_tokens, hidden_size, device=device, generator=generator)
     inputs *= torch.exp(torch.randn(max_tokens, 1, device=device, generator=generator))
@@ -1991,6 +2019,8 @@ def _check_fused_prefill(capfd, monkeypatch, onnx_dtype, weights_prepacked, num_
     if overflow:
         inputs[7] = 12
         logits[7, 0] = 20
+    if routes_per_expert is not None:
+        logits = _logits_for_routes(routes_per_expert, max_tokens, generator)
     inputs, logits = inputs.to(torch_dtype), logits.to(torch_dtype)
 
     def run(fused, num_tokens, row_tile_size, input_offset=0):
@@ -2031,7 +2061,7 @@ def _check_fused_prefill(capfd, monkeypatch, onnx_dtype, weights_prepacked, num_
 @pytest.mark.parametrize("onnx_dtype", [TensorProto.FLOAT16, TensorProto.BFLOAT16])
 @pytest.mark.parametrize("weights_prepacked", [0, 1])
 def test_nvfp4_fused_prefill_matches_grouped_gemm(onnx_dtype, weights_prepacked, capfd, monkeypatch):
-    # The grouped runs also tune their tactic for this shape, which used to read past the end of the profiler's workspace.
+    # The grouped runs also tune their tactic for this shape.
     _check_fused_prefill(capfd, monkeypatch, onnx_dtype, weights_prepacked, 64, ((64, 0), (700, 0), (300, 128)))
 
 
@@ -2045,6 +2075,16 @@ def test_nvfp4_fused_prefill_with_many_experts_and_rows(capfd, monkeypatch):
 @pytest.mark.skipif(_cuda_sm() not in (120, 121), reason="The NVFP4 prompt kernels require SM120 or SM121")
 def test_nvfp4_fused_prefill_with_overflowing_fc1(capfd, monkeypatch):
     _check_fused_prefill(capfd, monkeypatch, TensorProto.FLOAT16, 1, 16, ((64, 0),), overflow=True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not has_fp4_qmoe, reason="CUDA NVFP4 QMoE required")
+@pytest.mark.skipif(_cuda_sm() not in (120, 121), reason="The NVFP4 prompt kernels require SM120 or SM121")
+@pytest.mark.parametrize("onnx_dtype", [TensorProto.FLOAT16, TensorProto.BFLOAT16])
+def test_nvfp4_fused_prefill_with_partial_tiles(onnx_dtype, capfd, monkeypatch):
+    num_experts = len(PARTIAL_TILE_ROUTES)
+    _check_fused_prefill(
+        capfd, monkeypatch, onnx_dtype, 1, num_experts, ((65, 0),), routes_per_expert=PARTIAL_TILE_ROUTES
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not has_fp4_qmoe, reason="CUDA NVFP4 QMoE required")
