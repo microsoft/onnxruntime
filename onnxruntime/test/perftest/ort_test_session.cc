@@ -369,7 +369,7 @@ OnnxRuntimeTestSession::OnnxRuntimeTestSession(Ort::Env& env, std::random_device
 
         if (key == "enable_htp_shared_memory_allocator" && value == "1") {
           // if this option is set, also use the enabled allocator
-          device_memory_name_ = "QnnHtpShared";
+          device_memory_name_ = "QnnShared";
         }
       }
     }
