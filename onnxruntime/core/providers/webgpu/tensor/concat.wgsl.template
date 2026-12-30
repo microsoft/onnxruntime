@@ -1,0 +1,25 @@
+#use guardAgainstOutOfBoundsWorkgroupSizes getElementAt loop
+#use .length .getByOffset .setByOffset
+#param is_int64
+
+$MAIN {
+  guardAgainstOutOfBoundsWorkgroupSizes(uniforms.output_size)
+
+  // Each group writes a contiguous run in every output row. All offsets
+  // count storage elements (scalar or vec4), including the full row stride.
+  let outer_index = global_idx / uniforms.group_elements;
+  let within_group = global_idx % uniforms.group_elements;
+  let output_offset = outer_index * uniforms.total_segment_elements + uniforms.group_start + within_group;
+  var segment_start = 0u;
+  loop(k, 0, inputs.length) {
+    {
+      let segment_size = getElementAt(uniforms.segment_sizes, k, inputs.length);
+      if (within_group < segment_start + segment_size) {
+        // Copy both storage words for int64, bypassing logical i32 conversion.
+        output.setByOffset(output_offset, inputs[k].getByOffset(outer_index * segment_size + within_group - segment_start, is_int64), is_int64)
+        return;
+      }
+      segment_start += segment_size;
+    }
+  }
+}

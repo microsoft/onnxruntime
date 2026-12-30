@@ -128,6 +128,53 @@ template explicitly. Use `WGSL_TEMPLATE_VARIABLE` for required bindings and
 `WGSL_TEMPLATE_OPTIONAL_VARIABLE` for nullable pointers to conditional bindings.
 A corresponding template condition must guard every use of an optional variable.
 
+### Ordered lists of bindings
+
+For a variable number of inputs or outputs, collect the pointers returned by
+`AddInput` or `AddOutput` in the program's binding order. Pass the list with
+`WGSL_TEMPLATE_VARIABLES` alongside ordinary parameters and individual helpers.
+For example, [Concat](../tensor/concat.cc) passes only the non-empty inputs
+of the current dispatch group.
+
+```cpp
+InlinedVector<const ShaderVariableHelper*> inputs;
+inputs.reserve(Inputs().size());
+for (size_t i = 0; i < Inputs().size(); ++i) {
+  inputs.push_back(&shader.AddInput("input_" + std::to_string(i), ShaderUsage::UseUniform));
+}
+const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform);
+return WGSL_TEMPLATE_APPLY(shader, "tensor/concat.wgsl.template",
+                           WGSL_TEMPLATE_PARAMETER(is_int64, is_int64_),
+                           WGSL_TEMPLATE_VARIABLES(inputs, inputs),
+                           WGSL_TEMPLATE_VARIABLE(output, output));
+```
+
+The generated parameter is a non-owning `std::span<const ShaderVariableHelper* const>`.
+Keep the pointer array and its helpers alive and stable until `WGSL_TEMPLATE_APPLY`
+returns. The template retains neither. Use `.length` to iterate over logical
+helpers, independent of the number of physical storage segments.
+
+```wgsl
+#use loop .length .getByOffset .setByOffset
+#param is_int64
+
+loop(k, 0, inputs.length) {
+  output.setByOffset(dst[k], inputs[k].getByOffset(src, is_int64), is_int64)
+}
+```
+
+The generated C++ selects the helper before emitting each access. The same
+syntax works for writes such as `outputs[k].setByOffset(dst, input.getByOffset(src))`.
+Ordinary WGSL indexing such as `dst[k]` still indexes shader data. Include the
+helper count in the program cache key when it changes the emitted shader.
+
+An index must be an active template loop index, an integer `#param`, or an
+unsuffixed non-negative decimal int32 literal. Shader expressions such as
+`global_idx` are invalid. Lengths must fit the template loop's int32 range.
+An empty list produces zero iterations. Selecting a negative or out-of-range
+index or a null entry fails template application. A name cannot refer to both
+a list and a single helper.
+
 ### Generator CLI
 
 The build invokes [`tools/python/wgsl_gen.py`](../../../../../tools/python/wgsl_gen.py)

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <span>
 #include <string_view>
 
 #include "core/common/common.h"
@@ -32,6 +33,9 @@ namespace wgsl_gen {
 
 #define WGSL_TEMPLATE_OPTIONAL_VARIABLE(name, value) \
   .var_##name = (value)
+
+#define WGSL_TEMPLATE_VARIABLES(name, values) \
+  .var_##name = (values)
 
 #define WGSL_TEMPLATE_APPLY(shader_helper, template_filepath, ...) \
   onnxruntime::webgpu::wgsl_gen::ApplyTemplate<template_filepath>(shader_helper, {__VA_ARGS__})

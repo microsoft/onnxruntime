@@ -1,0 +1,23 @@
+#use guardAgainstOutOfBoundsWorkgroupSizes getElementAt loop
+#use .length .getByOffset .setByOffset
+
+$MAIN {
+  guardAgainstOutOfBoundsWorkgroupSizes(uniforms.output_size)
+
+  // The input stride spans the full row. Each output has its own shorter
+  // stride, in the same scalar or vec4 units as the group offset.
+  let outer_index = global_idx / uniforms.group_elements;
+  let within_outer = global_idx % uniforms.group_elements;
+  let input_offset = outer_index * uniforms.total_segment_elements + uniforms.group_start + within_outer;
+  var segment_start = 0u;
+  loop(k, 0, outputs.length) {
+    {
+      let segment_size = getElementAt(uniforms.segment_sizes, k, outputs.length);
+      if (within_outer < segment_start + segment_size) {
+        outputs[k].setByOffset(outer_index * segment_size + within_outer - segment_start, input.getByOffset(input_offset))
+        return;
+      }
+      segment_start += segment_size;
+    }
+  }
+}

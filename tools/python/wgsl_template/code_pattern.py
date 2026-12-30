@@ -37,11 +37,11 @@ class CodePattern:
 
     # If present, replaces matched group(s). For function/method/property
     # patterns: index 0 replaces the receiver capture (group 1), index 1
-    # replaces the name capture (group 2). A ``None`` element means
+    # replaces the name capture (last group). A ``None`` element means
     # "leave that group as-is".
     replace: str | list[str | None] | None = None
 
-    variable_type: str | None = None  # "shader-variable"
+    variable_type: str | None = None  # "shader-variable" | "shader-variable-list"
     param_type: str | None = None  # "int"
     arg_types: list[str] = field(default_factory=list)  # "expression"|"string"|"auto"
 
@@ -99,7 +99,19 @@ _BUILT_IN_PATTERNS: list[tuple[str, CodePattern]] = [
 # ----------------------------------------------------------------------
 
 
+# Capture an optional helper index only on an offset method receiver. Ordinary
+# WGSL subscripts continue through the control-token and loop-index patterns.
+_OFFSET_RECEIVER = r"\b([_a-zA-Z][_a-zA-Z0-9]*)(?:\s*\[(?P<index>[^\[\]]*)\])?\s*\.\s*"
+
 _INDICES_HELPER_PATTERNS: list[tuple[str, CodePattern]] = [
+    (
+        ".length",
+        CodePattern(
+            type="property",
+            pattern=re.compile(r"\b([_a-zA-Z][_a-zA-Z0-9]*)\s*\.\s*(length)\b"),
+            variable_type="shader-variable-list",
+        ),
+    ),
     (
         ".rank",
         CodePattern(
@@ -164,7 +176,7 @@ _INDICES_HELPER_PATTERNS: list[tuple[str, CodePattern]] = [
         ".setByOffset",
         CodePattern(
             type="method",
-            pattern=re.compile(r"\b([_a-zA-Z][_a-zA-Z0-9]*)\s*\.\s*(setByOffset)\s*\("),
+            pattern=re.compile(_OFFSET_RECEIVER + r"(setByOffset)\s*\("),
             replace=[None, "SetByOffset"],
             arg_types=["auto", "auto", "expression"],
         ),
@@ -190,7 +202,7 @@ _INDICES_HELPER_PATTERNS: list[tuple[str, CodePattern]] = [
         ".getByOffset",
         CodePattern(
             type="method",
-            pattern=re.compile(r"\b([_a-zA-Z][_a-zA-Z0-9]*)\s*\.\s*(getByOffset)\s*\("),
+            pattern=re.compile(_OFFSET_RECEIVER + r"(getByOffset)\s*\("),
             replace=[None, "GetByOffset"],
             arg_types=["auto", "expression"],
         ),

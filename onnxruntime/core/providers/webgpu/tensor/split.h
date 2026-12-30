@@ -13,7 +13,7 @@ namespace webgpu {
 
 class SplitProgram final : public Program<SplitProgram> {
  public:
-  explicit SplitProgram(size_t output_count) : Program{"Split"}, output_count_{output_count} {}
+  SplitProgram() : Program{"Split"} {}
 
   Status GenerateShaderCode(ShaderHelper& sh) const override;
 
@@ -22,12 +22,6 @@ class SplitProgram final : public Program<SplitProgram> {
                                           {"group_start", ProgramUniformVariableDataType::Uint32},
                                           {"group_elements", ProgramUniformVariableDataType::Uint32},
                                           {"segment_sizes", ProgramUniformVariableDataType::Uint32});
-
- private:
-  // The outputs are separate bindings, so the branch over them has to be unrolled at shader
-  // generation time. Their sizes are uniforms, so shapes that differ only in split sizes share
-  // one shader.
-  size_t output_count_;
 };
 
 class Split : public WebGpuKernel, public SplitBase {
