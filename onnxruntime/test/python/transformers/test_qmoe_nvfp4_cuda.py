@@ -1824,13 +1824,17 @@ def test_nvfp4_compact_routing_and_bias(onnx_dtype, use_swiglu, row_tile_size, d
 @pytest.mark.skipif(not torch.cuda.is_available() or not has_fp4_qmoe, reason="CUDA NVFP4 QMoE required")
 @pytest.mark.skipif(_cuda_sm() not in (120, 121), reason="The NVFP4 prompt kernels require SM120 or SM121")
 @pytest.mark.parametrize("onnx_dtype", [TensorProto.FLOAT16, TensorProto.BFLOAT16])
-def test_nvfp4_prefill_quantizes_every_token_once(onnx_dtype, monkeypatch):
+@pytest.mark.parametrize("hidden_size", [192, 320, 512])
+def test_nvfp4_prefill_quantizes_every_token_once(onnx_dtype, hidden_size, capfd, monkeypatch):
     # From 64 rows on, every token is quantized once and its packed row is copied to its experts. Shorter runs quantize the
     # copies, so with a fixed tactic they must give the same bits. The 129 rows of an expert end with a partial group of
-    # four rows and a second tile of 128 rows of scaling factors, and two of the experts get no rows.
+    # four rows and a second tile of 128 rows of scaling factors, and two of the experts get no rows. A warp quantizes
+    # 256 values per step, so rows of 192 and 320 values end with 24 and 8 of its 32 lanes, and rows of 512 values with
+    # whole warps.
+    monkeypatch.setenv("ORT_ENABLE_QMOE_KERNEL_DEBUG_INFO", "1")
     monkeypatch.setenv("ORT_FORCE_DETERMINISTIC_MOE", "1")
     monkeypatch.setenv("ORT_FP4_PREFILL_MIN_TOKENS", "1")
-    hidden_size, inter_size, num_experts, num_tokens = 512, 512, 4, 129
+    inter_size, num_experts, num_tokens = hidden_size, 4, 129
     torch_dtype = torch.float16 if onnx_dtype == TensorProto.FLOAT16 else torch.bfloat16
     generator = torch.Generator(device=device).manual_seed(11)
 
@@ -1870,9 +1874,15 @@ def test_nvfp4_prefill_quantizes_every_token_once(onnx_dtype, monkeypatch):
         binding.synchronize_outputs()
         return output
 
+    def quantize_once_tiles():
+        return re.findall(r"QMoE NVFP4 QuantizeOnceTiles=(\d+/\d+)", capfd.readouterr().out)
+
     whole = run(0, num_tokens)
+    assert quantize_once_tiles() == ["1/1"]
+    parts = [run(first, 43) for first in range(0, num_tokens, 43)]
+    assert quantize_once_tiles() == ["0/1"] * len(parts)
     assert torch.isfinite(whole).all() and whole.abs().max() > 0
-    assert torch.equal(whole, torch.cat([run(first, 43) for first in range(0, num_tokens, 43)]))
+    assert torch.equal(whole, torch.cat(parts))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not has_fp4_qmoe, reason="CUDA NVFP4 QMoE required")

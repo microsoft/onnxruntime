@@ -3508,7 +3508,7 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, ScaleBiasType, Ena
     if (skip_expand_input_rows) {
       fc1_permuted_row_to_source_row = permuted_row_to_unpermuted_row_;
     } else {
-      bool expanded = false;
+      quantized_tokens_once = false;
 #ifdef ENABLE_FP4
       if constexpr (std::is_same_v<T, __nv_fp4_e2m1> &&
                     (std::is_same_v<InputType, half> || std::is_same_v<InputType, __nv_bfloat16>)) {
@@ -3522,11 +3522,11 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, ScaleBiasType, Ena
           expandPackedNvfp4Rows(glu_inter_result_, source_sf, gemm1_input_expand, fc1_fp4_act_scale_,
                                 permuted_row_to_unpermuted_row_, permuted_token_selected_experts_,
                                 expert_first_token_offset_, num_rows, hidden_size, num_experts_per_node, stream);
-          expanded = true;
+          quantized_tokens_once = true;
         }
       }
 #endif
-      if (!expanded) {
+      if (!quantized_tokens_once) {
         expandInputRowsKernelLauncher(input_activations, gemm1_input_expand, token_topk_unpermuted_scales,
                                       permuted_token_final_scales_, permuted_row_to_unpermuted_row_, num_rows,
                                       hidden_size, experts_per_token, num_experts_per_node, quant_params,
