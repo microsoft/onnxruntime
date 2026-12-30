@@ -18,9 +18,10 @@ describe('Standalone Process Tests', () => {
     args: string[] = [],
     testFile = path.join(__dirname, 'main.js'),
     env = process.env,
+    timeout?: number,
   ): Promise<ProcessResult> =>
     new Promise((resolve, reject) => {
-      const child = spawn(process.execPath, [testFile, ...args], { stdio: 'pipe', env });
+      const child = spawn(process.execPath, [testFile, ...args], { stdio: 'pipe', env, timeout });
 
       let stdout = '';
       let stderr = '';
@@ -60,16 +61,24 @@ describe('Standalone Process Tests', () => {
       path.join(__dirname, 'mocha-failures.js'),
       '--no-config',
       '--no-package',
+      '--require',
+      path.join(__dirname, '../mocha-guard.js'),
       '--reporter',
       options.reporter ?? 'spec',
       '--no-color',
       ...(options.args ?? []),
     ];
-    return runTest(mochaArgs, require.resolve('mocha/bin/mocha.js'), {
-      ...process.env,
-      MOCHA_OPTIONS: undefined,
-      ORT_TEST_EARLY_EXIT: options.earlyExit ? '1' : undefined,
-    });
+    // Bound the child lifetime in case a watch-mode regression leaves it waiting for file changes.
+    return runTest(
+      mochaArgs,
+      require.resolve('mocha/bin/mocha.js'),
+      {
+        ...process.env,
+        MOCHA_OPTIONS: undefined,
+        ORT_TEST_EARLY_EXIT: options.earlyExit ? '1' : undefined,
+      },
+      30000,
+    );
   };
 
   it('reports async 64-bit mismatches and finishes the remaining tests', async () => {
@@ -85,18 +94,31 @@ describe('Standalone Process Tests', () => {
     assert.match(stdout, /2 failing/, output);
   });
 
-  it('fails if Mocha exits before finishing the suite', async () => {
-    const { code, stdout, stderr } = await runMocha({ earlyExit: true });
-    assert.strictEqual(code, 1, stdout + stderr);
-    assert.match(stderr, /Mocha exited before the Node.js test suite finished/);
-  });
+  const modes = {
+    serial: [],
+    '--parallel --jobs 1': ['--parallel', '--jobs', '1'],
+    '--watch': ['--watch', '--watch-files', path.join(__dirname, 'mocha-failures.js')],
+  };
+  for (const [mode, args] of Object.entries(modes)) {
+    it(`fails if Mocha exits before finishing the suite (${mode})`, async () => {
+      const { code, stdout, stderr } = await runMocha({ earlyExit: true, args });
+      assert.strictEqual(code, 1, stdout + stderr);
+      assert.match(stderr, /Mocha exited before the Node.js test suite finished/);
+    });
 
-  it('fails if the reporter throws after printing the summary', async () => {
-    const { code, stdout, stderr } = await runMocha({ reporter: path.join(__dirname, 'throwing-reporter.js') });
-    assert.match(stdout, /2 failing/);
-    assert.strictEqual(code, 1, stdout + stderr);
-    assert.match(stderr, /Mocha exited before the Node.js test suite finished/);
-  });
+    // A watch run stays alive after the reporter finishes.
+    if (mode !== '--watch') {
+      it(`fails if the reporter throws after printing the summary (${mode})`, async () => {
+        const { code, stdout, stderr } = await runMocha({
+          reporter: path.join(__dirname, 'throwing-reporter.js'),
+          args,
+        });
+        assert.match(stdout, /2 failing/);
+        assert.strictEqual(code, 1, stdout + stderr);
+        assert.match(stderr, /Mocha exited before the Node.js test suite finished/);
+      });
+    }
+  }
 
   for (const failZero of [false, true]) {
     it(`preserves Mocha's empty selection behavior ${failZero ? 'with' : 'without'} --fail-zero`, async () => {

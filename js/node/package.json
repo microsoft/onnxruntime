@@ -26,7 +26,7 @@
     "rebuildd": "tsc && node ./script/build --rebuild --config=Debug",
     "buildd": "tsc && node ./script/build --config=Debug",
     "build": "tsc && node ./script/build",
-    "test": "tsc --build ../scripts && node ../scripts/prepare-onnx-node-tests && mocha ./test/test-main",
+    "test": "tsc --build ../scripts && node ../scripts/prepare-onnx-node-tests && mocha --require ./test/mocha-guard.js ./test/test-main",
     "prepack": "node ./script/prepack",
     "rebuildr": "tsc && node ./script/build --rebuild --config=RelWithDebInfo"
   },

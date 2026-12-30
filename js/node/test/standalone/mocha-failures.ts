@@ -1,9 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-import { assertDataEqual, requireTestCompletion } from '../test-utils';
-
-requireTestCompletion();
+import { assertDataEqual } from '../test-utils';
 
 if (process.env.ORT_TEST_EARLY_EXIT === '1') {
   it('exits before the suite finishes', () => process.exit(0));

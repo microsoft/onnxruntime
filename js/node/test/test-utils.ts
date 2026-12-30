@@ -15,34 +15,6 @@ export const TEST_DATA_ROOT = path.join(TEST_ROOT, 'testdata');
 export const ORT_ROOT = path.join(__dirname, '../../..');
 export const NODE_TESTS_ROOT = path.join(ORT_ROOT, 'js/test/data/node');
 
-export function requireTestCompletion(): void {
-  // Mocha skips the root hook when no tests match.
-  let started = false;
-  const hook = before(() => {
-    started = true;
-  });
-  const failIncompleteRun = (code: number) => {
-    if (started && code === 0) {
-      console.error('Mocha exited before the Node.js test suite finished.');
-      process.exitCode = 1;
-    }
-  };
-
-  // The CLI loads files before calling run(). Wrap only this instance's next run
-  // because reporters can throw between the root after hook and the completion callback.
-  hook.parent!.once('post-require', (_context, _file, mocha) => {
-    const run = mocha.run;
-    mocha.run = (done) => {
-      mocha.run = run;
-      process.once('exit', failIncompleteRun);
-      return mocha.run((failures) => {
-        process.off('exit', failIncompleteRun);
-        done?.(failures);
-      });
-    };
-  });
-}
-
 export const SQUEEZENET_INPUT0_DATA: number[] = require(path.join(TEST_DATA_ROOT, 'squeezenet.input0.json'));
 export const SQUEEZENET_OUTPUT0_DATA: number[] = require(path.join(TEST_DATA_ROOT, 'squeezenet.output0.json'));
 
