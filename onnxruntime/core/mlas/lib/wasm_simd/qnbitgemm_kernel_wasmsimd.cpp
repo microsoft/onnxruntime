@@ -23,6 +23,7 @@ Abstract:
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 #include "qnbitgemm.h"
 #include "sqnbitgemm_q8_block.h"
@@ -135,6 +136,30 @@ QNBitGemmPerGemmWorkspaceAlignment(
     return ComputeType == SQNBIT_CompInt8 ? Q8BlkAlignment() : 1;
 }
 
+// Quantizes the values of a block. They are divided by Factor or multiplied by it.
+template <bool Divide>
+MLAS_FORCEINLINE void
+QuantizeBlockValues(
+    size_t BlkLen,
+    const float* A,
+    v128_t Factor,
+    int8_t* QuantAData
+)
+{
+    for (size_t k = 0; k < BlkLen; k += 16) {
+        v128_t V[4];
+        for (size_t i = 0; i < 4; ++i) {
+            const v128_t Values = wasm_v128_load(A + k + i * 4);
+            const v128_t Scaled = Divide ? wasm_f32x4_div(Values, Factor) : wasm_f32x4_mul(Values, Factor);
+            V[i] = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(Scaled));
+        }
+        wasm_v128_store(
+            QuantAData + k,
+            wasm_i8x16_narrow_i16x8(wasm_i16x8_narrow_i32x4(V[0], V[1]), wasm_i16x8_narrow_i32x4(V[2], V[3]))
+        );
+    }
+}
+
 void
 QuantizeBlock(
     size_t BlkLen,
@@ -151,21 +176,15 @@ QuantizeBlock(
     Max = wasm_i32x4_max(Max, wasm_i32x4_shuffle(Max, Max, 1, 0, 3, 2));
 
     const float Scale = wasm_f32x4_extract_lane(Max, 0) / 127.0f;
-    const v128_t InverseScale = wasm_f32x4_splat(Scale != 0.0f ? 1.0f / Scale : 0.0f);
+    const float InverseScale = Scale != 0.0f ? 1.0f / Scale : 0.0f;
 
     Q8BlkScale(QuantA) = Scale;
-    int8_t* QuantAData = Q8BlkData(QuantA);
 
-    for (size_t k = 0; k < BlkLen; k += 16) {
-        v128_t V[4];
-        for (size_t i = 0; i < 4; ++i) {
-            const v128_t Scaled = wasm_f32x4_mul(wasm_v128_load(A + k + i * 4), InverseScale);
-            V[i] = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(Scaled));
-        }
-        wasm_v128_store(
-            QuantAData + k,
-            wasm_i8x16_narrow_i16x8(wasm_i16x8_narrow_i32x4(V[0], V[1]), wasm_i16x8_narrow_i32x4(V[2], V[3]))
-        );
+    // The reciprocal of a tiny scale overflows. Divide by the scale then.
+    if (InverseScale > std::numeric_limits<float>::max()) {
+        QuantizeBlockValues<true>(BlkLen, A, wasm_f32x4_splat(Scale), Q8BlkData(QuantA));
+    } else {
+        QuantizeBlockValues<false>(BlkLen, A, wasm_f32x4_splat(InverseScale), Q8BlkData(QuantA));
     }
 }
 
