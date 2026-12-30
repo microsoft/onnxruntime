@@ -444,7 +444,7 @@ TEST_F(Int4TensorCoreGemvTest, ShortScalesDequantizeToTheSameWeights) {
 }
 
 // 17..32 rows (LaunchBf16Int4TcGemvWide), three and four row tiles, with the tile configurations of a mid-K projection, narrow and
-// wide, of a drafter's narrow one, a gate/up and a deep K.
+// wide, of a drafter's narrow one, a gate/up, a deep K and a deeper one in four parts.
 TEST_F(Int4TensorCoreGemvTest, WideRowCountsMatchReference) {
   if (prop_.major != 9) {
     GTEST_SKIP() << "The 17..32-row kernels run on SM 9.0";
@@ -456,7 +456,7 @@ TEST_F(Int4TensorCoreGemvTest, WideRowCountsMatchReference) {
       ASSERT_NO_FATAL_FAILURE(ExpectMatchesReference(p, w, rows));
     }
   }
-  for (const Shape& shape : {Shape{4096, 2048}, Shape{8704, 4224}, Shape{32832, 2048}, Shape{512, 16384}}) {
+  for (const Shape& shape : {Shape{4096, 2048}, Shape{8704, 4224}, Shape{32832, 2048}, Shape{512, 16384}, Shape{512, 32768}}) {
     SCOPED_TRACE(testing::Message() << "n=" << shape.n << " k=" << shape.k);
     Problem p(32, shape.n, shape.k, 16);
     const std::vector<float> w = ProbeWeights(p);

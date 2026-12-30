@@ -27,7 +27,6 @@ class ShiftMixTransition final : public CudaKernel {
   bool norm_is_constant_{false};
   bool mix_is_constant_{false};
   IAllocatorUniquePtr<T> packed_mix_;  // mix_weight as shift_mix::LaunchFused reads it
-  TensorShape mix_shape_;
 };
 
 }  // namespace cuda

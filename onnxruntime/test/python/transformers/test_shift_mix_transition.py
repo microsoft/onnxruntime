@@ -135,8 +135,8 @@ class TestShiftMixTransition(unittest.TestCase):
                         np.testing.assert_allclose(got[index], want[index], rtol=0, atol=atol, err_msg=name)
 
     def test_narrow_groups_and_many_rows(self):
-        # A constant mix_weight is transposed at session creation, and one thread block handles up to 16 rows of a group. The other
-        # inputs take the separate kernels of a mix_weight that is not constant; both have to agree.
+        # A constant mix_weight is transposed at session creation, and one thread block handles up to 16 rows of a group. More than
+        # 32 rows and a mix_weight that is not constant take the separate kernels; all have to agree.
         rng = np.random.default_rng(3)
         elem_type = TensorProto.BFLOAT16
         for rows, block, hidden, groups in (
@@ -144,7 +144,8 @@ class TestShiftMixTransition(unittest.TestCase):
             (32, 16, 2048, 128),
             (16, 4, 1536, 96),
             (20, 4, 2048, 128),
-            (48, 24, 512, 64),
+            (24, 24, 512, 64),
+            (48, 6, 512, 64),
         ):
             with self.subTest(rows=rows, block=block, hidden=hidden, groups=groups):
 

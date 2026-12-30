@@ -49,6 +49,9 @@ ShiftMixTransition<T>::ShiftMixTransition(const OpKernelInfo& info) : CudaKernel
 namespace {
 
 constexpr int kMixWeightInput = 4;
+// A thread block of the fused kernel fills an SM and takes 16 rows of a group, so more rows wait for one another. Ten transitions
+// with 128 groups on an H200, 16 / 32 / 64 rows: 61 / 97 / 159 us fused, 97 / 98 / 100 us in three kernels.
+constexpr int64_t kMaxFusedRows = 32;
 
 template <typename T>
 using CudaTypeOf = std::conditional_t<std::is_same_v<T, MLFloat16>, half, __nv_bfloat16>;
@@ -82,8 +85,7 @@ Status ShiftMixTransition<T>::PrePack(const Tensor& tensor, int input_idx, Alloc
                                                               reinterpret_cast<CudaTypeOf<T>*>(packed_mix_.get()),
                                                               narrow<int>(shape[0]), narrow<int>(shape[1] / 4)));
   CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(stream));
-  mix_shape_ = shape;
-  is_packed = true;
+  // The three kernels for more rows read the weight as it is, so ORT has to keep it (is_packed stays false).
   return Status::OK();
 }
 
@@ -94,8 +96,8 @@ Status ShiftMixTransition<T>::ComputeInternal(OpKernelContext* context) const {
   const Tensor* finish_mix = context->Input<Tensor>(1);
   const Tensor* residual = context->Input<Tensor>(2);
   const Tensor* norm_weight = context->Input<Tensor>(3);
-  const Tensor* mix_weight = context->InputCount() > 4 && !packed_mix_ ? context->Input<Tensor>(kMixWeightInput) : nullptr;
-  const bool has_mix = packed_mix_ != nullptr || mix_weight != nullptr;
+  const Tensor* mix_weight = context->InputCount() > 4 ? context->Input<Tensor>(kMixWeightInput) : nullptr;
+  const bool has_mix = mix_weight != nullptr;
   const Tensor* base_mix = context->InputCount() > 5 ? context->Input<Tensor>(5) : nullptr;
   const Tensor* rows_per_block = context->InputCount() > 6 ? context->Input<Tensor>(6) : nullptr;
   const bool constant_weights = norm_is_constant_ && (!has_mix || mix_is_constant_);
@@ -123,7 +125,7 @@ Status ShiftMixTransition<T>::ComputeInternal(OpKernelContext* context) const {
   }
   int64_t groups = 0;
   if (has_mix) {
-    const TensorShape& w = packed_mix_ ? mix_shape_ : mix_weight->Shape();
+    const TensorShape& w = mix_weight->Shape();
     ORT_RETURN_IF_NOT(w.NumDimensions() == 2 && w[0] == hidden && w[1] > 0 && w[1] % 4 == 0,
                       "mix_weight must have shape (H, 4 * G)");
     groups = w[1] / 4;
@@ -145,7 +147,7 @@ Status ShiftMixTransition<T>::ComputeInternal(OpKernelContext* context) const {
   const int h = narrow<int>(hidden);
   const int block = narrow<int>(block_length);
 
-  if (packed_mix_) {
+  if (packed_mix_ && rows <= kMaxFusedRows) {
     IAllocatorUniquePtr<T> sums;
     CudaT* running = mutable_data(residual_out);
     if (running == nullptr) {
