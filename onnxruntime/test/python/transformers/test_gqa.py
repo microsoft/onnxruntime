@@ -6414,8 +6414,8 @@ class TestGQABatchedPaddedChunks(unittest.TestCase):
             sess.run_with_iobinding(binding)
             binding.synchronize_outputs()
             for b, valid in enumerate(valids):
-                # The row guard must avoid even writing padded attention outputs.
-                self.assertTrue(torch.all(output[b, valid:] == 17))
+                # CPU clears padded output rows; CUDA's row guard avoids writing them at all.
+                self.assertTrue(torch.all(output[b, valid:] == (0 if device == "cpu" else 17)))
             return output, present
 
         def check_steps(steps):
