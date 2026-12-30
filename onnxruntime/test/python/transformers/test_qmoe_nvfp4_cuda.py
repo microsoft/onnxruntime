@@ -1509,6 +1509,51 @@ for idx, case in enumerate(json.loads(sys.argv[2])):
         if not cupti_available:
             self.skipTest("CUPTI is unavailable, so the test cannot verify that the persistent kernel ran")
 
+    def test_nvfp4_offline_row_major_gemv_persistent_pdl(self):
+        # Programmatic dependent launch only lets a kernel start before its predecessor ends, so the output bits agree
+        # with those of plain launches. The first case loads the kernels, which keeps them apart; in the next ones they
+        # overlap. The inputs change from case to case, so a kernel that reads too early finds other values in the
+        # scratch buffers.
+        self._skip_if_no_fp4()
+        shape = dict(inter_size=512, top_k=8, use_swiglu=True, use_bias=False)
+        cases = [
+            dict(shape, hidden_size=2048, num_experts=16, num_tokens=num_tokens, input_scale=input_scale)
+            for input_scale in (0.1, 0.05, 0.2)
+            for num_tokens in (2, 5, 8)
+        ]
+        # FC1 is launched this way only behind the fused routing kernel, which needs 256 or 512 experts.
+        cases.append(dict(shape, hidden_size=512, num_experts=256, num_tokens=8, input_scale=0.1))
+        runs = {
+            pdl: self._run_decode_gemv_subprocess(
+                TensorProto.BFLOAT16,
+                cases,
+                decode_mode=1,
+                extra_env={
+                    "ORT_NVFP4_TC_PERSISTENT": "1",
+                    "ORT_FP4_GEMV_FUSED_ROUTE": "1",
+                    "ORT_FP4_GEMV_PDL": pdl,
+                    "ORT_FP4_GEMV_FC1_PDL": pdl,
+                },
+            )
+            for pdl in ("1", "0")
+        }
+        cupti_available = runs["1"][0] and runs["0"][0]
+        for case, (_, kernels, output), (_, serial_kernels, serial_output) in zip(
+            cases, runs["1"][1], runs["0"][1], strict=True
+        ):
+            with self.subTest(**case):
+                if cupti_available:
+                    if not any("MoeGemvTcNvfp4" in name for name in kernels):
+                        self.skipTest("the build has no tensor-core NVFP4 kernel for this device")
+                    self.assertEqual(kernels, serial_kernels)
+                    # FC1 and FC2. The profiler can report mangled names.
+                    for fused_swiglu in (r"(<\s*true\b|ILb1E)", r"(<\s*false\b|ILb0E)"):
+                        pattern = "MoeGemvTcNvfp4PersistentKernel" + fused_swiglu
+                        self.assertTrue(any(re.search(pattern, name) for name in kernels), kernels)
+                self.assertEqual(output, serial_output)
+        if not cupti_available:
+            self.skipTest("CUPTI is unavailable, so the test cannot verify that the persistent kernel ran")
+
     @parameterized.expand([(TensorProto.FLOAT16,), (TensorProto.BFLOAT16,)])
     def test_nvfp4_offline_row_major_decode_gemv_fc1_pdl(self, onnx_dtype):
         self._skip_if_no_fp4()
