@@ -503,7 +503,7 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   mutable bool elastic_tail_aliased_ = false;
   mutable bool elastic_tail_loaned_ = false;
   mutable bool elastic_restore_empty_ = false;  // TryRestoreElasticBytes leaves the restored slots to promotions
-  mutable int elastic_loan_slots_ = 0;  // physical slots before the loan; the return restores to this count
+  mutable int elastic_loan_slots_ = 0;          // physical slots before the loan; the return restores to this count
   // With `logical_target >= 0`, empties the slots at and above it without unmapping their pages (the loan).
   Status TryEvictElasticBytesImpl(size_t min_bytes_to_free, int32_t logical_target, size_t& out_freed) const noexcept;
   void BorrowStreamLookahead(bool lend) const;

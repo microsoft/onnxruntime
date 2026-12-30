@@ -87,8 +87,8 @@ def _encode_act_dtype_u16(arr: np.ndarray, use_fp16: bool = False) -> np.ndarray
     return _float32_to_bfloat16_u16(arr)
 
 
-def _cuda_device_compute_capability(ordinal: int = 0) -> tuple[int, int] | None:
-    """Returns (major, minor) from the CUDA driver API, or None when the device cannot be queried."""
+def _cuda_device_attributes(ordinal: int, *attributes: int) -> tuple[int, ...] | None:
+    """Reads CUdevice_attribute values from the CUDA driver API, or returns None when the device cannot be queried."""
     lib_names = ("nvcuda.dll",) if sys.platform == "win32" else ("libcuda.so.1", "libcuda.so")
     cuda = None
     for lib_name in lib_names:
@@ -99,19 +99,29 @@ def _cuda_device_compute_capability(ordinal: int = 0) -> tuple[int, int] | None:
         return None
     try:
         device = ctypes.c_int()
-        major = ctypes.c_int()
-        minor = ctypes.c_int()
-        # CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR / _MINOR
-        if (
-            cuda.cuInit(0) != 0
-            or cuda.cuDeviceGet(ctypes.byref(device), ctypes.c_int(ordinal)) != 0
-            or cuda.cuDeviceGetAttribute(ctypes.byref(major), 75, device) != 0
-            or cuda.cuDeviceGetAttribute(ctypes.byref(minor), 76, device) != 0
-        ):
+        if cuda.cuInit(0) != 0 or cuda.cuDeviceGet(ctypes.byref(device), ctypes.c_int(ordinal)) != 0:
             return None
+        values = []
+        for attribute in attributes:
+            value = ctypes.c_int()
+            if cuda.cuDeviceGetAttribute(ctypes.byref(value), attribute, device) != 0:
+                return None
+            values.append(value.value)
     except (AttributeError, OSError):
         return None
-    return int(major.value), int(minor.value)
+    return tuple(values)
+
+
+def _cuda_device_compute_capability(ordinal: int = 0) -> tuple[int, int] | None:
+    """Returns (major, minor) from the CUDA driver API, or None when the device cannot be queried."""
+    # CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR / _MINOR
+    return _cuda_device_attributes(ordinal, 75, 76)
+
+
+def _cuda_vmm_supported(ordinal: int = 0) -> bool:
+    """Whether the device supports CUDA virtual memory management. NVIDIA vGPUs, such as those in CI, do not."""
+    # CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED
+    return _cuda_device_attributes(ordinal, 102) == (1,)
 
 
 def _load_cudart():
@@ -185,7 +195,7 @@ _LOOKAHEAD_LOG_RE = re.compile(
 _LOOKAHEAD_EXPERTS_RE = re.compile(
     r"lookahead layer=1 waves=(\d+) prestaged=(\d+) .*device=1 .*posted=(\d+) streamed=(\d+) skipped=(\d+)"
 )
-_LOOKAHEAD_LOAN_RE = re.compile(r"lookahead loan borrowed_mib=[\d.]+ mapped_mib=[\d.]+ slots=(\d+)/\d+")
+_LOOKAHEAD_LOAN_RE = re.compile(r"lookahead loan borrowed_mib=([\d.]+) mapped_mib=([\d.]+) slots=(\d+)/\d+")
 _LOOKAHEAD_RETURN_RE = re.compile(r"lookahead return released_mib=[\d.]+")
 
 
@@ -1553,6 +1563,9 @@ class TestQMoEOffloadV4(unittest.TestCase):
         slot_bytes = hidden * inter + hidden * inter // 16 + 2 * 4
         fixed_bytes = 2 * num_experts * 4
         dense_re = re.compile(r"MXFP4 relu2 dense layer=(\d+) source=(\w+) routes=(\d+) dense_routes=(\d+)")
+        device_id = self._device_id(self._selected_plugin_device())
+        # Without VMM, device lookahead falls back to the pinned buffer and takes no loan.
+        vmm_supported = _cuda_vmm_supported(device_id)
 
         def make_inputs(rng, rows, use_fp16=False):
             x = _round_to_act_dtype(rng.standard_normal((rows, hidden), dtype=np.float32) * 0.5, use_fp16)
@@ -1586,6 +1599,7 @@ class TestQMoEOffloadV4(unittest.TestCase):
                     for cpu_execution in ("enabled", "disabled"):
                         label = f"{dtype_tag}_cpu_{cpu_execution}"
                         device_lookahead = cpu_execution == "enabled"
+                        device_buffer = device_lookahead and vmm_supported
                         with self.subTest(case=label):
                             rng = np.random.default_rng(4343)
                             with (
@@ -1645,17 +1659,18 @@ class TestQMoEOffloadV4(unittest.TestCase):
                             else:
                                 cpu_calls = [int(m[2]) for m in _CPU_PATH_LOG_RE.finditer(log_text)]
                                 self.assertFalse(any(cpu_calls), log_text)
-                            # Verify that both device jobs (separated by decode) actually supply layer 1's waves.
+                            # Verify that the jobs (with device lookahead, two separated by decode) actually supply
+                            # layer 1's waves, from the device buffer where there is one.
                             prestaged = [
                                 int(m[4]) for m in _LOOKAHEAD_LOG_RE.finditer(log_text) if m[1] == "1" and int(m[3]) > 0
                             ]
                             self.assertGreaterEqual(
-                                prestaged.count(int(device_lookahead)), 2 if device_lookahead else 1, log_text
+                                prestaged.count(int(device_buffer)), 2 if device_lookahead else 1, log_text
                             )
-                            if device_lookahead:
+                            if device_buffer:
                                 self.assertTrue(any(int(m[5]) for m in _LOOKAHEAD_LOG_RE.finditer(log_text)), log_text)
                                 # Each prefill borrows the device buffer and the decode between them returns it.
-                                loans = [int(m[1]) for m in _LOOKAHEAD_LOAN_RE.finditer(log_text)]
+                                loans = [int(m[3]) for m in _LOOKAHEAD_LOAN_RE.finditer(log_text)]
                                 self.assertEqual(len(loans), 2, log_text)
                                 self.assertTrue(all(slots > 0 for slots in loans), log_text)
                                 self.assertEqual(len(_LOOKAHEAD_RETURN_RE.findall(log_text)), 1, log_text)
@@ -1695,28 +1710,28 @@ class TestQMoEOffloadV4(unittest.TestCase):
                                 offload_config("enabled"),
                                 cuda_options={"enable_cuda_graph": "1", "min_num_runs_before_cuda_graph_capture": "2"},
                             )
-                            device_id = self._device_id(self._selected_plugin_device())
                             x_ptr = _cuda_malloc(cudart, rows * hidden * 4, device_id)
                             r_ptr = _cuda_malloc(cudart, rows * num_experts * 4, device_id)
                             try:
-                                # A 4096-row prefill borrows the device buffer before capture. It runs with annotation -1
-                                # so it is never captured: ORT retries a capture-allowed run internally until capture
-                                # starts, which would capture the 4096-row feed. Captured replays do not reach
-                                # ComputeShared, so the loan must be returned before the first graph replay.
-                                x_pref, r_pref = make_inputs(np.random.default_rng(4445), 4096)
-                                ro_skip = ort.RunOptions()
-                                ro_skip.add_run_config_entry("gpu_graph_id", "-1")
-                                self._assert_parity(
-                                    self._run_bf16(ref, x_pref, r_pref),
-                                    sess_g.run(["Y_f32"], {"X_f32": x_pref, "R_f32": r_pref}, ro_skip)[0],
-                                    "bf16_cuda_graph_prefill_before_capture",
-                                )
                                 binding = sess_g.io_binding()
                                 binding.bind_input("X_f32", "cuda", device_id, np.float32, [rows, hidden], x_ptr.value)
-                                binding.bind_input("R_f32", "cuda", device_id, np.float32, [rows, num_experts], r_ptr.value)
+                                binding.bind_input(
+                                    "R_f32", "cuda", device_id, np.float32, [rows, num_experts], r_ptr.value
+                                )
                                 binding.bind_output("Y_f32", "cuda", device_id)
                                 rng = np.random.default_rng(4444)
                                 for step in range(6):
+                                    if step == 3:
+                                        # The graph is captured by now. Annotation -1 keeps this prefill out of it. Its
+                                        # loan has to be returned by the next replay, which does not reach ComputeShared.
+                                        x, r = make_inputs(rng, 4096)
+                                        ro_skip = ort.RunOptions()
+                                        ro_skip.add_run_config_entry("gpu_graph_id", "-1")
+                                        self._assert_parity(
+                                            self._run_bf16(ref, x, r),
+                                            sess_g.run(["Y_f32"], {"X_f32": x, "R_f32": r}, ro_skip)[0],
+                                            "bf16_cuda_graph_prefill_between_replays",
+                                        )
                                     x, r = make_inputs(rng, rows)
                                     _cuda_upload(cudart, x_ptr, x)
                                     _cuda_upload(cudart, r_ptr, r)
@@ -1733,8 +1748,8 @@ class TestQMoEOffloadV4(unittest.TestCase):
                                 del sess_g
                                 gc.collect()
                         log_text = captured[0]
-                        self.assertGreaterEqual(len(_LOOKAHEAD_LOAN_RE.findall(log_text)), 1, log_text)
-                        self.assertGreaterEqual(len(_LOOKAHEAD_RETURN_RE.findall(log_text)), 1, log_text)
+                        self.assertEqual(len(_LOOKAHEAD_LOAN_RE.findall(log_text)), int(vmm_supported), log_text)
+                        self.assertEqual(len(_LOOKAHEAD_RETURN_RE.findall(log_text)), int(vmm_supported), log_text)
                 finally:
                     del ref
                     gc.collect()
