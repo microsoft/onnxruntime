@@ -6983,6 +6983,18 @@ recurrent_state_update is (batch_size, state_update_capacity * (num_heads_v + nu
 num_heads_v * head_size_v)). An implementation may sum the recurrence in another order than GatedDeltaNet, so its
 float results, and through them the rounded outputs, can differ from the composition by rounding errors.
 
+Deferred state updates. pending_conv_state_update, pending_recurrent_state_update and pending_count are given together
+and hold the state updates an earlier call captured. Request b with pending_count[b] >= 0 first applies its first
+min(pending_count[b], state_update_capacity) pending rows to its past states, then runs its tokens from there. When
+capture_count[b] also covers all of its tokens and the node has both state update outputs, the present states of the
+request are the ones before its tokens: the caller commits any prefix of them by passing this call's state updates as
+the pending ones of the next call, without a separate replay of the states. Other requests, and all requests with a
+negative pending_count, get the states after their last token, and a negative pending_count applies nothing. With an
+active row count (ep.cuda.decode_active_rows_ptr) the tokens of a request are its active ones.
+
+past_conv_state and present_conv_state may be the same buffer, and so may past_recurrent_state and
+present_recurrent_state. No other input may share memory with an output.
+
 The CUDA implementation computes a sequence of at most 8 tokens with head sizes 128, a 4-tap convolution and 16-bit T
 in one kernel on sm_90 and newer, with the arithmetic of the staged decode kernel of GatedDeltaNet (which GatedDeltaNet
 runs for 16 query/key heads and 48 value heads at batch size 1); other shapes run the composition's kernels.
@@ -7048,6 +7060,17 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "device to [0, min(state_update_capacity, sequence_length)]. Required exactly when "
                "state_update_capacity is positive.",
                "TI", OpSchema::Optional)
+        .Input(12, "pending_conv_state_update",
+               "Deferred convolution rows of an earlier call, shaped as conv_state_update. Provided together with "
+               "pending_recurrent_state_update and pending_count.",
+               "T", OpSchema::Optional)
+        .Input(13, "pending_recurrent_state_update",
+               "Deferred transitions of an earlier call, shaped as recurrent_state_update.",
+               "TS", OpSchema::Optional)
+        .Input(14, "pending_count",
+               "Number of leading pending rows to apply to the past states of each request, shape (batch_size). At "
+               "most state_update_capacity are applied. A negative count turns deferral off for the request.",
+               "TI", OpSchema::Optional)
         .Output(0, "output",
                 "Normalized and gated recurrence output, shape (batch_size, sequence_length, num_heads_v * head_size_v).",
                 "T")
@@ -7068,7 +7091,7 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .TypeConstraint("TS", {"tensor(float)"}, "The recurrent state, its updates and the gate parameters are float.")
         .TypeConstraint("TG", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
                         "Decay and beta are float or the element type of projected. Gate arithmetic is float.")
-        .TypeConstraint("TI", {"tensor(int32)"}, "Constrain capture_count to int32.")
+        .TypeConstraint("TI", {"tensor(int32)"}, "Constrain capture_count and pending_count to int32.")
         .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
           propagateElemTypeFromInputToOutput(ctx, 0, 0);
           propagateElemTypeFromInputToOutput(ctx, 0, 1);
