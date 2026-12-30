@@ -19,6 +19,12 @@ Usage:
   # Single case:
   python profile_matmul_nbits.py --k 4096 --n 4096 --m 8 --block-size 32 --bits 4 --dtype fp16
 
+  # Row counts around the minimum of the W8A8 prompt route (512 rows by default). ORT_FPA_INTB_W8A8_MIN_M=1 lets every
+  # row count take the route; with matmul_nbits_w8a8_prefill=0 the same command times the kernels it replaces:
+  ORT_FPA_INTB_W8A8_MIN_M=1 python profile_matmul_nbits.py --k 4096 --n 2048 --ms 128 256 384 512 768 1024 \
+      --bits 8 --dtype bf16 --symmetric --warmup 5 --repeat 50 \
+      --session-config ep.cuda.fpa_intb_gemm=1 ep.cuda.matmul_nbits_w8a8_prefill=1
+
   # Kernel-level via nsys + the repo parser:
   nsys profile -t cuda,nvtx -o mnb --export=sqlite \
       python profile_matmul_nbits.py --k 4096 --n 4096 --m 8
@@ -124,17 +130,21 @@ def build_model(k, n, block_size, bits, onnx_dtype, with_zero_point=True):
     return model.SerializeToString()
 
 
-def make_session(model):
+def make_session(model, session_config=()):
     so = onnxruntime.SessionOptions()
     so.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
     so.log_severity_level = 3
+    for entry in session_config:
+        key, value = entry.split("=", 1)
+        so.add_session_config_entry(key, value)
     return onnxruntime.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
 
 
-def run_case(name, m, k, n, block_size, bits, dtype, warmup, repeat):
-    onnx_dtype = _OT[dtype]
-    torch_dtype = _TT[dtype]
-    sess = make_session(build_model(k, n, block_size, bits, onnx_dtype))
+def run_case(name, m, k, n, args):
+    onnx_dtype = _OT[args.dtype]
+    torch_dtype = _TT[args.dtype]
+    model = build_model(k, n, args.block_size, args.bits, onnx_dtype, with_zero_point=not args.symmetric)
+    sess = make_session(model, args.session_config)
     a = np.random.default_rng(m).random((m, k)).astype(np.float32) * 0.02 - 0.01
     at = torch.from_numpy(a).to(torch_dtype).cuda().contiguous()
     y = torch.empty((m, n), dtype=torch_dtype, device="cuda")
@@ -143,7 +153,7 @@ def run_case(name, m, k, n, block_size, bits, dtype, warmup, repeat):
     io.bind_output("Y", "cuda", 0, _ELEM[torch_dtype], list(y.shape), y.data_ptr())
 
     with _nvtx_range("warmup", "yellow"):
-        for _ in range(warmup):
+        for _ in range(args.warmup):
             sess.run_with_iobinding(io)
     torch.cuda.synchronize()
 
@@ -153,19 +163,19 @@ def run_case(name, m, k, n, block_size, bits, dtype, warmup, repeat):
         for _ in range(trials):
             torch.cuda.synchronize()
             t0 = time.perf_counter()
-            for _ in range(repeat):
+            for _ in range(args.repeat):
                 sess.run_with_iobinding(io)
             torch.cuda.synchronize()
-            best = min(best, (time.perf_counter() - t0) / repeat)
+            best = min(best, (time.perf_counter() - t0) / args.repeat)
     us = best * 1e6
     result = {
         "case": name,
         "m": m,
         "k": k,
         "n": n,
-        "block_size": block_size,
-        "bits": bits,
-        "dtype": dtype,
+        "block_size": args.block_size,
+        "bits": args.bits,
+        "dtype": args.dtype,
         "avg_us": round(us, 2),
     }
     print(RESULT_PREFIX + json.dumps(result))
@@ -174,31 +184,29 @@ def run_case(name, m, k, n, block_size, bits, dtype, warmup, repeat):
 
 def main():
     p = argparse.ArgumentParser(description="Profile CUDA MatMulNBits")
-    p.add_argument("--k", type=int, help="in features (single-case mode)")
-    p.add_argument("--n", type=int, help="out features (single-case mode)")
-    p.add_argument("--m", type=int, help="rows (single-case mode)")
+    p.add_argument("--k", type=int, help="in features of a single matrix")
+    p.add_argument("--n", type=int, help="out features of a single matrix")
+    p.add_argument("--m", type=int, help="rows (single-case mode); without it --k and --n sweep --ms")
     p.add_argument("--block-size", type=int, default=32)
     p.add_argument("--bits", type=int, default=4)
     p.add_argument("--dtype", default="fp16", choices=["fp16", "bf16"])
     p.add_argument("--warmup", type=int, default=25)
     p.add_argument("--repeat", type=int, default=200)
     p.add_argument("--ms", type=int, nargs="+", default=DEFAULT_MS, help="row counts to sweep in table mode")
+    p.add_argument("--symmetric", action="store_true", help="leave out the zero points")
+    p.add_argument("--session-config", nargs="+", default=[], metavar="KEY=VALUE", help="session config entries")
     args = p.parse_args()
 
     if args.k and args.n and args.m:
-        run_case("custom", args.m, args.k, args.n, args.block_size, args.bits, args.dtype, args.warmup, args.repeat)
+        run_case("custom", args.m, args.k, args.n, args)
         return
 
-    rows = {}
-    for name, k, n in DEFAULT_CASES:
-        rows[name] = {
-            m: run_case(name, m, k, n, args.block_size, args.bits, args.dtype, args.warmup, args.repeat)["avg_us"]
-            for m in args.ms
-        }
+    cases = [("custom", args.k, args.n)] if args.k and args.n else DEFAULT_CASES
+    rows = {name: {m: run_case(name, m, k, n, args)["avg_us"] for m in args.ms} for name, k, n in cases}
 
     print(f"\n  MatMulNBits {args.bits}-bit block{args.block_size} {args.dtype}  (avg us, lower is better)")
     print("  " + f"{'matrix':10s} {'K':>6} {'N':>7} " + " ".join(f"M={m:<5}" for m in args.ms))
-    for name, k, n in DEFAULT_CASES:
+    for name, k, n in cases:
         print("  " + f"{name:10s} {k:>6} {n:>7} " + " ".join(f"{rows[name][m]:7.1f}" for m in args.ms))
 
 
