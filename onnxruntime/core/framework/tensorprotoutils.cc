@@ -1945,13 +1945,16 @@ common::Status ValidateStringTensorProtoElementCount(const ONNX_NAMESPACE::Tenso
     return Status::OK();
   }
 
-  const int64_t num_elems = GetTensorShapeFromTensorProto(tensor_proto).Size();  // -1 if any dim is negative.
-  ORT_RETURN_IF(num_elems < 0, "Initializer '", tensor_proto.name(), "' has negative dimensions");
-  ORT_RETURN_IF(HasRawData(tensor_proto),
-                "Initializer '", tensor_proto.name(), "': string tensor can not have raw data");
-  ORT_RETURN_IF_NOT(tensor_proto.string_data_size() == num_elems,
-                    "Initializer '", tensor_proto.name(), "': string_data count (", tensor_proto.string_data_size(),
-                    ") does not match expected count from shape (", num_elems, ")");
+  // Count elements with checked multiplication so an overflowing shape is reported rather than aborting.
+  bool valid = !HasRawData(tensor_proto);
+  int64_t num_elems = 1;
+  for (int i = 0; valid && i < tensor_proto.dims_size(); ++i) {
+    const int64_t dim = tensor_proto.dims(i);
+    valid = dim >= 0 && SafeMultiply(num_elems, dim, num_elems);
+  }
+  ORT_RETURN_IF_NOT(valid && tensor_proto.string_data_size() == num_elems, "Initializer '", tensor_proto.name(),
+                    "': string_data count (", tensor_proto.string_data_size(),
+                    ") does not match expected count from shape");
   return Status::OK();
 }
 

@@ -1453,6 +1453,8 @@ TEST(InferenceSessionTests, StringInitializerWithoutDataRejectedBeforeAllocation
 
   SessionOptions so;
   so.session_logid = "InferenceSessionTests.StringInitializerWithoutDataRejectedBeforeAllocation";
+  // Constant folding would validate the initializer first and report the same error.
+  so.graph_optimization_level = TransformerLevel::Default;
   InferenceSession session_object{so, GetEnvironment()};
   auto status = session_object.Load(serialized.data(), static_cast<int>(serialized.size()));
   if (status.IsOK()) {
