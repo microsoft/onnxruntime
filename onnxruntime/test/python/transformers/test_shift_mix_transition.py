@@ -72,7 +72,7 @@ def _shift(x, block):
     return shifted
 
 
-def _reference(feeds, elem_type, block):
+def _reference(feeds, elem_type, block, epsilon=_EPSILON):
     def rounded(x):
         return _round(x.astype(np.float32), elem_type)
 
@@ -85,7 +85,7 @@ def _reference(feeds, elem_type, block):
         y = mix(feeds["block_output"], feeds["finish_mix"][:, 0], feeds["finish_mix"][:, 1])
         residual = rounded(residual + y)
     r64 = residual.astype(np.float64)
-    normed = rounded(r64 / np.sqrt(np.mean(r64 * r64, axis=-1, keepdims=True) + _EPSILON) * feeds["norm_weight"])
+    normed = rounded(r64 / np.sqrt(np.mean(r64 * r64, axis=-1, keepdims=True) + epsilon) * feeds["norm_weight"])
     if "mix_weight" not in feeds:
         return normed, residual, None
     groups = feeds["mix_weight"].shape[1] // 4
@@ -111,7 +111,7 @@ def _make_feeds(rng, elem_type, rows, hidden, groups, first=False, last=False):
 
 @unittest.skipUnless(_has_cuda(), "CUDA execution provider is not available")
 class TestShiftMixTransition(unittest.TestCase):
-    def _session(self, feeds, elem_type, block, constant_weights, outputs=None, **provider_options):
+    def _session(self, feeds, elem_type, block, constant_weights, outputs=None, epsilon=_EPSILON, **provider_options):
         """A session that casts the inputs and outputs of the operator from and to float32, and its feeds."""
         names = ["block_output", "finish_mix", "residual", "norm_weight", "mix_weight", "base_mix"]
         while names[-1] not in feeds:
@@ -141,7 +141,7 @@ class TestShiftMixTransition(unittest.TestCase):
                 outputs,
                 domain="com.microsoft",
                 block_length=block,
-                epsilon=_EPSILON,
+                epsilon=epsilon,
             )
         )
         requested = [name for name in outputs if name]
@@ -267,6 +267,34 @@ class TestShiftMixTransition(unittest.TestCase):
         }
         got = self._run(feeds, TensorProto.BFLOAT16, 8, constant_weights=True)
         np.testing.assert_allclose(got[0], _reference(feeds, TensorProto.BFLOAT16, 8)[0], rtol=2.0**-7)
+
+    def test_large_and_small_residuals(self):
+        # The squares of these bfloat16 rows overflow or underflow float32. The normalized rows are ordinary.
+        rng = np.random.default_rng(4)
+        for elem_type, ulp, largest, large, small, smallest in (
+            (TensorProto.BFLOAT16, 2.0**-7, 255 * 2.0**120, 2.0**100, 2.0**-100, 2.0**-133),
+            (TensorProto.FLOAT16, 2.0**-10, 65504.0, 2.0**10, 2.0**-14, 2.0**-24),
+        ):
+            for hidden in (64, 2048):
+                x, zero, one = rng.standard_normal(hidden), np.zeros(hidden), np.arange(hidden) == 5
+                large_rows = [x, zero, zero + large, x * large, np.copysign(largest, x)]
+                large_rows += [np.where(one, value, x) for value in (largest, np.inf, np.nan)]
+                small_rows = [x, zero, zero + small, x * small, np.copysign(smallest, x), np.where(one, smallest, zero)]
+                for epsilon, rows in ((_EPSILON, large_rows), (_EPSILON, small_rows), (0.0, small_rows)):
+                    for first in (True, False):
+                        with (
+                            self.subTest(elem_type=elem_type, hidden=hidden, epsilon=epsilon, first=first),
+                            np.errstate(over="ignore", invalid="ignore"),
+                        ):
+                            feeds = _make_feeds(rng, elem_type, len(rows), hidden, 0, first, last=True)
+                            feeds["residual"] = _round(np.stack(rows).astype(np.float32), elem_type)
+                            if not first:
+                                feeds["block_output"] = feeds["residual"]
+                            # Blocks of one row, so that no row reaches another one through the shift.
+                            got = self._run(feeds, elem_type, 1, constant_weights=True, epsilon=epsilon)
+                            want = _reference(feeds, elem_type, 1, epsilon)
+                            np.testing.assert_array_equal(got[1], want[1], err_msg="residual_out")
+                            np.testing.assert_allclose(got[0], want[0], rtol=ulp, atol=smallest, err_msg="output")
 
     def test_tensors_at_an_element_offset(self):
         # The kernels read and write 16 bytes at a time, which needs aligned tensors. Others must give the same bits. This
