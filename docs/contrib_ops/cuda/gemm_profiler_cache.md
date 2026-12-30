@@ -99,7 +99,7 @@ punctuation) that make CSV quoting fragile.
 ```
 # ort_cuda_gemm_tactic_cache	v1
 # table	matmulnbits_fpa_intb
-# tactic_selection_version	7
+# tactic_selection_version	9
 # device_name	NVIDIA A100-SXM4-80GB
 # sm	80
 # multiprocessor_count	108
@@ -205,16 +205,18 @@ apply to those nodes. `cuda_kernel_variant` preserves the selected GEMV implemen
 1 = paired-K, 2–7 = the six symmetric INT4 M=1 decode geometries). Selection version 4
 rejects older selections made before the streaming-L2 decode profiler and its new candidates;
 version 5 rejects selections made before the `tensor_core_gemv` key column existed, version 6 those
-made before the `swiglu` column, and version 7 those made before the `short_scales` column, which
-separates nodes whose INT4 scales allow the tensor-core GEMV's one-FMA dequantization (rows without
-these columns are ignored).
+made before the `swiglu` column, version 7 those made before the `short_scales` column, which
+separates nodes whose INT4 scales allow the tensor-core GEMV's one-FMA dequantization, and version 9
+those made before the `overlapped_gemv` column (rows without these columns are ignored). A new key
+column always needs a new version: older readers ignore columns that they do not know, and would merge
+entries that differ only in the new one.
 Loaded decode variants must still pass the current layout, dtype, quantization, M-bucket, and
 grid-limit checks before they are validated on the device.
 
 `overlapped_gemv` tells whether the GEMV launches overlapped each other when they were timed (programmatic
 dependent launch). Nodes on SM 9.0 and newer launch the GEMV that way, unless the driver does not support
 it or `ORT_MATMUL_NBITS_PDL` or `ORT_DENSE_PDL` is `0`, and the fastest tactic is not the same with and
-without the overlap. Rows without this column do not say how they were timed and are ignored.
+without the overlap.
 
 ## 7. Implemented architecture
 

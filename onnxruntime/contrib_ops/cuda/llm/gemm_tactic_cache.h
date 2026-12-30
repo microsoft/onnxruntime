@@ -46,8 +46,9 @@ using onnxruntime::llm::cutlass_extensions::CutlassGemmConfig;
 constexpr const char* kCacheMagic = "ort_cuda_gemm_tactic_cache";
 constexpr const char* kCacheFormatVersion = "v1";
 
-// Bump whenever profiling or tactic selection changes which tactic wins, so stale caches are rejected.
-constexpr const char* kTacticSelectionVersion = "7";
+// Bump whenever profiling or tactic selection changes which tactic wins, so stale caches are rejected, and whenever the
+// key gets a column: an older reader would ignore it and merge entries that differ only in it.
+constexpr const char* kTacticSelectionVersion = "9";
 
 constexpr const char* kTableMatMulNBits = "matmulnbits_fpa_intb";
 

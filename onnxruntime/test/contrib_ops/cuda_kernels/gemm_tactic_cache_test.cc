@@ -301,6 +301,38 @@ TEST(GemmTacticCacheTest, DecodeUpgradeRejectsOldSelectionVersion) {
   CleanUp(file);
 }
 
+// Readers find their columns by name and ignore others. A version 7 reader does not know overlapped_gemv, so it would
+// merge the tactics of plain and overlapping launches. It accepts only files that state version 7.
+TEST(GemmTacticCacheTest, Version7ReaderRejectsLaunchModes) {
+  const auto file = UniqueTempPrefix("launch_mode_version") + ".matmulnbits_fpa_intb.tsv";
+  const auto plain = MakeKey();
+  auto overlapped = plain;
+  overlapped.overlapped_gemv = true;
+  gc::MatMulNBitsTacticCache writer(file, MakeSignature());
+  writer.Put(plain, 8, MakeSm80Config());
+  writer.Put(overlapped, 8, MakeSm90Config());
+  ASSERT_TRUE(writer.Flush().IsOK());
+  std::string contents;
+  {
+    std::ifstream in(file);
+    contents.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  }
+  EXPECT_NE(contents.find("\toverlapped_gemv\t"), std::string::npos);
+  EXPECT_EQ(contents.find("# tactic_selection_version\t7\n"), std::string::npos);
+
+  // This reader does not accept a version 7 file either.
+  const std::string version_line = std::string("# tactic_selection_version\t") + gc::kTacticSelectionVersion;
+  const auto position = contents.find(version_line);
+  ASSERT_NE(position, std::string::npos);
+  contents.replace(position, version_line.size(), "# tactic_selection_version\t7");
+  std::istringstream old(contents);
+  gc::MatMulNBitsTacticCache reader(file, MakeSignature());
+  ASSERT_TRUE(reader.Load(old).IsOK());
+  EXPECT_TRUE(reader.GetAll(plain).empty());
+  EXPECT_TRUE(reader.GetAll(overlapped).empty());
+  CleanUp(file);
+}
+
 TEST(GemmTacticCacheTest, TensorCoreSettingsHaveSeparateProfiles) {
   using onnxruntime::llm::kernels::weight_only::GemmIdCore;
   const GemmIdCore scalar(1024, 4096, onnxruntime::llm::nvinfer::DataType::kBF16);
