@@ -1374,7 +1374,9 @@ TEST(FpAIntBGemvTest, ProfilerRunsTacticsWithSwiGlu) {
   using Runner = onnxruntime::llm::kernels::cutlass_kernels::CutlassFpAIntBGemmRunner<
       half, cutlass::uint4b_t, cutlass::WeightOnlyQuantOp::FINEGRAINED_SCALE_ONLY>;
   auto runner = std::make_shared<Runner>();
-  runner->setArch(80);
+  // This test launches CUTLASS kernels, which abort unless their arch tag matches the loaded device code.
+  const int device_arch = onnxruntime::llm::common::getSMVersion();
+  runner->setArch(device_arch < 80 ? device_arch : (device_arch == 89 ? 89 : 80));
   TestProfiler profiler(runner);
   constexpr int kM = 8, kN = 256, kK = 256, kGroup = 32, kPackedN = kN / 4;
   profiler.setQuant(4, false, false);

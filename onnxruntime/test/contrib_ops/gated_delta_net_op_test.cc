@@ -1914,7 +1914,8 @@ TEST(GatedDeltaNetTest, ChunkedSplit_RaggedUnevenRowsMultiPass) {
   ScopedEnvironmentVariables scoped_env_vars{
       EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}}};
 
-  Geometry g{1200, 3, 4, 32, kDim, kDim};
+  // batch * hv <= 48 lets the split engine fit devices with ~99 KB of shared memory per block (SM 8.9, SM 12.0).
+  Geometry g{1200, 3, 4, 16, kDim, kDim};
   const std::vector<int32_t> cu_seqlens = {0, 16, 1116, 1200};
 #ifdef USE_CUDA
   {
