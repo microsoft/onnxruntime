@@ -19,6 +19,7 @@
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "contrib_ops/cuda/bert/gated_delta_net_impl.h"
 #include "contrib_ops/cuda/bert/gated_delta_net_mma.cuh"
@@ -450,7 +451,8 @@ __global__ void __launch_bounds__(kPrepThreads, 2) GatedDeltaNetReg16PrepareKern
 #endif
 }
 
-template <int kDV>
+// Trace is void except in the kernel tests, where a warp calls Trace::Record(wide) for each chunk.
+template <int kDV, typename Trace = void>
 __global__ void __launch_bounds__((kDV / 8 + 1) * 32) GatedDeltaNetReg16ScanKernel(
     VariantPack<__nv_bfloat16> pack, KernelParams p, const QkChunk* __restrict__ qk_in,
     const Control* __restrict__ ctl_in, float* __restrict__ carry,
@@ -661,6 +663,9 @@ __global__ void __launch_bounds__((kDV / 8 + 1) * 32) GatedDeltaNetReg16ScanKern
       }
       needs_wide = __any_sync(0xffffffffu, needs_wide);
     }
+    if constexpr (!std::is_void_v<Trace>) {
+      if (lane == 0) Trace::Record(needs_wide);
+    }
     if (needs_wide) {
       // Restore Q*S in wide arithmetic, and keep the residual wide through the beta-weighted solve.
       double q_sum[4] = {};
@@ -830,9 +835,9 @@ inline bool CanUseReg16Split(const Descriptor& desc, const Plan& plan, const Var
   return plan.workspace_bytes >= per_chunk + carry_bytes + 512;
 }
 
-inline Status LaunchGatedDeltaNetReg16Split(const Descriptor& desc, const Plan& plan,
-                                            const VariantPack<__nv_bfloat16>& pack, float scale,
-                                            cudaStream_t stream) {
+template <typename Trace = void>
+Status LaunchGatedDeltaNetReg16Split(const Descriptor& desc, const Plan& plan, const VariantPack<__nv_bfloat16>& pack,
+                                     float scale, cudaStream_t stream) {
   KernelParams p{};
   p.total_tokens = desc.total_tokens;
   p.uniform_len = desc.batch > 0 ? desc.total_tokens / desc.batch : 0;
@@ -882,7 +887,7 @@ inline Status LaunchGatedDeltaNetReg16Split(const Descriptor& desc, const Plan& 
   constexpr int kDV = 32;
   constexpr size_t kScanSmem = sizeof(ScanShared<kDV>);
   // The attribute is per device, so set it on every launch rather than caching it process-wide.
-  ORT_RETURN_IF_ERROR(CUDA_CALL(cudaFuncSetAttribute(GatedDeltaNetReg16ScanKernel<kDV>,
+  ORT_RETURN_IF_ERROR(CUDA_CALL(cudaFuncSetAttribute(GatedDeltaNetReg16ScanKernel<kDV, Trace>,
                                                      cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                      static_cast<int>(kScanSmem))));
 
@@ -915,7 +920,7 @@ inline Status LaunchGatedDeltaNetReg16Split(const Descriptor& desc, const Plan& 
       default:
         return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "GatedDeltaNetReg16: unsupported GQA ratio ", g);
     }
-    GatedDeltaNetReg16ScanKernel<kDV><<<scan_grid, kScanThreads, kScanSmem, stream>>>(
+    GatedDeltaNetReg16ScanKernel<kDV, Trace><<<scan_grid, kScanThreads, kScanSmem, stream>>>(
         pack, p, qk_buf, ctl_buf, carry, base, chunks_per_pass, n, first, last);
     ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
   }

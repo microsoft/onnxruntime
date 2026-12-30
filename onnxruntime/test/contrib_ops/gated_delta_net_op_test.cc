@@ -26,6 +26,7 @@
 #include "test/common/cuda_op_test_utils.h"
 #include "test/common/tensor_op_test_utils.h"
 #include "contrib_ops/cuda/bert/gated_delta_net_plan.h"
+#include "test/contrib_ops/gated_delta_net_test_inputs.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/unittest_util/framework_test_utils.h"
 #include "test/util/include/default_providers.h"
@@ -47,14 +48,9 @@ namespace test {
 
 namespace {
 
-struct Geometry {
-  int total_tokens;
-  int batch;
-  int hq;  // == hk
-  int hv;
-  int dk;
-  int dv;
-};
+using gated_delta_net::Geometry;
+using gated_delta_net::Inputs;
+using gated_delta_net::MakeInputs;
 
 struct Options {
   std::string update_rule = "gated_delta";
@@ -66,13 +62,6 @@ struct Options {
   float scale = 0.0f;
   float gate_lower_bound = -5.0f;
   bool gates_in_input_type = false;
-};
-
-struct Inputs {
-  std::vector<float> q, k, v, decay, beta, state0, a_log, dt_bias;
-  std::vector<int32_t> cu_seqlens;  // empty means uniform packing
-  std::vector<int32_t> capture_count;
-  std::vector<int32_t> state_update_active;
 };
 
 void VerifyPackedQkvShapeInference(const std::vector<int64_t>& packed_qkv_shape,
@@ -251,44 +240,6 @@ TEST(GatedDeltaNetShapeInferenceTest, StateUpdateWithUnknownRankDecay) {
       EXPECT_FALSE(state_update.Shape()->dim(1).has_dim_value());
     }
   }
-}
-
-Inputs MakeInputs(const Geometry& g, uint32_t seed, bool with_state = true) {
-  std::mt19937 rng(seed);
-  std::uniform_real_distribution<float> u(-1.0f, 1.0f);
-  Inputs in;
-  in.q.resize(static_cast<size_t>(g.total_tokens) * g.hq * g.dk);
-  in.k.resize(static_cast<size_t>(g.total_tokens) * g.hq * g.dk);
-  in.v.resize(static_cast<size_t>(g.total_tokens) * g.hv * g.dv);
-  in.decay.resize(static_cast<size_t>(g.total_tokens) * g.hv);
-  in.beta.resize(static_cast<size_t>(g.total_tokens) * g.hv);
-  in.a_log.resize(g.hv);
-  in.dt_bias.resize(g.hv);
-  for (auto& x : in.q) x = u(rng) * 0.5f;
-  for (auto& x : in.k) x = u(rng) * 0.5f;
-  // The delta family needs L2-normalized keys: without them (I + M) is arbitrarily
-  // ill-conditioned and the recurrence diverges. Real callers either normalize upstream or
-  // set qk_l2_norm=1.
-  for (int t = 0; t < g.total_tokens; ++t) {
-    for (int h = 0; h < g.hq; ++h) {
-      float* kp = in.k.data() + (static_cast<size_t>(t) * g.hq + h) * g.dk;
-      float n = 0.0f;
-      for (int i = 0; i < g.dk; ++i) n += kp[i] * kp[i];
-      n = 1.0f / std::sqrt(n + 1e-12f);
-      for (int i = 0; i < g.dk; ++i) kp[i] *= n;
-    }
-  }
-  for (auto& x : in.v) x = u(rng) * 0.5f;
-  // Decay must be <= 0 in log space so the recurrence contracts.
-  for (auto& x : in.decay) x = -0.05f * (u(rng) + 1.2f);
-  for (auto& x : in.beta) x = 0.5f + 0.25f * u(rng);
-  for (auto& x : in.a_log) x = 0.1f * u(rng);
-  for (auto& x : in.dt_bias) x = 0.1f * u(rng);
-  if (with_state) {
-    in.state0.resize(static_cast<size_t>(g.batch) * g.hv * g.dv * g.dk);
-    for (auto& x : in.state0) x = 0.05f * u(rng);
-  }
-  return in;
 }
 
 float SoftPlus(float x) { return x > 20.0f ? x : std::log1p(std::exp(x)); }
@@ -2051,76 +2002,36 @@ TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16RestoresOverflowedHistoryAfter
   EXPECT_NEAR(fetches[0].Get<Tensor>().Data<BFloat16>()[g.dv].ToFloat() / expected, 1.0, 0.01);
 }
 
-// Fast-decaying heads of real prompts lose 5 to 20 nats per token, so exp(G_i - G_0) underflows within a chunk while the
-// values keep their ordinary size. With large values and states, the scaling that is undone afterwards is above 1, so the
-// underflow would matter next to small ones.
 TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16FastDecayMatchesReference) {
   if (NeedSkipGatedDeltaNetSplitTest()) return;
   ScopedEnvironmentVariables scoped_env_vars{
       EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
 
   Geometry g{149, 1, 1, 3, kDim, kDim};
-  Inputs in = MakeInputs(g, 1301);
-  for (size_t i = 0; i < in.decay.size(); ++i) {
-    in.decay[i] = -5.0f - static_cast<float>(i % 16);
-  }
-  for (std::vector<float>* values : {&in.v, &in.state0}) {
-    for (float& value : *values) value *= 1024.0f;
-  }
-  RunTypedCase<BFloat16>(g, Options{}, in, 3e-2f, 3e-2f);
+  RunTypedCase<BFloat16>(g, Options{}, gated_delta_net::FastDecayInputs(g), 3e-2f, 3e-2f);
 }
 
-// The product that underflows is the whole output here: exp(-82) * (2^-20 * 2^-10) is about 1.6 FP32 subnormal steps, so
-// restoring its scale afterwards would be off by 20%.
+constexpr Geometry kReg16UnderflowGeometry{64, 1, 1, 1, kDim, kDim};
+
+// The first value of a token of the output, against its expected value before the scale 1 / sqrt(128).
+void CheckReg16Underflow(const Inputs& in, int token, double expected) {
+  if (NeedSkipGatedDeltaNetSplitTest()) return;
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+
+  std::vector<OrtValue> fetches;
+  RunTypedCase<BFloat16>(kReg16UnderflowGeometry, Options{}, in, 3e-2f, 3e-2f, false, &fetches);
+  ASSERT_EQ(fetches.size(), 3u);
+  expected /= std::sqrt(static_cast<double>(kDim));
+  EXPECT_NEAR(fetches[0].Get<Tensor>().Data<BFloat16>()[token * kDim].ToFloat() / expected, 1.0, 0.01);
+}
+
 TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16RestoresUnderflowedHistoryOfModerateState) {
-  if (NeedSkipGatedDeltaNetSplitTest()) return;
-  ScopedEnvironmentVariables scoped_env_vars{
-      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
-
-  Geometry g{64, 1, 1, 1, kDim, kDim};
-  Inputs in;
-  in.q.assign(g.total_tokens * g.dk, 0.0f);
-  in.q[g.dk] = 0x1p-20f;
-  in.k.assign(g.total_tokens * g.dk, 0.0f);
-  in.v.assign(g.total_tokens * g.dv, 0.0f);
-  in.decay.assign(g.total_tokens, 0.0f);
-  in.decay[1] = -82.0f;
-  in.beta.assign(g.total_tokens, 0.0f);
-  in.state0.assign(g.dv * g.dk, 0.0f);
-  in.state0[0] = 0x1p20f;
-  std::vector<OrtValue> fetches;
-  RunTypedCase<BFloat16>(g, Options{}, in, 3e-2f, 3e-2f, false, &fetches);
-  ASSERT_EQ(fetches.size(), 3u);
-  const double expected = std::exp(-82.0) / std::sqrt(static_cast<double>(g.dk));
-  EXPECT_NEAR(fetches[0].Get<Tensor>().Data<BFloat16>()[g.dv].ToFloat() / expected, 1.0, 0.01);
+  CheckReg16Underflow(gated_delta_net::UnderflowedHistoryInputs(kReg16UnderflowGeometry), 1, std::exp(-82.0));
 }
 
-// The same for the prediction K S of token 1, whose value is zero: its residual is only the product that underflows. The
-// query of token 2 reads the delta but not the initial state, so that no other product underflows.
 TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16RestoresUnderflowedPrediction) {
-  if (NeedSkipGatedDeltaNetSplitTest()) return;
-  ScopedEnvironmentVariables scoped_env_vars{
-      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
-
-  Geometry g{64, 1, 1, 1, kDim, kDim};
-  Inputs in;
-  in.q.assign(g.total_tokens * g.dk, 0.0f);
-  in.q[2 * g.dk + 1] = 1.0f;
-  in.k.assign(g.total_tokens * g.dk, 0.0f);
-  in.k[g.dk] = 0x1p-20f;
-  in.k[g.dk + 1] = 1.0f;
-  in.v.assign(g.total_tokens * g.dv, 0.0f);
-  in.decay.assign(g.total_tokens, 0.0f);
-  in.decay[1] = -82.0f;
-  in.beta.assign(g.total_tokens, 0.0f);
-  in.beta[1] = 1.0f;
-  in.state0.assign(g.dv * g.dk, 0.0f);
-  in.state0[0] = 0x1p20f;
-  std::vector<OrtValue> fetches;
-  RunTypedCase<BFloat16>(g, Options{}, in, 3e-2f, 3e-2f, false, &fetches);
-  ASSERT_EQ(fetches.size(), 3u);
-  const double expected = -std::exp(-82.0) / std::sqrt(static_cast<double>(g.dk));
-  EXPECT_NEAR(fetches[0].Get<Tensor>().Data<BFloat16>()[2 * g.dv].ToFloat() / expected, 1.0, 0.01);
+  CheckReg16Underflow(gated_delta_net::UnderflowedPredictionInputs(kReg16UnderflowGeometry), 2, -std::exp(-82.0));
 }
 
 // A large state with no decay on token 0 and a strong decay afterwards: scaling the state by the first-token decay
