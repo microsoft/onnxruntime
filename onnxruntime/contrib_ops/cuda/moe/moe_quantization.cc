@@ -19,6 +19,7 @@
 #include "core/common/safeint.h"
 #include "core/providers/cuda/decode_active_rows.h"
 #include "core/providers/cuda/math/unary_elementwise_ops_impl.h"
+#include "contrib_ops/cuda/moe/qmoe_gemm_types.h"
 #include "contrib_ops/cuda/moe/qmoe_kernels.h"
 #include "contrib_ops/cuda/moe/qmoe_offload_plan.h"
 #include "contrib_ops/cuda/llm/common/env_utils.h"
@@ -2368,42 +2369,15 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
                                       fp4_sm80_prefill ? int64_t{32} : static_cast<int64_t>(block_size_), kernel_activation_type,
                                       false, true, parallelism_config, sm_);
 
-      onnxruntime::llm::nvinfer::DataType dtype = is_fp16_ ? onnxruntime::llm::nvinfer::DataType::kHALF : onnxruntime::llm::nvinfer::DataType::kBF16;
-      if (is_wfp4afp8 && !use_wfp4afp8_dequant_fallback_) {
-        dtype = onnxruntime::llm::nvinfer::DataType::kFP8;
-      } else if (is_nvfp4 && route_native_fp4) {
-        // The native runner multiplies NVFP4 activations. As an FP16/BF16 problem the profiler would size the block
-        // scales for the 32-value blocks of MXFP4, and the NVFP4 kernels (16-value blocks) read past its workspace.
-        dtype = onnxruntime::llm::nvinfer::DataType::kFP4;
-      }
-      // Weight type: FP4 for MXFP4, INT4 for 4-bit integer, INT8 for 8-bit integer. When the
-      // native FP4 path routes to the dense fallback for this call, profile the dense (A16) tactic.
-      onnxruntime::llm::nvinfer::DataType wtype;
-      if (is_nvfp4) {
-        // Native NVFP4 routes prefill through the FP4xFP4 block-scaled grouped GEMM (profile the
-        // kFP4 tactic); decode and the large-per-expert-M fallback run the dense (A16) tactic.
-        wtype = route_native_fp4 ? onnxruntime::llm::nvinfer::DataType::kFP4 : dtype;
-      } else if (is_fp4) {
-        // fp4_sm80_prefill runs the e2m1 weights through the SM80 fused-dequant grouped GEMM,
-        // whose scratch + groupwise scale layout match INT4-groupwise (4-bit weight + activation-dtype
-        // scales). Profile against kINT4 so the workspace is sized for the groupwise path
-        // rather than the FP4 TMA block-scale layout; the launched kernel is still the e2m1
-        // kernel (templated on the runner's WeightType), and the profiler's per-tactic
-        // try/catch discards tile shapes that fail can_implement.
-        wtype = fp4_sm80_prefill ? onnxruntime::llm::nvinfer::DataType::kINT4
-                                 : (route_native_fp4 ? onnxruntime::llm::nvinfer::DataType::kFP4 : dtype);
-      } else if (is_wfp4afp8) {
-        // Native W4A8 path uses FP8 activation + FP4 weights through the block-scaled dispatch.
-        // Profile against the FP4 weight tactic; fall back to dense dtype when the dequant path is selected.
-        wtype = use_wfp4afp8_dequant_fallback_ ? dtype : onnxruntime::llm::nvinfer::DataType::kFP4;
-      } else if (is_fp8) {
-        wtype = use_fp8_dequant_fallback_ ? dtype : onnxruntime::llm::nvinfer::DataType::kFP8;
-      } else if (use_int_dequant_fallback) {
-        wtype = dtype;
-      } else {
-        wtype = (expert_weight_bits_ == 4) ? onnxruntime::llm::nvinfer::DataType::kINT4
-                                           : onnxruntime::llm::nvinfer::DataType::kINT8;
-      }
+      const qmoe::GemmTypes gemm_types = qmoe::ProfiledGemmTypes(
+          {.quant_type = quant_type_,
+           .weight_bits = expert_weight_bits_,
+           .is_fp16 = is_fp16_,
+           .native_fp4 = route_native_fp4,
+           .fp4_sm80 = fp4_sm80_prefill,
+           .dequantized = is_wfp4afp8 ? use_wfp4afp8_dequant_fallback_
+                          : is_fp8    ? use_fp8_dequant_fallback_
+                                      : use_int_dequant_fallback});
 
       using onnxruntime::llm::kernels::cutlass_kernels::MoeGemmId;
       using onnxruntime::llm::kernels::weight_only::GemmDims;
@@ -2415,8 +2389,13 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
       }
 
       // GEMM 1: N=fc1_out_size (doubled for gated), K=hidden_size
-      MoeGemmId id1(static_cast<int>(fc1_out_size), static_cast<int>(moe_params.hidden_size), dtype, wtype, MoeGemmId::GemmType::Gemm1);
-      MoeGemmId id2(static_cast<int>(moe_params.hidden_size), static_cast<int>(moe_params.inter_size), dtype, wtype, MoeGemmId::GemmType::Gemm2);
+      MoeGemmId id1(static_cast<int>(fc1_out_size), static_cast<int>(moe_params.hidden_size), gemm_types.activation,
+                    gemm_types.weight, MoeGemmId::GemmType::Gemm1);
+      MoeGemmId id2(static_cast<int>(moe_params.hidden_size), static_cast<int>(moe_params.inter_size),
+                    gemm_types.activation, gemm_types.weight, MoeGemmId::GemmType::Gemm2);
+      if (enable_kernel_debug_info_) {
+        std::cout << "QMoE ProfiledGemms " << id1 << "; " << id2 << std::endl;
+      }
 
       for (size_t i = 0; i < distinct_tile_row_count; ++i) {
         const int64_t tile_rows = distinct_tile_rows[i];

@@ -10,18 +10,21 @@
 
 #include "contrib_ops/cuda/llm/common/cuda_runtime_utils.h"
 #include "contrib_ops/cuda/llm/moe_gemm/moe_gemm_profiler.h"
+#include "contrib_ops/cuda/moe/qmoe_gemm_types.h"
 #include "core/framework/allocator_utils.h"
 #include "core/providers/cuda/cuda_allocator.h"
 
 namespace onnxruntime::test {
 namespace {
 
+using contrib::cuda::qmoe::ProfiledGemmTypes;
 using llm::kernels::cutlass_kernels::ActivationType;
 using llm::kernels::cutlass_kernels::CutlassMoeFCRunner;
 using llm::kernels::cutlass_kernels::MoeGemmId;
 using llm::kernels::cutlass_kernels::MoeGemmProfiler;
 using llm::kernels::cutlass_kernels::MOEParallelismConfig;
 using llm::kernels::weight_only::GemmDims;
+using llm::nvinfer::DataType;
 using Runner = CutlassMoeFCRunner<half, cutlass::uint4b_t>;
 
 // A shape no other test in this binary profiles. Every profiler also takes an expert count no earlier profiler used,
@@ -161,13 +164,47 @@ TEST(MoeGemmProfilerTest, ReserveFailureFallsBackWithoutGrowingArena) {
   arena->Free(held);
 }
 
+// The profiler sizes its buffers by these types, so they have to describe what the kernels of the route read. The native
+// NVFP4 runner, for example, quantizes the activations as well.
+TEST(MoeGemmProfilerTest, QMoEProfilesTheTypesItsRouteMultiplies) {
+  using contrib::cuda::qmoe::GroupedGemmRoute;
+  struct Case {
+    GroupedGemmRoute route;
+    DataType activation;
+    DataType weight;
+  };
+  for (const bool fp16 : {true, false}) {
+    const DataType dense = fp16 ? DataType::kHALF : DataType::kBF16;
+    const Case cases[] = {
+        {{.quant_type = "nvfp4", .is_fp16 = fp16, .native_fp4 = true}, DataType::kFP4, DataType::kFP4},
+        {{.quant_type = "nvfp4", .is_fp16 = fp16}, dense, dense},
+        {{.quant_type = "fp4", .is_fp16 = fp16, .native_fp4 = true}, dense, DataType::kFP4},
+        {{.quant_type = "fp4", .is_fp16 = fp16, .fp4_sm80 = true}, dense, DataType::kINT4},
+        {{.quant_type = "fp4", .is_fp16 = fp16}, dense, dense},
+        {{.quant_type = "wfp4afp8", .is_fp16 = fp16}, DataType::kFP8, DataType::kFP4},
+        {{.quant_type = "wfp4afp8", .is_fp16 = fp16, .dequantized = true}, dense, dense},
+        {{.quant_type = "fp8", .is_fp16 = fp16}, dense, DataType::kFP8},
+        {{.quant_type = "fp8", .is_fp16 = fp16, .dequantized = true}, dense, dense},
+        {{.quant_type = "int", .weight_bits = 4, .is_fp16 = fp16}, dense, DataType::kINT4},
+        {{.quant_type = "int", .weight_bits = 8, .is_fp16 = fp16}, dense, DataType::kINT8},
+        {{.quant_type = "int", .weight_bits = 2, .is_fp16 = fp16, .dequantized = true}, dense, dense},
+    };
+    for (const Case& c : cases) {
+      SCOPED_TRACE(MakeString(c.route.quant_type, " fp16=", fp16, " weight_bits=", c.route.weight_bits, " native_fp4=",
+                              c.route.native_fp4, " fp4_sm80=", c.route.fp4_sm80, " dequantized=", c.route.dequantized));
+      const auto types = ProfiledGemmTypes(c.route);
+      EXPECT_EQ(types.activation, c.activation);
+      EXPECT_EQ(types.weight, c.weight);
+    }
+  }
+}
+
 // The NVFP4 kernels read one block scale per 16 values of the weights and of the activations, and FC1 has the outputs of
 // both halves of a gated activation. A read past a buffer that is too small need not fault, so this checks the sizes in
 // the backend that the profiler sets up for the FP4 x FP4 GEMMs, as QMoE profiles them for the native NVFP4 runner.
 TEST(MoeGemmProfilerTest, Nvfp4BlockScalesCoverTheirTensors) {
   using llm::kernels::cutlass_kernels::GemmProfilerBackend;
   using llm::kernels::cutlass_kernels::TmaWarpSpecializedGroupedGemmInput;
-  using llm::nvinfer::DataType;
   const int sm = llm::common::getSMVersion();
   if (sm < 80) {
     GTEST_SKIP() << "MoE GEMM requires SM80 or later";

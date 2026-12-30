@@ -1762,6 +1762,32 @@ for idx, case in enumerate(json.loads(sys.argv[2])):
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not has_fp4_qmoe, reason="CUDA NVFP4 QMoE required")
 @pytest.mark.parametrize("onnx_dtype", [TensorProto.FLOAT16, TensorProto.BFLOAT16])
+def test_nvfp4_prompt_profiles_the_types_it_multiplies(onnx_dtype, capfd, monkeypatch):
+    # The tactic profiler sizes its buffers by these types. The native runner quantizes the activations to NVFP4 as well;
+    # the other devices dequantize the weights to the activation type.
+    monkeypatch.setenv("ORT_ENABLE_QMOE_KERNEL_DEBUG_INFO", "1")
+    monkeypatch.delenv("ORT_FORCE_DETERMINISTIC_MOE", raising=False)
+    num_tokens = 64
+    TestQMoENVFP4()._run_nvfp4_moe_test(
+        hidden_size=64,
+        inter_size=64,
+        num_experts=4,
+        top_k=2,
+        num_tokens=num_tokens,
+        onnx_dtype=onnx_dtype,
+        use_swiglu=True,
+    )
+    diagnostics = capfd.readouterr().out
+    assert "Route=grouped_moe" in diagnostics
+    profiled = "fp16" if onnx_dtype == TensorProto.FLOAT16 else "bf16"
+    if _routes_native_fp4_prefill(num_tokens):
+        profiled = "fp4"
+    gemms = re.findall(r"dtype=(\w+) wtype=(\w+) gemm_type=(\d)", diagnostics)
+    assert gemms == [(profiled, profiled, "0"), (profiled, profiled, "1")]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not has_fp4_qmoe, reason="CUDA NVFP4 QMoE required")
+@pytest.mark.parametrize("onnx_dtype", [TensorProto.FLOAT16, TensorProto.BFLOAT16])
 @pytest.mark.parametrize("num_tokens", list(range(1, 10)))
 @pytest.mark.parametrize("use_bias", [False, True])
 @pytest.mark.parametrize("row_tile_size", [0, 2])

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "contrib_ops/cuda/llm/common/data_type.h"
 #include "contrib_ops/cuda/llm/gemm_profiler.h"
 #include "contrib_ops/cuda/llm/moe_gemm/moe_kernels.h"
 #include <cutlass/numeric_types.h>
@@ -44,8 +45,8 @@ class MoeGemmId {
 
   friend std::ostream& operator<<(std::ostream& out, const MoeGemmId& id) {
     out << "(N;K)=(" << id.n << ";" << id.k << "),";
-    out << " dtype=" << static_cast<int>(id.dtype);
-    out << " wtype=" << static_cast<int>(id.wtype);
+    out << " dtype=" << common::getDtypeString(id.dtype);
+    out << " wtype=" << common::getDtypeString(id.wtype);
     out << " gemm_type=" << static_cast<int>(id.gemm_type);
     return out;
   }
