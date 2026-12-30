@@ -232,7 +232,7 @@ Android builds. These commands use the build from [building with ORT](#building-
 
 ```shell
 python tools/ci_build/build.py --config Release --build_dir build --build --parallel --targets ep_op_conformance_unit_tests ep_op_conformance_test_runner_unit_tests onnxruntime_provider_test
-ctest --test-dir build/Release/ep_op_conformance -C Release --output-on-failure -R '^ep_op_conformance_(runner_)?unit_tests$'
+ctest --test-dir build/Release/ep_op_conformance -C Release --output-on-failure -R '^ep_op_conformance_(test_runner_)?unit_tests$'
 python onnxruntime/test/ep_op_conformance/tools/test_create_cases_from_json.py
 python onnxruntime/test/ep_op_conformance/tools/test_package_kit.py
 python onnxruntime/test/ep_op_conformance/test/test_runner_integration.py --runner <runner> --runtime <ORT runtime library> --plugin-library <example plugin EP library> -v
