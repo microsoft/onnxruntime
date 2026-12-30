@@ -207,18 +207,18 @@ class TestQMoENvfp4Prefill(unittest.TestCase):
         cls.shared_model = _Model(hidden=512, inter=512, experts=256)
 
     def test_rows_match_reference(self):
-        # 5 rows run the decode kernels, 64 rows and more the grouped products with NVFP4 activations, whose rounding error
-        # reaches a fifth of a row for these random weights. A row that goes to the wrong expert or gets the scaling factors
-        # of another row is off by about its own norm.
+        # Up to 64 rows (512 routes) run the decode kernels, more rows the grouped products with NVFP4 activations, whose
+        # rounding error reaches a fifth of a row for these random weights. A row that goes to the wrong expert or gets the
+        # scaling factors of another row is off by about its own norm.
         model = _Model(hidden=2048, inter=512, experts=16)
         session = model.session()
-        for rows in (5, 64, 301):
+        for rows in (5, 20, 64, 301):
             with self.subTest(rows=rows):
                 feeds = model.feeds(rows)
                 got = session.run(None, feeds)[0]
                 want = model.reference(feeds["x_f32"], feeds["router_f32"])
                 error = np.linalg.norm(got - want, axis=1) / np.linalg.norm(want, axis=1)
-                self.assertLess(error.max(), 0.03 if rows < 64 else 0.3)
+                self.assertLess(error.max(), 0.03 if rows <= 64 else 0.3)
 
     def test_shared_expert_matches_separate_nodes(self):
         self._check_shared_expert(self.shared_model)
