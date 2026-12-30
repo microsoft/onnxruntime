@@ -2,10 +2,10 @@
 
 ## CUDA QSA dispatch switches
 
-Two process-level environment variables select alternate CUDA QSA kernels. Each value is read once
+Three process-level environment variables select alternate CUDA QSA kernels. Each value is read once
 per process on the first eligible call and cached, so set them before the first operator invocation.
-None changes schemas, cache layouts, causal visibility, stable tie ordering, selected counts or
-state-update semantics. The companion `DynamicSparseAttention` switches are documented in
+None changes schemas, cache layouts, causal visibility, the selected blocks and their order, selected
+counts or state-update semantics. The companion `DynamicSparseAttention` switches are documented in
 [cuda/dynamic_sparse_attention.md](cuda/dynamic_sparse_attention.md).
 
 Hierarchical QSA TopK is eligible when `1 <= total_tokens <= 64`, `state_capacity >= 2048`,
@@ -17,7 +17,9 @@ prefill is eligible when `total_tokens > 64`, `head_size == 128`, `compress_rati
 |---|---|---|---|---|
 | `ORT_PACKED_SPARSE_INDEXER_COMPACT_TOPK` | `1` (only `0`/`1` accepted) | hierarchical QSA TopK | `1` | Compacts each 2048-key chunk to 512 keys (`QsaCompactTileTopKKernel`). Up to five chunks use the fused `QsaFinalMergeAndEmitKernel`; more chunks use pairwise `QsaMergeTileTopKKernel` followed by `QsaEmitHierarchicalTopKKernel`. |
 | | | | `0` | Tile-level merge: `QsaMergeTwoLevelsTopKKernel` (4-way) while two levels remain, then `QsaMergeTileTopKKernel`, then `QsaEmitHierarchicalTopKKernel`. |
-| `ORT_PACKED_SPARSE_INDEXER_WARP_HEADS` | `1` (boolean) | ragged QSA prefill | `1` | `QsaRaggedPrefillScoreKernel<..., true>`: one warp per state block keeps all four heads (256 threads per CTA). |
+| `ORT_PACKED_SPARSE_INDEXER_TWO_PASS` | `1` (boolean) | ragged QSA prefill of a single request with `32 < block_topk <= 512` and `state_capacity >= 4 * block_topk`, SM 8.0 or newer | `1` | `QsaRaggedPrefillScoreTcKernel<..., true>` scores every block in FP16, then `QsaTwoPassTopKKernel` scores the blocks that can be selected again in FP32. Rows that the error bound cannot serve, such as those with scores beyond FP16, take the kernels of `0`. |
+| | | | `0` | Every block is scored in FP32, see `ORT_PACKED_SPARSE_INDEXER_WARP_HEADS`. |
+| `ORT_PACKED_SPARSE_INDEXER_WARP_HEADS` | `1` (boolean) | other ragged QSA prefill | `1` | `QsaRaggedPrefillScoreKernel<..., true>`: one warp per state block keeps all four heads (256 threads per CTA). |
 | | | | `0` | `QsaRaggedPrefillScoreKernel<...>` with one warp per (state block, head) and CTA-wide barriers (1024 threads per CTA). |
 
 The packed-QSA tests re-run the hierarchical, stable-tie, partial-merge-group
@@ -334,7 +336,7 @@ mechanics with no packed equivalent):
   the shared-memory TopK path for up to 32 selected blocks, bounded partial TopK for 33–512 blocks,
   and a hierarchical TopK path for common long-context Qwen shapes. Values above 512 that do not
   match the hierarchical specialization retain the correctness-first repeated-scan fallback.
-- The CUDA dispatch switches `ORT_PACKED_SPARSE_INDEXER_COMPACT_TOPK`
+- The CUDA dispatch switches `ORT_PACKED_SPARSE_INDEXER_COMPACT_TOPK`, `ORT_PACKED_SPARSE_INDEXER_TWO_PASS`
   and `ORT_PACKED_SPARSE_INDEXER_WARP_HEADS` are described in
   the "CUDA QSA dispatch switches" section at the top of this document.
 - OgaEngine / Model Builder integration (declaring `past_key_state` etc. as Engine-managed,
