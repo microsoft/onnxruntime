@@ -152,21 +152,46 @@ class BuildArgsTest(unittest.TestCase):
             with self.subTest(arguments=arguments), mock.patch("sys.stderr"), self.assertRaises(SystemExit):
                 self._parse_clang_cl("--enable_address_sanitizer", *arguments)
 
-    def test_clang_cl_address_sanitizer_rejects_bindings_that_relocate_dlls(self):
-        for binding in ("--build_wheel", "--enable_pybind", "--build_java", "--build_nodejs"):
-            args = self._parse_clang_cl("--enable_address_sanitizer", "--config", "RelWithDebInfo", binding)
+    def test_clang_cl_address_sanitizer_rejects_packages_that_relocate_dlls(self):
+        for option in ("--build_wheel", "--enable_pybind", "--build_java", "--build_nodejs", "--build_nuget"):
+            args = self._parse_clang_cl("--enable_address_sanitizer", "--config", "RelWithDebInfo", option)
             with (
-                self.subTest(binding=binding),
+                self.subTest(option=option),
                 mock.patch.object(build, "parse_arguments", return_value=args),
                 mock.patch.object(build, "is_windows", return_value=True),
                 mock.patch.object(build, "is_linux", return_value=False),
                 mock.patch.object(build, "is_macOS", return_value=False),
                 mock.patch.object(build, "generate_build_tree") as configure,
                 mock.patch("sys.stdout"),
-                self.assertRaisesRegex(build.BuildError, "does not support the Python, Java or Node.js bindings"),
+                self.assertRaisesRegex(
+                    build.BuildError, "does not support the Python, Java or Node.js bindings or --build_nuget"
+                ),
             ):
                 build.main()
             configure.assert_not_called()
+
+    def test_clang_cl_address_sanitizer_allows_csharp_build(self):
+        # The C# tests copy every DLL from the native build output, including the ASan runtime DLL.
+        args = self._parse_clang_cl(
+            "--enable_address_sanitizer",
+            "--config",
+            "RelWithDebInfo",
+            "--build_csharp",
+            "--update",
+            "--skip_submodule_sync",
+        )
+        with (
+            mock.patch.object(build, "parse_arguments", return_value=args),
+            mock.patch.object(build, "is_windows", return_value=True),
+            mock.patch.object(build, "is_linux", return_value=False),
+            mock.patch.object(build, "is_macOS", return_value=False),
+            mock.patch.object(build.platform, "machine", return_value="AMD64"),
+            mock.patch.object(build, "generate_build_tree") as configure,
+            mock.patch.object(build, "run_subprocess"),
+            mock.patch("sys.stdout"),
+        ):
+            build.main()
+        configure.assert_called_once()
 
     def test_address_sanitizer_bindings_are_allowed_without_windows_arguments(self):
         # Windows-only arguments such as --use_clang_cl are not defined on other hosts.

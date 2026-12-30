@@ -2631,11 +2631,13 @@ def main():
     if (
         getattr(args, "use_clang_cl", False)
         and args.enable_address_sanitizer
-        and (args.enable_pybind or args.build_java or args.build_nodejs)
+        and (args.enable_pybind or args.build_java or args.build_nodejs or args.build_nuget)
     ):
-        # These bindings copy ONNX Runtime's DLLs into their own directories, without the ASan runtime DLL they import.
+        # These bindings and the NuGet package copy ONNX Runtime's DLLs elsewhere without the ASan runtime DLL they
+        # import.
         raise BuildError(
-            "--use_clang_cl --enable_address_sanitizer does not support the Python, Java or Node.js bindings."
+            "--use_clang_cl --enable_address_sanitizer does not support the Python, Java or Node.js bindings or "
+            "--build_nuget."
         )
 
     if (
