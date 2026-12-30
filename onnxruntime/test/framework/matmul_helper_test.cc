@@ -67,6 +67,18 @@ TEST(MatMulComputeHelperTest, BatchTransposeNonempty) {
   CheckBatchTransposeOffsets(3, 2, 3, 4);
 }
 
+// The rows of all left matrices are multiplied with the vector at once.
+TEST(MatMulComputeHelperTest, VectorOnTheRight) {
+  MatMulComputeHelper helper;
+  ASSERT_STATUS_OK(helper.Compute(TensorShape({2, 3, 4}), TensorShape({4})));
+  EXPECT_EQ(helper.OutputShape(), TensorShape({2, 3}));
+  EXPECT_EQ(helper.M(), 6);
+  EXPECT_EQ(helper.N(), 1);
+  EXPECT_EQ(helper.K(), 4);
+  EXPECT_EQ(helper.OutputOffsets().size(), 1u);
+  EXPECT_FALSE(helper.Compute(TensorShape({2, 3, 4}), TensorShape({3})).IsOK());
+}
+
 }  // namespace
 }  // namespace test
 }  // namespace onnxruntime
