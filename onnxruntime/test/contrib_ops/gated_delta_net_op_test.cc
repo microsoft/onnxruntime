@@ -2034,6 +2034,10 @@ TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16RestoresUnderflowedPrediction)
   CheckReg16Underflow(gated_delta_net::UnderflowedPredictionInputs(kReg16UnderflowGeometry), 2, -std::exp(-82.0));
 }
 
+TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16RestoresUnderflowedPredictionBehindCancelledValues) {
+  CheckReg16Underflow(gated_delta_net::CancelledValuesInputs(kReg16UnderflowGeometry), 3, 0x1p119 * std::exp(-82.0));
+}
+
 // A large state with no decay on token 0 and a strong decay afterwards: scaling the state by the first-token decay
 // alone leaves it at 1e37, so the later rows' undecayed products overflow unless the BF16 copy is range-normalized.
 TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16VaryingDecayLargeState) {

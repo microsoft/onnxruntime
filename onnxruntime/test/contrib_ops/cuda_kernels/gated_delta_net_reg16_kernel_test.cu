@@ -158,6 +158,10 @@ TEST_F(GatedDeltaNetReg16ScanTest, UnderflowsThatMatterTakeFp64) {
     SCOPED_TRACE("prediction");
     CheckPaths(g, UnderflowedPredictionInputs(g), 1);
   }
+  {
+    SCOPED_TRACE("prediction behind values that cancel in the solve");
+    CheckPaths(g, CancelledValuesInputs(g), 1);
+  }
 }
 
 TEST_F(GatedDeltaNetReg16ScanTest, ProductsOutsideTheFp32RangeTakeFp64) {

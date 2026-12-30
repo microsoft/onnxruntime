@@ -124,6 +124,23 @@ inline Inputs UnderflowedPredictionInputs(const Geometry& g) {
   return in;
 }
 
+// The value of token 1 is 2^28 times larger than its prediction exp(-82) * 2^20, which underflows. Token 2 predicts half
+// of the delta of token 1, and its value cancels the half of the value in it: its delta is half of the prediction of
+// token 1. The query of token 3 reads this delta alone.
+inline Inputs CancelledValuesInputs(const Geometry& g) {
+  Inputs in = StrongDecayInputs(g);
+  in.k[g.dk] = 1.0f;
+  in.k[g.dk + 1] = 1.0f;
+  in.k[2 * g.dk + 1] = 0.5f;
+  in.k[2 * g.dk + 2] = 1.0f;
+  in.v[g.dv] = 0x1p-70f;
+  in.v[2 * g.dv] = 0x1p-71f;
+  in.beta[1] = 1.0f;
+  in.beta[2] = 1.0f;
+  in.q[3 * g.dk + 2] = 0x1p100f;
+  return in;
+}
+
 }  // namespace gated_delta_net
 }  // namespace test
 }  // namespace onnxruntime
