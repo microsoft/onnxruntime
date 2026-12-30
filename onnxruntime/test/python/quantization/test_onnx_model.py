@@ -144,6 +144,18 @@ class TestONNXModel(unittest.TestCase):
     def tearDownClass(cls):
         cls._tmp_model_dir.cleanup()
 
+    def test_add_dequantize_linear_without_zero_point(self):
+        for inputs in (["x", "scale"], ["x", "scale", ""]):
+            with self.subTest(inputs=inputs):
+                x = helper.make_tensor_value_info("x", TensorProto.UINT8, [2])
+                scale = helper.make_tensor("scale", TensorProto.FLOAT, [], [0.5])
+                y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [2])
+                graph = helper.make_graph([], "optional_zero_point", [x], [y], initializer=[scale])
+                model = ONNXModel(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)]))
+
+                model.add_node(helper.make_node("DequantizeLinear", inputs, ["y"]))
+                onnx.checker.check_model(model.model)
+
     def test_topo_sort(self):
         test_model_path = str(Path(self._tmp_model_dir.name) / "onnx_model_topo_sort.onnx")
         construct_model_for_topo_sort(test_model_path)
