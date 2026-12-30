@@ -92,15 +92,19 @@ bool ReshapeOpBuilder::IsOpSupportedImpl(const GraphViewer& graph_viewer,
     return false;
   }
 
-  const int64_t* raw_new_shape = reinterpret_cast<const int64_t*>(unpacked_tensor.data());
   const auto& perm_dims = perm_tensor.dims();
+  if (perm_dims.size() != 1 || unpacked_tensor.size() % sizeof(int64_t) != 0 ||
+      static_cast<uint64_t>(unpacked_tensor.size() / sizeof(int64_t)) != static_cast<uint64_t>(perm_dims[0])) {
+    LOGS(logger, VERBOSE) << "New shape of reshape must be a 1D int64 initializer whose data matches its shape";
+    return false;
+  }
+  const int64_t* raw_new_shape = reinterpret_cast<const int64_t*>(unpacked_tensor.data());
 
   // WebNN reshape does not support 0 as dimension.
   NodeAttrHelper helper(node);
   const bool allow_zero = helper.Get("allowzero", 0) == 1;
-  if (allow_zero && !perm_dims.empty()) {
-    const size_t new_shape_size = unpacked_tensor.size() / sizeof(int64_t);
-    for (size_t i = 0; i < new_shape_size; i++) {
+  if (allow_zero) {
+    for (int64_t i = 0; i < perm_dims[0]; i++) {
       if (raw_new_shape[i] == 0) {
         LOGS_DEFAULT(VERBOSE) << "Reshape doesn't support 0 reshape dimension when allowzero is enabled";
         return false;

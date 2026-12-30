@@ -2818,6 +2818,21 @@ TEST(TensorProtoDataSizeShapeValidationTest, UnpackInitializerDataAcceptsMatchin
   EXPECT_EQ(values[1], 4);
 }
 
+#if !defined(DISABLE_SPARSE_TENSORS) && !defined(ORT_MINIMAL_BUILD)
+TEST(TensorProtoDataSizeShapeValidationTest, DenseTensorToSparseTensorProtoRejectsTypedDataShapeMismatch) {
+  TensorProto dense_proto;
+  dense_proto.set_name("dense_typed_data_mismatch");
+  dense_proto.set_data_type(TensorProto_DataType_FLOAT);
+  dense_proto.add_dims(64);
+  dense_proto.add_float_data(1.0f);
+
+  ONNX_NAMESPACE::SparseTensorProto sparse_proto;
+  auto status = utils::DenseTensorToSparseTensorProto(dense_proto, std::filesystem::path{}, sparse_proto);
+  ASSERT_FALSE(status.IsOK());
+  EXPECT_THAT(status.ErrorMessage(), ::testing::HasSubstr("data field count (1)"));
+}
+#endif
+
 #if defined(ENABLE_D3D12_FILE_LOADING) && !defined(ORT_MINIMAL_BUILD)
 TEST(TensorProtoDataSizeShapeValidationTest, RegisterExternalDataLoadCandidateCachesValidatedPath) {
   class RecordingExternalDataLoader final : public IExternalDataLoader {

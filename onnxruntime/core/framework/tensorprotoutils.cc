@@ -3456,6 +3456,10 @@ common::Status DenseTensorToSparseTensorProto(const ONNX_NAMESPACE::TensorProto&
 
   std::vector<uint8_t> dense_raw_data;
   ORT_RETURN_IF_ERROR(UnpackInitializerData(dense_proto, model_path, dense_raw_data));
+  const size_t expected_dense_bytes = SafeInt<size_t>(n_dense_elements) * element_size;
+  ORT_RETURN_IF_NOT(dense_raw_data.size() == expected_dense_bytes, "Dense tensor '", dense_proto.name(),
+                    "' unpacked to ", dense_raw_data.size(), " bytes but its shape requires ",
+                    expected_dense_bytes, " bytes");
 
   size_t nnz = 0;
   void* dense_data = dense_raw_data.data();
