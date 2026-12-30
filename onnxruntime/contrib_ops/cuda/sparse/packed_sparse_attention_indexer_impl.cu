@@ -33,6 +33,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstring>
 #include <type_traits>
 
 #include "contrib_ops/cpu/sparse/packed_sparse_attention_indexer_common.h"
@@ -109,6 +110,15 @@ __device__ __forceinline__ float4 LoadQsaVector4(const T* source) {
   const QsaVector4<T> packed = *reinterpret_cast<const QsaVector4<T>*>(source);
   return make_float4(to_float<T>(packed.values[0]), to_float<T>(packed.values[1]),
                      to_float<T>(packed.values[2]), to_float<T>(packed.values[3]));
+}
+
+// The bits of a pair of FP16 or BF16 values.
+template <typename T2>
+__device__ __forceinline__ uint32_t QsaPairBits(T2 pair) {
+  uint32_t bits;
+  static_assert(sizeof(pair) == sizeof(bits));
+  memcpy(&bits, &pair, sizeof(bits));
+  return bits;
 }
 
 // Tokens whose selection the call produces (see PackedSparseAttentionIndexerParams::active_rows).
@@ -780,11 +790,9 @@ __global__ void __launch_bounds__(128, 4)
   // Two values rounded to the operand type of the product.
   const auto pack2 = [](float x, float y) {
     if constexpr (kHalf) {
-      const half2 v = __floats2half2_rn(x, y);
-      return *reinterpret_cast<const uint32_t*>(&v);
+      return QsaPairBits(__floats2half2_rn(x, y));
     } else {
-      const __nv_bfloat162 v = __floats2bfloat162_rn(x, y);
-      return *reinterpret_cast<const uint32_t*>(&v);
+      return QsaPairBits(__floats2bfloat162_rn(x, y));
     }
   };
   constexpr int kTokensPerCta = 16;

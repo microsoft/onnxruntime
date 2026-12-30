@@ -13,7 +13,7 @@
 // approximate score below L - 2W has s < L - W: it is not selected. The other blocks are scored again in FP32. The best
 // of them, in the order of these scores, are the selection of the FP32 scorer.
 
-// Rounds the keys to FP16 and finds their largest Euclidean norm, a float at `result`.
+// Rounds the keys to FP16 (half_keys is 16-byte aligned) and finds their largest Euclidean norm, a float at `result`.
 template <typename TState>
 __global__ void QsaPrepareKeysKernel(const TState* keys, const int32_t* present_state_lengths, __half* half_keys,
                                      float* result) {
@@ -24,9 +24,8 @@ __global__ void QsaPrepareKeysKernel(const TState* keys, const int32_t* present_
   uint32_t largest = 0;  // nonnegative floats, infinity and NaN order like their bits
   for (int key = static_cast<int>(blockIdx.x) * warps + warp; key < count; key += static_cast<int>(gridDim.x) * warps) {
     const float4 v = LoadQsaVector4(keys + static_cast<int64_t>(key) * kQwenHeadSize + lane * 4);
-    const half2 rounded[2] = {__floats2half2_rn(v.x, v.y), __floats2half2_rn(v.z, v.w)};
     *reinterpret_cast<uint2*>(half_keys + static_cast<int64_t>(key) * kQwenHeadSize + lane * 4) =
-        *reinterpret_cast<const uint2*>(rounded);
+        make_uint2(QsaPairBits(__floats2half2_rn(v.x, v.y)), QsaPairBits(__floats2half2_rn(v.z, v.w)));
     float square = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) square += __shfl_xor_sync(0xffffffffu, square, offset);
