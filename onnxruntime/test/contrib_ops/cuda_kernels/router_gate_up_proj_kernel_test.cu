@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
@@ -121,8 +122,9 @@ void CheckTileParity() {
     std::vector<uint16_t> router_wide(kRows * kRouter), router_narrow(kRows * kRouter);
     std::vector<uint16_t> act_wide(kRows * kInter), act_narrow(kRows * kInter);
     run(wide_kernel, kWideBlocks, 0xFF, router_wide, act_wide);
-    // With 12 resident clusters, four of the first ones request the Q8 weights of all 16 gated clusters.
-    for (int resident_units : {0, 12}) {
+    // There are 16 router and 16 gated clusters. With 12 resident ones, the running clusters request the Q8 weights of
+    // all gated ones. With 22, the first requested line also holds two running clusters.
+    for (int resident_units : {0, 12, 22}) {
       SCOPED_TRACE(resident_units);
       params.resident_units = resident_units;
       run(narrow_kernel, 2 * kWideBlocks, 0xFE, router_narrow, act_narrow);
@@ -137,6 +139,34 @@ void CheckTileParity() {
 
 TEST(RouterGateUpProjKernelTest, Float16TileWidthsAreBitwiseEqual) { CheckTileParity<false>(); }
 TEST(RouterGateUpProjKernelTest, BFloat16TileWidthsAreBitwiseEqual) { CheckTileParity<true>(); }
+
+// Running clusters must request exactly the lines with the gate and up columns of the clusters that wait for them,
+// wherever the first waiting cluster falls in its line.
+TEST(RouterGateUpProjKernelTest, RunningClustersRequestTheLinesOfWaitingOnes) {
+  for (int router_units : {2, 4, 8, 16}) {
+    for (int gated_units = 2; gated_units <= 32; gated_units += 2) {
+      const int units = router_units + gated_units;
+      for (int resident_units = 1; resident_units <= units + rg::kGatedUnitsPerLine; ++resident_units) {
+        std::vector<int> gate, up;
+        for (int unit = 0; unit < std::min(units, resident_units); ++unit) {
+          const rg::Q8Lines lines = rg::RequestedQ8Lines(unit, resident_units, router_units, gated_units);
+          if (lines.gate >= 0) gate.push_back(lines.gate);
+          if (lines.up >= 0) up.push_back(lines.up);
+        }
+        std::set<int> expected_gate, expected_up;
+        for (int unit = std::max(resident_units, router_units); unit < std::min(units, 2 * resident_units); ++unit) {
+          const int gated = unit - router_units;
+          expected_gate.insert(gated / rg::kGatedUnitsPerLine);
+          expected_up.insert((gated_units + gated) / rg::kGatedUnitsPerLine);
+        }
+        SCOPED_TRACE(::testing::Message() << "router_units=" << router_units << " gated_units=" << gated_units
+                                          << " resident_units=" << resident_units);
+        EXPECT_EQ(gate, std::vector<int>(expected_gate.begin(), expected_gate.end()));
+        EXPECT_EQ(up, std::vector<int>(expected_up.begin(), expected_up.end()));
+      }
+    }
+  }
+}
 
 __global__ void ProduceActivationsAfterLaunchSignal(uint16_t* x, int count) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900

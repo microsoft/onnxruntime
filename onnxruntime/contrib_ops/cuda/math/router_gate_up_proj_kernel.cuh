@@ -85,6 +85,25 @@ inline bool SupportsSm80(int rows, int k, int router, int inter) {
 // fit, some of the clusters that are taken for waiting ones already run, and requesting their lines does no harm.
 constexpr int ResidentHalfTileUnits(int sm_count) { return 2 * sm_count / kKSplit; }
 
+// Cluster `unit + resident_units` of the half-tile kernel starts when `unit` exits, so `unit` can request its Q8
+// weights. The columns of kGatedUnitsPerLine gated clusters share a 128-byte line of a Q8 row, which one cluster
+// requests for all of them. The first waiting cluster can share its line with running ones; those load only their own
+// columns, so this line is requested as well. Returns the lines of a row that `unit` requests, or -1.
+constexpr int kGatedUnitsPerLine = 4;
+struct Q8Lines {
+  int gate;
+  int up;
+};
+__host__ __device__ constexpr Q8Lines RequestedQ8Lines(int unit, int resident_units, int router_units,
+                                                       int gated_units) {
+  const int waiting = unit + resident_units - router_units;
+  if (waiting < 0 || waiting >= gated_units) return {-1, -1};
+  const bool first = unit == 0 || waiting == 0;
+  const int up = gated_units + waiting;  // the up columns of a row follow its gate columns
+  return {first || waiting % kGatedUnitsPerLine == 0 ? waiting / kGatedUnitsPerLine : -1,
+          first || up % kGatedUnitsPerLine == 0 ? up / kGatedUnitsPerLine : -1};
+}
+
 template <bool kBf16>
 __device__ __forceinline__ float RoundToT(float v) {
   if constexpr (kBf16) {
@@ -453,13 +472,14 @@ __global__ void __launch_bounds__(kThreads, 2) __cluster_dims__(kKSplit, 1, 1)
   }
 
   if (p.resident_units > 0 && p.w_shexp_q8 != nullptr) {
-    // A 128-byte line of a Q8 row holds the columns of four clusters, for the gate and for the up projection alike.
-    const int later = unit + p.resident_units - router_units;
-    if (later >= 0 && later * kHalfGatedUnit < p.inter && (later & 3) == 0) {
+    constexpr int kLineBytes = kGatedUnitsPerLine * kHalfGatedUnit;
+    static_assert(kLineBytes == 128);
+    const Q8Lines lines = RequestedQ8Lines(unit, p.resident_units, router_units, p.inter / kHalfGatedUnit);
+    if (lines.gate >= 0 || lines.up >= 0) {
       for (int row = k0 + tid; row < k0 + kc; row += kThreads) {
-        const int8_t* q = p.w_shexp_q8 + static_cast<size_t>(row) * shexp_n + later * kHalfGatedUnit;
-        asm volatile("prefetch.global.L2 [%0];" ::"l"(q));
-        asm volatile("prefetch.global.L2 [%0];" ::"l"(q + p.inter));
+        const int8_t* q = p.w_shexp_q8 + static_cast<size_t>(row) * shexp_n;
+        if (lines.gate >= 0) asm volatile("prefetch.global.L2 [%0];" ::"l"(q + lines.gate * kLineBytes));
+        if (lines.up >= 0) asm volatile("prefetch.global.L2 [%0];" ::"l"(q + lines.up * kLineBytes));
       }
     }
   }
