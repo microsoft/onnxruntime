@@ -514,6 +514,70 @@ TEST(SkipLayerNormTest, SkipLayerNormPrePackAllowsEmptySkip) {
   test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
 }
 
+TEST(SkipLayerNormTest, SkipBatchShapeValidation) {
+  struct TestCase {
+    std::vector<int64_t> input_shape;
+    std::vector<int64_t> skip_shape;
+    bool valid;
+  };
+  const std::vector<TestCase> cases = {
+      {{2, 3, 4}, {0, 3, 4}, false},
+      {{2, 3, 4}, {3, 3, 4}, false},
+      {{2, 3, 4}, {2, 3, 4}, true},
+      {{2, 3, 4}, {1, 3, 4}, true},
+      {{2, 3, 4}, {3, 4}, true},
+      {{0, 3, 4}, {0, 3, 4}, true},
+      {{0, 3, 4}, {1, 3, 4}, true},
+      {{0, 3, 4}, {2, 3, 4}, false},
+      {{3, 4}, {1, 4}, true},
+      {{3, 4}, {0, 4}, false},
+  };
+
+  for (bool simplified : {false, true}) {
+    for (const auto& test_case : cases) {
+      SCOPED_TRACE(MakeString("simplified=", simplified, " input=", TensorShape(test_case.input_shape),
+                              " skip=", TensorShape(test_case.skip_shape)));
+      OpTester test(simplified ? "SkipSimplifiedLayerNormalization" : "SkipLayerNormalization", 1, kMSDomain);
+      test.AddAttribute<float>("epsilon", 1e-5f);
+      test.AddInput<float>("input", test_case.input_shape,
+                           std::vector<float>(static_cast<size_t>(TensorShape(test_case.input_shape).Size()), 0.f));
+      test.AddInput<float>("skip", test_case.skip_shape,
+                           std::vector<float>(static_cast<size_t>(TensorShape(test_case.skip_shape).Size()), 0.f));
+      test.AddInput<float>("gamma", {4}, {1.f, 1.f, 1.f, 1.f});
+      if (!simplified) {
+        test.AddInput<float>("beta", {4}, {0.f, 0.f, 0.f, 0.f});
+      }
+      test.AddOutput<float>("output", test_case.input_shape,
+                            std::vector<float>(static_cast<size_t>(TensorShape(test_case.input_shape).Size()), 0.f));
+
+      std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+      execution_providers.push_back(DefaultCpuExecutionProvider());
+      test.Run(test_case.valid ? OpTester::ExpectResult::kExpectSuccess : OpTester::ExpectResult::kExpectFailure,
+               test_case.valid ? "" : "skip is expected to have same shape as input", {}, nullptr, &execution_providers);
+    }
+  }
+}
+
+TEST(SkipLayerNormTest, PrepackedSkipRejectsMismatchedBatch) {
+  for (bool simplified : {false, true}) {
+    OpTester test(simplified ? "SkipSimplifiedLayerNormalization" : "SkipLayerNormalization", 1, kMSDomain);
+    test.AddAttribute<float>("epsilon", 1e-5f);
+    const std::vector<int64_t> input_shape{2, 3, 4};
+    test.AddInput<MLFloat16>("input", input_shape, ToFloat16(std::vector<float>(24, 0.f)));
+    test.AddInput<MLFloat16>("skip", {3, 3, 4}, ToFloat16(std::vector<float>(36, 0.f)), true);
+    test.AddInput<MLFloat16>("gamma", {4}, ToFloat16({1.f, 1.f, 1.f, 1.f}));
+    if (!simplified) {
+      test.AddInput<MLFloat16>("beta", {4}, ToFloat16({0.f, 0.f, 0.f, 0.f}));
+    }
+    test.AddOutput<MLFloat16>("output", input_shape, ToFloat16(std::vector<float>(24, 0.f)));
+
+    std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+    execution_providers.push_back(DefaultCpuExecutionProvider());
+    test.Run(OpTester::ExpectResult::kExpectFailure, "skip is expected to have same shape as input",
+             {}, nullptr, &execution_providers);
+  }
+}
+
 TEST(SkipLayerNormTest, SkipLayerNormNullInput) {
   int batch_size = 1;
   int sequence_length = 0;
