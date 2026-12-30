@@ -52,6 +52,7 @@ B/C/D can be validated). Throughout this section, bold letters in parentheses (e
 | File | Change |
 |---|---|
 | `onnxruntime/core/optimizer/transpose_optimization/optimizer_api.h` | `kMaxSupportedOpset` → new max opset (e.g. 26 → 27) |
+| `onnxruntime/test/fuzzing/ort_libfuzzer/single_op_libfuzzer.cc` | `kMaxOnnxOpset` (and `kMaxOnnxMlOpset` for a new `ai.onnx.ml` opset) → new max opset, so that the single-operator fuzzer generates it |
 | `onnxruntime/core/providers/cpu/cpu_execution_provider.cc` | add `// Opset N` forward-declares + `BuildKernelCreateInfo<...>` entries for new/updated CPU kernels; mirror the previous opset block exactly |
 | `onnxruntime/core/graph/contrib_ops/contrib_defs.h`, `dml_ops/dml_defs.h` | apply ONNX-header-driven `OpSchemaRegisterOnce` macro fixes **only if the build emits those errors** |
 

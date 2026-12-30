@@ -24,12 +24,6 @@ constexpr size_t kMaxTotalInputElements = size_t{1} << 18;
 // Free dimensions get small sizes; dimensions with the same symbolic name get the same size.
 constexpr uint64_t kMaxFreeDimensionSize = 4;
 
-Ort::Env& GetEnv() {
-  // Leaked on purpose so that no runtime teardown happens while libFuzzer reports results at exit.
-  static Ort::Env* env = new Ort::Env(ORT_LOGGING_LEVEL_FATAL, "onnxruntime_fuzz");
-  return *env;
-}
-
 Ort::SessionOptions CreateSessionOptions(ModelFormat format) {
   Ort::SessionOptions options;
   options.SetIntraOpNumThreads(1);
@@ -38,12 +32,6 @@ Ort::SessionOptions CreateSessionOptions(ModelFormat format) {
   options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
   options.AddConfigEntry(kOrtSessionOptionsConfigLoadModelFormat, format == ModelFormat::kOrt ? "ORT" : "ONNX");
   return options;
-}
-
-const Ort::SessionOptions& GetSessionOptions(ModelFormat format) {
-  static const Ort::SessionOptions onnx_options = CreateSessionOptions(ModelFormat::kOnnx);
-  static const Ort::SessionOptions ort_options = CreateSessionOptions(ModelFormat::kOrt);
-  return format == ModelFormat::kOrt ? ort_options : onnx_options;
 }
 
 // SplitMix64, seeded from a hash of the model bytes.
@@ -206,6 +194,18 @@ void RunSession(Ort::Session& session, ValueGenerator& generator) {
 }
 
 }  // namespace
+
+Ort::Env& GetEnv() {
+  // Leaked on purpose so that no runtime teardown happens while libFuzzer reports results at exit.
+  static Ort::Env* env = new Ort::Env(ORT_LOGGING_LEVEL_FATAL, "onnxruntime_fuzz");
+  return *env;
+}
+
+const Ort::SessionOptions& GetSessionOptions(ModelFormat format) {
+  static const Ort::SessionOptions onnx_options = CreateSessionOptions(ModelFormat::kOnnx);
+  static const Ort::SessionOptions ort_options = CreateSessionOptions(ModelFormat::kOrt);
+  return format == ModelFormat::kOrt ? ort_options : onnx_options;
+}
 
 void CreateAndRunSession(const uint8_t* data, size_t size, ModelFormat format) {
   try {

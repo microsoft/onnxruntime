@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "onnxruntime_cxx_api.h"
+
 namespace onnxruntime {
 namespace fuzzing {
 
@@ -13,6 +15,12 @@ enum class ModelFormat {
   kOnnx,
   kOrt,
 };
+
+// The environment shared by all sessions of a fuzzer process.
+Ort::Env& GetEnv();
+
+// Options for fuzzing sessions: CPU execution provider, a single thread and all graph optimizations.
+const Ort::SessionOptions& GetSessionOptions(ModelFormat format);
 
 // Creates a CPU inference session from serialized model bytes and, if that succeeds, runs it once with inputs that
 // are generated deterministically from the model bytes, so a crashing input always reproduces. Errors that ONNX

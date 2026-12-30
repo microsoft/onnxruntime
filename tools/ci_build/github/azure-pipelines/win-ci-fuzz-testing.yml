@@ -64,6 +64,7 @@ jobs:
         --use_full_protobuf --fuzz_testing --enable_address_sanitizer --cmake_generator "Visual Studio 17 2022"
         --update --build --parallel --skip_tests
         --target onnxruntime_libfuzzer_fuzz --target onnxruntime_ort_format_libfuzzer --target onnxruntime_proto_libfuzzer
+        --target onnxruntime_single_op_libfuzzer
       workingDirectory: '$(Build.BinariesDirectory)'
 
   - powershell: |
@@ -90,7 +91,8 @@ jobs:
       $ErrorActionPreference = 'Stop'
       $binDir = "$(Build.BinariesDirectory)\$(BuildConfig)\$(BuildConfig)"
       $outDir = New-Item -ItemType Directory -Force "$(FuzzStagingDirectory)\bin"
-      $names = 'onnxruntime_libfuzzer_fuzz', 'onnxruntime_ort_format_libfuzzer', 'onnxruntime_proto_libfuzzer'
+      $names = 'onnxruntime_libfuzzer_fuzz', 'onnxruntime_ort_format_libfuzzer', 'onnxruntime_proto_libfuzzer',
+                'onnxruntime_single_op_libfuzzer'
       foreach ($name in $names) {
         Copy-Item "$binDir\$name.exe", "$binDir\$name.pdb" $outDir
       }
@@ -126,6 +128,9 @@ jobs:
       onnx_model_structured:
         Fuzzer: onnxruntime_proto_libfuzzer
         SeedCorpus: onnx
+      single_op_graph:
+        Fuzzer: onnxruntime_single_op_libfuzzer
+        SeedCorpus: ''
   workspace:
     clean: all
   steps:
@@ -153,10 +158,14 @@ jobs:
   # Crashes fail this step but not the job, so that the corpus is still saved. The report job fails the run.
   - powershell: |
       $seconds = [int]'${{ parameters.FuzzMinutesPerTarget }}' * 60
+      $seedArgs = @()
+      if ($env:SEEDCORPUS) {
+        $seedArgs = '--seed_corpus', "$(Pipeline.Workspace)\fuzzers\seeds\$env:SEEDCORPUS"
+      }
       python "$(Pipeline.Workspace)\fuzzers\run_libfuzzer.py" `
         --fuzzer "$(Pipeline.Workspace)\fuzzers\bin\$(Fuzzer).exe" `
         --corpus "$(Pipeline.Workspace)\corpus" `
-        --seed_corpus "$(Pipeline.Workspace)\fuzzers\seeds\$(SeedCorpus)" `
+        @seedArgs `
         --artifacts "$(Build.ArtifactStagingDirectory)\findings" `
         --max_total_time $seconds `
         --jobs ${{ parameters.FuzzJobsPerTarget }}
