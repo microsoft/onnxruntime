@@ -91,6 +91,7 @@ _T_INPUTS = (
 )
 _T_OUTPUTS = ("output", "present_conv_state", "conv_state_update")
 _GATE_INPUTS = ("gates", "decay", "beta")
+_WEIGHTS = ("conv_weight", "conv_bias", "a_log", "dt_bias", "norm_weight")
 
 
 def _is_t_input(name, float_gates):
@@ -171,32 +172,35 @@ def _build_model(
     float_gates,
     fused,
     t_conv_state=False,
-    pending_conv_weight=None,
+    pending=False,
+    constant_weights=None,
     update_outputs=True,
     t_io=False,
 ):
     """t_conv_state makes past_conv_state and present_conv_state a graph input and output of type T, and t_io all inputs
-    and outputs of type T, so that the model has no Cast nodes. With pending_conv_weight, the fused model gets the deferred
-    state updates and this constant conv_weight. No node may write the states or the pending updates of such a model, so
-    those of type T are graph inputs as well."""
+    and outputs of type T, so that the model has no Cast nodes. With pending, the fused model gets the deferred state
+    updates. The weights in the feeds constant_weights become initializers."""
     inputs, outputs = _io(geo, batch, seq_len, capacity, with_bias, combined)
-    pending = pending_conv_weight is not None
-    t_inputs = ("past_conv_state", "pending_conv") if t_conv_state or pending else ()
     initializers = []
     if pending:
         inputs["pending_conv"] = outputs["conv_state_update"]
         inputs["pending_recurrent"] = outputs["recurrent_state_update"]
         inputs["pending_count"] = [batch]
-        del inputs["conv_weight"]
-        initializers.append(_t_tensor("conv_weight", pending_conv_weight, elem_type))
         if not update_outputs:
             del outputs["conv_state_update"], outputs["recurrent_state_update"]
+    for name in _WEIGHTS if constant_weights is not None else ():
+        if name in inputs:
+            del inputs[name]
+            if name in _T_INPUTS:
+                initializers.append(_t_tensor(name, constant_weights[name + "_f32"], elem_type))
+            else:
+                initializers.append(_t_tensor(name, constant_weights[name], TensorProto.FLOAT))
     nodes = []
     graph_inputs = []
     for name, shape in inputs.items():
         if name in ("capture_count", "pending_count"):
             graph_inputs.append(helper.make_tensor_value_info(name, TensorProto.INT32, shape))
-        elif _is_t_input(name, float_gates) and (t_io or name in t_inputs):
+        elif _is_t_input(name, float_gates) and (t_io or (t_conv_state and name == "past_conv_state")):
             graph_inputs.append(helper.make_tensor_value_info(name, elem_type, shape))
         elif _is_t_input(name, float_gates):
             graph_inputs.append(helper.make_tensor_value_info(name + "_f32", TensorProto.FLOAT, shape))
@@ -829,9 +833,7 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
                 }
                 for update_outputs in (True, False):
                     with self.subTest(applied=applied, seq_len=seq_len, capture=capture, update_outputs=update_outputs):
-                        session = build(
-                            seq_len, pending_conv_weight=first["conv_weight_f32"], update_outputs=update_outputs
-                        )
+                        session = build(seq_len, pending=True, constant_weights=first, update_outputs=update_outputs)
                         got = self._run(session, deferred)
                         np.testing.assert_allclose(got["output_f32"], want["output_f32"], rtol=2e-2, atol=2e-2)
                         want_conv = want["present_conv_state_f32"].copy()
@@ -887,7 +889,7 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
 
         options = onnxruntime.SessionOptions()
         options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
-        model = _build_model(geo, 1, seq_len, *args, fused=True, pending_conv_weight=windows[0]["conv_weight_f32"])
+        model = _build_model(geo, 1, seq_len, *args, fused=True, pending=True)
         graph = onnxruntime.InferenceSession(model, options, providers=[(_CUDA, {"enable_cuda_graph": "1"})])
         word = _cuda_value(np.zeros(1, dtype=np.int64))
         run_options = onnxruntime.RunOptions()
@@ -947,46 +949,53 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
 
     def test_deferred_state_updates_across_unsynchronized_runs(self):
         # Without the synchronization at the end of a run, the mixer kernels of consecutive runs of a model without Cast
-        # nodes follow each other on the stream, and one may start while the one before still runs. It reads the past
-        # states and pending updates, which that kernel writes, before it waits for it; the copy of pending_count from the
-        # host in between is what orders them. The stream is held until all runs are queued, so that they run back to
-        # back, and they must give the bits of synchronized ones.
+        # nodes follow each other on the stream, and one may start while the one before still runs. It must not read the
+        # past states and pending updates, which that kernel writes, before it has waited for it. All inputs are on the
+        # device before the stream is held, so nothing but this wait orders the kernels. The stream is held until all runs
+        # are queued, so that they run back to back, and they must give the bits of synchronized ones.
         geo, batch, seq_len, capacity, f16 = _Geometry(2, 6), 2, 4, 8, TensorProto.FLOAT16
         counts = ([0, 0], [4, 1], [2, 3], [0, 4], [3, 2], [1, 0])
         rng = np.random.default_rng(29)
-        steps = [_make_feeds(geo, batch, seq_len, f16, capacity, False, True, False, rng) for _ in counts]
+        feeds = [_make_feeds(geo, batch, seq_len, f16, capacity, False, True, False, rng) for _ in counts]
         steps = [
-            {name.removesuffix("_f32"): v.astype(np.float16) if name.endswith("_f32") else v for name, v in s.items()}
-            for s in steps
+            {name.removesuffix("_f32"): v.astype(np.float16) if name.endswith("_f32") else v for name, v in f.items()}
+            for f in feeds
         ]
-        model = _build_model(
-            geo,
-            batch,
-            seq_len,
-            f16,
-            capacity,
-            True,
-            "sigmoid",
-            False,
-            True,
-            False,
-            fused=True,
-            pending_conv_weight=steps[0]["conv_weight"].astype(np.float32),
-            t_io=True,
-        )
-        self.assertEqual([n.op_type for n in ModelProto.FromString(model).graph.node], ["GatedDeltaNetMixer"])
         try:
             stream = _HeldStream()
         except (OSError, RuntimeError) as error:
             self.skipTest(f"cannot hold a CUDA stream: {error}")
         self.addCleanup(stream.close)
+        for constant_weights in (True, False):
+            with self.subTest(constant_weights=constant_weights):
+                model = _build_model(
+                    geo,
+                    batch,
+                    seq_len,
+                    f16,
+                    capacity,
+                    True,
+                    "sigmoid",
+                    False,
+                    True,
+                    False,
+                    fused=True,
+                    pending=True,
+                    constant_weights=feeds[0] if constant_weights else None,
+                    t_io=True,
+                )
+                self.assertEqual([n.op_type for n in ModelProto.FromString(model).graph.node], ["GatedDeltaNetMixer"])
+                self._check_unsynchronized_runs(geo, batch, seq_len, capacity, model, stream, steps, counts)
+
+    def _check_unsynchronized_runs(self, geo, batch, seq_len, capacity, model, stream, steps, counts):
         options = onnxruntime.SessionOptions()
         options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
         session = onnxruntime.InferenceSession(
             model, options, providers=[(_CUDA, {"user_compute_stream": str(stream.handle.value)})]
         )
         names = [o.name for o in session.get_outputs()]
-        fixed = {name: steps[0][name] for name in ("a_log", "dt_bias", "norm_weight", "capture_count")}
+        input_names = [i.name for i in session.get_inputs()]
+        fixed = {name: steps[0][name] for name in (*_WEIGHTS, "capture_count") if name in input_names}
         # Run i reads the states and updates that run i - 1 wrote.
         carried = {
             "past_conv_state": ("present_conv_state", steps[0]["past_conv_state"]),
@@ -997,14 +1006,15 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
                 np.zeros((batch, capacity * (geo.hv + geo.key_width + geo.value_width)), np.float32),
             ),
         }
+        windows = [
+            {"projected": step["projected"], "gates": step["gates"], "pending_count": np.array(count, np.int32)}
+            for step, count in zip(steps, counts, strict=True)
+        ]
 
         want = []
-        feeds = {name: value for name, (_, value) in carried.items()}
-        for step, count in zip(steps, counts, strict=True):
-            feeds.update(
-                fixed, projected=step["projected"], gates=step["gates"], pending_count=np.array(count, np.int32)
-            )
-            want.append(dict(zip(names, session.run(names, feeds), strict=True)))
+        feeds = {**fixed, **{name: value for name, (_, value) in carried.items()}}
+        for window in windows:
+            want.append(dict(zip(names, session.run(names, {**feeds, **window}), strict=True)))
             feeds.update({name: want[-1][output] for name, (output, _) in carried.items()})
 
         run_options = onnxruntime.RunOptions()
@@ -1013,12 +1023,11 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
         device = {name: _cuda_value(value) for name, value in fixed.items()}
         for name, value in device.items():
             binding.bind_ortvalue_input(name, value)
-        windows = [{name: _cuda_value(step[name]) for name in ("projected", "gates")} for step in steps]
+        windows = [{name: _cuda_value(value) for name, value in window.items()} for window in windows]
         buffers = {
             name: [_cuda_value(value), _cuda_value(np.zeros_like(value))] for name, (_, value) in carried.items()
         }
         outputs = [_cuda_value(np.zeros_like(w["output"])) for w in want]
-        pending_counts = [np.array(count, np.int32) for count in counts]
         stream.hold()
         for i, window in enumerate(windows):
             for name, value in window.items():
@@ -1027,7 +1036,6 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
                 binding.bind_ortvalue_input(name, buffers[name][i % 2])
                 binding.bind_ortvalue_output(output, buffers[name][(i + 1) % 2])
             binding.bind_ortvalue_output("output", outputs[i])
-            binding.bind_cpu_input("pending_count", pending_counts[i])
             session.run_with_iobinding(binding, run_options)
         self.assertTrue(stream.pending(), "a run waited for the held stream")
         stream.release()

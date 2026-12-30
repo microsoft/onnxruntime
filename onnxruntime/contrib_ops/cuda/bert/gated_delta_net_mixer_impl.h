@@ -46,9 +46,9 @@ struct Params {
   const float* pending_state = nullptr;    // the layout of state_update
   const int32_t* pending_count = nullptr;  // [B]; negative: nothing pending and no deferral
   bool defers = false;                     // a request keeps its past states if conv_update and state_update cover its tokens
-  // The kernel may read the states, the pending updates, capture_count and the convolution weights while the preceding
+  // conv_weight, conv_bias, a_log, dt_bias and norm_weight are constant, so the kernel may load them while the preceding
   // kernel is still running.
-  bool early_loads = false;
+  bool constant_weights = false;
   // Device scalar with the number of leading rows a batch-1 verify window computes (see GatedDeltaNet); null otherwise.
   const int64_t* active_rows = nullptr;
   T* output = nullptr;  // [B, S, Hv * Dv]

@@ -2898,11 +2898,7 @@ This version of the operator has been available since version 1 of the 'com.micr
   the pending ones of the next call, without a separate replay of the states. Other requests, and all requests with a
   negative pending_count, get the states after their last token, and a negative pending_count applies nothing. With an
   active row count (ep.cuda.decode_active_rows_ptr) the tokens of a request are its active ones. The pending inputs must
-  not share memory with the state update outputs. When they are given, the CUDA kernel reads them, the past states and
-  capture_count while the preceding kernel is still running. They must therefore not be written by a node of the same graph
-  run, and a run that is not synchronized with the one that wrote them (disable_synchronize_execution_providers) needs
-  an operation on the stream in between that waits for the kernels before it to complete, such as the copy of
-  pending_count from host memory.
+  not share memory with the state update outputs.
   
   The CUDA implementation computes a sequence of at most 8 tokens with head sizes 128, a 4-tap convolution and 16-bit T
   in one kernel on sm_90 and newer, with the arithmetic of the staged decode kernel of GatedDeltaNet (which GatedDeltaNet

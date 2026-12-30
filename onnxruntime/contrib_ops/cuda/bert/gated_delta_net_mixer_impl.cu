@@ -14,13 +14,10 @@
 // A CTA nearly fills the registers of an SM, so two CTAs per head pay off only when the device has an SM for each of
 // them: a second wave of CTAs doubles the latency. Both layouts give the same bits.
 //
-// Any input, including the recurrent state and the convolution history, may be written by the previous kernel, so
-// the kernel waits (griddepcontrol.wait) before its first global load. It triggers its dependents when it starts: the
-// output projection loads its weights while this kernel runs.
-//
-// With deferred state updates (Params::pending_count) the past states, the pending rows and capture_count come from
-// outside the graph run. The kernel then loads the states, applies the pending rows and stores the resulting recurrent
-// state before it waits, which hides that traffic behind the input projection.
+// The previous kernel may still run and write any input but a constant one, so only constant weights are loaded before
+// the wait (griddepcontrol.wait). The states and the pending state updates usually have to come from memory. Before it
+// waits, the kernel requests their cache lines for the L2 cache, which reads no value. It triggers its dependents when it
+// starts: the output projection loads its weights while this kernel runs.
 
 #include "contrib_ops/cuda/bert/gated_delta_net_mixer_impl.h"
 #include "core/providers/cuda/cu_inc/programmatic_launch.cuh"
@@ -158,11 +155,15 @@ struct ConvChannel {
 };
 
 template <typename T>
-__device__ __forceinline__ void LoadConvChannel(const Params<T>& p, int b, int conv_channels, int ch, int pending,
-                                                ConvChannel<T>& c) {
+__device__ __forceinline__ void LoadConvWeights(const Params<T>& p, int ch, ConvChannel<T>& c) {
 #pragma unroll
   for (int tap = 0; tap < kKernelSize; ++tap) c.w[tap] = to_float(p.conv_weight[static_cast<int64_t>(ch) * kKernelSize + tap]);
   c.bias = p.conv_bias == nullptr ? 0.0f : to_float(p.conv_bias[ch]);
+}
+
+template <typename T>
+__device__ __forceinline__ void LoadConvHistory(const Params<T>& p, int b, int conv_channels, int ch, int pending,
+                                                ConvChannel<T>& c) {
   const T* past = p.past_conv + (static_cast<int64_t>(b) * conv_channels + ch) * p.state_length;
 #pragma unroll
   for (int i = 0; i < kMaxStateLength; ++i) {
@@ -252,6 +253,13 @@ __device__ __forceinline__ void ClusterArriveRelaxed() {
 __device__ __forceinline__ void ClusterWait() { asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory"); }
 #endif
 
+// Requests the 128-byte lines of a range for the L2 cache. Each of `count` threads requests every count-th line.
+__device__ __forceinline__ void PrefetchLines(const void* data, int64_t bytes, int index, int count) {
+  for (int64_t offset = index * 128; offset < bytes; offset += count * 128) {
+    onnxruntime::cuda::PrefetchL2(static_cast<const char*>(data) + offset);
+  }
+}
+
 // Replays one captured transition on the value columns of a lane: S = decay * S + outer(key, delta).
 template <int kCols>
 __device__ __forceinline__ void ApplyTransition(float4 (&st)[kCols][4], const float4 (&key)[4], float decay,
@@ -327,82 +335,92 @@ __global__ void __launch_bounds__(Layout<kGroups>::kThreads) __cluster_dims__(kG
     writes_state[slot] = ch[slot] >= 0 && (u >= 2 * kHeadSize || (rank == 0 && first_of_key_head));
   }
 
-  // Without early loads, the recurrent state and the convolution history and weights may be written by the kernel this one
-  // depends on, like the projections, so every global load comes after the wait.
   // The output projection is launched with programmatic dependent launch: it loads its constant weights before it waits
   // for this kernel, so it may start before this kernel has waited for its own producers.
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-  if (!p.early_loads) asm volatile("griddepcontrol.wait;" ::: "memory");
+  onnxruntime::cuda::GridLaunchDependents();
+  // Request what this CTA loads of the states and the pending rows, one row per warp, after the wait.
+  const bool has_pending = p.pending_count != nullptr;
+  const int64_t state0 = ((static_cast<int64_t>(b) * p.num_heads_v + hv) * kHeadSize + rank * kGroupCols) * kHeadSize;
+  PrefetchLines(p.past_state + state0, kGroupCols * kHeadSize * sizeof(float), tid, kThreads);
+  if (has_pending && warp < p.capacity) {
+    PrefetchLines(p.pending_state + UpdateDecayOffset(p, b, warp, hv), sizeof(float), lane, 32);
+    PrefetchLines(p.pending_state + UpdateKeyOffset(p, b, warp, hk), kHeadSize * sizeof(float), lane, 32);
+    PrefetchLines(p.pending_state + UpdateDeltaOffset(p, b, warp, hv) + rank * kGroupCols, kGroupCols * sizeof(float),
+                  lane, 32);
+  }
+#pragma unroll
+  for (int stream = 0; stream < 3; ++stream) {
+    const int64_t channel0 = stream == 0   ? hk * kHeadSize
+                             : stream == 1 ? key_width + hk * kHeadSize
+                                           : 2 * key_width + hv * kHeadSize + rank * kGroupCols;
+    const int64_t channels = stream < 2 ? kHeadSize : kGroupCols;
+    if (warp == stream) {
+      PrefetchLines(p.past_conv + (static_cast<int64_t>(b) * conv_channels + channel0) * p.state_length,
+                    channels * p.state_length * sizeof(T), lane, 32);
+    }
+    if (has_pending && warp < p.capacity) {
+      PrefetchLines(p.pending_conv + (static_cast<int64_t>(b) * p.capacity + warp) * conv_channels + channel0,
+                    channels * sizeof(T), lane, 32);
+    }
+  }
+  if (tid == 0) {
+    if (has_pending) onnxruntime::cuda::PrefetchL2(p.pending_count + b);
+    if (p.capture_count != nullptr) onnxruntime::cuda::PrefetchL2(p.capture_count + b);
+  }
+
+  const int gate_token = tid - L::kGateThread0;
+  const bool gate_thread = gate_token >= 0 && gate_token < seq_len;
+  // Warp w normalizes output row kGroups * w + rank (see the end).
+  const int norm_row = kGroups * warp + rank;
+  const bool has_row = warp < L::kNormRows && norm_row < seq_len;
+  // Only constant weights are read before the wait.
+  if (!p.constant_weights) onnxruntime::cuda::GridWait();
+  ConvChannel<T> conv[kConvSlots];
+#pragma unroll
+  for (int slot = 0; slot < kConvSlots; ++slot) {
+    if (ch[slot] >= 0) LoadConvWeights(p, ch[slot], conv[slot]);
+  }
+  const float a_log = gate_thread ? p.a_log[hv] : 0.0f;
+  const float dt_bias = gate_thread ? p.dt_bias[hv] : 0.0f;
+  const uint2 sv2 = has_row ? LoadU2(p.norm_weight + lane * 4) : make_uint2(0u, 0u);
+  if (p.constant_weights) onnxruntime::cuda::GridWait();
+
+  // Issue the other loads before any of them is used. That includes the first transitions, whether pending or not.
   const bool captures = p.state_update != nullptr && p.capture_count != nullptr && p.capacity > 0;
   const int requested_captures = captures ? p.capture_count[b] : 0;
-  const int requested_pending = p.pending_count != nullptr ? p.pending_count[b] : -1;
-  const int pending = max(0, min(requested_pending, p.capacity));
-  const int covered = p.defers && requested_pending >= 0 ? min(requested_captures, p.capacity) : 0;
-
-  // Load the first pending transitions with the state so that all of these independent loads are in flight together.
-  const int column0 = rank * kGroupCols + local_col;
+  const int requested_pending = has_pending ? p.pending_count[b] : -1;
   float4 fold_key[kFoldRegs][4];
   float fold_decay[kFoldRegs];
   float fold_delta[kFoldRegs][kColsPerGroup];
-  const auto load_transitions = [&](int first) {
+  const auto load_transitions = [&](int first, int count) {
 #pragma unroll
     for (int r = 0; r < kFoldRegs; ++r) {
       const int t = first + r;
-      if (t < pending) {
+      if (t < count) {
         const float* key = p.pending_state + UpdateKeyOffset(p, b, t, hk) + 4 * j;
 #pragma unroll
         for (int i = 0; i < 4; ++i) fold_key[r][i] = *reinterpret_cast<const float4*>(key + 32 * i);
         fold_decay[r] = p.pending_state[UpdateDecayOffset(p, b, t, hv)];
-        const float* delta = p.pending_state + UpdateDeltaOffset(p, b, t, hv) + column0;
+        const float* delta = p.pending_state + UpdateDeltaOffset(p, b, t, hv) + rank * kGroupCols + local_col;
 #pragma unroll
         for (int c = 0; c < kColsPerGroup; ++c) fold_delta[r][c] = delta[c * kColStride];
       }
     }
   };
-  if (recurrence) load_transitions(0);
+  if (recurrence) load_transitions(0, has_pending ? p.capacity : 0);
 
   // Read the whole incoming state before writing any of it, as the state may be updated in place.
   float4 st[kColsPerGroup][4];
   if (recurrence) {
 #pragma unroll
     for (int c = 0; c < kColsPerGroup; ++c) {
-      const float* state_row = p.past_state + ((static_cast<int64_t>(b) * p.num_heads_v + hv) * kHeadSize +
-                                               rank * kGroupCols + local_col + c * kColStride) *
-                                                  kHeadSize;
+      const float* state_row = p.past_state + state0 + (local_col + c * kColStride) * kHeadSize;
 #pragma unroll
       for (int i = 0; i < 4; ++i) st[c][i] = *reinterpret_cast<const float4*>(state_row + 32 * i + 4 * j);
     }
   }
-  ConvChannel<T> conv[kConvSlots];
-#pragma unroll
-  for (int slot = 0; slot < kConvSlots; ++slot) {
-    if (ch[slot] >= 0) LoadConvChannel(p, b, conv_channels, ch[slot], pending, conv[slot]);
-  }
-
-  const auto store_state = [&]() {
-#pragma unroll
-    for (int c = 0; c < kColsPerGroup; ++c) {
-      float* state_row = p.present_state + ((static_cast<int64_t>(b) * p.num_heads_v + hv) * kHeadSize + column0 +
-                                            c * kColStride) *
-                                               kHeadSize;
-#pragma unroll
-      for (int i = 0; i < 4; ++i) *reinterpret_cast<float4*>(state_row + 32 * i + 4 * j) = st[c][i];
-    }
-  };
-  if (recurrence) {
-    for (int first = 0; first < pending; first += kFoldRegs) {
-      if (first > 0) load_transitions(first);
-#pragma unroll
-      for (int r = 0; r < kFoldRegs; ++r) {
-        if (first + r < pending) ApplyTransition(st, fold_key[r], fold_decay[r], fold_delta[r]);
-      }
-    }
-  }
-  // Writes come after the wait: a kernel that still runs may read the memory that was reused for an output of this one.
-  if (p.early_loads) asm volatile("griddepcontrol.wait;" ::: "memory");
-
-  // Issue every load of the producers' outputs before any of them is used. The convolution outputs and compact
-  // conv_update cover the whole window, while present_conv and the recurrence advance only by run_len.
+  // The convolution outputs and compact conv_update cover the whole window, while present_conv and the recurrence
+  // advance only by run_len.
   const int64_t token0 = static_cast<int64_t>(b) * seq_len;
   T raw[kConvSlots][kMaxTokens];
 #pragma unroll
@@ -413,35 +431,49 @@ __global__ void __launch_bounds__(Layout<kGroups>::kThreads) __cluster_dims__(kG
       raw[slot][t] = ch[slot] >= 0 && t < seq_len ? in[t * p.projected_stride] : from_float<T>(0.0f);
     }
   }
-  const int gate_token = tid - L::kGateThread0;
-  const bool gate_thread = gate_token >= 0 && gate_token < seq_len;
   float raw_decay = 0.0f, raw_beta = 0.0f;
   if (gate_thread) {
     raw_decay = gdn::LoadGate<T>(p.decay, (token0 + gate_token) * p.decay_stride + hv, p.gates_in_input_type);
     raw_beta = gdn::LoadGate<T>(p.beta, (token0 + gate_token) * p.beta_stride + hv, p.gates_in_input_type);
   }
-  // Warp w normalizes output row kGroups * w + rank (see the end).
-  const int norm_row = kGroups * warp + rank;
-  const bool has_row = warp < L::kNormRows && norm_row < seq_len;
   const int head = OutputHead(hv, p.num_heads_qk, group_size, p.transpose_heads);
   uint2 gv2 = make_uint2(0u, 0u);
-  uint2 sv2 = make_uint2(0u, 0u);
-  if (has_row) {
-    gv2 = LoadU2(p.z + (token0 + norm_row) * p.z_stride + head * kHeadSize + lane * 4);
-    sv2 = LoadU2(p.norm_weight + lane * 4);
-  }
+  if (has_row) gv2 = LoadU2(p.z + (token0 + norm_row) * p.z_stride + head * kHeadSize + lane * 4);
   int run_len = seq_len;
   if (p.active_rows != nullptr) {
     const int64_t active = *p.active_rows;
     if (active > 0 && active < seq_len) run_len = static_cast<int>(active);
   }
-  const bool deferred = covered >= run_len;
-  if (recurrence && deferred) store_state();
+  const int pending = max(0, min(requested_pending, p.capacity));
+  const bool deferred = p.defers && requested_pending >= 0 && min(requested_captures, p.capacity) >= run_len;
+#pragma unroll
+  for (int slot = 0; slot < kConvSlots; ++slot) {
+    if (ch[slot] >= 0) LoadConvHistory(p, b, conv_channels, ch[slot], pending, conv[slot]);
+  }
+
+  const auto store_state = [&]() {
+#pragma unroll
+    for (int c = 0; c < kColsPerGroup; ++c) {
+      float* state_row = p.present_state + state0 + (local_col + c * kColStride) * kHeadSize;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) *reinterpret_cast<float4*>(state_row + 32 * i + 4 * j) = st[c][i];
+    }
+  };
+  if (recurrence) {
+    for (int first = 0; first < pending; first += kFoldRegs) {
+      if (first > 0) load_transitions(first, pending);
+#pragma unroll
+      for (int r = 0; r < kFoldRegs; ++r) {
+        if (first + r < pending) ApplyTransition(st, fold_key[r], fold_decay[r], fold_delta[r]);
+      }
+    }
+    if (deferred) store_state();
+  }
 
   if (gate_thread) {
     // The gates of the token, as GatedDeltaNet computes them. The softplus decay has no lower bound.
     s_decay[gate_token] = __expf(
-        gdn::EffectiveDecay(raw_decay, p.a_log, p.dt_bias, hv, gdn::GateActivation::kSoftplusDecay, 0.0f));
+        gdn::EffectiveDecay(raw_decay, &a_log, &dt_bias, 0, gdn::GateActivation::kSoftplusDecay, 0.0f));
     s_beta[gate_token] = gdn::EffectiveBeta(raw_beta, gdn::BetaActivation::kSigmoid);
   }
 #pragma unroll

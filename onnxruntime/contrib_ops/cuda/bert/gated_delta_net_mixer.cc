@@ -114,7 +114,10 @@ GatedDeltaNetMixer<T>::GatedDeltaNetMixer(const OpKernelInfo& info) : CudaKernel
   fp16_state_guard_ =
       ReadCudaSessionSwitch(info, kOrtSessionOptionsCudaGatedDeltaNetFp16StateGuard, "ORT_GDN_FP16_STATE_GUARD", true);
   const Tensor* constant_input = nullptr;
-  conv_weight_is_constant_ = info.TryGetConstantInput(4, &constant_input);
+  weights_are_constant_ = true;
+  for (int input : {4, 8, 9, 10}) {  // conv_weight, a_log, dt_bias and norm_weight
+    weights_are_constant_ = weights_are_constant_ && info.TryGetConstantInput(input, &constant_input);
+  }
   conv_bias_is_constant_ = info.TryGetConstantInput(5, &constant_input);
 }
 
@@ -317,9 +320,8 @@ Status GatedDeltaNetMixer<T>::ComputeInternal(OpKernelContext* context) const {
       p.pending_state = pending_state->Data<float>();
       p.pending_count = pending_count->Data<int32_t>();
       p.defers = conv_update != nullptr && capsule != nullptr;
-      // The schema rules out that a node of this run writes the states and the pending updates.
-      p.early_loads = conv_weight_is_constant_ && (conv_bias == nullptr || conv_bias_is_constant_);
     }
+    p.constant_weights = weights_are_constant_ && (conv_bias == nullptr || conv_bias_is_constant_);
     p.a_log = a_log->Data<float>();
     p.dt_bias = dt_bias->Data<float>();
     p.norm_weight = reinterpret_cast<const CudaT*>(norm_weight->Data<T>());
