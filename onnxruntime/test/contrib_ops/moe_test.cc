@@ -18,9 +18,11 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 
 #include "nlohmann/json.hpp"
 #include "contrib_ops/cpu/moe/moe_helper.h"
+#include "core/mlas/inc/mlas_q4.h"
 #include "core/mlas/inc/mlas_qnbit.h"
 #include "core/session/inference_session.h"
 #include "core/session/IOBinding.h"
@@ -2380,6 +2382,93 @@ TEST(MoETest, QMoETest_CPU_Int2_InvalidHiddenSize) {
                  {},
                  nullptr,
                  &cpu_execution_providers);
+}
+
+// Malformed constant initializers must be rejected cleanly by QMoECPU::PrePack instead of
+// aborting or reading out of bounds while building the prepacked weight caches.
+static void RunQMoECpuPrePackRejectsMalformedInitializers(int64_t expert_weight_bits,
+                                                          int64_t block_size,
+                                                          const std::vector<int64_t>& fc1_weights_dims,
+                                                          const std::vector<int64_t>& fc1_scales_dims,
+                                                          const std::vector<int64_t>* fc1_zp_dims,
+                                                          const std::string& expected_error) {
+  constexpr int64_t num_rows = 1;
+  constexpr int64_t num_experts = 2;
+  constexpr int64_t hidden_size = 64;
+  constexpr int64_t inter_size = 64;
+  const int64_t pack_size = 8 / expert_weight_bits;
+  const int64_t blocks_per_row = block_size > 0 ? hidden_size / block_size : 1;
+
+  auto num_elements = [](const std::vector<int64_t>& dims) {
+    return static_cast<size_t>(std::accumulate(dims.begin(), dims.end(), int64_t{1}, std::multiplies<int64_t>()));
+  };
+
+  const std::vector<int64_t> input_dims = {num_rows, hidden_size};
+  const std::vector<int64_t> router_probs_dims = {num_rows, num_experts};
+  const std::vector<int64_t> fc2_weights_dims = {num_experts, hidden_size, inter_size / pack_size};
+  const std::vector<int64_t> fc2_scales_dims = block_size > 0
+                                                   ? std::vector<int64_t>{num_experts, hidden_size, blocks_per_row}
+                                                   : std::vector<int64_t>{num_experts, hidden_size};
+
+  OpTester tester("QMoE", 1, onnxruntime::kMSDomain);
+  tester.AddAttribute<int64_t>("k", 1);
+  tester.AddAttribute<std::string>("activation_type", "identity");
+  tester.AddAttribute<int64_t>("expert_weight_bits", expert_weight_bits);
+  if (block_size > 0) {
+    tester.AddAttribute<int64_t>("block_size", block_size);
+  }
+
+  tester.AddInput<float>("input", input_dims, std::vector<float>(num_elements(input_dims), 0.5f));
+  tester.AddInput<float>("router_probs", router_probs_dims, std::vector<float>(num_elements(router_probs_dims), 1.0f));
+  tester.AddInput<uint8_t>("fc1_experts_weights", fc1_weights_dims,
+                           std::vector<uint8_t>(num_elements(fc1_weights_dims), 0x88), true);
+  tester.AddInput<float>("fc1_scales", fc1_scales_dims, std::vector<float>(num_elements(fc1_scales_dims), 0.05f), true);
+  tester.AddOptionalInputEdge<float>();
+  tester.AddInput<uint8_t>("fc2_experts_weights", fc2_weights_dims,
+                           std::vector<uint8_t>(num_elements(fc2_weights_dims), 0x88), true);
+  tester.AddInput<float>("fc2_scales", fc2_scales_dims, std::vector<float>(num_elements(fc2_scales_dims), 0.05f), true);
+  tester.AddOptionalInputEdge<float>();
+  tester.AddOptionalInputEdge<uint8_t>();
+  tester.AddOptionalInputEdge<float>();
+  tester.AddOptionalInputEdge<float>();
+  if (fc1_zp_dims != nullptr) {
+    tester.AddInput<uint8_t>("fc1_zero_points", *fc1_zp_dims,
+                             std::vector<uint8_t>(num_elements(*fc1_zp_dims), 0xAA), true);
+  }
+  tester.AddOutput<float>("output", input_dims, std::vector<float>(num_elements(input_dims), 0.0f));
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  tester.Run(OpTester::ExpectResult::kExpectFailure, expected_error, {}, nullptr, &execution_providers);
+}
+
+TEST(MoETest, QMoETest_CPU_PrePackRejectsLowRankExpertWeights) {
+  // Rank-2 FC1 weights used to hit an unchecked shape[2] access during PrePack and abort.
+  RunQMoECpuPrePackRejectsMalformedInitializers(4, 0, {2, 64}, {2, 64}, nullptr,
+                                                "QMoE expert weights (input 2) must be a 3D tensor");
+}
+
+TEST(MoETest, QMoETest_CPU_Int4PrePackRejectsMismatchedScales) {
+  if (MlasQ4GemmPackBSize(BlkQ4Sym, 64, 64) == 0) {
+    GTEST_SKIP() << "MLAS Q4 GEMM is not available on this platform";
+  }
+  // FC1 scales only cover one of the two experts; the MLAS Q4 cache builder used to read past them.
+  ScopedEnvironmentVariables env_vars({{"ORT_USE_MLAS_Q4_GEMM_MOE", "1"}});
+  RunQMoECpuPrePackRejectsMalformedInitializers(4, 32, {2, 64, 32}, {1, 64, 2}, nullptr,
+                                                "QMoE scales (input 3) have shape");
+}
+
+TEST(MoETest, QMoETest_CPU_Int2PrePackRejectsMismatchedScales) {
+  // FC1 scales only cover one of the two experts; the LUT cache builder used to read past them.
+  RunQMoECpuPrePackRejectsMalformedInitializers(2, 32, {2, 64, 16}, {1, 64, 2}, nullptr,
+                                                "QMoE scales (input 3) must have 2 experts");
+}
+
+TEST(MoETest, QMoETest_CPU_Int2PrePackRejectsMismatchedZeroPoints) {
+  // FC1 zero points only cover half of the rows; the LUT cache builder used to read past them.
+  const std::vector<int64_t> fc1_zp_dims = {2, 32, 1};
+  RunQMoECpuPrePackRejectsMalformedInitializers(2, 32, {2, 64, 16}, {2, 64, 2}, &fc1_zp_dims,
+                                                "QMoE zero points (input 11) must have shape");
 }
 
 static void RunQMoEMixedWidthContractTest(bool invalid_fc1_shape,
