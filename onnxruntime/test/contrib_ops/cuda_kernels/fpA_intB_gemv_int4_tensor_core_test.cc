@@ -19,6 +19,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace wo = onnxruntime::llm::kernels::fpA_intB_gemv;
@@ -179,7 +180,9 @@ class Int4TensorCoreGemvTest : public ::testing::Test {
     try {
       if (rows > 16) {
         // MatMulNBits calls the 17..32-row kernels itself.
-        if (!wo::LaunchBf16Int4TcGemvWide(params, stream_)) {
+        const bool launched = std::is_same_v<T, f16> ? wo::LaunchFp16Int4TcGemvWide(params, stream_)
+                                                     : wo::LaunchBf16Int4TcGemvWide(params, stream_);
+        if (!launched) {
           throw std::runtime_error("the wide tensor-core GEMV did not launch");
         }
       } else {
@@ -444,7 +447,7 @@ TEST_F(Int4TensorCoreGemvTest, ShortScalesDequantizeToTheSameWeights) {
 }
 
 // 17..32 rows (LaunchBf16Int4TcGemvWide), three and four row tiles, with the tile configurations of a mid-K projection, narrow and
-// wide, of a drafter's narrow one, a gate/up, a deep K and a deeper one in four parts.
+// wide, of a drafter's narrow ones, a gate/up, an LM head, a deep K and a deeper one in four parts.
 TEST_F(Int4TensorCoreGemvTest, WideRowCountsMatchReference) {
   if (prop_.major != 9) {
     GTEST_SKIP() << "The 17..32-row kernels run on SM 9.0";
@@ -456,11 +459,19 @@ TEST_F(Int4TensorCoreGemvTest, WideRowCountsMatchReference) {
       ASSERT_NO_FATAL_FAILURE(ExpectMatchesReference(p, w, rows));
     }
   }
-  for (const Shape& shape : {Shape{4096, 2048}, Shape{8704, 4224}, Shape{32832, 2048}, Shape{512, 16384}, Shape{512, 32768}}) {
+  for (const Shape& shape : {Shape{4096, 2048}, Shape{12288, 2048}, Shape{8704, 4224}, Shape{32832, 2048}, Shape{65536, 2048}, Shape{512, 16384}, Shape{512, 32768}}) {
     SCOPED_TRACE(testing::Message() << "n=" << shape.n << " k=" << shape.k);
     Problem p(32, shape.n, shape.k, 16);
     const std::vector<float> w = ProbeWeights(p);
     for (int rows : {19, 32}) {
+      ASSERT_NO_FATAL_FAILURE(ExpectMatchesReference(p, w, rows));
+    }
+  }
+  {
+    SCOPED_TRACE("LM head, fp16");
+    ProblemT<f16> p(32, 65536, 2048, 17);
+    const std::vector<float> w = ProbeWeights(p);
+    for (int rows : {24, 32}) {
       ASSERT_NO_FATAL_FAILURE(ExpectMatchesReference(p, w, rows));
     }
   }

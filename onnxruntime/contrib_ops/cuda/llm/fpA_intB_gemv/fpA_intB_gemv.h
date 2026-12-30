@@ -285,8 +285,9 @@ bool LaunchFp16Int4TcGemv(const Params& params, cudaStream_t stream);
 // Params::short_scales. `scratch` is one int of device memory. Synchronizes the stream.
 cudaError_t Int4ScalesAreShort(const void* scales, KernelType type, int64_t count, int* scratch, cudaStream_t stream,
                                bool& result);
-// 17..32 rows of a narrow projection on SM 9.0 (int4_tc_gemv.cuh); false without launching for any other launch.
+// 17..32 rows on SM 9.0 (int4_tc_gemv.cuh); false without launching for any other launch.
 bool LaunchBf16Int4TcGemvWide(const Params& params, cudaStream_t stream);
+bool LaunchFp16Int4TcGemvWide(const Params& params, cudaStream_t stream);
 bool LaunchBf16Int8ShortGemm(const Params& params, cudaStream_t stream);
 
 // Dequantizes symmetric INT8 weights in the SM80-interleaved layout that kernel_launcher reads for packing arch 80

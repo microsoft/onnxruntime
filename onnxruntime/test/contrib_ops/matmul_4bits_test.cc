@@ -1688,8 +1688,8 @@ TEST(MatMulNBits, Fp16_Int4_NoZeroPoint) {
 // block_size=32 with the fpA_intB path. Production rc2/rc3 int4 models are quantized with
 // block_size=32. The fpA_intB kernels support group_size=32: the GEMV select_gs dispatches
 // GroupSize==32, and the SM80/Ampere fine-grained CUTLASS GEMM uses kMinFinegrainedGroupSize=32
-// (two scale rows per 64-element K tile). Exercises M=1 (GEMV) and M=32 (CUTLASS), with and
-// without zero-points, for fp16 and bf16.
+// (two scale rows per 64-element K tile). Exercises M=1 (GEMV), M=32 and M=45 (CUTLASS, or without zero-points
+// the tensor-core GEMV in one and two passes on SM 9.0), for fp16 and bf16.
 TEST(MatMulNBits, Fp16_Int4_BlockSize32_FpAIntB) {
   constexpr float abs_error = 0.1f;
   constexpr bool zp_is_4bit = true;
@@ -1699,6 +1699,7 @@ TEST(MatMulNBits, Fp16_Int4_BlockSize32_FpAIntB) {
   for (auto has_zeropoint : {false, true}) {
     RunTest<MLFloat16>(1, 256, 1024, 32, has_zeropoint, zp_is_4bit, abs_error);
     RunTest<MLFloat16>(32, 1024, 2048, 32, has_zeropoint, zp_is_4bit, abs_error);
+    RunTest<MLFloat16>(45, 1024, 2048, 32, has_zeropoint, zp_is_4bit, abs_error);
   }
 }
 
@@ -1715,6 +1716,7 @@ TEST(MatMulNBits, BFloat16_Int4_BlockSize32_FpAIntB) {
   for (auto has_zeropoint : {false, true}) {
     RunTest<BFloat16>(1, 256, 1024, 32, has_zeropoint, zp_is_4bit, abs_error);
     RunTest<BFloat16>(32, 1024, 2048, 32, has_zeropoint, zp_is_4bit, abs_error);
+    RunTest<BFloat16>(45, 1024, 2048, 32, has_zeropoint, zp_is_4bit, abs_error);
   }
 }
 
