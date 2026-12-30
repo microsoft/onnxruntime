@@ -565,6 +565,13 @@ Status QLinearAveragePool::ComputeImpl(OpKernelContext* context) const {
     SwitchDimsNchwNhwc(output_dims, true);
   }
   Tensor* Y = context->Output(0, output_dims);
+
+  if (y_image_size == 0) {
+    // The pooled output is empty, so there is nothing to compute. Bail out
+    // before launching the NHWC tasks, which divide by y_image_size.
+    return Status::OK();
+  }
+
   const auto* X_data = X->Data<T8Bits>();
   auto* Y_data = Y->MutableData<T8Bits>();
   ThreadPool* tp = context->GetOperatorThreadPool();
