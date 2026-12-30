@@ -4838,7 +4838,10 @@ Empty packed weights are currently supported by the CPU and WebGPU execution pro
             "(default unset). It is used to control how input A is quantized or downcast internally while "
             "doing computation, for example: 0 means input A will not be quantized or downcast while doing "
             "computation. 4 means input A can be quantized with the same block_size to int8 internally from "
-            "type T1.",
+            "type T1. On CPU, level 4 can change the relative order of nearly equal scores and thus the "
+            "token selected by greedy decoding. To compare accuracy levels, start each run with an empty "
+            "key/value cache. Reusing a cache computed at a different level can affect subsequent scores "
+            "even when the input token IDs are identical.",
             AttributeProto::INT, static_cast<int64_t>(0))
       .Attr("weight_prepacked",
             "If set, input B is already prepacked into an EP-specific layout and the EP skips runtime "
