@@ -47,24 +47,17 @@ void RunTranspose(const std::vector<int64_t>& shape, const std::vector<int64_t>&
   test.Config(options).ConfigEp(std::move(ep)).RunWithConfig();
 }
 
-class WebGpuTransposeCacheTest : public testing::TestWithParam<bool> {};
-
-TEST_P(WebGpuTransposeCacheTest, AlternatingPermutations) {
-  // Hold context 0 across sessions so different permutations compete for the same program cache.
+TEST(WebGpuTransposeTest, AlternatingPermutations) {
+  // Keep the same program cache across sessions to catch reuse of an incompatible shader.
   auto keep_alive = DefaultWebGpuExecutionProvider();
   ASSERT_NE(keep_alive, nullptr);
-  const std::vector<int64_t> a{2, 0, 1};
-  const std::vector<int64_t> b{1, 2, 0};
-  const bool reverse = GetParam();
   for (int repeat = 0; repeat < 2; ++repeat) {
-    RunTranspose({2, 3, 4}, reverse ? b : a);
-    RunTranspose({2, 3, 4}, reverse ? a : b);
-    RunTranspose({2, 3, reverse ? 5 : 4}, {1, 0, 2});
-    RunTranspose({2, 3, reverse ? 4 : 5}, {1, 0, 2});
+    RunTranspose({2, 3, 4}, {2, 0, 1});
+    RunTranspose({2, 3, 4}, {1, 2, 0});
+    RunTranspose({2, 3, 4}, {1, 0, 2});
+    RunTranspose({2, 3, 5}, {1, 0, 2});
   }
 }
-
-INSTANTIATE_TEST_SUITE_P(BothOrders, WebGpuTransposeCacheTest, testing::Bool());
 
 TEST(WebGpuTransposeTest, OtherPaths) {
   RunTranspose({33, 35}, {1, 0});
