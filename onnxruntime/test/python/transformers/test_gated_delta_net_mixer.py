@@ -1053,6 +1053,53 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
             else:
                 np.testing.assert_array_equal(got, want[-1][output], err_msg=output)
 
+    def test_rejects_inputs_that_share_memory_with_outputs(self):
+        # Thread blocks write the present states and the state updates while others still read the inputs. Only the
+        # recurrent state may be updated in place, from the same address.
+        if any(d.ep_name == _CUDA for d in onnxruntime.get_ep_devices()):
+            self.skipTest("an address bound without a vendor id does not match the device of the CUDA plugin EP")
+        geo, capacity, f16 = _Geometry(2, 6), 8, TensorProto.FLOAT16
+        schema_names = {
+            "pending_conv": "pending_conv_state_update",
+            "pending_recurrent": "pending_recurrent_state_update",
+        }
+        for seq_len in (4, 40):  # one kernel, and the composition's kernels
+            model = _build_model(
+                geo, 1, seq_len, f16, capacity, True, "sigmoid", False, True, False, fused=True, pending=True, t_io=True
+            )
+            session = onnxruntime.InferenceSession(model, providers=[_CUDA])
+            nodes = {node.name: node for node in (*session.get_inputs(), *session.get_outputs())}
+            types = {"tensor(float16)": np.float16, "tensor(float)": np.float32, "tensor(int32)": np.int32}
+            values = {name: _cuda_value(np.zeros(node.shape, types[node.type])) for name, node in nodes.items()}
+            for source, target, offset in (
+                ("pending_conv", "present_conv_state", 0),
+                ("pending_conv", "conv_state_update", 0),
+                ("pending_recurrent", "present_recurrent_state", 0),
+                ("pending_recurrent", "recurrent_state_update", 0),
+                ("pending_count", "present_conv_state", 0),
+                ("past_recurrent_state", "present_recurrent_state", geo.dv * geo.dk * 4),
+                ("past_recurrent_state", "present_recurrent_state", 0),
+            ):
+                with self.subTest(seq_len=seq_len, source=source, target=target, offset=offset):
+                    shared = _cuda_value(
+                        np.zeros(sum(int(np.prod(nodes[n].shape)) for n in (source, target)), np.float32)
+                    )
+                    binding = session.io_binding()
+                    for node in session.get_inputs():
+                        address = values[node.name].data_ptr()
+                        if node.name == source:
+                            address = shared.data_ptr() + offset
+                        binding.bind_input(node.name, "cuda", 0, types[node.type], node.shape, address)
+                    for node in session.get_outputs():
+                        address = shared.data_ptr() if node.name == target else values[node.name].data_ptr()
+                        binding.bind_output(node.name, "cuda", 0, types[node.type], node.shape, address)
+                    if source == "past_recurrent_state" and offset == 0:
+                        session.run_with_iobinding(binding)
+                        continue
+                    message = f"{schema_names.get(source, source)} must not share memory with {target}"
+                    with self.assertRaisesRegex(Exception, message):
+                        session.run_with_iobinding(binding)
+
     def test_conv_state_bound_to_one_buffer(self):
         # A caller may bind one buffer to past_conv_state and present_conv_state, as GenAI does for its states.
         geo = _Geometry(num_heads_qk=16, num_heads_v=48)

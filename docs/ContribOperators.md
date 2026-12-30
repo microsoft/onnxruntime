@@ -2897,8 +2897,10 @@ This version of the operator has been available since version 1 of the 'com.micr
   request are the ones before its tokens: the caller commits any prefix of them by passing this call's state updates as
   the pending ones of the next call, without a separate replay of the states. Other requests, and all requests with a
   negative pending_count, get the states after their last token, and a negative pending_count applies nothing. With an
-  active row count (ep.cuda.decode_active_rows_ptr) the tokens of a request are its active ones. The pending inputs must
-  not share memory with the state update outputs.
+  active row count (ep.cuda.decode_active_rows_ptr) the tokens of a request are its active ones.
+  
+  past_conv_state and present_conv_state may be the same buffer, and so may past_recurrent_state and
+  present_recurrent_state. No other input may share memory with an output.
   
   The CUDA implementation computes a sequence of at most 8 tokens with head sizes 128, a 4-tap convolution and 16-bit T
   in one kernel on sm_90 and newer, with the arithmetic of the staged decode kernel of GatedDeltaNet (which GatedDeltaNet

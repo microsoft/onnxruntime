@@ -39,7 +39,7 @@ class GatedDeltaNetMixer final : public onnxruntime::cuda::CudaKernel {
     size_t gate_bytes = 0;            // element size of decay and beta
     bool gates_in_input_type = true;  // decay and beta hold T instead of float
     const int64_t* active_rows = nullptr;
-    // The convolution history the kernels read: past_conv_state, or a copy of it when present_conv_state overlaps it.
+    // The convolution history the kernels read: past_conv_state, or a copy of it when an output overlaps it.
     const void* conv_history = nullptr;
   };
 
@@ -47,9 +47,6 @@ class GatedDeltaNetMixer final : public onnxruntime::cuda::CudaKernel {
     return state_update_capacity_ *
            (layout.num_heads_v + static_cast<int64_t>(layout.num_heads_qk) * layout.head_size_qk + layout.value_width);
   }
-
-  Status CheckPendingUpdates(const Tensor* pending_conv, const Tensor* pending_state, const Tensor* conv_update,
-                             const Tensor* state_update) const;
 
   // The composition of CausalConvWithState, GatedDeltaNet and GatedRMSNorm, for the shapes the fused kernel does not
   // serve (prefill chunks, other head sizes, float).

@@ -3,6 +3,8 @@
 
 #include "contrib_ops/cuda/bert/gated_delta_net_mixer.h"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <string>
@@ -30,11 +32,50 @@ namespace mixer = gated_delta_net_mixer;
 
 namespace {
 
-bool Overlaps(const Tensor& a, const Tensor& b) {
-  const uintptr_t a_begin = reinterpret_cast<uintptr_t>(a.DataRaw());
-  const uintptr_t b_begin = reinterpret_cast<uintptr_t>(b.DataRaw());
-  return a.SizeInBytes() > 0 && b.SizeInBytes() > 0 && a_begin < b_begin + b.SizeInBytes() &&
-         b_begin < a_begin + a.SizeInBytes();
+constexpr std::array kInputNames{
+    "projected", "z", "decay", "beta", "conv_weight", "conv_bias", "past_conv_state", "past_recurrent_state", "a_log",
+    "dt_bias", "norm_weight", "capture_count", "pending_conv_state_update", "pending_recurrent_state_update",
+    "pending_count"};
+constexpr std::array kOutputNames{"output", "present_conv_state", "present_recurrent_state", "conv_state_update",
+                                  "recurrent_state_update"};
+constexpr size_t kPastConvState = 6;
+constexpr size_t kPastRecurrentState = 7;
+constexpr size_t kPresentRecurrentState = 2;
+
+struct MemoryRange {
+  uintptr_t begin = 0;
+  uintptr_t end = 0;
+  bool Overlaps(const MemoryRange& other) const { return std::max(begin, other.begin) < std::min(end, other.end); }
+};
+
+MemoryRange RangeOf(const Tensor* tensor) {
+  if (tensor == nullptr) return {};
+  const auto begin = reinterpret_cast<uintptr_t>(tensor->DataRaw());
+  return {begin, begin + tensor->SizeInBytes()};
+}
+
+// Some thread blocks of a kernel write outputs while others still read inputs, and the unfused path runs several kernels.
+// So an input must not share memory with an output, with two exceptions: the kernels update past_recurrent_state in
+// place, and they read a copy of past_conv_state when copy_history is set.
+Status CheckSharedMemory(const OpKernelContext& context,
+                         const std::array<const Tensor*, kOutputNames.size()>& outputs, bool& copy_history) {
+  copy_history = false;
+  std::array<MemoryRange, kOutputNames.size()> written;
+  std::transform(outputs.begin(), outputs.end(), written.begin(), RangeOf);
+  const size_t num_inputs = std::min(static_cast<size_t>(context.InputCount()), kInputNames.size());
+  for (size_t i = 0; i < num_inputs; ++i) {
+    const MemoryRange read = RangeOf(context.Input<Tensor>(static_cast<int>(i)));
+    for (size_t o = 0; o < written.size(); ++o) {
+      if (!read.Overlaps(written[o])) continue;
+      if (i == kPastConvState) {
+        copy_history = true;
+      } else {
+        ORT_RETURN_IF_NOT(i == kPastRecurrentState && o == kPresentRecurrentState && read.begin == written[o].begin,
+                          kInputNames[i], " must not share memory with ", kOutputNames[o]);
+      }
+    }
+  }
+  return Status::OK();
 }
 
 }  // namespace
@@ -256,13 +297,19 @@ Status GatedDeltaNetMixer<T>::ComputeInternal(OpKernelContext* context) const {
   Tensor* output = context->Output(0, TensorShape({batch, seq_len, value_width}));
   Tensor* present_conv = context->Output(1, past_conv->Shape());
   Tensor* present_state = context->Output(2, state_shape);
+  Tensor* conv_update = nullptr;
+  Tensor* capsule = nullptr;
+  if (state_update_capacity_ > 0) {
+    conv_update = context->Output(3, TensorShape({batch, state_update_capacity_, conv_channels}));
+    capsule = context->Output(4, TensorShape({batch, CapsuleWidth(layout)}));
+  }
 
-  // Several thread blocks read the history of a convolution channel while one of them writes the channel's present
-  // state, so the kernels read a copy of the history when present_conv_state is bound to the buffer of
-  // past_conv_state.
+  bool copy_history = false;
+  ORT_RETURN_IF_ERROR(CheckSharedMemory(*context, {output, present_conv, present_state, conv_update, capsule},
+                                        copy_history));
   IAllocatorUniquePtr<uint8_t> history_copy;
   layout.conv_history = past_conv->DataRaw();
-  if (Overlaps(*past_conv, *present_conv)) {
+  if (copy_history) {
     history_copy = GetScratchBuffer<uint8_t>(past_conv->SizeInBytes(), GetComputeStream(context));
     CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(history_copy.get(), past_conv->DataRaw(), past_conv->SizeInBytes(),
                                          cudaMemcpyDeviceToDevice, Stream(context)));
@@ -291,13 +338,6 @@ Status GatedDeltaNetMixer<T>::ComputeInternal(OpKernelContext* context) const {
     if (!mixer::FusedKernelAvailable<CudaT>(GetDeviceProp().major)) {
       return ComputeUnfused(context, layout);
     }
-    Tensor* conv_update = nullptr;
-    Tensor* capsule = nullptr;
-    if (state_update_capacity_ > 0) {
-      conv_update = context->Output(3, TensorShape({batch, state_update_capacity_, conv_channels}));
-      capsule = context->Output(4, TensorShape({batch, CapsuleWidth(layout)}));
-    }
-    ORT_RETURN_IF_ERROR(CheckPendingUpdates(pending_conv, pending_state, conv_update, capsule));
     mixer::Params<CudaT> p;
     p.projected = reinterpret_cast<const CudaT*>(projected->Data<T>());
     p.z = static_cast<const CudaT*>(layout.z);
@@ -348,17 +388,6 @@ Status GatedDeltaNetMixer<T>::ComputeInternal(OpKernelContext* context) const {
 }
 
 template <typename T>
-Status GatedDeltaNetMixer<T>::CheckPendingUpdates(const Tensor* pending_conv, const Tensor* pending_state,
-                                                  const Tensor* conv_update, const Tensor* state_update) const {
-  if (pending_state == nullptr) return Status::OK();
-  // The kernels write captured rows while others still read pending ones.
-  ORT_RETURN_IF((conv_update != nullptr && Overlaps(*pending_conv, *conv_update)) ||
-                    (state_update != nullptr && Overlaps(*pending_state, *state_update)),
-                "the pending state updates must not share memory with the state update outputs");
-  return Status::OK();
-}
-
-template <typename T>
 Status GatedDeltaNetMixer<T>::ComputeUnfused(OpKernelContext* context, const Layout& layout) const {
   typedef typename OrtToCudaType<T>::type CudaT;
   const cudaStream_t stream = Stream(context);
@@ -402,7 +431,6 @@ Status GatedDeltaNetMixer<T>::ComputeUnfused(OpKernelContext* context, const Lay
   IAllocatorUniquePtr<CudaT> folded_history;
   if (pending_count != nullptr) {
     const Tensor* pending_conv = context->Input<Tensor>(12);
-    ORT_RETURN_IF_ERROR(CheckPendingUpdates(pending_conv, pending_state, conv_update, capsule));
     folded_history = GetScratchBuffer<CudaT>(static_cast<size_t>(batch * conv_channels * layout.state_length),
                                              compute_stream);
     ORT_RETURN_IF_ERROR(mixer::LaunchFoldConvHistory<CudaT>(
