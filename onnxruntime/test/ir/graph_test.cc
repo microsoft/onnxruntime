@@ -1385,6 +1385,29 @@ TEST_F(GraphTest, UnusedInitializerAndNodeArgsAreIgnored) {
   // ASSERT_EQ(nullptr, graph.GetNodeArg(unused_initializer_name));
 }
 
+TEST_F(GraphTest, RemoveInitializedTensorRemovesOnlyTheNamedInitializer) {
+  Model model("test", false, *logger_);
+  Graph& graph = model.MainGraph();
+
+  for (const char* name : {"first", "second", "third"}) {
+    TensorProto initializer;
+    initializer.set_name(name);
+    initializer.set_data_type(TensorProto_DataType_FLOAT);
+    initializer.add_dims(1);
+    initializer.add_float_data(1.f);
+    graph.AddInitializedTensor(initializer);
+  }
+
+  graph.RemoveInitializedTensor("second");
+  graph.RemoveInitializedTensor("missing");
+
+  const auto& initializers = graph.GetAllInitializedTensors();
+  EXPECT_EQ(initializers.size(), 2u);
+  EXPECT_EQ(initializers.at("first")->name(), "first");
+  EXPECT_EQ(initializers.at("third")->name(), "third");
+  EXPECT_EQ(graph.ToGraphProto().initializer_size(), 2);
+}
+
 #if !defined(DISABLE_SPARSE_TENSORS)
 TEST_F(GraphTest, UnusedSparseInitializerIsIgnored) {
   std::string s1;
