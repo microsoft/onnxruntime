@@ -67,9 +67,18 @@ Return Value:
     constexpr int32_t MaximumValue = std::numeric_limits<OutputType>::max();
 
     auto ScaleVector = _mm512_set1_ps(Scale);
-    auto MinimumValueVector = _mm512_set1_ps(float(MinimumValue - ZeroPoint));
-    auto MaximumValueVector = _mm512_set1_ps(float(MaximumValue - ZeroPoint));
-    auto ZeroPointVector = _mm512_set1_epi32(ZeroPoint);
+    auto MinimumValueVector = _mm512_set1_ps(float(MinimumValue - static_cast<int32_t>(ZeroPoint)));
+    auto MaximumValueVector = _mm512_set1_ps(float(MaximumValue - static_cast<int32_t>(ZeroPoint)));
+    auto ZeroPointVector = _mm512_set1_epi32(static_cast<int32_t>(ZeroPoint));
+
+    auto store_16 = [](OutputType* dst, __mmask16 mask, __m512i vec) {
+        if constexpr (sizeof(OutputType) == 1) {
+            _mm512_mask_cvtepi32_storeu_epi8(dst, mask, vec);
+        } else {
+            static_assert(sizeof(OutputType) == 2);
+            _mm512_mask_cvtepi32_storeu_epi16(dst, mask, vec);
+        }
+    };
 
     while (N >= 64) {
 
@@ -103,10 +112,10 @@ Return Value:
         IntegerVector2 = _mm512_add_epi32(IntegerVector2, ZeroPointVector);
         IntegerVector3 = _mm512_add_epi32(IntegerVector3, ZeroPointVector);
 
-        _mm512_mask_cvtepi32_storeu_epi8(Output, _MM_K0_REG16, IntegerVector0);
-        _mm512_mask_cvtepi32_storeu_epi8(Output + 16, _MM_K0_REG16, IntegerVector1);
-        _mm512_mask_cvtepi32_storeu_epi8(Output + 32, _MM_K0_REG16, IntegerVector2);
-        _mm512_mask_cvtepi32_storeu_epi8(Output + 48, _MM_K0_REG16, IntegerVector3);
+        store_16(Output, _MM_K0_REG16, IntegerVector0);
+        store_16(Output + 16, _MM_K0_REG16, IntegerVector1);
+        store_16(Output + 32, _MM_K0_REG16, IntegerVector2);
+        store_16(Output + 48, _MM_K0_REG16, IntegerVector3);
 
         Input += 64;
         Output += 64;
@@ -122,7 +131,7 @@ Return Value:
         auto IntegerVector = _mm512_cvtps_epi32(FloatVector);
         IntegerVector = _mm512_add_epi32(IntegerVector, ZeroPointVector);
 
-        _mm512_mask_cvtepi32_storeu_epi8(Output, _MM_K0_REG16, IntegerVector);
+        store_16(Output, _MM_K0_REG16, IntegerVector);
 
         Input += 16;
         Output += 16;
@@ -139,7 +148,7 @@ Return Value:
         auto IntegerVector = _mm512_cvtps_epi32(FloatVector);
         IntegerVector = _mm512_add_epi32(IntegerVector, ZeroPointVector);
 
-        _mm512_mask_cvtepi32_storeu_epi8(Output, mask, IntegerVector);
+        store_16(Output, mask, IntegerVector);
     }
 }
 
@@ -167,4 +176,270 @@ MlasQuantizeLinearS8KernelAvx512F(
     )
 {
     MlasQuantizeLinearAvx512F<int8_t>(Input, Output, N, Scale, ZeroPoint);
+}
+
+void
+MLASCALL
+MlasQuantizeLinearU16KernelAvx512F(
+    const float* Input,
+    uint16_t* Output,
+    size_t N,
+    float Scale,
+    uint16_t ZeroPoint
+    )
+{
+    MlasQuantizeLinearAvx512F<uint16_t>(Input, Output, N, Scale, ZeroPoint);
+}
+
+void
+MLASCALL
+MlasQuantizeLinearS16KernelAvx512F(
+    const float* Input,
+    int16_t* Output,
+    size_t N,
+    float Scale,
+    int16_t ZeroPoint
+    )
+{
+    MlasQuantizeLinearAvx512F<int16_t>(Input, Output, N, Scale, ZeroPoint);
+}
+
+//
+// DequantizeLinear implementations using AVX-512F instructions.
+//
+
+template <typename InputType>
+MLAS_FORCEINLINE
+__m512i
+MlasLoad16ToI32Avx512F(const InputType* Input);
+
+template <>
+MLAS_FORCEINLINE
+__m512i
+MlasLoad16ToI32Avx512F<int8_t>(const int8_t* Input)
+{
+    return _mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(Input)));
+}
+
+template <>
+MLAS_FORCEINLINE
+__m512i
+MlasLoad16ToI32Avx512F<uint8_t>(const uint8_t* Input)
+{
+    return _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(Input)));
+}
+
+template <>
+MLAS_FORCEINLINE
+__m512i
+MlasLoad16ToI32Avx512F<int16_t>(const int16_t* Input)
+{
+    return _mm512_cvtepi16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(Input)));
+}
+
+template <>
+MLAS_FORCEINLINE
+__m512i
+MlasLoad16ToI32Avx512F<uint16_t>(const uint16_t* Input)
+{
+    return _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(Input)));
+}
+
+template <typename InputType>
+static
+void
+MlasDequantizeLinearAvx512F(
+    const InputType* Input,
+    float* Output,
+    size_t N,
+    float Scale,
+    InputType ZeroPoint
+    )
+{
+    const __m512 ScaleVector = _mm512_set1_ps(Scale);
+    const __m512i ZeroPointVector = _mm512_set1_epi32(static_cast<int32_t>(ZeroPoint));
+
+    while (N >= 64) {
+        __m512i v0 = _mm512_sub_epi32(MlasLoad16ToI32Avx512F(Input), ZeroPointVector);
+        __m512i v1 = _mm512_sub_epi32(MlasLoad16ToI32Avx512F(Input + 16), ZeroPointVector);
+        __m512i v2 = _mm512_sub_epi32(MlasLoad16ToI32Avx512F(Input + 32), ZeroPointVector);
+        __m512i v3 = _mm512_sub_epi32(MlasLoad16ToI32Avx512F(Input + 48), ZeroPointVector);
+
+        _mm512_storeu_ps(Output, _mm512_mul_ps(_mm512_cvtepi32_ps(v0), ScaleVector));
+        _mm512_storeu_ps(Output + 16, _mm512_mul_ps(_mm512_cvtepi32_ps(v1), ScaleVector));
+        _mm512_storeu_ps(Output + 32, _mm512_mul_ps(_mm512_cvtepi32_ps(v2), ScaleVector));
+        _mm512_storeu_ps(Output + 48, _mm512_mul_ps(_mm512_cvtepi32_ps(v3), ScaleVector));
+
+        Input += 64;
+        Output += 64;
+        N -= 64;
+    }
+
+    while (N >= 16) {
+        __m512i v0 = _mm512_sub_epi32(MlasLoad16ToI32Avx512F(Input), ZeroPointVector);
+        _mm512_storeu_ps(Output, _mm512_mul_ps(_mm512_cvtepi32_ps(v0), ScaleVector));
+        Input += 16;
+        Output += 16;
+        N -= 16;
+    }
+
+    const int32_t zp = static_cast<int32_t>(ZeroPoint);
+    for (size_t i = 0; i < N; ++i) {
+        Output[i] = static_cast<float>(static_cast<int32_t>(Input[i]) - zp) * Scale;
+    }
+}
+
+void
+MLASCALL
+MlasDequantizeLinearS8KernelAvx512F(
+    const int8_t* Input,
+    float* Output,
+    size_t N,
+    float Scale,
+    int8_t ZeroPoint
+    )
+{
+    MlasDequantizeLinearAvx512F<int8_t>(Input, Output, N, Scale, ZeroPoint);
+}
+
+void
+MLASCALL
+MlasDequantizeLinearU8KernelAvx512F(
+    const uint8_t* Input,
+    float* Output,
+    size_t N,
+    float Scale,
+    uint8_t ZeroPoint
+    )
+{
+    MlasDequantizeLinearAvx512F<uint8_t>(Input, Output, N, Scale, ZeroPoint);
+}
+
+void
+MLASCALL
+MlasDequantizeLinearS16KernelAvx512F(
+    const int16_t* Input,
+    float* Output,
+    size_t N,
+    float Scale,
+    int16_t ZeroPoint
+    )
+{
+    MlasDequantizeLinearAvx512F<int16_t>(Input, Output, N, Scale, ZeroPoint);
+}
+
+void
+MLASCALL
+MlasDequantizeLinearU16KernelAvx512F(
+    const uint16_t* Input,
+    float* Output,
+    size_t N,
+    float Scale,
+    uint16_t ZeroPoint
+    )
+{
+    MlasDequantizeLinearAvx512F<uint16_t>(Input, Output, N, Scale, ZeroPoint);
+}
+
+void
+MLASCALL
+MlasDequantizeLinearS4KernelAvx512F(
+    const uint8_t* Input,
+    float* Output,
+    size_t N,
+    float Scale,
+    int8_t ZeroPoint
+    )
+{
+    const __m512 ScaleVector = _mm512_set1_ps(Scale);
+    const __m512i ZeroPointVector = _mm512_set1_epi32(static_cast<int32_t>(ZeroPoint));
+    constexpr __mmask16 kOddMask = 0xAAAA;
+
+    auto unpack_s4_16 = [](const uint8_t* ptr) -> __m512i {
+        __m128i raw8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(ptr));
+        __m128i dup16 = _mm_unpacklo_epi8(raw8, raw8);
+        __m512i v32 = _mm512_cvtepu8_epi32(dup16);
+        __m512i sh = _mm512_mask_slli_epi32(_mm512_slli_epi32(v32, 28), kOddMask, v32, 24);
+        return _mm512_srai_epi32(sh, 28);
+    };
+
+    while (N >= 64) {
+        __m512i v0 = _mm512_sub_epi32(unpack_s4_16(Input), ZeroPointVector);
+        __m512i v1 = _mm512_sub_epi32(unpack_s4_16(Input + 8), ZeroPointVector);
+        __m512i v2 = _mm512_sub_epi32(unpack_s4_16(Input + 16), ZeroPointVector);
+        __m512i v3 = _mm512_sub_epi32(unpack_s4_16(Input + 24), ZeroPointVector);
+
+        _mm512_storeu_ps(Output, _mm512_mul_ps(_mm512_cvtepi32_ps(v0), ScaleVector));
+        _mm512_storeu_ps(Output + 16, _mm512_mul_ps(_mm512_cvtepi32_ps(v1), ScaleVector));
+        _mm512_storeu_ps(Output + 32, _mm512_mul_ps(_mm512_cvtepi32_ps(v2), ScaleVector));
+        _mm512_storeu_ps(Output + 48, _mm512_mul_ps(_mm512_cvtepi32_ps(v3), ScaleVector));
+
+        Input += 32;
+        Output += 64;
+        N -= 64;
+    }
+
+    while (N >= 16) {
+        __m512i v0 = _mm512_sub_epi32(unpack_s4_16(Input), ZeroPointVector);
+        _mm512_storeu_ps(Output, _mm512_mul_ps(_mm512_cvtepi32_ps(v0), ScaleVector));
+        Input += 8;
+        Output += 16;
+        N -= 16;
+    }
+
+    if (N > 0) {
+        MlasDequantizeLinearS4Kernel(Input, Output, N, Scale, ZeroPoint);
+    }
+}
+
+void
+MLASCALL
+MlasDequantizeLinearU4KernelAvx512F(
+    const uint8_t* Input,
+    float* Output,
+    size_t N,
+    float Scale,
+    uint8_t ZeroPoint
+    )
+{
+    const __m512 ScaleVector = _mm512_set1_ps(Scale);
+    const __m512i ZeroPointVector = _mm512_set1_epi32(static_cast<int32_t>(ZeroPoint));
+    const __m512i LowNibbleMask = _mm512_set1_epi32(0x0F);
+    constexpr __mmask16 kOddMask = 0xAAAA;
+
+    auto unpack_u4_16 = [&](const uint8_t* ptr) -> __m512i {
+        __m128i raw8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(ptr));
+        __m128i dup16 = _mm_unpacklo_epi8(raw8, raw8);
+        __m512i v32 = _mm512_cvtepu8_epi32(dup16);
+        __m512i shifted = _mm512_mask_srli_epi32(v32, kOddMask, v32, 4);
+        return _mm512_and_si512(shifted, LowNibbleMask);
+    };
+
+    while (N >= 64) {
+        __m512i v0 = _mm512_sub_epi32(unpack_u4_16(Input), ZeroPointVector);
+        __m512i v1 = _mm512_sub_epi32(unpack_u4_16(Input + 8), ZeroPointVector);
+        __m512i v2 = _mm512_sub_epi32(unpack_u4_16(Input + 16), ZeroPointVector);
+        __m512i v3 = _mm512_sub_epi32(unpack_u4_16(Input + 24), ZeroPointVector);
+
+        _mm512_storeu_ps(Output, _mm512_mul_ps(_mm512_cvtepi32_ps(v0), ScaleVector));
+        _mm512_storeu_ps(Output + 16, _mm512_mul_ps(_mm512_cvtepi32_ps(v1), ScaleVector));
+        _mm512_storeu_ps(Output + 32, _mm512_mul_ps(_mm512_cvtepi32_ps(v2), ScaleVector));
+        _mm512_storeu_ps(Output + 48, _mm512_mul_ps(_mm512_cvtepi32_ps(v3), ScaleVector));
+
+        Input += 32;
+        Output += 64;
+        N -= 64;
+    }
+
+    while (N >= 16) {
+        __m512i v0 = _mm512_sub_epi32(unpack_u4_16(Input), ZeroPointVector);
+        _mm512_storeu_ps(Output, _mm512_mul_ps(_mm512_cvtepi32_ps(v0), ScaleVector));
+        Input += 8;
+        Output += 16;
+        N -= 16;
+    }
+
+    if (N > 0) {
+        MlasDequantizeLinearU4Kernel(Input, Output, N, Scale, ZeroPoint);
+    }
 }

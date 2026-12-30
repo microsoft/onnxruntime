@@ -621,6 +621,105 @@ TEST(SQNBitGemmKleidiAIValidation, ZeroKRejectsKleidiAIOverride) {
 #endif
 }
 
+TEST(SQNBitGemmCompInt8Validation, AsymmetricNullZeroPointAtComputeMatchesPackedZP) {
+#if defined(MLAS_TARGET_AMD64_IX86)
+  constexpr size_t BlkBitWidth = 4;
+  constexpr size_t M = 1;
+  constexpr size_t N = 32;
+  constexpr size_t K = 128;
+
+  for (const size_t BlkLen : {size_t{32}, size_t{64}}) {
+    if (!MlasIsQNBitGemmAvailable(BlkBitWidth, BlkLen, SQNBIT_CompInt8)) {
+      continue;
+    }
+
+    const size_t block_count_k = (K + BlkLen - 1) / BlkLen;
+    size_t b_data_bytes = 0, b_scale_count = 0, b_zp_bytes = 0;
+    MlasBlockwiseQuantizedBufferSizes<BlkBitWidth>(
+        static_cast<int>(BlkLen), /*columnwise=*/true, static_cast<int>(K), static_cast<int>(N),
+        b_data_bytes, b_scale_count, &b_zp_bytes);
+
+    std::vector<float> A(M * K);
+    for (size_t i = 0; i < A.size(); ++i) {
+      A[i] = 0.5f + 0.01f * static_cast<float>((i * 7) % 19);
+    }
+
+    std::vector<uint8_t> quant_b(b_data_bytes);
+    for (size_t i = 0; i < quant_b.size(); ++i) {
+      quant_b[i] = static_cast<uint8_t>(((i * 5) & 0x0F) | ((((i * 3 + 1) & 0x0F)) << 4));
+    }
+
+    std::vector<float> scales(b_scale_count);
+    for (size_t i = 0; i < scales.size(); ++i) {
+      scales[i] = 0.1f + 0.02f * static_cast<float>(i % 7);
+    }
+
+    // Use asymmetric zero-points far from the symmetric default (8) so any erroneous
+    // symmetric fast-path dispatch produces a large error.
+    std::vector<uint8_t> zps(b_zp_bytes, 0x22u);
+
+    const size_t packed_size = MlasQNBitGemmPackQuantBDataSize(
+        N, K, BlkBitWidth, BlkLen, /*HasZeroPoint=*/true, SQNBIT_CompInt8, nullptr);
+    ASSERT_GT(packed_size, size_t{0});
+
+    const size_t workspace_size = MlasQNBitGemmBatchWorkspaceSize(
+        M, N, K, 1, BlkBitWidth, BlkLen, /*HasZeroPoint=*/true, SQNBIT_CompInt8, nullptr);
+    std::vector<std::byte> workspace(workspace_size);
+
+    for (bool staged_pack : {false, true}) {
+      std::vector<std::byte> packed_b(packed_size, std::byte{0xFF});
+      if (!staged_pack) {
+        MlasQNBitGemmPackQuantBData(
+            N, K, BlkBitWidth, BlkLen, SQNBIT_CompInt8,
+            quant_b.data(), packed_b.data(), scales.data(), /*HasZeroPoint=*/true, zps.data(),
+            nullptr, nullptr);
+      } else {
+        MlasQNBitGemmPackQuantBData(
+            N, K, BlkBitWidth, BlkLen, SQNBIT_CompInt8,
+            quant_b.data(), packed_b.data(), nullptr, /*HasZeroPoint=*/true, nullptr,
+            nullptr, nullptr);
+        MlasQNBitGemmPackQuantBData(
+            N, K, BlkBitWidth, BlkLen, SQNBIT_CompInt8,
+            nullptr, packed_b.data(), scales.data(), /*HasZeroPoint=*/true, nullptr,
+            nullptr, nullptr);
+        MlasQNBitGemmPackQuantBData(
+            N, K, BlkBitWidth, BlkLen, SQNBIT_CompInt8,
+            nullptr, packed_b.data(), nullptr, /*HasZeroPoint=*/true, zps.data(),
+            nullptr, nullptr);
+      }
+
+      std::vector<float> c_with_zp(M * N, 0.0f);
+      MLAS_QNBIT_GEMM_DATA_PARAMS<float> params_with_zp{};
+      params_with_zp.A = A.data();
+      params_with_zp.lda = K;
+      params_with_zp.QuantBDataWorkspace = packed_b.data();
+      params_with_zp.PackedQuantBData = packed_b.data();
+      params_with_zp.QuantBScale = scales.data();
+      params_with_zp.QuantBZeroPoint = zps.data();
+      params_with_zp.C = c_with_zp.data();
+      params_with_zp.ldc = N;
+      MlasQNBitGemmBatch(M, N, K, 1, BlkBitWidth, BlkLen, SQNBIT_CompInt8,
+                         &params_with_zp, workspace.data(), nullptr, nullptr);
+
+      std::vector<float> c_null_zp(M * N, 0.0f);
+      MLAS_QNBIT_GEMM_DATA_PARAMS<float> params_null_zp = params_with_zp;
+      params_null_zp.QuantBZeroPoint = nullptr;
+      params_null_zp.C = c_null_zp.data();
+      MlasQNBitGemmBatch(M, N, K, 1, BlkBitWidth, BlkLen, SQNBIT_CompInt8,
+                         &params_null_zp, workspace.data(), nullptr, nullptr);
+
+      for (size_t n = 0; n < N; ++n) {
+        EXPECT_NEAR(c_null_zp[n], c_with_zp[n], 1e-4f)
+            << "BlkLen=" << BlkLen << " staged_pack=" << staged_pack << " n=" << n
+            << " block_count_k=" << block_count_k;
+      }
+    }
+  }
+#else
+  GTEST_SKIP() << "x64 CompInt8 packed symmetric flag test only applies to AMD64/x86.";
+#endif
+}
+
 TEST(SQNBitGemmKleidiAIValidation, ZeroMOrNIsNoOp) {
 #if defined(MLAS_TARGET_ARM64) && defined(USE_KLEIDIAI)
   constexpr size_t BlkBitWidth = 4;

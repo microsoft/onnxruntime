@@ -356,6 +356,7 @@ struct PerGemmQuantAWorkspace {
     float* BlockSum;          // NxBlockCountK
     void* PerGemmWorkspace_;  // memory for above data
     size_t M_, BlockCountK_, BlkLen_;
+    bool PackedQuantBIsSymmetric = false;
 };
 
 void MLASCALL
@@ -997,34 +998,26 @@ SQ4BitGemm_CompInt8(
         else if (GetMlasPlatform().QNBitGemmDispatch->SQ4BitGemmKernel_BlkSum_CompInt8 != nullptr)
         {
             const float* b_blk_sum = QuantBBlkSum + n * k_blks;
-            if (to_fp16) {
-                // fp16 output and a post-processor are never set together by the operator, so the
-                // fp32-branch post-processing does not apply here; assert rather than silently
-                // drop it.
-                assert(DataParams->PostProcessor == nullptr);
-                StripCToFp16(
-                    [&](float* c_out, size_t c_out_ldc) {
-                        GetMlasPlatform().QNBitGemmDispatch->SQ4BitGemmKernel_BlkSum_CompInt8(
-                            BlkLen,
-                            QuantA,
-                            QuantAScale,
-                            b_col,
-                            b_col_scale,
-                            b_col_zp,
-                            c_out,
-                            RangeCountM,
-                            CountN,
-                            K,
-                            k_blks,
-                            bias,
-                            c_out_ldc,
-                            ABlockSum,
-                            b_blk_sum
-                        );
-                    },
-                    CFp16 + n, RangeCountM, CountN, ldc
-                );
-            } else {
+            const auto m1_sym_kernel =
+                (RangeCountM == 1 && per_gemm_quant_a_workspace->PackedQuantBIsSymmetric)
+                    ? GetMlasPlatform().QNBitGemmDispatch->SQ4BitGemmM1SymKernel_CompInt8
+                    : nullptr;
+            auto run_blk_sum_kernel = [&](float* c_out, size_t c_out_ldc) {
+                if (m1_sym_kernel != nullptr &&
+                    m1_sym_kernel(
+                        BlkLen,
+                        QuantA,
+                        QuantAScale,
+                        ABlockSum,
+                        b_col,
+                        b_col_scale,
+                        c_out,
+                        CountN,
+                        k_blks,
+                        bias
+                    )) {
+                    return;
+                }
                 GetMlasPlatform().QNBitGemmDispatch->SQ4BitGemmKernel_BlkSum_CompInt8(
                     BlkLen,
                     QuantA,
@@ -1032,16 +1025,25 @@ SQ4BitGemm_CompInt8(
                     b_col,
                     b_col_scale,
                     b_col_zp,
-                    c_blk,
+                    c_out,
                     RangeCountM,
                     CountN,
                     K,
                     k_blks,
                     bias,
-                    ldc,
+                    c_out_ldc,
                     ABlockSum,
                     b_blk_sum
                 );
+            };
+            if (to_fp16) {
+                // fp16 output and a post-processor are never set together by the operator, so the
+                // fp32-branch post-processing does not apply here; assert rather than silently
+                // drop it.
+                assert(DataParams->PostProcessor == nullptr);
+                StripCToFp16(run_blk_sum_kernel, CFp16 + n, RangeCountM, CountN, ldc);
+            } else {
+                run_blk_sum_kernel(c_blk, ldc);
                 if (DataParams->PostProcessor != nullptr) {
                     DataParams->PostProcessor->Process(
                         DataParams->C, RangeStartM, RangeStartN + n,
@@ -1348,7 +1350,23 @@ InitializeWorkspace_CompInt8<float>(
     const size_t BlockCountK = MlasDivRoundup(K, BlkLen);
     const size_t QuantAStride = BlockCountK * Q8BlkSize(BlkLen);
 
-    // TODO: try parallel on BatchN * M threads because BatchN is usually 1.
+    const size_t total_rows = BatchN * M;
+    if (total_rows == 0) {
+        return;
+    }
+    const size_t max_threads = static_cast<size_t>(MlasGetMaximumThreadCount(ThreadPool));
+    // Retain the previous BatchN task count below the row-splitting threshold, and
+    // parallelize across BatchN * M rows above it when there is enough work to amortize dispatch.
+    const size_t num_tasks = (total_rows >= 16 && max_threads > 1) ? std::min(total_rows, max_threads) : BatchN;
+    const size_t rows_per_task = total_rows / num_tasks;
+    const size_t remainder_rows = total_rows % num_tasks;
+    auto task_row_range = [rows_per_task, remainder_rows](ptrdiff_t tid) {
+        const size_t t = static_cast<size_t>(tid);
+        const size_t row_begin = t * rows_per_task + std::min(t, remainder_rows);
+        const size_t row_end = row_begin + rows_per_task + (t < remainder_rows ? 1 : 0);
+        return std::pair<size_t, size_t>{row_begin, row_end};
+    };
+
     // TODO(hasesh): The (BlkBitWidth x A-layout x A-signedness) matrix below is
     // resolved by a hand-rolled cascade because the dispatch exposes both an
     // interleaved-scale (W4-style) and a separate-scale (W8-style) quantize fn,
@@ -1367,16 +1385,16 @@ InitializeWorkspace_CompInt8<float>(
         // W8), force W2 down the W8-compatible branch.
         const bool prefer_compute_blksum = (BlkBitWidth == 2);
         if (QuantizeARow && !prefer_compute_blksum) {
-            MlasTrySimpleParallel(ThreadPool, BatchN, [&](ptrdiff_t gemm_idx) {
-                const auto& data = DataParams[gemm_idx];
-
-                const float* ARowPtr = data.A;
-                std::byte* QuantARowPtr = static_cast<std::byte*>(Workspace) + gemm_idx * PerGemmWorkspaceStride;
-                for (size_t m = 0; m < M; ++m) {
+            MlasTrySimpleParallel(ThreadPool, static_cast<ptrdiff_t>(num_tasks), [&](ptrdiff_t tid) {
+                const auto [row_begin, row_end] = task_row_range(tid);
+                for (size_t row = row_begin; row < row_end; ++row) {
+                    const size_t gemm_idx = row / M;
+                    const size_t m = row % M;
+                    const auto& data = DataParams[gemm_idx];
+                    const float* ARowPtr = data.A + m * data.lda;
+                    std::byte* QuantARowPtr =
+                        static_cast<std::byte*>(Workspace) + gemm_idx * PerGemmWorkspaceStride + m * QuantAStride;
                     QuantizeARow(BlkLen, ARowPtr, K, QuantARowPtr);
-
-                    ARowPtr += data.lda;
-                    QuantARowPtr += QuantAStride;
                 }
             });
         } else if (QuantizeARow2) {
@@ -1388,55 +1406,47 @@ InitializeWorkspace_CompInt8<float>(
                 (BlkBitWidth == 2 && GetMlasPlatform().QNBitGemmDispatch->QuantizeARowComputeBlkSum_CompInt8_W2 != nullptr)
                     ? GetMlasPlatform().QNBitGemmDispatch->QuantizeARowComputeBlkSum_CompInt8_W2
                     : QuantizeARow2;
-            MlasTrySimpleParallel(ThreadPool, BatchN, [&](ptrdiff_t gemm_idx) {
-                const auto& data = DataParams[gemm_idx];
-                const float* ARowPtr = data.A;
-                const MLAS_FP16* AFp16RowPtr = data.AFp16;
-                const bool quant_from_fp16 = AFp16RowPtr != nullptr && QuantizeARow2Fp16 != nullptr;
+            MlasTrySimpleParallel(ThreadPool, static_cast<ptrdiff_t>(num_tasks), [&](ptrdiff_t tid) {
+                const auto [row_begin, row_end] = task_row_range(tid);
+                for (size_t row = row_begin; row < row_end; ++row) {
+                    const size_t gemm_idx = row / M;
+                    const size_t m = row % M;
+                    const auto& data = DataParams[gemm_idx];
+                    const bool quant_from_fp16 = data.AFp16 != nullptr && QuantizeARow2Fp16 != nullptr;
 
-                void* PerGemmWorkspace = static_cast<std::byte*>(Workspace) + gemm_idx * PerGemmWorkspaceStride;
-                PerGemmQuantAWorkspace quant_a_data(PerGemmWorkspace, M, BlockCountK, BlkLen);
-                std::byte* QuantARowPtr = quant_a_data.QuantData;
-                float* QuantARowScalePtr = quant_a_data.QuantScale;
-                float* QuantARowBlkSum = quant_a_data.BlockSum;
-                for (size_t m = 0; m < M; ++m) {
+                    void* PerGemmWorkspace = static_cast<std::byte*>(Workspace) + gemm_idx * PerGemmWorkspaceStride;
+                    PerGemmQuantAWorkspace quant_a_data(PerGemmWorkspace, M, BlockCountK, BlkLen);
+                    std::byte* QuantARowPtr = quant_a_data.QuantData + m * BlockCountK * BlkLen;
+                    float* QuantARowScalePtr = quant_a_data.QuantScale + m * BlockCountK;
+                    float* QuantARowBlkSum = quant_a_data.BlockSum + m * BlockCountK;
                     if (quant_from_fp16) {
-                        QuantizeARow2Fp16(BlkLen, AFp16RowPtr, K, QuantARowPtr, QuantARowScalePtr, QuantARowBlkSum);
-                        AFp16RowPtr += data.lda;
+                        QuantizeARow2Fp16(BlkLen, data.AFp16 + m * data.lda, K, QuantARowPtr, QuantARowScalePtr, QuantARowBlkSum);
                     } else {
-                        QuantizeARow2_W2(BlkLen, ARowPtr, K, QuantARowPtr, QuantARowScalePtr, QuantARowBlkSum);
-                        ARowPtr += data.lda;
+                        QuantizeARow2_W2(BlkLen, data.A + m * data.lda, K, QuantARowPtr, QuantARowScalePtr, QuantARowBlkSum);
                     }
-                    QuantARowPtr += BlockCountK * BlkLen;
-                    QuantARowScalePtr += BlockCountK;
-                    QuantARowBlkSum += BlockCountK;
                 }
             });
         }
     } else if (BlkBitWidth == 8) {
         if (QuantizeARow2) {
-            MlasTrySimpleParallel(ThreadPool, BatchN, [&](ptrdiff_t gemm_idx) {
-                const auto& data = DataParams[gemm_idx];
-                const float* ARowPtr = data.A;
-                const MLAS_FP16* AFp16RowPtr = data.AFp16;
-                const bool quant_from_fp16 = AFp16RowPtr != nullptr && QuantizeARow2Fp16 != nullptr;
+            MlasTrySimpleParallel(ThreadPool, static_cast<ptrdiff_t>(num_tasks), [&](ptrdiff_t tid) {
+                const auto [row_begin, row_end] = task_row_range(tid);
+                for (size_t row = row_begin; row < row_end; ++row) {
+                    const size_t gemm_idx = row / M;
+                    const size_t m = row % M;
+                    const auto& data = DataParams[gemm_idx];
+                    const bool quant_from_fp16 = data.AFp16 != nullptr && QuantizeARow2Fp16 != nullptr;
 
-                void* PerGemmWorkspace = static_cast<std::byte*>(Workspace) + gemm_idx * PerGemmWorkspaceStride;
-                PerGemmQuantAWorkspace quant_a_data(PerGemmWorkspace, M, BlockCountK, BlkLen);
-                std::byte* QuantARowPtr = quant_a_data.QuantData;
-                float* QuantARowScalePtr = quant_a_data.QuantScale;
-                float* QuantARowBlkSum = quant_a_data.BlockSum;
-                for (size_t m = 0; m < M; ++m) {
+                    void* PerGemmWorkspace = static_cast<std::byte*>(Workspace) + gemm_idx * PerGemmWorkspaceStride;
+                    PerGemmQuantAWorkspace quant_a_data(PerGemmWorkspace, M, BlockCountK, BlkLen);
+                    std::byte* QuantARowPtr = quant_a_data.QuantData + m * BlockCountK * BlkLen;
+                    float* QuantARowScalePtr = quant_a_data.QuantScale + m * BlockCountK;
+                    float* QuantARowBlkSum = quant_a_data.BlockSum + m * BlockCountK;
                     if (quant_from_fp16) {
-                        QuantizeARow2Fp16(BlkLen, AFp16RowPtr, K, QuantARowPtr, QuantARowScalePtr, QuantARowBlkSum);
-                        AFp16RowPtr += data.lda;
+                        QuantizeARow2Fp16(BlkLen, data.AFp16 + m * data.lda, K, QuantARowPtr, QuantARowScalePtr, QuantARowBlkSum);
                     } else {
-                        QuantizeARow2(BlkLen, ARowPtr, K, QuantARowPtr, QuantARowScalePtr, QuantARowBlkSum);
-                        ARowPtr += data.lda;
+                        QuantizeARow2(BlkLen, data.A + m * data.lda, K, QuantARowPtr, QuantARowScalePtr, QuantARowBlkSum);
                     }
-                    QuantARowPtr += BlockCountK * BlkLen;
-                    QuantARowScalePtr += BlockCountK;
-                    QuantARowBlkSum += BlockCountK;
                 }
             });
         }
@@ -1607,6 +1617,9 @@ MlasQNBitGemmBatch(
                 const_cast<MLAS_QNBIT_GEMM_DATA_PARAMS<T>*>(Data)->QuantBBlkSum = packed_quant_b.QuantBBlkSum;
                 const_cast<MLAS_QNBIT_GEMM_DATA_PARAMS<T>*>(Data)->QuantBScale = packed_quant_b.PackedQuantBScale;
                 PerGemmQuantAWorkspace per_gemm_quant_a_workspace(PerGemmWorkspace, M, BlockCountK, BlkLen);
+                per_gemm_quant_a_workspace.PackedQuantBIsSymmetric =
+                    packed_quant_b.PackedQuantBSymmetricFlag != nullptr &&
+                    (*packed_quant_b.PackedQuantBSymmetricFlag == 1);
                 ComputeOperation(BlkLen, K, Data, &per_gemm_quant_a_workspace, 0, M, 0, N, BackendKernelSelectorConfig);
             } else if (Variant == SQ8BitGemmVariant_CompInt8 && GetMlasPlatform().QNBitGemmDispatch->SQ8BitGemmKernel_BlkSum_CompInt8 != nullptr) {
                 PackedQuantBDataStruct<T, 8> packed_quant_b(const_cast<void*>(Data->QuantBDataWorkspace), N, BlockCountK, BlkLen, GetMlasPlatform().ArmNeonIsQuantActivationsUnsigned);
@@ -1696,6 +1709,9 @@ MlasQNBitGemmBatch(
             const_cast<MLAS_QNBIT_GEMM_DATA_PARAMS<T>*>(Data)->QuantBScale = packed_quant_b.PackedQuantBScale;
 
             PerGemmQuantAWorkspace per_gemm_quant_a_workspace(PerGemmWorkspace, M, BlockCountK, BlkLen);
+            per_gemm_quant_a_workspace.PackedQuantBIsSymmetric =
+                packed_quant_b.PackedQuantBSymmetricFlag != nullptr &&
+                (*packed_quant_b.PackedQuantBSymmetricFlag == 1);
             ComputeOperation(BlkLen, K, Data, &per_gemm_quant_a_workspace, RangeStartM, RangeCountM, RangeStartN, RangeCountN, BackendKernelSelectorConfig);
         } else if (Variant == SQ8BitGemmVariant_CompInt8 && GetMlasPlatform().QNBitGemmDispatch->SQ8BitGemmKernel_BlkSum_CompInt8 != nullptr) {
             PackedQuantBDataStruct<T, 8> packed_quant_b(const_cast<void*>(Data->QuantBDataWorkspace), N, BlockCountK, BlkLen, GetMlasPlatform().ArmNeonIsQuantActivationsUnsigned);

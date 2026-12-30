@@ -207,6 +207,51 @@ SQ4BitGemmM1Kernel_CompInt8_avx512vnni(
     }
 }
 
+static bool
+SQ4BitGemmM1SymKernel_CompInt8_avx512vnni(
+    const size_t BlkLen,
+    const std::byte* QuantA,
+    const float* QuantAScale,
+    const float* ABlockSum,
+    const std::byte* QuantBData,
+    const float* QuantBScale,
+    float* C,
+    size_t CountN,
+    size_t BlockCountK,
+    const float* Bias
+)
+{
+    if (BlkLen == 64) {
+        Q4Int8GemmM1SymBlkLen64Avx512Vnni(
+            QuantA,
+            QuantAScale,
+            ABlockSum,
+            QuantBData,
+            QuantBScale,
+            C,
+            CountN,
+            BlockCountK,
+            Bias
+        );
+        return true;
+    }
+    if (BlkLen == 32) {
+        Q4Int8GemmM1SymBlkLen32Avx512Vnni(
+            QuantA,
+            QuantAScale,
+            ABlockSum,
+            QuantBData,
+            QuantBScale,
+            C,
+            CountN,
+            BlockCountK,
+            Bias
+        );
+        return true;
+    }
+    return false;
+}
+
 MLAS_FORCEINLINE
 size_t
 SQ4BitGemmKernel_BlkSum_CompInt8_avx512vnni(
@@ -487,6 +532,7 @@ const MLAS_QNBIT_GEMM_DISPATCH MlasSQNBitGemmDispatchAvx512vnni = []() {
     d.SQ4BitBlkDequantBForSgemm_CompFp32 = Q4BitBlkDequantBForSgemm_CompFp32_avx2;
 
     d.SQ4BitGemmKernel_BlkSum_CompInt8 = SQ4BitGemmKernel_BlkSum_CompInt8_avx512vnni;
+    d.SQ4BitGemmM1SymKernel_CompInt8 = SQ4BitGemmM1SymKernel_CompInt8_avx512vnni;
     d.SQ8BitGemmKernel_BlkSum_CompInt8 = SQ8BitGemmKernel_BlkSum_CompInt8_avx512vnni;
     d.QuantizeARowComputeBlkSum_CompInt8 = QuantizeARow_CompInt8_avx512;
     d.QuantizeARowComputeBlkSum_CompInt8_Fp16 = QuantizeARow_CompInt8_Fp16_avx512;
