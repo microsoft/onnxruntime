@@ -1102,22 +1102,22 @@ bool QMoE::BuildOffloadDescriptors(const OpKernelInfo& op_kernel_info,
       fc2_s->Location().device.Type() == OrtDevice::CPU;
   if (input_slot_exists(4)) static_cast<void>(op_kernel_info.TryGetConstantInput(4, &fc1_b));
   if (input_slot_exists(7)) static_cast<void>(op_kernel_info.TryGetConstantInput(7, &fc2_b));
-  // MXFP4 relu2 with the schema N-packed layout ([E, K, N/2], E8M0 scales) is offloaded GPU-only: the offload
-  // FP4 GEMV reads the same N-packed bytes as the resident path, and there is no CPU cold path for it.
+  // MXFP4 relu2 with the schema N-packed layout ([E, K, N/2], E8M0 scales): the offload FP4 GEMV reads the same
+  // N-packed bytes as the resident path, prefill streams every cold expert to the GPU, and decode runs cold experts on
+  // the CPU (N-packed MXFP4 kernels) unless cpu_execution is disabled.
   const bool mxfp4_relu2_n_packed =
       quant_type_ == "fp4" && expert_weight_bits_ == 4 &&
       fc1_expert_weight_bits_ == 4 && fc2_expert_weight_bits_ == 4 && fc3_expert_weight_bits_ == 4 &&
       weights_prepacked_mode_ != 1 && block_size_ == 32 &&
       activation_type_ == onnxruntime::llm::kernels::cutlass_kernels::ActivationType::Relu2 &&
-      !input_slot_exists(4) && !input_slot_exists(7) &&
-      offload_policy_.cpu_execution == onnxruntime::moe_offload::CpuExecutionMode::kDisabled;
+      !input_slot_exists(4) && !input_slot_exists(7);
   if (quant_type_ == "nvfp4" || mxfp4_relu2_n_packed) {
     if (input_slot_exists(15)) static_cast<void>(op_kernel_info.TryGetConstantInput(15, &fc1_g));
     if (input_slot_exists(16)) static_cast<void>(op_kernel_info.TryGetConstantInput(16, &fc2_g));
   }
 
-  // Offload reads row-major NVFP4 bytes, SM80-prepacked INT4/INT2 bytes, raw INT3 bytes, or (GPU-only, relu2)
-  // N-packed MXFP4 bytes. Other weights_prepacked modes would change how the same initializer bytes are interpreted.
+  // Offload reads row-major NVFP4 bytes, SM80-prepacked INT4/INT2 bytes, raw INT3 bytes, or relu2 N-packed MXFP4
+  // bytes. Other weights_prepacked modes would change how the same initializer bytes are interpreted.
   const bool int4_sm80_prepacked =
       (quant_type_ == "int" && expert_weight_bits_ == 4 &&
        fc1_expert_weight_bits_ == 4 && fc2_expert_weight_bits_ == 4 && fc3_expert_weight_bits_ == 4 &&
@@ -1230,7 +1230,7 @@ bool QMoE::BuildOffloadDescriptors(const OpKernelInfo& op_kernel_info,
                 " (expected 'nvfp4' with weights_prepacked=1, prepacked 'int' INT4 with weights_prepacked=1 and block_size=32, "
                 "prepacked 'int' INT2 with weights_prepacked=1 and block_size in {32,64,128}, "
                 "or raw 'int' INT3 with weights_prepacked=0 and block_size in {32,64,128}, "
-                "or N-packed relu2 'fp4' MXFP4 with block_size=32, no biases and cpu_execution=disabled)",
+                "or N-packed relu2 'fp4' MXFP4 with block_size=32 and no biases)",
                 ", int4_sm80_prepacked=", int4_sm80_prepacked, ", int3_raw=", int3_raw,
                 ", mxfp4_relu2_n_packed=", mxfp4_relu2_n_packed,
                 ", int2_sm80_prepacked=", int2_sm80_prepacked,
@@ -1300,7 +1300,10 @@ bool QMoE::BuildOffloadDescriptors(const OpKernelInfo& op_kernel_info,
   offload_capabilities_.supports_full_gpu_resident = true;
   offload_capabilities_.supports_hybrid_doorbell_decode = true;
   offload_capabilities_.supports_gpu_streaming_prefill = true;
-  offload_capabilities_.supports_file_backed_bounded_host_cache = true;
+  // The relu2 CPU kernels read the bank tensors in place; they do not run from bounded host cache blocks.
+  offload_capabilities_.supports_file_backed_bounded_host_cache =
+      !mxfp4_relu2_n_packed ||
+      offload_policy_.cpu_execution == onnxruntime::moe_offload::CpuExecutionMode::kDisabled;
   offload_capabilities_.supports_cuda_graph_capture = true;
   offload_capabilities_.decode_kernel_skips_negative_slots = true;
   offload_capabilities_.source_bytes_per_expert = raw_slot_bytes;

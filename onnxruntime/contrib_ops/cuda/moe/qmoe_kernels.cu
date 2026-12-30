@@ -2784,7 +2784,8 @@ __device__ __forceinline__ float DecodeFp4E2M1(uint8_t code) {
 }
 
 __device__ __forceinline__ float DecodeUE8M0(uint8_t code) {
-  return code == 0 ? 0.0f : exp2f(static_cast<int>(code) - 127);
+  // MX spec: code 0 is 2^-127 and 255 is NaN.
+  return code == 255 ? __uint_as_float(0x7fc00000u) : exp2f(static_cast<int>(code) - 127);
 }
 
 template <bool NativeDecode = false>

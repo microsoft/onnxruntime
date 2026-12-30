@@ -257,6 +257,84 @@ class TestNemoChonkCudaOps(unittest.TestCase):
                 self.assertEqual(counts[t], len(expected))
                 np.testing.assert_array_equal(selected[t], expected + [-1] * (topk - len(expected)))
 
+    def test_packed_dsa_indexer_tensor_core_pass(self):
+        # A pass of at least 16 queries scores on the tensor cores. Integer-valued inputs keep every score exact in any
+        # summation order, so the selection must match the reference exactly, ties (earliest position wins) included.
+        # The packed batch mixes requests within a CTA, crosses state_capacity and ends with a short scalar pass.
+        head_size, capacity, topk, scale = 128, 640, 8, 0.5
+        cu = np.array([0, 37, 40, 75], dtype=np.int32)
+        past = np.array([620, 2, 0], dtype=np.int32)
+        batch, tokens = 3, 75
+        rng = np.random.default_rng(7)
+        f32, i32 = TensorProto.FLOAT, TensorProto.INT32
+        for elem_type in (TensorProto.FLOAT16, TensorProto.BFLOAT16):
+            for num_heads in (1, 2, 4, 8):
+                key_state = rng.integers(-3, 4, (batch, capacity, head_size)).astype(np.float32)
+                key = rng.integers(-3, 4, (tokens, head_size)).astype(np.float32)
+                query = rng.integers(-3, 4, (tokens, num_heads * head_size)).astype(np.float32)
+                head_weights = rng.choice([0.25, 0.5, 1.0, 2.0], (tokens, num_heads)).astype(np.float32)
+                nodes = [helper.make_node("Cast", [n], [n + "_t"], to=elem_type) for n in ("Q", "K", "W", "KS")]
+                nodes.append(
+                    helper.make_node(
+                        "PackedDsaIndexer",
+                        ["Q_t", "K_t", "W_t", "CU", "PAST", "KS_t"],
+                        ["SEL", "CNT", "KS_OUT_t"],
+                        domain="com.microsoft",
+                        index_topk=topk,
+                        state_capacity=capacity,
+                        scale=scale,
+                    )
+                )
+                nodes.append(helper.make_node("Cast", ["KS_OUT_t"], ["KS_OUT"], to=f32))
+                graph = helper.make_graph(
+                    nodes,
+                    "dsa_tc",
+                    [
+                        helper.make_tensor_value_info("Q", f32, [tokens, num_heads * head_size]),
+                        helper.make_tensor_value_info("K", f32, [tokens, head_size]),
+                        helper.make_tensor_value_info("W", f32, [tokens, num_heads]),
+                        helper.make_tensor_value_info("CU", i32, [batch + 1]),
+                        helper.make_tensor_value_info("PAST", i32, [batch]),
+                        helper.make_tensor_value_info("KS", f32, [batch, capacity, head_size]),
+                    ],
+                    [
+                        helper.make_tensor_value_info("SEL", i32, [tokens, topk]),
+                        helper.make_tensor_value_info("CNT", i32, [tokens]),
+                        helper.make_tensor_value_info("KS_OUT", f32, [batch, capacity, head_size]),
+                    ],
+                )
+                model = helper.make_model(
+                    graph,
+                    opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.microsoft", 1)],
+                    ir_version=8,
+                )
+                sess = ort.InferenceSession(model.SerializeToString(), providers=["CUDAExecutionProvider"])
+                feeds = {"Q": query, "K": key, "W": head_weights, "CU": cu, "PAST": past, "KS": key_state}
+                selected, counts, key_state_out = sess.run(None, feeds)
+
+                expected_state = key_state.copy()
+                positions, requests = [], []
+                for b in range(batch):
+                    for i in range(cu[b + 1] - cu[b]):
+                        pos = past[b] + i
+                        positions.append(pos)
+                        requests.append(b)
+                        if pos < capacity:
+                            expected_state[b, pos] = key[cu[b] + i]
+                with self.subTest(elem_type=elem_type, num_heads=num_heads):
+                    np.testing.assert_array_equal(key_state_out, expected_state)
+                for t, (pos, b) in enumerate(zip(positions, requests, strict=True)):
+                    visible = min(pos + 1, capacity)
+                    if visible <= topk:
+                        expected = list(range(visible))
+                    else:
+                        dots = query[t].reshape(num_heads, head_size) @ expected_state[b, :visible].T
+                        scores = scale * (head_weights[t][:, None] * np.maximum(dots, 0)).sum(axis=0)
+                        expected = sorted(np.lexsort((np.arange(visible), -scores))[:topk].tolist())
+                    with self.subTest(elem_type=elem_type, num_heads=num_heads, token=t):
+                        self.assertEqual(counts[t], len(expected))
+                        np.testing.assert_array_equal(selected[t], expected + [-1] * (topk - len(expected)))
+
 
 if __name__ == "__main__":
     unittest.main()

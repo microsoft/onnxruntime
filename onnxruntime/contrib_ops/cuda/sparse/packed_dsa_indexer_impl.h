@@ -26,6 +26,8 @@ struct PackedDsaIndexerParams {
   int query_chunk = 0;
   bool fp8_round = false;
   float scale = 1.0f;
+  // Tensor-core scoring requires sm_80+; below it every pass uses the scalar kernel.
+  int sm_major = 0;
 };
 
 // Floats of score scratch and int32 of per-token position scratch the launcher needs.

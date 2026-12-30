@@ -146,6 +146,7 @@ Status PackedDsaIndexer<T>::ComputeInternal(OpKernelContext* context) const {
       std::max<int64_t>(1, std::min<int64_t>(params.query_chunk, kMaxScoreFloats / params.score_stride)));
   params.fp8_round = fp8_round_;
   params.scale = scale_;
+  params.sm_major = GetDeviceProp().major;
 
   auto query_scratch = GetScratchBuffer<CudaT>(static_cast<size_t>(total_tokens * num_heads * head_size),
                                                GetComputeStream(context));

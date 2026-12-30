@@ -129,6 +129,16 @@ void launch_moe_gemv_fp4_symmetric(
 // must directly follow the fused-SwiGLU launch below on the same stream and may only read that kernel's output after
 // its own griddepcontrol.wait (see MoeGemvFp4DecodeKernel).
 
+// The raw N-packed GEMV of launch_moe_gemv_fp4_symmetric (raw_n_packed, schema [E, K, N/2] weights) where expanded
+// row r reads activation row permuted_row_to_source_row[r] % num_rows of `act`: routes read their token's row in
+// place instead of a gathered copy. Rows whose expert is negative are skipped and their output is left unwritten.
+template <typename T>
+void launch_moe_gemv_fp4_raw_n_packed_rows(const T* act, const uint8_t* weight, const uint8_t* raw_block_scales,
+                                           const float* raw_global_scales, T* out, const int* permuted_row_to_expert,
+                                           int num_experts, int64_t expanded_num_rows, int64_t n, int64_t k,
+                                           int group_size, const int* permuted_row_to_source_row, int64_t num_rows,
+                                           int sm, cudaStream_t stream);
+
 // Launches the MXFP4 MoE GEMV and fuses interleaved SwiGLU activation.
 //   weight/scales/bias use raw FC1 output width n = 2 * inter_size
 //   out is post-activation [expanded_num_rows, inter_size]
