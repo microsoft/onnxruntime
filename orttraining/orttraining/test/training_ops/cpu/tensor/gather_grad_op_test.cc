@@ -172,6 +172,29 @@ TEST(GatherGradOpTest, GatherGrad_negative_indices) {
   test.Run();
 }
 
+TEST(GatherGradOpTest, PositiveAndNegativeAliases) {
+  OpTester test("GatherGrad", 1, kMSDomain);
+  test.AddAttribute<int64_t>("axis", 0LL);
+  test.AddInput<int64_t>("shape", {2}, {3, 4});
+  test.AddInput<int32_t>("indices", {2}, {-1, 2});
+  test.AddInput<float>("grad", {2, 4}, {1, 2, 3, 4, 5, 6, 7, 8});
+  test.AddOutput<float>("output", {3, 4}, {0, 0, 0, 0, 0, 0, 0, 0, 6, 8, 10, 12});
+  test.Run();
+}
+
+TEST(GatherGradOpTest, PositiveAndNegativeAliasesWithPartialSums) {
+  // A run longer than 32 indices takes the partial sums path on CUDA.
+  std::vector<int64_t> indices(34, -1);
+  indices.back() = 2;
+  OpTester test("GatherGrad", 1, kMSDomain);
+  test.AddAttribute<int64_t>("axis", 0LL);
+  test.AddInput<int64_t>("shape", {2}, {3, 1});
+  test.AddInput<int64_t>("indices", {34}, indices);
+  test.AddInput<float>("grad", {34, 1}, std::vector<float>(34, 1.0f));
+  test.AddOutput<float>("output", {3, 1}, {0, 0, 34});
+  test.Run();
+}
+
 TEST(GatherGradOpTest, Gather_axis1_float_impl2) {
   RunGatherGradTestWithRandomData<float>(1, {3, 4}, {6, 128});
 }

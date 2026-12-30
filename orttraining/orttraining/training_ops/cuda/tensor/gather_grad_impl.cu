@@ -4,6 +4,8 @@
 #pragma warning(disable : 4244)
 #endif
 
+#include <limits>
+
 #include "core/providers/cuda/cu_inc/cub.cuh"
 #include "orttraining/training_ops/cuda/tensor/gather_grad_impl.h"
 
@@ -36,10 +38,16 @@ using SegmentIndex_t = GatheredIndexIndex_t;
 
 constexpr GatheredIndexIndex_t kMaxPartialSegmentSize = 10;
 
-template <typename TInputIterator, typename TOutputIterator>
-__global__ void CopyKernel(TOutputIterator dst, TInputIterator src, int64_t length) {
+template <typename TIndex>
+__global__ void PrepareIndicesKernel(const TIndex* indices, TIndex* rows, TIndex* positions,
+                                     int64_t gather_dimension_size, GatheredIndexIndex_t length) {
   CALCULATE_ELEMENTWISE_INDEX_OR_EXIT(id, length);
-  dst[id] = src[id];
+  // Positive and negative aliases must form one segment so only one group writes each row.
+  const TIndex index = indices[id];
+  const int64_t row = index < 0 ? index + gather_dimension_size : index;
+  // On very large axes a row without a representable positive alias keeps its negative key.
+  rows[id] = row >= 0 && row <= std::numeric_limits<TIndex>::max() ? static_cast<TIndex>(row) : index;
+  positions[id] = static_cast<TIndex>(id);
 }
 
 // get sorted dX and dY indices, ordered by dX indices
@@ -49,32 +57,32 @@ void GetSortedIndices(
     const CudaScratchBufferAllocator& allocator,
     const TIndex* dX_indices,
     GatheredIndexIndex_t num_gathered_indices,
+    int64_t gather_dimension_size,
     IAllocatorUniquePtr<TIndex>& dX_indices_sorted_out,
     IAllocatorUniquePtr<TIndex>& dY_indices_sorted_out) {
-  auto dY_indices = allocator.GetScratchBuffer<TIndex>(num_gathered_indices);
-  CopyKernel<<<CeilDiv(num_gathered_indices, GridDim::maxThreadsPerBlock),
-               GridDim::maxThreadsPerBlock, 0, stream>>>(
-      dY_indices.get(), cub::CountingInputIterator<TIndex>{0}, num_gathered_indices);
-
-  auto dX_indices_sorted = allocator.GetScratchBuffer<TIndex>(num_gathered_indices);
-  auto dY_indices_sorted = allocator.GetScratchBuffer<TIndex>(num_gathered_indices);
+  // Both inputs are scratch buffers, so CUB can reuse them between radix passes.
+  IAllocatorUniquePtr<TIndex> rows[] = {allocator.GetScratchBuffer<TIndex>(num_gathered_indices),
+                                        allocator.GetScratchBuffer<TIndex>(num_gathered_indices)};
+  IAllocatorUniquePtr<TIndex> positions[] = {allocator.GetScratchBuffer<TIndex>(num_gathered_indices),
+                                             allocator.GetScratchBuffer<TIndex>(num_gathered_indices)};
+  cub::DoubleBuffer<TIndex> keys(rows[0].get(), rows[1].get());
+  cub::DoubleBuffer<TIndex> values(positions[0].get(), positions[1].get());
+  PrepareIndicesKernel<<<CeilDiv(num_gathered_indices, GridDim::maxThreadsPerBlock),
+                         GridDim::maxThreadsPerBlock, 0, stream>>>(
+      dX_indices, keys.Current(), values.Current(), gather_dimension_size, num_gathered_indices);
 
   size_t temp_storage_size_bytes = 0;
   CUDA_CALL_THROW(cub::DeviceRadixSort::SortPairs(
-      nullptr, temp_storage_size_bytes,
-      dX_indices, dX_indices_sorted.get(),
-      dY_indices.get(), dY_indices_sorted.get(),
+      nullptr, temp_storage_size_bytes, keys, values,
       num_gathered_indices, 0, sizeof(TIndex) * 8, stream));
 
   auto temp_storage = allocator.GetScratchBuffer<void>(temp_storage_size_bytes);
   CUDA_CALL_THROW(cub::DeviceRadixSort::SortPairs(
-      temp_storage.get(), temp_storage_size_bytes,
-      dX_indices, dX_indices_sorted.get(),
-      dY_indices.get(), dY_indices_sorted.get(),
+      temp_storage.get(), temp_storage_size_bytes, keys, values,
       num_gathered_indices, 0, sizeof(TIndex) * 8, stream));
 
-  dX_indices_sorted_out = std::move(dX_indices_sorted);
-  dY_indices_sorted_out = std::move(dY_indices_sorted);
+  dX_indices_sorted_out = std::move(rows[keys.selector]);
+  dY_indices_sorted_out = std::move(positions[values.selector]);
 }
 
 template <typename T>
@@ -113,7 +121,7 @@ __global__ void DirectSumKernel(
   if (idx < num_gathered_indices && (idx == 0 || dX_indices_sorted[idx] != dX_indices_sorted[idx - 1])) {
     do {
       // All index values are expected to be within bounds [-s, s-1] along axis of size s.
-      auto target_row = dX_indices_sorted[idx];
+      int64_t target_row = dX_indices_sorted[idx];
       if (target_row < 0) target_row += gather_dimension_size;
       for (int64_t batch_idx = 0; batch_idx < num_batches; ++batch_idx) {
         const auto gathered_element_idx_start =
@@ -298,7 +306,7 @@ __global__ void ComputeSegmentSumsAndScatterKernel(
                              gathered_element_id];
   }
 
-  auto target_row = dX_indices_sorted[segment_offsets[segment_id]];
+  int64_t target_row = dX_indices_sorted[segment_offsets[segment_id]];
   // All index values are expected to be within bounds [-s, s-1] along axis of size s.
   if (target_row < 0) target_row += gather_dimension_size;
   dX_data[batch_id * gather_dimension_size * num_gathered_per_index +
@@ -430,7 +438,7 @@ void Impl(
   GetSortedIndices(
       stream,
       allocator,
-      dX_indices, num_gathered_indices,
+      dX_indices, num_gathered_indices, gather_dimension_size,
       dX_indices_sorted, dY_indices_sorted);
 
   // get number of segments and segment counts
@@ -515,7 +523,7 @@ void Impl_Simplified(
   GetSortedIndices(
       stream,
       allocator,
-      dX_indices, num_gathered_indices,
+      dX_indices, num_gathered_indices, gather_dimension_size,
       dX_indices_sorted, dY_indices_sorted);
 
   dim3 block(GPU_WARP_SIZE_HOST, 4);
