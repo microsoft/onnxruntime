@@ -1401,6 +1401,12 @@ Routing between the native and weight-only paths is governed by `ORT_FP4_PREFILL
   dequant fallback (W4A16), keeping the latency-sensitive decode path off the extra activation-quant
   error.
 
+On the native path with a gated activation and `top_k > 1`, row tiles of 64 or more rows quantize every
+token once (`quantizeRowsNvfp4`) and copy the packed rows to the selected experts
+(`expandPackedNvfp4Rows`); all others quantize each routed copy in `expandInputRowsKernel`. Both give
+the same bits. With `ORT_ENABLE_QMOE_KERNEL_DEBUG_INFO=1` the native path reports
+`QuantizeOnceTiles=<n>/<row tiles>`, the number of row tiles that quantized every token once.
+
 `ORT_ENABLE_NVFP4_CUTLASS_GEMM=0` disables the native path entirely (all shapes route to
 GEMV/fallback). The parity test
 [test_qmoe_nvfp4_cuda.py](onnxruntime/test/python/transformers/test_qmoe_nvfp4_cuda.py) mirrors this

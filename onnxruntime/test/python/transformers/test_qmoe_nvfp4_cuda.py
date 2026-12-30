@@ -1509,6 +1509,60 @@ for idx, case in enumerate(json.loads(sys.argv[2])):
         if not cupti_available:
             self.skipTest("CUPTI is unavailable, so the test cannot verify that the persistent kernel ran")
 
+    def test_nvfp4_offline_row_major_gemv_persistent_pdl(self):
+        # Programmatic dependent launch only lets a kernel start before its predecessor ends, so the output bits agree
+        # with those of plain launches. The first case loads the kernels, which keeps them apart; in the next ones they
+        # overlap. The inputs change from case to case, so a kernel that reads too early finds other values in the
+        # scratch buffers.
+        if _cuda_sm() < 90:
+            self.skipTest("programmatic dependent launch requires SM90+")
+        shape = dict(inter_size=512, top_k=8, use_swiglu=True, use_bias=False)
+        cases = [
+            dict(shape, hidden_size=2048, num_experts=16, num_tokens=num_tokens, input_scale=input_scale)
+            for input_scale in (0.1, 0.05, 0.2)
+            for num_tokens in (2, 5, 8)
+        ]
+        # FC1 is launched this way only behind the fused routing kernel, which needs 256 or 512 experts.
+        cases.append(dict(shape, hidden_size=512, num_experts=256, num_tokens=8, input_scale=0.1))
+        runs = {
+            pdl: self._run_decode_gemv_subprocess(
+                TensorProto.BFLOAT16,
+                cases,
+                decode_mode=1,
+                extra_env={
+                    "ORT_NVFP4_TC_PERSISTENT": "1",
+                    "ORT_FP4_GEMV_FUSED_ROUTE": "1",
+                    "ORT_FP4_GEMV_PDL": pdl,
+                    "ORT_FP4_GEMV_FC1_PDL": pdl,
+                    # A kernel that expands the inputs between routing and FC1 would keep FC1 from starting early.
+                    "ORT_DISABLE_FP4_GEMV_SKIP_EXPAND": "0",
+                },
+            )
+            for pdl in ("1", "0")
+        }
+        cupti_available = runs["1"][0] and runs["0"][0]
+        for case, (_, kernels, output), (_, serial_kernels, serial_output) in zip(
+            cases, runs["1"][1], runs["0"][1], strict=True
+        ):
+            with self.subTest(**case):
+                if cupti_available:
+                    if not any("MoeGemvTcNvfp4" in name for name in kernels):
+                        self.skipTest("the build has no tensor-core NVFP4 kernel for this device")
+                    self.assertEqual(kernels, serial_kernels)
+                    # FC1 and FC2. The profiler can report mangled names.
+                    for fused_swiglu in (r"(<\s*true\b|ILb1E)", r"(<\s*false\b|ILb0E)"):
+                        pattern = "MoeGemvTcNvfp4PersistentKernel" + fused_swiglu
+                        self.assertTrue(any(re.search(pattern, name) for name in kernels), kernels)
+                self.assertEqual(output, serial_output)
+                if (
+                    cupti_available
+                    and case["num_experts"] == 256
+                    and not any("FusedSoftmaxTopKMaps256Kernel" in name for name in kernels)
+                ):
+                    self.skipTest("the build has no fused routing kernel for this device, so FC1 could not start early")
+        if not cupti_available:
+            self.skipTest("CUPTI is unavailable, so the test cannot verify that the persistent kernel ran")
+
     @parameterized.expand([(TensorProto.FLOAT16,), (TensorProto.BFLOAT16,)])
     def test_nvfp4_offline_row_major_decode_gemv_fc1_pdl(self, onnx_dtype):
         self._skip_if_no_fp4()
@@ -1797,6 +1851,32 @@ for idx, case in enumerate(json.loads(sys.argv[2])):
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not has_fp4_qmoe, reason="CUDA NVFP4 QMoE required")
 @pytest.mark.parametrize("onnx_dtype", [TensorProto.FLOAT16, TensorProto.BFLOAT16])
+def test_nvfp4_prompt_profiles_the_types_it_multiplies(onnx_dtype, capfd, monkeypatch):
+    # The tactic profiler sizes its buffers by these types. The native runner quantizes the activations to NVFP4 as well;
+    # the other devices dequantize the weights to the activation type.
+    monkeypatch.setenv("ORT_ENABLE_QMOE_KERNEL_DEBUG_INFO", "1")
+    monkeypatch.delenv("ORT_FORCE_DETERMINISTIC_MOE", raising=False)
+    num_tokens = 64
+    TestQMoENVFP4()._run_nvfp4_moe_test(
+        hidden_size=64,
+        inter_size=64,
+        num_experts=4,
+        top_k=2,
+        num_tokens=num_tokens,
+        onnx_dtype=onnx_dtype,
+        use_swiglu=True,
+    )
+    diagnostics = capfd.readouterr().out
+    assert "Route=grouped_moe" in diagnostics
+    profiled = "fp16" if onnx_dtype == TensorProto.FLOAT16 else "bf16"
+    if _routes_native_fp4_prefill(num_tokens):
+        profiled = "fp4"
+    gemms = re.findall(r"dtype=(\w+) wtype=(\w+) gemm_type=(\d)", diagnostics)
+    assert gemms == [(profiled, profiled, "0"), (profiled, profiled, "1")]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not has_fp4_qmoe, reason="CUDA NVFP4 QMoE required")
+@pytest.mark.parametrize("onnx_dtype", [TensorProto.FLOAT16, TensorProto.BFLOAT16])
 @pytest.mark.parametrize("num_tokens", list(range(1, 10)))
 @pytest.mark.parametrize("use_bias", [False, True])
 @pytest.mark.parametrize("row_tile_size", [0, 2])
@@ -1854,6 +1934,70 @@ def test_nvfp4_compact_routing_and_bias(onnx_dtype, use_swiglu, row_tile_size, d
         use_bias=True,
         router_logits_override=logits,
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not has_fp4_qmoe, reason="CUDA NVFP4 QMoE required")
+@pytest.mark.skipif(_cuda_sm() not in (120, 121), reason="The NVFP4 prompt kernels require SM120 or SM121")
+@pytest.mark.parametrize("onnx_dtype", [TensorProto.FLOAT16, TensorProto.BFLOAT16])
+@pytest.mark.parametrize("hidden_size", [192, 320, 512])
+def test_nvfp4_prefill_quantizes_every_token_once(onnx_dtype, hidden_size, capfd, monkeypatch):
+    # From 64 rows on, every token is quantized once and its packed row is copied to its experts. Shorter runs quantize the
+    # copies, so with a fixed tactic they must give the same bits. The 129 rows of an expert end with a partial group of
+    # four rows and a second tile of 128 rows of scaling factors, and two of the experts get no rows. A warp quantizes
+    # 256 values per step, so rows of 192 and 320 values end with 24 and 8 of its 32 lanes, and rows of 512 values with
+    # whole warps.
+    monkeypatch.setenv("ORT_ENABLE_QMOE_KERNEL_DEBUG_INFO", "1")
+    monkeypatch.setenv("ORT_FORCE_DETERMINISTIC_MOE", "1")
+    monkeypatch.setenv("ORT_FP4_PREFILL_MIN_TOKENS", "1")
+    inter_size, num_experts, num_tokens = hidden_size, 4, 129
+    torch_dtype = torch.float16 if onnx_dtype == TensorProto.FLOAT16 else torch.bfloat16
+    generator = torch.Generator(device=device).manual_seed(11)
+
+    def random_bytes(low, high, *shape):
+        return torch.randint(low, high, shape, device=device, dtype=torch.uint8, generator=generator)
+
+    model = create_nvfp4_moe_onnx_graph(
+        num_tokens="tokens",
+        hidden_size=hidden_size,
+        inter_size=inter_size,
+        num_experts=num_experts,
+        top_k=2,
+        onnx_dtype=onnx_dtype,
+        fc1_weights=random_bytes(0, 256, num_experts, hidden_size, inter_size),
+        fc2_weights=random_bytes(0, 256, num_experts, inter_size, hidden_size // 2),
+        fc1_block_scales=random_bytes(0x20, 0x48, num_experts, 2 * inter_size, hidden_size // 16),
+        fc1_global_scale=torch.linspace(0.5, 1.5, num_experts) * 1e-2,
+        fc2_block_scales=random_bytes(0x20, 0x48, num_experts, hidden_size, inter_size // 16),
+        fc2_global_scale=torch.linspace(1.5, 0.5, num_experts) * 1e-2,
+        use_swiglu=True,
+    )
+    session = onnxruntime.InferenceSession(model, providers=[resolve_cuda_plugin_ep("CUDAExecutionProvider")])
+    inputs = torch.randn(num_tokens, hidden_size, device=device, generator=generator)
+    inputs *= torch.exp(torch.randn(num_tokens, 1, device=device, generator=generator))
+    logits = torch.randn(num_tokens, num_experts, device=device, generator=generator)
+    logits[:, 0::2] -= 20
+    inputs, logits = inputs.to(torch_dtype), logits.to(torch_dtype)
+
+    def run(first, count):
+        output = torch.zeros(count, hidden_size, device=device, dtype=torch_dtype)
+        binding = session.io_binding()
+        for name, tensor in (("input", inputs[first : first + count]), ("router_probs", logits[first : first + count])):
+            binding.bind_input(name, "cuda", 0, onnx_dtype, tensor.shape, tensor.data_ptr())
+        binding.bind_output("output", "cuda", 0, onnx_dtype, output.shape, output.data_ptr())
+        torch.cuda.synchronize()
+        session.run_with_iobinding(binding)
+        binding.synchronize_outputs()
+        return output
+
+    def quantize_once_tiles():
+        return re.findall(r"QMoE NVFP4 QuantizeOnceTiles=(\d+/\d+)", capfd.readouterr().out)
+
+    whole = run(0, num_tokens)
+    assert quantize_once_tiles() == ["1/1"]
+    parts = [run(first, 43) for first in range(0, num_tokens, 43)]
+    assert quantize_once_tiles() == ["0/1"] * len(parts)
+    assert torch.isfinite(whole).all() and whole.abs().max() > 0
+    assert torch.equal(whole, torch.cat(parts))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not has_fp4_qmoe, reason="CUDA NVFP4 QMoE required")

@@ -14,12 +14,13 @@ match within rounding errors and everything else is bit-identical. A float64 Num
 import ctypes
 import os
 import re
+import threading
 import unittest
 from contextlib import contextmanager
 from unittest import mock
 
 import numpy as np
-from onnx import TensorProto, helper
+from onnx import ModelProto, TensorProto, helper
 
 import onnxruntime
 
@@ -86,9 +87,11 @@ _T_INPUTS = (
     "conv_bias",
     "past_conv_state",
     "norm_weight",
+    "pending_conv",
 )
 _T_OUTPUTS = ("output", "present_conv_state", "conv_state_update")
 _GATE_INPUTS = ("gates", "decay", "beta")
+_WEIGHTS = ("conv_weight", "conv_bias", "a_log", "dt_bias", "norm_weight")
 
 
 def _is_t_input(name, float_gates):
@@ -147,6 +150,15 @@ def _io(geo, batch, seq_len, capacity, with_bias, combined):
     return inputs, outputs
 
 
+def _t_tensor(name, value, elem_type):
+    value = np.ascontiguousarray(value, dtype=np.float32)
+    if elem_type == TensorProto.BFLOAT16:
+        raw = (_round_bf16(value).view(np.uint32) >> 16).astype(np.uint16)
+    else:
+        raw = value.astype(np.float16) if elem_type == TensorProto.FLOAT16 else value
+    return helper.make_tensor(name, elem_type, value.shape, raw.tobytes(), raw=True)
+
+
 def _build_model(
     geo,
     batch,
@@ -160,15 +172,35 @@ def _build_model(
     float_gates,
     fused,
     t_conv_state=False,
+    pending=False,
+    constant_weights=None,
+    update_outputs=True,
+    t_io=False,
 ):
-    """t_conv_state makes past_conv_state and present_conv_state a graph input and output of type T."""
+    """t_conv_state makes past_conv_state and present_conv_state a graph input and output of type T, and t_io all inputs
+    and outputs of type T, so that the model has no Cast nodes. With pending, the fused model gets the deferred state
+    updates. The weights in the feeds constant_weights become initializers."""
     inputs, outputs = _io(geo, batch, seq_len, capacity, with_bias, combined)
+    initializers = []
+    if pending:
+        inputs["pending_conv"] = outputs["conv_state_update"]
+        inputs["pending_recurrent"] = outputs["recurrent_state_update"]
+        inputs["pending_count"] = [batch]
+        if not update_outputs:
+            del outputs["conv_state_update"], outputs["recurrent_state_update"]
+    for name in _WEIGHTS if constant_weights is not None else ():
+        if name in inputs:
+            del inputs[name]
+            if name in _T_INPUTS:
+                initializers.append(_t_tensor(name, constant_weights[name + "_f32"], elem_type))
+            else:
+                initializers.append(_t_tensor(name, constant_weights[name], TensorProto.FLOAT))
     nodes = []
     graph_inputs = []
     for name, shape in inputs.items():
-        if name == "capture_count":
+        if name in ("capture_count", "pending_count"):
             graph_inputs.append(helper.make_tensor_value_info(name, TensorProto.INT32, shape))
-        elif t_conv_state and name == "past_conv_state":
+        elif _is_t_input(name, float_gates) and (t_io or (t_conv_state and name == "past_conv_state")):
             graph_inputs.append(helper.make_tensor_value_info(name, elem_type, shape))
         elif _is_t_input(name, float_gates):
             graph_inputs.append(helper.make_tensor_value_info(name + "_f32", TensorProto.FLOAT, shape))
@@ -177,7 +209,7 @@ def _build_model(
             graph_inputs.append(helper.make_tensor_value_info(name, TensorProto.FLOAT, shape))
     graph_outputs = []
     for name, shape in outputs.items():
-        if t_conv_state and name == "present_conv_state":
+        if name in _T_OUTPUTS and (t_io or (t_conv_state and name == "present_conv_state")):
             graph_outputs.append(helper.make_tensor_value_info(name, elem_type, shape))
         elif name in _T_OUTPUTS:
             graph_outputs.append(helper.make_tensor_value_info(name + "_f32", TensorProto.FLOAT, shape))
@@ -186,9 +218,8 @@ def _build_model(
             graph_outputs.append(helper.make_tensor_value_info(name, TensorProto.FLOAT, shape))
     bias = "conv_bias" if with_bias else ""
     capture = "capture_count" if capacity > 0 else ""
-    conv_update = ["conv_state_update"] if capacity > 0 else []
-    capsule = ["recurrent_state_update"] if capacity > 0 else []
-    initializers = []
+    conv_update = ["conv_state_update"] if "conv_state_update" in outputs else []
+    capsule = ["recurrent_state_update"] if "recurrent_state_update" in outputs else []
 
     if fused:
         nodes.append(
@@ -204,6 +235,7 @@ def _build_model(
                     "dt_bias",
                     "norm_weight",
                     capture,
+                    *(["pending_conv", "pending_recurrent", "pending_count"] if pending else []),
                 ],
                 ["output", "present_conv_state", "present_recurrent_state", *conv_update, *capsule],
                 domain="com.microsoft",
@@ -423,6 +455,68 @@ def _cuda_value_to_numpy(value, like):
     host = np.zeros_like(like)
     onnxruntime.copy_tensors([value], [onnxruntime.OrtValue.ortvalue_from_numpy(host)], None)
     return host
+
+
+class _HeldStream:
+    """A CUDA stream of the first device that hold() stops until release(), so that the host can queue work on it that
+    then runs back to back. The constructor raises OSError or RuntimeError where the driver cannot hold a stream."""
+
+    def __init__(self):
+        self._cuda = ctypes.CDLL("nvcuda.dll" if os.name == "nt" else "libcuda.so.1")
+        self._check(self._cuda.cuInit(0))
+        self._device, self._context = ctypes.c_int(), ctypes.c_void_p()
+        self._check(self._cuda.cuDeviceGet(ctypes.byref(self._device), 0))
+        self._check(self._cuda.cuDevicePrimaryCtxRetain(ctypes.byref(self._context), self._device))
+        self._check(self._cuda.cuCtxSetCurrent(self._context))
+        self.handle, self._flag, self._address = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_uint64()
+        self._check(self._cuda.cuStreamCreate(ctypes.byref(self.handle), 1))  # CU_STREAM_NON_BLOCKING
+        self._check(self._cuda.cuMemHostAlloc(ctypes.byref(self._flag), ctypes.c_size_t(4), 2))  # DEVICEMAP
+        self._check(self._cuda.cuMemHostGetDevicePointer_v2(ctypes.byref(self._address), self._flag, 0))
+        self._watchdog = None
+        self.hold()
+        self.release()
+        self._check(self._cuda.cuStreamSynchronize(self.handle))
+
+    @staticmethod
+    def _check(result):
+        if result != 0:
+            raise RuntimeError(f"CUDA driver error {result}")
+
+    def hold(self, timeout=60.0):
+        """A watchdog releases the stream after timeout seconds, so that a wait for it fails pending() rather than hangs."""
+        ctypes.c_uint32.from_address(self._flag.value).value = 0
+        # The stream waits until the flag is at least 1 (CU_STREAM_WAIT_VALUE_GEQ).
+        self._check(self._cuda.cuStreamWaitValue32_v2(self.handle, self._address, ctypes.c_uint32(1), 0))
+        self._watchdog = threading.Timer(timeout, self._set_flag)
+        self._watchdog.start()
+
+    def pending(self):
+        return self._cuda.cuStreamQuery(self.handle) == 600  # CUDA_ERROR_NOT_READY
+
+    def _set_flag(self):
+        ctypes.c_uint32.from_address(self._flag.value).value = 1
+
+    def release(self):
+        if self._watchdog is not None:
+            self._watchdog.cancel()
+        self._set_flag()
+
+    def close(self):
+        self.release()
+        self._check(self._cuda.cuStreamSynchronize(self.handle))
+        self._check(self._cuda.cuStreamDestroy_v2(self.handle))
+        self._check(self._cuda.cuMemFreeHost(self._flag))
+        self._check(self._cuda.cuDevicePrimaryCtxRelease_v2(self._device))
+
+
+def _check_transitions(geo, capacity, count, got, want, delta_tolerance):
+    """Compares the first `count` transitions that a request captured; the others are unspecified. Only the deltas depend
+    on the order in which the recurrence sums."""
+    offset = 0
+    for width, tolerance in ((geo.hv, 0), (geo.key_width, 0), (geo.value_width, delta_tolerance)):
+        section = slice(offset, offset + count * width)
+        np.testing.assert_allclose(got[section], want[section], rtol=tolerance, atol=tolerance)
+        offset += capacity * width
 
 
 def _numpy_reference(geo, feeds, elem_type, transpose, activation, scale=None):
@@ -670,6 +764,360 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
                 output, state = _numpy_reference(geo, feeds, TensorProto.BFLOAT16, True, "sigmoid")
                 np.testing.assert_allclose(got["output_f32"], output, rtol=2e-2, atol=2e-2)
                 np.testing.assert_allclose(got["present_recurrent_state"], state, rtol=0, atol=2e-3)
+
+    def _bf16_session(self, model):
+        options = onnxruntime.SessionOptions()
+        options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
+        options.add_session_config_entry("ep.cuda.gated_delta_net_bf16_precision", "bf16")
+        return onnxruntime.InferenceSession(model, options, providers=[_CUDA])
+
+    def _run(self, session, feeds):
+        """feeds may hold more than the inputs of the session, and holds those of type T as float32 under name_f32."""
+        elem_types = {
+            f"tensor({name})": elem_type
+            for name, elem_type in (
+                ("float", TensorProto.FLOAT),
+                ("float16", TensorProto.FLOAT16),
+                ("bfloat16", TensorProto.BFLOAT16),
+            )
+        }
+        values = {}
+        for node in session.get_inputs():
+            if node.name in feeds:
+                values[node.name] = onnxruntime.OrtValue.ortvalue_from_numpy(feeds[node.name])
+            else:
+                tensor = _t_tensor(node.name, feeds[node.name + "_f32"], elem_types[node.type])
+                array = np.frombuffer(tensor.raw_data, np.float32 if node.type == "tensor(float)" else np.uint16)
+                values[node.name] = onnxruntime.OrtValue.ortvalue_from_numpy_with_onnx_type(
+                    array.reshape(tensor.dims).copy(), tensor.data_type
+                )
+        names = [o.name for o in session.get_outputs()]
+        outputs = session.run_with_ort_values(names, values)
+        return {name: value.numpy() for name, value in zip(names, outputs, strict=True)}
+
+    def test_deferred_state_updates(self):
+        # Applying the first n captured transitions at the start of the next call equals running that call from the
+        # states after n tokens. Request 1 has nothing pending and must behave as without the inputs. Float runs the
+        # composition, and so does a capacity that leaves the pending keys unaligned.
+        windows = ((3, 3), (5, 8), (8, 7), (40, 0))
+        for elem_type, capacity in ((TensorProto.BFLOAT16, 8), (TensorProto.BFLOAT16, 7), (TensorProto.FLOAT, 8)):
+            with self.subTest(elem_type=elem_type, capacity=capacity):
+                self._check_deferred_state_updates(_Geometry(2, 6), elem_type, capacity, (0, 1, 5, capacity), windows)
+        with self.subTest(case="more value heads than half of the SMs of any device"):
+            # A single thread block then computes a head, instead of a cluster of two.
+            self._check_deferred_state_updates(_Geometry(64, 128), TensorProto.BFLOAT16, 8, (5,), ((5, 8), (8, 7)))
+
+    def _check_deferred_state_updates(self, geo, elem_type, capacity, applied_counts, windows):
+        batch = 2
+        capsule = capacity * (geo.hv + geo.key_width + geo.value_width)
+
+        def build(seq_len, **pending):
+            args = (geo, batch, seq_len, elem_type, capacity, True, "sigmoid", False, True, False)
+            return self._bf16_session(_build_model(*args, fused=True, **pending))
+
+        first = _make_feeds(geo, batch, capacity, elem_type, capacity, False, True, False, np.random.default_rng(1))
+        captured = self._run(build(capacity), first)
+        for applied in applied_counts:
+            states = {name: first[name].copy() for name in ("past_conv_state_f32", "past_recurrent_state")}
+            if applied > 0:
+                prefix = {**first, "projected_f32": first["projected_f32"][:, :applied]}
+                prefix["gates_f32"] = first["gates_f32"][:, :applied]
+                after = self._run(build(applied), prefix)
+                states["past_conv_state_f32"][0] = after["present_conv_state_f32"][0]
+                states["past_recurrent_state"][0] = after["present_recurrent_state"][0]
+            for seq_len, capture in windows:
+                feeds = _make_feeds(
+                    geo,
+                    batch,
+                    seq_len,
+                    elem_type,
+                    capacity,
+                    False,
+                    True,
+                    False,
+                    np.random.default_rng(seq_len),
+                    [capture] * 2,
+                )
+                for name in ("conv_weight_f32", "a_log", "dt_bias", "norm_weight_f32"):
+                    feeds[name] = first[name]
+                want = self._run(build(seq_len), {**feeds, **states})
+                deferred = {
+                    **feeds,
+                    "past_conv_state_f32": first["past_conv_state_f32"],
+                    "past_recurrent_state": first["past_recurrent_state"],
+                    "pending_conv_f32": captured["conv_state_update_f32"],
+                    "pending_recurrent": captured["recurrent_state_update"][:, :capsule],
+                    "pending_count": np.array([applied, -1], np.int32),
+                }
+                for update_outputs in (True, False):
+                    with self.subTest(applied=applied, seq_len=seq_len, capture=capture, update_outputs=update_outputs):
+                        session = build(seq_len, pending=True, constant_weights=first, update_outputs=update_outputs)
+                        got = self._run(session, deferred)
+                        np.testing.assert_allclose(got["output_f32"], want["output_f32"], rtol=2e-2, atol=2e-2)
+                        want_conv = want["present_conv_state_f32"].copy()
+                        want_state = want["present_recurrent_state"].copy()
+                        if update_outputs and min(capture, capacity) >= seq_len:
+                            # The request defers the updates of this call too, so it keeps the states before its tokens.
+                            want_conv[0] = states["past_conv_state_f32"][0]
+                            want_state[0] = states["past_recurrent_state"][0]
+                        np.testing.assert_array_equal(got["present_conv_state_f32"], want_conv)
+                        tolerance = 5e-3 if seq_len > capacity else _STATE_TOLERANCE
+                        np.testing.assert_allclose(
+                            got["present_recurrent_state"], want_state, rtol=tolerance, atol=tolerance
+                        )
+                        if update_outputs:
+                            np.testing.assert_array_equal(got["conv_state_update_f32"], want["conv_state_update_f32"])
+                            for b in range(batch):
+                                _check_transitions(
+                                    geo,
+                                    capacity,
+                                    min(capture, capacity, seq_len),
+                                    got["recurrent_state_update"][b],
+                                    want["recurrent_state_update"][b],
+                                    _STATE_TOLERANCE,
+                                )
+
+    def test_cuda_graph_replay_defers_the_active_rows(self):
+        # With three active rows of eight, seven captured transitions cover the call: it keeps the states before its
+        # tokens although the window is longer. The next call applies them once, and is not covered itself. Before SM 9.0 the
+        # separate kernels run, which support an active row count in a CUDA graph only for 16 key and 32 or 48 value heads.
+        geo, seq_len, capacity, elem_type = _Geometry(16, 32), 8, 7, TensorProto.FLOAT16
+        args = (elem_type, capacity, True, "sigmoid", False, True, False)
+        windows = []
+        for seed in range(3):
+            rng = np.random.default_rng(100 + seed)
+            windows.append(_make_feeds(geo, 1, seq_len, elem_type, capacity, False, True, False, rng))
+            for name in ("conv_weight_f32", "a_log", "dt_bias", "norm_weight_f32"):
+                windows[seed][name] = windows[0][name]
+
+        def advance(feeds, tokens, states):
+            """The outputs of an ordinary call with the first `tokens` tokens, and the states after them."""
+            feeds = {**feeds, "projected_f32": feeds["projected_f32"][:, :tokens], **states}
+            feeds["gates_f32"] = feeds["gates_f32"][:, :tokens]
+            got = self._run(self._bf16_session(_build_model(geo, 1, tokens, *args, fused=True)), feeds)
+            return got, {
+                "past_conv_state_f32": got["present_conv_state_f32"],
+                "past_recurrent_state": got["present_recurrent_state"],
+            }
+
+        start = {name: windows[0][name] for name in ("past_conv_state_f32", "past_recurrent_state")}
+        captured, _ = advance(windows[0], seq_len, start)
+        _, committed = advance(windows[0], 2, start)
+        want_second, after_second = advance(windows[1], 3, committed)
+        want_third, after_third = advance(windows[2], seq_len, after_second)
+
+        options = onnxruntime.SessionOptions()
+        options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
+        model = _build_model(geo, 1, seq_len, *args, fused=True, pending=True)
+        graph = onnxruntime.InferenceSession(model, options, providers=[(_CUDA, {"enable_cuda_graph": "1"})])
+        word = _cuda_value(np.zeros(1, dtype=np.int64))
+        run_options = onnxruntime.RunOptions()
+        run_options.add_run_config_entry("ep.cuda.decode_active_rows_ptr", str(word.data_ptr()))
+        binding = graph.io_binding()
+        outputs = {o.name: np.zeros(o.shape, dtype=np.float32) for o in graph.get_outputs()}
+        device_outputs = {name: _cuda_value(value) for name, value in outputs.items()}
+        for name, value in device_outputs.items():
+            binding.bind_ortvalue_output(name, value)
+        device_inputs = {}
+
+        def replay(feeds, active):
+            for node in graph.get_inputs():
+                value = feeds[node.name] if node.name in feeds else feeds[node.name + "_f32"]
+                value = value.astype(np.float16) if node.type == "tensor(float16)" else value
+                if node.name in device_inputs:
+                    _copy_to_cuda_value(device_inputs[node.name], value)
+                else:
+                    device_inputs[node.name] = _cuda_value(value)
+                    binding.bind_ortvalue_input(node.name, device_inputs[node.name])
+            _copy_to_cuda_value(word, np.array([active], dtype=np.int64))
+            graph.run_with_iobinding(binding, run_options)
+            return {name: _cuda_value_to_numpy(value, outputs[name]) for name, value in device_outputs.items()}
+
+        def pending(feeds, updates, count):
+            return {
+                **feeds,
+                "pending_conv_f32": updates["conv_state_update_f32"],
+                "pending_recurrent": updates["recurrent_state_update"],
+                "pending_count": np.array([count], np.int32),
+            }
+
+        def check(got, want, tokens, states):
+            tolerance = _OUTPUT_TOLERANCE[elem_type]
+            np.testing.assert_allclose(
+                got["output_f32"][:, :tokens], want["output_f32"], rtol=tolerance, atol=tolerance
+            )
+            np.testing.assert_array_equal(got["present_conv_state_f32"], states["past_conv_state_f32"])
+            np.testing.assert_allclose(
+                got["present_recurrent_state"],
+                states["past_recurrent_state"],
+                rtol=_STATE_TOLERANCE,
+                atol=_STATE_TOLERANCE,
+            )
+
+        # The first run captures the CUDA graph, the others replay it.
+        for step in range(3):
+            with self.subTest(step=step):
+                second = replay(pending({**windows[1], **start}, captured, 2), 3)
+                check(second, want_second, 3, committed)
+                states = {
+                    "past_conv_state_f32": second["present_conv_state_f32"],
+                    "past_recurrent_state": second["present_recurrent_state"],
+                }
+                third = replay(pending({**windows[2], **states}, second, 3), 0)
+                check(third, want_third, seq_len, after_third)
+
+    def test_deferred_state_updates_across_unsynchronized_runs(self):
+        # Without the synchronization at the end of a run, the mixer kernels of consecutive runs of a model without Cast
+        # nodes follow each other on the stream, and one may start while the one before still runs. It must not read the
+        # past states and pending updates, which that kernel writes, before it has waited for it. All inputs are on the
+        # device before the stream is held, so nothing but this wait orders the kernels. The stream is held until all runs
+        # are queued, so that they run back to back, and they must give the bits of synchronized ones.
+        geo, batch, seq_len, capacity, f16 = _Geometry(2, 6), 2, 4, 8, TensorProto.FLOAT16
+        counts = ([0, 0], [4, 1], [2, 3], [0, 4], [3, 2], [1, 0])
+        rng = np.random.default_rng(29)
+        feeds = [_make_feeds(geo, batch, seq_len, f16, capacity, False, True, False, rng) for _ in counts]
+        steps = [
+            {name.removesuffix("_f32"): v.astype(np.float16) if name.endswith("_f32") else v for name, v in f.items()}
+            for f in feeds
+        ]
+        try:
+            stream = _HeldStream()
+        except (OSError, RuntimeError) as error:
+            self.skipTest(f"cannot hold a CUDA stream: {error}")
+        self.addCleanup(stream.close)
+        for constant_weights in (True, False):
+            with self.subTest(constant_weights=constant_weights):
+                model = _build_model(
+                    geo,
+                    batch,
+                    seq_len,
+                    f16,
+                    capacity,
+                    True,
+                    "sigmoid",
+                    False,
+                    True,
+                    False,
+                    fused=True,
+                    pending=True,
+                    constant_weights=feeds[0] if constant_weights else None,
+                    t_io=True,
+                )
+                self.assertEqual([n.op_type for n in ModelProto.FromString(model).graph.node], ["GatedDeltaNetMixer"])
+                self._check_unsynchronized_runs(geo, batch, seq_len, capacity, model, stream, steps, counts)
+
+    def _check_unsynchronized_runs(self, geo, batch, seq_len, capacity, model, stream, steps, counts):
+        options = onnxruntime.SessionOptions()
+        options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
+        session = onnxruntime.InferenceSession(
+            model, options, providers=[(_CUDA, {"user_compute_stream": str(stream.handle.value)})]
+        )
+        names = [o.name for o in session.get_outputs()]
+        input_names = [i.name for i in session.get_inputs()]
+        fixed = {name: steps[0][name] for name in (*_WEIGHTS, "capture_count") if name in input_names}
+        # Run i reads the states and updates that run i - 1 wrote.
+        carried = {
+            "past_conv_state": ("present_conv_state", steps[0]["past_conv_state"]),
+            "past_recurrent_state": ("present_recurrent_state", steps[0]["past_recurrent_state"]),
+            "pending_conv": ("conv_state_update", np.zeros((batch, capacity, geo.conv_channels), np.float16)),
+            "pending_recurrent": (
+                "recurrent_state_update",
+                np.zeros((batch, capacity * (geo.hv + geo.key_width + geo.value_width)), np.float32),
+            ),
+        }
+        windows = [
+            {"projected": step["projected"], "gates": step["gates"], "pending_count": np.array(count, np.int32)}
+            for step, count in zip(steps, counts, strict=True)
+        ]
+
+        want = []
+        feeds = {**fixed, **{name: value for name, (_, value) in carried.items()}}
+        for window in windows:
+            want.append(dict(zip(names, session.run(names, {**feeds, **window}), strict=True)))
+            feeds.update({name: want[-1][output] for name, (output, _) in carried.items()})
+
+        run_options = onnxruntime.RunOptions()
+        run_options.add_run_config_entry("disable_synchronize_execution_providers", "1")
+        binding = session.io_binding()
+        device = {name: _cuda_value(value) for name, value in fixed.items()}
+        for name, value in device.items():
+            binding.bind_ortvalue_input(name, value)
+        windows = [{name: _cuda_value(value) for name, value in window.items()} for window in windows]
+        buffers = {
+            name: [_cuda_value(value), _cuda_value(np.zeros_like(value))] for name, (_, value) in carried.items()
+        }
+        outputs = [_cuda_value(np.zeros_like(w["output"])) for w in want]
+        stream.hold()
+        for i, window in enumerate(windows):
+            for name, value in window.items():
+                binding.bind_ortvalue_input(name, value)
+            for name, (output, _) in carried.items():
+                binding.bind_ortvalue_input(name, buffers[name][i % 2])
+                binding.bind_ortvalue_output(output, buffers[name][(i + 1) % 2])
+            binding.bind_ortvalue_output("output", outputs[i])
+            session.run_with_iobinding(binding, run_options)
+        self.assertTrue(stream.pending(), "a run waited for the held stream")
+        stream.release()
+        binding.synchronize_outputs()
+
+        for i, (value, w) in enumerate(zip(outputs, want, strict=True)):
+            np.testing.assert_array_equal(_cuda_value_to_numpy(value, w["output"]), w["output"], err_msg=f"run {i}")
+        for name, (output, _) in carried.items():
+            got = _cuda_value_to_numpy(buffers[name][len(counts) % 2], want[-1][output])
+            if output == "conv_state_update":
+                np.testing.assert_array_equal(got[:, :seq_len], want[-1][output][:, :seq_len], err_msg=output)
+            elif output == "recurrent_state_update":
+                for b in range(batch):
+                    _check_transitions(geo, capacity, seq_len, got[b], want[-1][output][b], 0)
+            else:
+                np.testing.assert_array_equal(got, want[-1][output], err_msg=output)
+
+    def test_rejects_inputs_that_share_memory_with_outputs(self):
+        # Thread blocks write the present states and the state updates while others still read the inputs. Only the
+        # recurrent state may be updated in place, from the same address.
+        if any(d.ep_name == _CUDA for d in onnxruntime.get_ep_devices()):
+            self.skipTest("an address bound without a vendor id does not match the device of the CUDA plugin EP")
+        geo, capacity, f16 = _Geometry(2, 6), 8, TensorProto.FLOAT16
+        schema_names = {
+            "pending_conv": "pending_conv_state_update",
+            "pending_recurrent": "pending_recurrent_state_update",
+        }
+        for seq_len in (4, 40):  # one kernel, and the composition's kernels
+            model = _build_model(
+                geo, 1, seq_len, f16, capacity, True, "sigmoid", False, True, False, fused=True, pending=True, t_io=True
+            )
+            session = onnxruntime.InferenceSession(model, providers=[_CUDA])
+            nodes = {node.name: node for node in (*session.get_inputs(), *session.get_outputs())}
+            types = {"tensor(float16)": np.float16, "tensor(float)": np.float32, "tensor(int32)": np.int32}
+            values = {name: _cuda_value(np.zeros(node.shape, types[node.type])) for name, node in nodes.items()}
+            for source, target, offset in (
+                ("pending_conv", "present_conv_state", 0),
+                ("pending_conv", "conv_state_update", 0),
+                ("pending_recurrent", "present_recurrent_state", 0),
+                ("pending_recurrent", "recurrent_state_update", 0),
+                ("pending_count", "present_conv_state", 0),
+                ("past_recurrent_state", "present_recurrent_state", geo.dv * geo.dk * 4),
+                ("past_recurrent_state", "present_recurrent_state", 0),
+            ):
+                with self.subTest(seq_len=seq_len, source=source, target=target, offset=offset):
+                    shared = _cuda_value(
+                        np.zeros(sum(int(np.prod(nodes[n].shape)) for n in (source, target)), np.float32)
+                    )
+                    binding = session.io_binding()
+                    for node in session.get_inputs():
+                        address = values[node.name].data_ptr()
+                        if node.name == source:
+                            address = shared.data_ptr() + offset
+                        binding.bind_input(node.name, "cuda", 0, types[node.type], node.shape, address)
+                    for node in session.get_outputs():
+                        address = shared.data_ptr() if node.name == target else values[node.name].data_ptr()
+                        binding.bind_output(node.name, "cuda", 0, types[node.type], node.shape, address)
+                    if source == "past_recurrent_state" and offset == 0:
+                        session.run_with_iobinding(binding)
+                        continue
+                    message = f"{schema_names.get(source, source)} must not share memory with {target}"
+                    with self.assertRaisesRegex(Exception, message):
+                        session.run_with_iobinding(binding)
 
     def test_conv_state_bound_to_one_buffer(self):
         # A caller may bind one buffer to past_conv_state and present_conv_state, as GenAI does for its states.

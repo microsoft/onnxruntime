@@ -203,7 +203,7 @@ static void RunPackedMultiHeadAttentionTest(
     std::vector<int64_t> packed_qkv_dims = {token_count, number_of_heads, 3, head_size};
     std::vector<int64_t> query_dims = {token_count, hidden_size};
     std::vector<int64_t> key_dims = {token_count, hidden_size};
-    std::vector<int64_t> value_dims = {token_count, hidden_size};
+    std::vector<int64_t> value_dims = {token_count, v_hidden_size};
     std::vector<int64_t> bias_dims = {hidden_size + hidden_size + v_hidden_size};
     std::vector<int64_t> token_offset_dims = {batch_size, sequence_length};
     std::vector<int64_t> cum_seq_len_dims = {batch_size + 1};
@@ -918,6 +918,31 @@ TEST(PackedMultiHeadAttentionTest, PackedQKV_Padding_NoBias_BroadcastAttnBias_un
       AttentionKernelType::AttentionKernel_Unfused,
       data.attention_bias_data,
       data.broadcast_attention_bias);
+}
+
+TEST(PackedMultiHeadAttentionTest, Q_K_V_Padding_NoBias_QKHeadSize192_VHeadSize128) {
+  PackedAttentionTestData data;
+  GetPackedMultiHeadAttentionData_Batch3_QKHeadSize192_VHeadSize128(data);
+  std::vector<float> empty_data = {};
+
+  for (AttentionKernelType kernel_type : {AttentionKernelType::AttentionKernel_CutlassMemoryEfficientAttention,
+                                          AttentionKernelType::AttentionKernel_Unfused}) {
+    RunPackedMultiHeadAttentionTest(
+        data.query_data,
+        data.key_data,
+        data.value_data,
+        empty_data,
+        data.token_offset,
+        data.cumulative_sequence_length,
+        data.fp16_output_data,
+        data.batch_size,
+        data.sequence_length,
+        data.hidden_size,
+        data.v_hidden_size,
+        data.num_heads,
+        data.token_count,
+        kernel_type);
+  }
 }
 
 }  // namespace test

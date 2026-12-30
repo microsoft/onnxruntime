@@ -354,6 +354,8 @@ class CutlassMoeFCRunnerInterface {
 
   bool is_profiler = false;
   bool use_deterministic_hopper_reduce_ = false;
+  // Whether the last runMoe quantized every token once (quantizeRowsNvfp4) instead of every routed copy.
+  bool quantized_tokens_once = false;
 };
 
 // Assumes inputs activations are row major. Weights need to be preprocessed by th_op/weight_quantize.cc .

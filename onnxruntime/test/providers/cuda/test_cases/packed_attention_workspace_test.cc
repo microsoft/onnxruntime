@@ -6,6 +6,7 @@
 #include <initializer_list>
 #include <limits>
 #include <string>
+#include <tuple>
 #include <type_traits>
 
 #include "contrib_ops/cuda/bert/packed_attention_workspace.h"
@@ -523,6 +524,27 @@ TEST(PackedAttentionWorkspaceTest, MemoryEfficientAccumulatorUsesLegacyCapacity)
   EXPECT_EQ(recipe.backend_workspace_offset_bytes, 4032U);
   EXPECT_EQ(recipe.backend_workspace_bytes, 10240U);
   EXPECT_EQ(recipe.attention_workspace_bytes, 15616U);
+}
+
+TEST(PackedAttentionWorkspaceTest, MemoryEfficientAccumulatorUsesMaxHeadSize) {
+  for (const auto& [qk, v, element_size, needs_workspace] :
+       {std::tuple{128, 64, 2, false}, std::tuple{136, 64, 2, true},
+        std::tuple{192, 128, 2, true}, std::tuple{64, 136, 2, true},
+        std::tuple{192, 128, 4, false}}) {
+    auto inputs = ValidSeparateQkvInputs();
+    inputs.query = Shape({6, 2 * qk});
+    inputs.key = Shape({6, 2 * qk});
+    inputs.value = Shape({6, 2 * v});
+    inputs.element_size = element_size;
+    auto problem = BuildPackedMultiHeadAttentionProblem(inputs);
+    ASSERT_TRUE(problem.status.IsOK()) << problem.status.message;
+    problem.problem.backend = PackedAttentionBackend::MemoryEfficient;
+
+    auto workspace = GetPackedMultiHeadAttentionWorkspaceRecipe(problem.problem);
+    ASSERT_TRUE(workspace.status.IsOK()) << workspace.status.message;
+    EXPECT_EQ(workspace.recipe.backend_workspace_bytes,
+              needs_workspace ? sizeof(float) * 2 * 4 * 2 * v : 0U);
+  }
 }
 
 TEST(PackedAttentionWorkspaceTest, PackedQkvAxesAreStrictlyValidated) {
