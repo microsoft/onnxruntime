@@ -136,22 +136,25 @@ jobs:
 
       # TODO: Consider relying only on ORT_WEBGPU_EP_VALIDATE_SHADER_CACHE and removing the shader dump steps.
       # The dump check only adds comparisons across WebGPU contexts, which do not share a shader cache.
-      - name: Validate shader keys
-        if: success() || failure()
-        uses: ./.github/actions/webgpu-validate-shader-key
-        with:
-          log_file_path: ${{ env.ORT_WEBGPU_EP_SHADER_DUMP_FILE }}
-
       - name: Check for shader dump
         id: shader_dump
-        if: failure()
+        if: success() || failure()
         shell: pwsh
+        # The default working directory may not exist if an earlier step failed.
+        working-directory: ${{ github.workspace }}
         run: |
           if (Test-Path -LiteralPath $env:ORT_WEBGPU_EP_SHADER_DUMP_FILE -PathType Leaf) {
             "available=true" >> $env:GITHUB_OUTPUT
           } else {
-            Write-Output "::warning::No shader dump was produced; skipping shader dump artifact."
+            Write-Output "::error::No shader dump was produced."
+            exit 1
           }
+
+      - name: Validate shader keys
+        if: (success() || failure()) && steps.shader_dump.outputs.available == 'true'
+        uses: ./.github/actions/webgpu-validate-shader-key
+        with:
+          log_file_path: ${{ env.ORT_WEBGPU_EP_SHADER_DUMP_FILE }}
 
       - name: Upload shader dump
         if: failure() && steps.shader_dump.outputs.available == 'true'
