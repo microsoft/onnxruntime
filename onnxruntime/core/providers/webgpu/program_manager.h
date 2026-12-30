@@ -3,7 +3,6 @@
 
 #pragma once
 
-#include <functional>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -27,7 +26,6 @@ namespace webgpu {
 class WebGpuContext;
 
 namespace detail {
-std::function<void(std::string_view)> CreateShaderDumpFunction(std::string dump_file_path);
 Status NormalizeDispatchGroupSize(uint32_t& x, uint32_t& y, uint32_t& z, uint32_t limit_per_dimension);
 
 // Diagnostic observations include pending builds and are shared by all sessions on this manager.
@@ -137,7 +135,6 @@ class ProgramManager {
   std::unordered_map<std::string, ProgramArtifact> programs_;
   WebGpuContext& webgpu_context_;
 
-  std::function<void(std::string_view)> shader_dump_fn_;
   std::unique_ptr<detail::ShaderCacheValidator> shader_cache_validator_;
 };
 

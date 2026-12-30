@@ -38,3 +38,8 @@ lifetime. This is not proof that all keys are complete, and it does not determin
 which of two conflicting shaders is correct. The existing cache regression tests
 can be run with the diagnostic enabled; no additional operator variant matrix is
 required.
+
+To inspect generated WGSL, enable verbose logging on the ORT environment.
+For native ORT tests, set `ORT_UNIT_TEST_MAIN_LOG_LEVEL=0` and capture the
+test output. Each shader build logs the source, device configuration, and
+cache key between `WebGPU Shader code` markers, even when validation is off.
