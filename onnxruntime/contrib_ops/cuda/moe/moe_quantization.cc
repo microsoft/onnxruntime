@@ -383,7 +383,8 @@ QMoE::QMoE(const OpKernelInfo& op_kernel_info) : CudaKernel(op_kernel_info), MoE
     ORT_ENFORCE(has_input(21) && op_kernel_info.TryGetConstantInput(22, &weight) &&
                     op_kernel_info.TryGetConstantInput(23, &scales) &&
                     op_kernel_info.TryGetConstantInput(24, &gate_weight),
-                "QMoE: the shared expert needs inputs 21 to 24, with constant weights and scales");
+                "QMoE: the shared expert needs inputs 21 to 24, and shared_expert_weight, shared_expert_scales and "
+                "shared_expert_gate_weight must be constant and not empty");
     ORT_ENFORCE(op_kernel_info.GetAttrOrDefault<int64_t>("shared_expert_weight_bits", 8) == 8 &&
                     op_kernel_info.GetAttrOrDefault<int64_t>("shared_expert_block_size", 32) == 32 &&
                     op_kernel_info.GetAttrOrDefault<int64_t>("shared_expert_weight_prepacked", 0) == 1 &&
@@ -391,15 +392,21 @@ QMoE::QMoE(const OpKernelInfo& op_kernel_info) : CudaKernel(op_kernel_info), MoE
                 "QMoE: the CUDA shared expert supports BFloat16 with INT8 weights of block size 32 and "
                 "weight_prepacked=1");
     const TensorShape& weight_shape = weight->Shape();
-    ORT_ENFORCE(weight_shape.NumDimensions() == 3 && weight_shape[2] == 32 && weight_shape[0] % 16 == 0 &&
-                    weight_shape[1] % 2 == 0 &&
-                    (scales->Shape() == TensorShape({weight_shape[0], weight_shape[1]}) ||
-                     scales->Shape() == TensorShape({weight_shape[0] * weight_shape[1]})) &&
-                    gate_weight->Shape().Size() == weight_shape[0],
-                "QMoE: the shared expert needs weights [hidden_size, blocks, 32] with a multiple of 16 for hidden_size and "
-                "of 2 for blocks, scales [hidden_size, blocks] or [hidden_size * blocks], and gate weights "
-                "[hidden_size, 1]");
-    shared_expert_hidden_size_ = weight_shape[0];
+    ORT_ENFORCE(weight_shape.NumDimensions() == 3 && weight_shape[0] > 0 && weight_shape[0] % 16 == 0 &&
+                    weight_shape[1] > 0 && weight_shape[1] % 2 == 0 && weight_shape[2] == 32,
+                "QMoE: shared_expert_weight must have the shape [hidden_size, blocks, 32] with a positive multiple of 16 "
+                "for hidden_size and of 2 for blocks, but has ",
+                weight_shape);
+    const int64_t hidden = weight_shape[0];
+    const int64_t blocks = weight_shape[1];
+    ORT_ENFORCE(scales->Shape() == TensorShape({hidden, blocks}) || scales->Shape() == TensorShape({hidden * blocks}),
+                "QMoE: shared_expert_scales must have the shape [hidden_size, blocks] or [hidden_size * blocks] of "
+                "shared_expert_weight ",
+                weight_shape, ", but has ", scales->Shape());
+    ORT_ENFORCE(gate_weight->Shape() == TensorShape({hidden, 1}),
+                "QMoE: shared_expert_gate_weight must have the shape [hidden_size, 1] for shared_expert_weight ",
+                weight_shape, ", but has ", gate_weight->Shape());
+    shared_expert_hidden_size_ = hidden;
 #else
     ORT_THROW("QMoE: the shared expert inputs require an ONNX Runtime build with onnxruntime_USE_FPA_INTB_GEMM=ON");
 #endif
