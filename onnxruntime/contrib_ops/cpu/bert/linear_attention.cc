@@ -106,8 +106,7 @@ Status LinearAttention<T>::Compute(OpKernelContext* context) const {
   const int64_t batch_size = query_shape[0];
   const int64_t seq_len = query_shape[1];
   const int64_t query_hidden = query_shape[2];
-  ORT_RETURN_IF_NOT(batch_size <= std::numeric_limits<int>::max() && seq_len <= std::numeric_limits<int>::max(),
-                    "batch size and sequence length must be <= INT_MAX");
+  ORT_RETURN_IF_NOT(batch_size <= std::numeric_limits<int>::max(), "batch size must be <= INT_MAX");
 
   // ==== Determine d_k and d_v ====
   ORT_RETURN_IF_NOT(key_tensor != nullptr && value_tensor != nullptr,
@@ -267,6 +266,12 @@ Status LinearAttention<T>::Compute(OpKernelContext* context) const {
   // K-to-KV head mapping: when n_k < kv_num_heads, multiple KV heads share one K head
   ORT_RETURN_IF_NOT(kv_num_heads_ % n_k_heads == 0,
                     "kv_num_heads must be divisible by n_k_heads");
+
+  // With a zero batch both outputs are empty and MLAS has no work, so any sequence length is fine.
+  if (batch_size == 0) {
+    return Status::OK();
+  }
+  ORT_RETURN_IF_NOT(seq_len <= std::numeric_limits<int>::max(), "sequence length must be <= INT_MAX");
 
   // ==== Hand off to MLAS ====
   // Work is partitioned over (batch, kv_head) pairs: each pair owns a disjoint

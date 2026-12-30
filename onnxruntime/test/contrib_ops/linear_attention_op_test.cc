@@ -600,12 +600,12 @@ TEST(ContribOpLinearAttentionTest, CPURejectsBatchSizeAboveIntMax) {
 
   std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
   execution_providers.push_back(DefaultCpuExecutionProvider());
-  tester.Run(OpTester::ExpectResult::kExpectFailure, "batch size and sequence length must be <= INT_MAX", {},
-             nullptr, &execution_providers);
+  tester.Run(OpTester::ExpectResult::kExpectFailure, "batch size must be <= INT_MAX", {}, nullptr,
+             &execution_providers);
 }
 
-TEST(ContribOpLinearAttentionTest, CPURejectsSequenceLengthAboveIntMax) {
-  // B = 0 keeps the inputs empty while T = INT_MAX + 1 exceeds the sequence length limit.
+TEST(ContribOpLinearAttentionTest, CPUAllowsZeroBatchWithSequenceLengthAboveIntMax) {
+  // B = 0 keeps the inputs and outputs empty, so T = INT_MAX + 1 is never narrowed.
   constexpr int64_t seq_len = int64_t{std::numeric_limits<int>::max()} + 1;
   OpTester tester("LinearAttention", 1, onnxruntime::kMSDomain);
   tester.AddShapeToTensorData(false);
@@ -623,8 +623,7 @@ TEST(ContribOpLinearAttentionTest, CPURejectsSequenceLengthAboveIntMax) {
 
   std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
   execution_providers.push_back(DefaultCpuExecutionProvider());
-  tester.Run(OpTester::ExpectResult::kExpectFailure, "batch size and sequence length must be <= INT_MAX", {},
-             nullptr, &execution_providers);
+  tester.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
 }
 
 TEST(ContribOpLinearAttentionTest, WebGpuRejectsZeroHeadDimensions) {
