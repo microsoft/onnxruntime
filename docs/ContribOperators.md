@@ -3960,7 +3960,7 @@ This version of the operator has been available since version 1 of the 'com.micr
   sigmoid is evaluated in float32 with expf and rounded once to T; it does not reproduce a Sigmoid kernel that
   rounds to T after every elementary operation. The accumulation order of the matrix products is fixed, so the
   results are deterministic, but they are not bitwise identical to cuBLAS. A kernel that fuses several steps may keep
-  their intermediate results in float32 and approximate the sigmoid to within 1e-5.
+  their intermediate results in float32 and approximate the sigmoid to a relative error of 1e-5 (0 below 2^-126).
 
 #### Version
 

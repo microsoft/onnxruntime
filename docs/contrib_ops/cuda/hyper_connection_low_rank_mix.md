@@ -40,9 +40,11 @@ never written to device memory.
 
 The path is on by default and takes precedence over `ep.cuda.hyper_connection_hc8_fused_up`. Set
 `ep.cuda.hyper_connection_lazy_norm=0` (or `ORT_HC_LAZY_NORM=0`) to turn it off. `streams_out` is bit-identical to the
-cuBLAS path; `pre_output` and `post_gate` differ by rounding, because fewer intermediates are rounded to BF16. The gates
-use `tanh.approx`, whose absolute error on an H200 gives them at most 4e-6; only gates below about 1e-3 lose relative
-precision to it beyond BF16 rounding.
+cuBLAS path; `pre_output` and `post_gate` differ by rounding, because fewer intermediates are rounded to BF16. Each
+branch is multiplied by its gate before it is added to the others. The gates are computed with `ex2.approx` and
+`rcp.approx`, whose relative error on an H200 is below 4e-6 down to gates of 2^-126 (smaller ones are zero). With gate
+inputs from -80 to -2, the largest error of `pre_output` against FP64 is about a fifth of that of the cuBLAS path, which
+also rounds `up` and the gate to BF16.
 
 The operator checks once per device that the SM 9.0 image of the kernels loads and that they get their shared memory;
 otherwise the other prefill paths run. A run that uses the path says so in a VERBOSE log message.
@@ -62,10 +64,10 @@ H200, one node, random BF16 inputs (error of `pre_output` relative to an FP64 ev
 
 | rows  | cuBLAS path        | lazy pre-norm      |
 | ----- | ------------------ | ------------------ |
-| 8,192 | 376 µs (2.6e-3)    | 225 µs (1.7e-3)    |
-| 4,096 | 217 µs (2.6e-3)    | 122 µs (1.7e-3)    |
-| 2,048 | 131 µs (2.6e-3)    | 93 µs (1.7e-3)     |
-| 1,024 | 84 µs (2.6e-3)     | 79 µs (1.7e-3)     |
+| 8,192 | 389 µs (2.6e-3)    | 245 µs (1.7e-3)    |
+| 4,096 | 218 µs (2.6e-3)    | 129 µs (1.7e-3)    |
+| 2,048 | 132 µs (2.6e-3)    | 96 µs (1.7e-3)     |
+| 1,024 | 84 µs (2.6e-3)     | 80 µs (1.7e-3)     |
 
 Qwen4-35B-A3B INT4 on an H200, SPEED-Bench median TTFT at 8K / 32K / 100K prompt tokens: 366 / 1,524 / 5,879 ms with the
 cuBLAS path, 379 / 1,592 / 6,063 ms with `ep.cuda.hyper_connection_hc8_fused_up=1`, 351 / 1,475 / 5,700 ms with this path.

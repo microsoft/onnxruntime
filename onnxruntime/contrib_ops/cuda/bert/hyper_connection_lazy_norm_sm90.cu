@@ -136,9 +136,13 @@ __device__ __forceinline__ gmma::MatDesc::Raw DescAt(gmma::MatDesc::Raw base, co
   return static_cast<gmma::MatDesc::Raw>(static_cast<uint64_t>(base) + gmma::MatDesc::encode(SmemAddr(p)));
 }
 
-__device__ __forceinline__ float TanhApprox(float x) {
+// 1 / (1 + 2^(-log2(e) v)). The relative error is below 4e-6 (H200), so that a nearly closed gate keeps its precision;
+// (1 + tanh.approx(v / 2)) / 2 is cheaper, but its relative error is 1% below v = -8 and 100% below v = -16. Results
+// below 2^-126 are zero.
+__device__ __forceinline__ float SigmoidApprox(float v) {
   float y;
-  asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(-1.44269504f * v));
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(1.0f + y));
   return y;
 }
 
@@ -166,7 +170,7 @@ __device__ __forceinline__ float2 Hc8Pair(const uint2& q, const uint4& scale, in
 
 // Expands the hc8 weights into WGMMA operands in their shared-memory layout, so that one bulk copy loads each.
 // Blocks 0 ... 1023 expand eight rows of the down and inject weights, multiplied by norm_scale; the others expand 32
-// rows by 64 columns of the up weights, halved for sigmoid(x) = (1 + tanh(x / 2)) / 2.
+// rows by 64 columns of the up weights.
 __global__ void __launch_bounds__(256)
     HcLazyImagesKernel(const int8_t* __restrict__ down_q8, const half* __restrict__ down_scale,
                        const int8_t* __restrict__ up_q8, const half* __restrict__ up_scale,
@@ -214,7 +218,7 @@ __global__ void __launch_bounds__(256)
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const float2 v = Hc8Pair(q, s, j);
-      out[j] = Pack2(v.x * 0.5f, v.y * 0.5f);
+      out[j] = Pack2(v.x, v.y);
     }
     *reinterpret_cast<uint4*>(up_image + atom * (kUpImageBytes / 4) + Swizzle(k, f * 2)) =
         make_uint4(out[0], out[1], out[2], out[3]);
@@ -481,7 +485,8 @@ __global__ void __launch_bounds__(256)
 // CTA (x, y) = features [64 x, 64 x + 64) of all branches for a range of row tiles; the warpgroups take the tiles in
 // turn. The up weights stay in shared memory. The WGMMA's epilogue is
 //   pre_output = reduction_scale * sum over the branches of (stream * inv_rms * norm_scale) * sigmoid(up),
-// evaluated from the inside out as on the cuBLAS path, so that the factors cannot overflow where the result does not.
+// evaluated from the inside out as on the cuBLAS path, so that the factors cannot overflow where the result does not,
+// and that a large branch behind a closed gate does not round the other branches away.
 __global__ void __launch_bounds__(kWarpgroups * 128, 1)
     HcLazyUpKernel(const uint8_t* __restrict__ down, const uint8_t* __restrict__ up_image,
                    const bf16* __restrict__ streams, const float* __restrict__ inv_rms,
@@ -511,7 +516,7 @@ __global__ void __launch_bounds__(kWarpgroups * 128, 1)
   }
   static_assert(kBranches * kUpFeatures == kWarpgroups * 128);
   weight[tid / kUpFeatures][tid % kUpFeatures] =
-      __bfloat162float(norm_scale[(tid / kUpFeatures) * kHidden + h0 + tid % kUpFeatures]) * 0.5f;
+      __bfloat162float(norm_scale[(tid / kUpFeatures) * kHidden + h0 + tid % kUpFeatures]);
   __syncthreads();
   if (tid == 0) {
     MbarArriveExpectTx(&b_full, kUpImageBytes);
@@ -569,7 +574,7 @@ __global__ void __launch_bounds__(kWarpgroups * 128, 1)
     gmma::wait_group<0>();
     load_down(tile + kWarpgroups);
 
-    float sum[kUpFeatures / 8][2][2];
+    float sum[kUpFeatures / 8][2][2] = {};
 #pragma unroll
     for (int pass = 0; pass < 2; ++pass) {
 #pragma unroll
@@ -579,22 +584,20 @@ __global__ void __launch_bounds__(kWarpgroups * 128, 1)
             x[pass * 8 + i];
       }
       WarpgroupSync(wg);
+      // The rows are the outermost loop because the kernel is 8% slower with them innermost (H200, 4096 rows).
 #pragma unroll
-      for (int i = 0; i < kUpFeatures / 8; ++i) {
+      for (int h = 0; h < 2; ++h) {
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-          const int branch = pass * 2 + j;
-          const float2 w = *reinterpret_cast<const float2*>(&weight[branch][i * 8 + col]);
+        for (int i = 0; i < kUpFeatures / 8; ++i) {
 #pragma unroll
-          for (int h = 0; h < 2; ++h) {
+          for (int j = 0; j < 2; ++j) {
+            const int branch = pass * 2 + j;
+            const float2 w = *reinterpret_cast<const float2*>(&weight[branch][i * 8 + col]);
             const uint32_t v =
                 *reinterpret_cast<const uint32_t*>(staged(row_acc + 8 * h + j * kTileRows, (i * 8 + col) * 2));
-            const float v0 = Lo(v) * scale[h][branch] * w.x;
-            const float v1 = Hi(v) * scale[h][branch] * w.y;
-            const float s0 = branch == 0 ? v0 : sum[i][h][0] + v0;
-            const float s1 = branch == 0 ? v1 : sum[i][h][1] + v1;
-            sum[i][h][0] = fmaf(v0, TanhApprox(acc[branch * (kUpFeatures / 8) + i][h][0]), s0);
-            sum[i][h][1] = fmaf(v1, TanhApprox(acc[branch * (kUpFeatures / 8) + i][h][1]), s1);
+            const float (&up)[2] = acc[branch * (kUpFeatures / 8) + i][h];
+            sum[i][h][0] = fmaf(Lo(v) * scale[h][branch] * w.x, SigmoidApprox(up[0]), sum[i][h][0]);
+            sum[i][h][1] = fmaf(Hi(v) * scale[h][branch] * w.y, SigmoidApprox(up[1]), sum[i][h][1]);
           }
         }
       }

@@ -759,6 +759,51 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
                 np.testing.assert_array_equal(actual[1][64], np.float32(ATTRS["gate_mul"] * 0.5))
 
     @unittest.skipUnless(has_lazy_norm_support(), "the lazy pre-norm prefill needs compute capability 9.0")
+    def test_hc8_lazy_norm_closed_gates(self):
+        """A nearly closed gate keeps its relative precision, and a large branch behind one does not absorb the others.
+
+        The large branch is the last one, so that adding it before its gate would round the sum of the others away. All
+        activations of the bottleneck are equal, so the up weights prescribe the gate inputs, from -80 to -2 over the
+        features. Both paths must match FP64 up to the rounding of a stream, a gate and a gate input to BF16.
+        """
+        if not provider_has_lazy_norm_kernels():
+            self.skipTest("the CUDA provider was built without the SM 9.0 lazy pre-norm kernels")
+        C, H, R = 4, 2048, 256
+        dtype = DTYPES[TP.BFLOAT16]
+        closed, opened = torch.linspace(-80.0, -2.0, H), torch.full((H,), 2.0)
+        for name, last_scale, others in (("large_closed_branch", 2.0**30, opened), ("all_closed", 1.0, closed)):
+            with self.subTest(name=name):
+                streams = make_inputs(dtype, 1024, C, H, R, False, seed=56)["streams"].view(-1, C, H)
+                streams[:, 0] = 1.0  # normalized to ones: every down projection is 1 / silu_alpha
+                down_weight = torch.zeros(C, H, R)
+                down_weight[0] = 1.0 / (H * ATTRS["silu_alpha"])
+                activation = torch.sigmoid(torch.tensor(1.0))
+                up = torch.cat((others, others, others, closed)) / (R * activation)
+                weights = {
+                    "norm_scale": torch.tensor([1.0, 1.0, 1.0, last_scale])[:, None].repeat(1, H).view(-1),
+                    "down_weight": down_weight.view(-1, R),
+                    "up_weight": up[None].repeat(R, 1),
+                    "inject_weight": torch.zeros(C * H, C),
+                }
+                model = build_model(TP.BFLOAT16, C, H, R, False, ATTRS, weights=weights).SerializeToString()
+                feeds = {"streams": streams.reshape(-1, C * H).numpy()}
+
+                down, up = (hc8_dequantized(weights[k].to(dtype).float()) for k in ("down_weight", "up_weight"))
+                s = streams.double()
+                hn = s * torch.rsqrt(s.pow(2).mean(-1, keepdim=True) + ATTRS["epsilon"])
+                hn *= weights["norm_scale"].view(C, H)
+                z = hn.view(-1, C * H) @ down.to(dtype).double() * ATTRS["silu_alpha"]
+                gate_input = ((z * torch.sigmoid(z)) @ up.to(dtype).double()).view(-1, C, H)
+                terms = ATTRS["reduction_scale"] * hn * torch.sigmoid(gate_input)
+                bound = 2.0**-7 * (terms.abs() * (3.0 + gate_input.abs())).sum(1)
+                for path, outputs in (
+                    ("lazy", self._run_lazy_norm(lazy_norm_session(model, None, None), feeds)),
+                    ("cuBLAS", lazy_norm_session(model, "0", None).run(None, feeds)),
+                ):
+                    error = (torch.from_numpy(outputs[0]).double() - terms.sum(1)).abs() / bound
+                    self.assertLessEqual(error.max().item(), 1.0, path)
+
+    @unittest.skipUnless(has_lazy_norm_support(), "the lazy pre-norm prefill needs compute capability 9.0")
     def test_hc8_lazy_norm_keeps_inject_precision(self):
         """norm_scale * inject_weight keeps all its bits, so products that cancel give the reference's gate exactly."""
         if not provider_has_lazy_norm_kernels():
