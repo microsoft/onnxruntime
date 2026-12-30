@@ -607,6 +607,9 @@ __global__ void __launch_bounds__(kThreads, 1) ExpertTileKernel(const KernelArgs
   }
 }
 
+// Launches a kernel that may start while the previous kernel of the stream still runs, and that waits for its results with
+// griddepcontrol.wait. An older driver can reject the attribute for that. A plain launch gives the same result: the kernel
+// then starts after the previous one, and its wait returns at once.
 template <typename Kernel, typename... Args>
 void LaunchWithPdl(Kernel kernel, unsigned grid, int threads, size_t shared_bytes, cudaStream_t stream, Args... args) {
   cudaLaunchConfig_t config{};
@@ -619,7 +622,14 @@ void LaunchWithPdl(Kernel kernel, unsigned grid, int threads, size_t shared_byte
   attribute[0].val.programmaticStreamSerializationAllowed = 1;
   config.attrs = attribute;
   config.numAttrs = 1;
-  CUDA_CALL_THROW(cudaLaunchKernelEx(&config, kernel, args...));
+  cudaError_t status = cudaLaunchKernelEx(&config, kernel, args...);
+  if (status == cudaErrorInvalidValue || status == cudaErrorNotSupported ||
+      status == cudaErrorCallRequiresNewerDriver) {
+    static_cast<void>(cudaGetLastError());
+    config.numAttrs = 0;
+    status = cudaLaunchKernelEx(&config, kernel, args...);
+  }
+  CUDA_CALL_THROW(status);
 }
 
 size_t QuantizedRowsBytes(int64_t num_rows, int64_t hidden_size) {

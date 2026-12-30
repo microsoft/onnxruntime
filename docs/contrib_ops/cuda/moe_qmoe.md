@@ -1199,6 +1199,10 @@ default on SM 12.0 and 0 on SM 12.1, where the kernel has not been measured; the
 | grouped GEMM, ms | 0.335 | 0.422 | 0.487 | 0.771 | 1.256 |
 | fused, ms | 0.280 | 0.313 | 0.374 | 0.598 | 0.901 |
 
+The three fused kernels are launched as programmatic dependents: each may start while the kernel before it still runs, and
+reads that kernel's results only after `griddepcontrol.wait`. This only saves launch latency. If the driver rejects the
+launch attribute, `LaunchWithPdl` launches the kernel without it, so that it starts after the kernel before it.
+
 When the native path is unavailable (SM<120, disabled, or shape-unsupported), NVFP4 uses the
 dequant-to-A16 fallback ([§4.3](#43-dequant-to-a16-fallback)) for prefill / GEMV-unsupported shapes,
 and the **fused GEMV decode fast path** ([§4](#4-architecture-dispatch--kernel-paths)) for
