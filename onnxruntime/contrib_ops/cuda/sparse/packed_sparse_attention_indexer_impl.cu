@@ -2978,25 +2978,67 @@ Status LaunchValidatePackedIndexerReuse(cudaStream_t stream, const int32_t* cumu
   return CUDA_CALL(cudaGetLastError());
 }
 
+QsaPromptScorer SelectQsaPromptScorer(const PackedSparseAttentionIndexerParams& params, bool bf16_inputs,
+                                      bool tensor_core_images, const QsaPromptScorerSwitches& switches) {
+  if (tensor_core_images && params.batch_size == 1) {
+    // BF16 scores depart from the FP32 scoring contract of the op, so they are opt-in and need BF16 queries and keys:
+    // rounding others to BF16 would perturb their selection.
+    if (switches.bf16 && bf16_inputs) return QsaPromptScorer::kBf16;
+    // It takes a while for the second pass to pay off, so short states keep the FP32 scores.
+    if (switches.two_pass && params.block_topk > kSaiFastTopKMax && params.block_topk <= kBoundedTopKMax &&
+        params.state_capacity >= 4 * params.block_topk) {
+      return QsaPromptScorer::kTwoPass;
+    }
+  }
+  return switches.warp_heads ? QsaPromptScorer::kFp32WarpHeads : QsaPromptScorer::kFp32;
+}
+
+template <typename T, typename TState>
+QsaPromptScorer GetQsaPromptScorer(const PackedSparseAttentionIndexerParams& params) {
+  if (!UseRaggedQsaPrefill(params)) return QsaPromptScorer::kFp32;
+  static const QsaPromptScorerSwitches switches = []() {
+    QsaPromptScorerSwitches values;
+    values.two_pass = ParseEnvironmentVariableWithDefault<bool>("ORT_PACKED_SPARSE_INDEXER_TWO_PASS", values.two_pass);
+    values.bf16 = ParseEnvironmentVariableWithDefault<bool>("ORT_PACKED_SPARSE_INDEXER_TC_SCORE", values.bf16);
+    values.warp_heads =
+        ParseEnvironmentVariableWithDefault<bool>("ORT_PACKED_SPARSE_INDEXER_WARP_HEADS", values.warp_heads);
+    return values;
+  }();
+  constexpr bool bf16_inputs = std::is_same<T, __nv_bfloat16>::value && std::is_same<TState, __nv_bfloat16>::value;
+  static onnxruntime::cuda::CudaPerDeviceFlag sm80_images;
+  const bool tensor_core_images = sm80_images.Get([](int /*device*/) {
+    return onnxruntime::cuda::KernelImagesAtLeast(
+        80, QsaRaggedPrefillScoreTcKernel<TState>, QsaRaggedPrefillScoreTcKernel<TState, true>,
+        QsaPrepareKeysKernel<TState>, QsaTwoPassTopKKernel<TState>);
+  });
+  return SelectQsaPromptScorer(params, bf16_inputs, tensor_core_images, switches);
+}
+
 namespace {
-// Whether a prompt chunk is scored in FP16 on the tensor cores first (see
-// packed_sparse_attention_indexer_two_pass.cuh). It takes a while for the second pass to pay off, so short states keep
-// the FP32 scorer. The tensor-core kernels need an image for sm_80 or later.
-bool UseTwoPassQsaPrefill(const PackedSparseAttentionIndexerParams& params) {
-  static const bool enabled = ParseEnvironmentVariableWithDefault<bool>("ORT_PACKED_SPARSE_INDEXER_TWO_PASS", true);
-  static onnxruntime::cuda::CudaPerDeviceFlag sm80_image;
-  return enabled && UseRaggedQsaPrefill(params) && params.batch_size == 1 && params.total_tokens >= 64 &&
-         params.block_topk > kSaiFastTopKMax && params.block_topk <= kBoundedTopKMax &&
-         params.state_capacity >= 4 * params.block_topk && sm80_image.Get([](int /*device*/) {
-           return onnxruntime::cuda::KernelImagesAtLeast(80, QsaRaggedPrefillScoreTcKernel<float, true>);
-         });
+const char* QsaPromptScorerName(QsaPromptScorer scorer) {
+  switch (scorer) {
+    case QsaPromptScorer::kFp32:
+      return "FP32 prompt scorer";
+    case QsaPromptScorer::kFp32WarpHeads:
+      return "warp-heads FP32 prompt scorer";
+    case QsaPromptScorer::kBf16:
+      return "BF16 prompt scorer";
+    case QsaPromptScorer::kTwoPass:
+      return "two-pass prompt selection";
+  }
+  return "unknown prompt scorer";
+}
+
+// Whether the scorer can handle a group of rows. The FP32 kernels score the whole chunk.
+bool ScoresRowGroups(QsaPromptScorer scorer) {
+  return scorer == QsaPromptScorer::kBf16 || scorer == QsaPromptScorer::kTwoPass;
 }
 
 // Rows of the score matrix. The scores of a prompt chunk can need gigabytes (1 GiB for 4096 rows and the 65539 blocks of
-// a 256K context), so the two-pass selection handles equal groups of rows, whole 16-row tiles of the scorer, whose scores
-// need at most 288 MiB. A tile that needs more is a group of its own.
+// a 256K context), so the tensor-core scorers handle equal groups of rows, whole 16-row tiles, whose scores need at most
+// 288 MiB. A tile that needs more is a group of its own.
 int QsaScoreMatrixRows(const PackedSparseAttentionIndexerParams& params) {
-  if (!UseTwoPassQsaPrefill(params)) return params.total_tokens;
+  if (!ScoresRowGroups(params.prompt_scorer)) return params.total_tokens;
   constexpr int64_t kMaxScores = int64_t{288} * 1024 * 1024 / sizeof(float);
   const int64_t rows = params.total_tokens;
   const int64_t max_rows = std::max<int64_t>(kMaxScores / params.state_capacity / 16 * 16, 16);
@@ -3012,13 +3054,14 @@ size_t GetQsaPackedSelectionWorkspaceFloatCount(const PackedSparseAttentionIndex
     const size_t key_count = rows * GetHierarchicalTileCount(params) * kHierarchicalTopKTileBlocks;
     return query_count + 4 * key_count;
   }
+  const size_t score_rows = static_cast<size_t>(QsaScoreMatrixRows(params));
+  size_t count = query_count + score_rows * static_cast<size_t>(std::max(params.state_capacity, 1));
+  if (!ScoresRowGroups(params.prompt_scorer)) return count;
   // The two-pass prompt selection keeps a flag per row, the largest key norm and, from a 16-byte boundary, the keys in
   // FP16 behind the scores.
-  const size_t score_rows = static_cast<size_t>(QsaScoreMatrixRows(params));
-  const size_t score_count = score_rows * static_cast<size_t>(std::max(params.state_capacity, 1));
-  if (!UseTwoPassQsaPrefill(params)) return query_count + score_count;
-  const size_t count =
-      query_count + score_count + score_rows + 1 + 4 + static_cast<size_t>(params.state_capacity) * kQwenHeadSize / 2;
+  if (params.prompt_scorer == QsaPromptScorer::kTwoPass) {
+    count += score_rows + 1 + 4 + static_cast<size_t>(params.state_capacity) * kQwenHeadSize / 2;
+  }
   // Large requests are rounded up to 64 MiB: an arena can then serve states of different capacities from one region.
   constexpr size_t kGranularity = size_t{64} * 1024 * 1024 / sizeof(float);
   return count > kGranularity ? (count + kGranularity - 1) / kGranularity * kGranularity : count;
@@ -3293,7 +3336,9 @@ Status LaunchQsaPackedSparseAttentionIndexerImpl(
     return CUDA_CALL(cudaGetLastError());
   }
 
-  // Only the two-pass selection splits the chunk into groups of rows.
+  if (use_ragged_prefill) {
+    LOGS_DEFAULT(VERBOSE) << "PackedSparseAttentionIndexer: using the " << QsaPromptScorerName(params.prompt_scorer);
+  }
   const int score_rows = QsaScoreMatrixRows(params);
   PackedSparseAttentionIndexerParams group = params;
   for (group.first_row = 0; group.first_row < params.total_tokens; group.first_row = group.end_row) {
@@ -3304,67 +3349,46 @@ Status LaunchQsaPackedSparseAttentionIndexerImpl(
     if (use_ragged_prefill) {
       const dim3 tc_grid(static_cast<unsigned int>(std::min<int64_t>((rows + 15) / 16, kSaiMaxGridDimX)),
                          kPromptBlockShares);
-      // The tensor-core scorer rounds query/key to BF16, which departs from the FP32 scoring contract of the op, so it
-      // is opt-in (ORT_PACKED_SPARSE_INDEXER_TC_SCORE=1, default off) and only used when both the query and the key
-      // state are already BF16; FP32/FP16 queries or key states always keep the exact scorer so their top-k selection
-      // is not perturbed by BF16 rounding.
-      static const bool tc_score =
-          ParseEnvironmentVariableWithDefault<bool>("ORT_PACKED_SPARSE_INDEXER_TC_SCORE", false);
-      static const bool warp_heads =
-          ParseEnvironmentVariableWithDefault<bool>("ORT_PACKED_SPARSE_INDEXER_WARP_HEADS", true);
-      constexpr bool bf16_compute =
-          std::is_same<T, __nv_bfloat16>::value && std::is_same<TState, __nv_bfloat16>::value;
-      if (bf16_compute && tc_score && params.batch_size == 1 && params.total_tokens >= 64) {
-        static onnxruntime::cuda::CudaPerDeviceFlag tc_sm80_image;
-        const bool tc_kernel_ready = tc_sm80_image.Get([](int /*device*/) {
-          return onnxruntime::cuda::KernelImagesAtLeast(80, QsaRaggedPrefillScoreTcKernel<TState>);
-        });
-        if (tc_kernel_ready) {
-          QsaRaggedPrefillScoreTcKernel<TState><<<tc_grid, 128, 0, stream>>>(
+      switch (params.prompt_scorer) {
+        case QsaPromptScorer::kFp32:
+          QsaRaggedPrefillScoreKernel<T, TState><<<token_blocks, kHierarchicalScoreThreads, 0, stream>>>(
               present_key_state, query_rotated, cumulative_sequence_lengths, past_sequence_lengths, position_ids,
-              present_state_lengths, overflow_flags, block_scores, group);
-        } else if (warp_heads) {
+              present_state_lengths, overflow_flags, block_scores, params);
+          break;
+        case QsaPromptScorer::kFp32WarpHeads: {
           const int token_tile_blocks =
               static_cast<int>(std::min<int64_t>((params.total_tokens + 7) / 8, kSaiMaxGridDimX));
           QsaRaggedPrefillScoreKernel<T, TState, true>
               <<<token_tile_blocks, kHierarchicalTileBlocks * kWarpSize, 0, stream>>>(
                   present_key_state, query_rotated, cumulative_sequence_lengths, past_sequence_lengths, position_ids,
                   present_state_lengths, overflow_flags, block_scores, params);
-        } else {
-          QsaRaggedPrefillScoreKernel<T, TState><<<token_blocks, kHierarchicalScoreThreads, 0, stream>>>(
+          break;
+        }
+        case QsaPromptScorer::kBf16:
+          QsaRaggedPrefillScoreTcKernel<TState><<<tc_grid, 128, 0, stream>>>(
               present_key_state, query_rotated, cumulative_sequence_lengths, past_sequence_lengths, position_ids,
-              present_state_lengths, overflow_flags, block_scores, params);
+              present_state_lengths, overflow_flags, block_scores, group);
+          break;
+        case QsaPromptScorer::kTwoPass: {
+          int32_t* exact_rows = reinterpret_cast<int32_t*>(float_workspace + GetQsaExactRowsOffset(params));
+          float* max_key_norm = reinterpret_cast<float*>(exact_rows + score_rows);
+          __half* half_keys = reinterpret_cast<__half*>(
+              (reinterpret_cast<uintptr_t>(max_key_norm + 1) + 15) & ~static_cast<uintptr_t>(15));
+          if (group.first_row == 0) {
+            CUDA_RETURN_IF_ERROR(cudaMemsetAsync(max_key_norm, 0, sizeof(float), stream));
+            QsaPrepareKeysKernel<TState><<<48, 256, 0, stream>>>(present_key_state, present_state_lengths, half_keys,
+                                                                 max_key_norm);
+          }
+          QsaRaggedPrefillScoreTcKernel<TState, true><<<tc_grid, 128, 0, stream>>>(
+              present_key_state, query_rotated, cumulative_sequence_lengths, past_sequence_lengths, position_ids,
+              present_state_lengths, overflow_flags, block_scores, group, half_keys);
+          QsaTwoPassTopKKernel<TState><<<row_blocks, kTwoPassThreads, 0, stream>>>(
+              present_key_state, query_rotated, max_key_norm, cumulative_sequence_lengths, past_sequence_lengths,
+              position_ids, present_state_lengths, overflow_flags, block_scores, exact_rows, selected_indices,
+              selected_counts, group);
+          topk_rows = exact_rows;
+          break;
         }
-      } else if (UseTwoPassQsaPrefill(params)) {
-        int32_t* exact_rows = reinterpret_cast<int32_t*>(float_workspace + GetQsaExactRowsOffset(params));
-        float* max_key_norm = reinterpret_cast<float*>(exact_rows + score_rows);
-        __half* half_keys = reinterpret_cast<__half*>(
-            (reinterpret_cast<uintptr_t>(max_key_norm + 1) + 15) & ~static_cast<uintptr_t>(15));
-        if (group.first_row == 0) {
-          LOGS_DEFAULT(VERBOSE) << "PackedSparseAttentionIndexer: using the two-pass prompt selection";
-          CUDA_RETURN_IF_ERROR(cudaMemsetAsync(max_key_norm, 0, sizeof(float), stream));
-          QsaPrepareKeysKernel<TState><<<48, 256, 0, stream>>>(present_key_state, present_state_lengths, half_keys,
-                                                               max_key_norm);
-        }
-        QsaRaggedPrefillScoreTcKernel<TState, true><<<tc_grid, 128, 0, stream>>>(
-            present_key_state, query_rotated, cumulative_sequence_lengths, past_sequence_lengths, position_ids,
-            present_state_lengths, overflow_flags, block_scores, group, half_keys);
-        QsaTwoPassTopKKernel<TState><<<row_blocks, kTwoPassThreads, 0, stream>>>(
-            present_key_state, query_rotated, max_key_norm, cumulative_sequence_lengths, past_sequence_lengths,
-            position_ids, present_state_lengths, overflow_flags, block_scores, exact_rows, selected_indices,
-            selected_counts, group);
-        topk_rows = exact_rows;
-      } else if (warp_heads) {
-        const int token_tile_blocks =
-            static_cast<int>(std::min<int64_t>((params.total_tokens + 7) / 8, kSaiMaxGridDimX));
-        QsaRaggedPrefillScoreKernel<T, TState, true>
-            <<<token_tile_blocks, kHierarchicalTileBlocks * kWarpSize, 0, stream>>>(
-                present_key_state, query_rotated, cumulative_sequence_lengths, past_sequence_lengths, position_ids,
-                present_state_lengths, overflow_flags, block_scores, params);
-      } else {
-        QsaRaggedPrefillScoreKernel<T, TState><<<token_blocks, kHierarchicalScoreThreads, 0, stream>>>(
-            present_key_state, query_rotated, cumulative_sequence_lengths, past_sequence_lengths, position_ids,
-            present_state_lengths, overflow_flags, block_scores, params);
       }
     } else if (params.state_capacity > 0) {
       const int64_t score_work = static_cast<int64_t>(params.total_tokens) * params.state_capacity;
@@ -3548,7 +3572,8 @@ Status LaunchCsaPackedSparseAttentionIndexer(
       cudaStream_t, const PackedSparseAttentionIndexerParams&, const T*, const T*, const T*, const T*,       \
       const T*, const T*, const int32_t*, const int32_t*, const int64_t*, const TState*, const T*,           \
       const int32_t*, const int32_t*, bool, int32_t*, int32_t*, TState*, T*, int32_t*, T*, float*, int32_t*, \
-      const QsaSideLane*, const int32_t*);
+      const QsaSideLane*, const int32_t*);                                                                   \
+  template QsaPromptScorer GetQsaPromptScorer<T, TState>(const PackedSparseAttentionIndexerParams&);
 
 #define INSTANTIATE_CSA(T)                                                                                        \
   template Status LaunchCsaPackedSparseAttentionIndexer<T>(                                                       \

@@ -13,6 +13,15 @@ namespace onnxruntime {
 namespace contrib {
 namespace cuda {
 
+// The kernels that score the blocks of a prompt chunk. The size of the scratch, the groups of rows and the launch must
+// agree on them, so all three follow PackedSparseAttentionIndexerParams::prompt_scorer.
+enum class QsaPromptScorer {
+  kFp32,           // QsaRaggedPrefillScoreKernel
+  kFp32WarpHeads,  // QsaRaggedPrefillScoreKernel with all heads of a block in one warp
+  kBf16,           // QsaRaggedPrefillScoreTcKernel, which rounds the queries and the keys to BF16
+  kTwoPass,        // the same in FP16, then QsaTwoPassTopKKernel in FP32 for the blocks that can be selected
+};
+
 // Everything the device code needs to know about a PackedSparseAttentionIndexer call. All of it is
 // derived from attributes and input *shapes* (never input values), so no device data is ever read
 // on the host; per-request quantities (past_sequence_lengths, past_state_lengths, cumulative
@@ -34,6 +43,7 @@ struct PackedSparseAttentionIndexerParams {
   int capacity = 0;         // selected_indices.shape[1]
   int output_capacity = 0;
   bool state_only = false;
+  QsaPromptScorer prompt_scorer = QsaPromptScorer::kFp32;  // see GetQsaPromptScorer
   // The rows that a selection kernel of a prompt chunk handles, set by the launch function. The scores and the flags in
   // the scratch start with first_row, all other data with the first token.
   int first_row = 0;
@@ -56,6 +66,22 @@ struct PackedSparseAttentionIndexerParams {
   int index_topk = 0;
   float head_weight_scale = 0.0f;
 };
+
+// The environment switches of the prompt scorers.
+struct QsaPromptScorerSwitches {
+  bool two_pass = true;    // ORT_PACKED_SPARSE_INDEXER_TWO_PASS
+  bool bf16 = false;       // ORT_PACKED_SPARSE_INDEXER_TC_SCORE
+  bool warp_heads = true;  // ORT_PACKED_SPARSE_INDEXER_WARP_HEADS
+};
+
+// The scorer for a prompt chunk. `bf16_inputs`: both the queries and the key state are BF16. `tensor_core_images`: the
+// images on the device have code for the kernels of kBf16 and kTwoPass.
+QsaPromptScorer SelectQsaPromptScorer(const PackedSparseAttentionIndexerParams& params, bool bf16_inputs,
+                                      bool tensor_core_images, const QsaPromptScorerSwitches& switches);
+// SelectQsaPromptScorer with the switches of this process and the images on the current device. Calls that are no prompt
+// chunk have other kernels, which score all rows at once like kFp32.
+template <typename T, typename TState>
+QsaPromptScorer GetQsaPromptScorer(const PackedSparseAttentionIndexerParams& params);
 
 // Scratch requirements, in float elements.
 size_t GetQsaPackedWorkspaceFloatCount(const PackedSparseAttentionIndexerParams& params);
