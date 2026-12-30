@@ -14,8 +14,6 @@ match within rounding errors and everything else is bit-identical. A float64 Num
 import ctypes
 import os
 import re
-import sys
-import tempfile
 import unittest
 from contextlib import contextmanager
 from unittest import mock
@@ -486,26 +484,22 @@ def _numpy_reference(geo, feeds, elem_type, transpose, activation, scale=None):
 
 @contextmanager
 def _logged_routes():
-    """Yields a list that receives, when the context ends, the recurrence engine of each GatedDeltaNetMixer run in it and
-    whether that engine read the "packed" convolution output or an "unpacked" copy. This is taken from the verbose log,
-    because the results of all routes match."""
+    """Yields a list that receives the recurrence engine of each GatedDeltaNetMixer run in the context and whether that
+    engine read the "packed" convolution output or an "unpacked" copy. This is taken from the verbose log, because the
+    results of all routes match."""
     if any(d.ep_name == _CUDA for d in onnxruntime.get_ep_devices()):
         raise unittest.SkipTest("the CUDA plugin EP keeps the log severity from its registration")
     routes = []
-    sys.stderr.flush()
-    stderr = os.dup(2)
-    with tempfile.TemporaryFile() as log:
-        os.dup2(log.fileno(), 2)  # the native logger does not write to sys.stderr
-        onnxruntime.set_default_logger_severity(0)
-        try:
-            yield routes
-        finally:
-            onnxruntime.set_default_logger_severity(2)
-            os.dup2(stderr, 2)
-            os.close(stderr)
-            log.seek(0)
-            text = log.read().decode(errors="replace")
-            routes += re.findall(r"GatedDeltaNetMixer: using the (\w+) engine on (\w+) query, key and value", text)
+
+    def record(_severity, _category, _logid, _location, message):
+        routes.extend(re.findall(r"GatedDeltaNetMixer: using the (\w+) engine on (\w+) query, key and value", message))
+
+    onnxruntime.set_default_logger_callback(record, severity=0)
+    try:
+        yield routes
+    finally:
+        onnxruntime.set_default_logger_severity(2)
+        onnxruntime.set_default_logger_callback(None)
 
 
 @unittest.skipUnless(_has_cuda(), "CUDA execution provider is not available")
