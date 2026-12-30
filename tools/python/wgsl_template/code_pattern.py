@@ -41,7 +41,7 @@ class CodePattern:
     # "leave that group as-is".
     replace: str | list[str | None] | None = None
 
-    variable_type: str | None = None  # "shader-variable"
+    variable_type: str = "shader-variable"  # "shader-variable" or "shader-indices"
     param_type: str | None = None  # "int"
     arg_types: list[str] = field(default_factory=list)  # "expression"|"string"|"auto"
 
@@ -106,6 +106,7 @@ _INDICES_HELPER_PATTERNS: list[tuple[str, CodePattern]] = [
             type="property",
             pattern=re.compile(r"\b([_a-zA-Z][_a-zA-Z0-9]*)\s*\.\s*(rank)\b"),
             replace=[None, "Rank()"],
+            variable_type="shader-indices",
         ),
     ),
     (
@@ -114,6 +115,7 @@ _INDICES_HELPER_PATTERNS: list[tuple[str, CodePattern]] = [
             type="property",
             pattern=re.compile(r"\b([_a-zA-Z][_a-zA-Z0-9]*)\s*\.\s*(numComponents)\b"),
             replace=[None, "NumComponents()"],
+            variable_type="shader-indices",
         ),
     ),
     (
@@ -122,6 +124,7 @@ _INDICES_HELPER_PATTERNS: list[tuple[str, CodePattern]] = [
             type="method",
             pattern=re.compile(r"\b([_a-zA-Z][_a-zA-Z0-9]*)\s*\.\s*(offsetToIndices)\s*\("),
             replace=[None, "OffsetToIndices"],
+            variable_type="shader-indices",
             arg_types=["string"],
         ),
     ),
@@ -131,6 +134,7 @@ _INDICES_HELPER_PATTERNS: list[tuple[str, CodePattern]] = [
             type="method",
             pattern=re.compile(r"\b([_a-zA-Z][_a-zA-Z0-9]*)\s*\.\s*(indicesToOffset)\s*\("),
             replace=[None, "IndicesToOffset"],
+            variable_type="shader-indices",
             arg_types=["string"],
         ),
     ),
@@ -140,6 +144,7 @@ _INDICES_HELPER_PATTERNS: list[tuple[str, CodePattern]] = [
             type="method",
             pattern=re.compile(r"\b([_a-zA-Z][_a-zA-Z0-9]*)\s*\.\s*(indicesSet)\s*\("),
             replace=[None, "IndicesSet"],
+            variable_type="shader-indices",
             arg_types=["string", "auto", "auto"],
         ),
     ),
@@ -149,6 +154,7 @@ _INDICES_HELPER_PATTERNS: list[tuple[str, CodePattern]] = [
             type="method",
             pattern=re.compile(r"\b([_a-zA-Z][_a-zA-Z0-9]*)\s*\.\s*(indicesGet)\s*\("),
             replace=[None, "IndicesGet"],
+            variable_type="shader-indices",
             arg_types=["string", "auto"],
         ),
     ),

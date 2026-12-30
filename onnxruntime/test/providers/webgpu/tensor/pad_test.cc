@@ -187,6 +187,38 @@ void RunSegmentedPadTests(T value) {
 
 }  // namespace
 
+TEST(PadOpTest, Pad_PackedSpecializations_WebGpu) {
+  // Keep the same context alive across sessions and revisit each pipeline with new values.
+  auto keep_alive = DefaultWebGpuExecutionProvider();
+  if (!keep_alive) {
+    GTEST_SKIP() << "WebGPU EP is not available";
+  }
+
+  for (uint8_t fill : {uint8_t{7}, uint8_t{255}}) {
+    SCOPED_TRACE(static_cast<int>(fill));
+    RunWebGpuOnlyPadTest<uint8_t>(21, {4}, {1, 2, 3, 4}, {4, 0}, fill, {8},
+                                  {fill, fill, fill, fill, 1, 2, 3, 4});
+    RunWebGpuOnlyPadTest<uint8_t>(21, {4}, {1, 2, 3, 4}, {1, 0}, fill, {5},
+                                  {fill, 1, 2, 3, 4});
+    RunWebGpuOnlyPadTest<uint8_t>(21, {0}, {}, {1, 4}, fill, {5},
+                                  {fill, fill, fill, fill, fill});
+    RunWebGpuOnlyPadTest<uint8_t>(21, {4}, {1, 2, 3, fill}, {-3, 4}, std::nullopt, {5},
+                                  {fill, fill, fill, fill, fill}, "reflect");
+  }
+}
+
+TEST(PadOpTest, Pad_Wrap_6D_Int8_WebGpu) {
+  // Rank six places both shape and stride in arrays of vec4 uniforms.
+  RunWebGpuOnlyPadTest<int8_t>(21,
+                               {1, 1, 1, 1, 2, 3},
+                               {1, 2, -3, 4, -5, 6},
+                               {0, 0, 0, 0, 1, -1, 0, 0, 0, 0, 0, 1},
+                               std::nullopt,
+                               {1, 1, 1, 1, 3, 3},
+                               {-5, 6, -5, 2, -3, 2, -5, 6, -5},
+                               "wrap");
+}
+
 // One opset per WebGPU kernel registration from opset 11.
 TEST(PadOpTest, Pad_Constant_2D_Uint8_WebGpu) {
   for (int opset : {11, 13, 18, 19, 21, 23}) {

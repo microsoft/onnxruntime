@@ -7,7 +7,6 @@
 #include <vector>
 
 #include "core/util/math.h"
-#include "core/providers/webgpu/string_macros.h"
 #include "core/providers/webgpu/tensor/pad.h"
 #include "core/providers/webgpu/shader_helper.h"
 #include "core/providers/webgpu/webgpu_supported_types.h"
@@ -35,11 +34,6 @@ Status PadProgram::GenerateShaderCode(ShaderHelper& shader) const {
                              WGSL_TEMPLATE_VARIABLE(output, output));
 }
 
-// uint8, int8 and bool tensors are stored four elements per u32 word, so each invocation computes
-// four consecutive output elements and writes them as one word. The input and output are flattened
-// to packed words, and their logical shapes come from indices variables. pad.wgsl.template only
-// takes shader variables, so this path is generated here. The per-axis index math matches the
-// template.
 Status PadProgram::GeneratePackedByteShaderCode(ShaderHelper& shader) const {
   const ShaderVariableHelper* data = nullptr;
   if (!dim_value_zero_) {
@@ -47,120 +41,27 @@ Status PadProgram::GeneratePackedByteShaderCode(ShaderHelper& shader) const {
   }
   const auto& output = shader.AddOutput("output", ShaderUsage::None);
 
-  // SetByOffset takes the four elements as vec4<bool> for bool and as vec4<u32> for uint8 and int8.
-  // The setter generated for a segmented output does not convert its argument, so the types must
-  // match. GetByOffset returns vec4<bool> for bool and the packed u32 word for uint8 and int8.
-  const bool is_bool = Outputs()[0].var_type == ProgramVariableDataType::Boolx4;
-
-  // The constant value is already reduced to its byte on the host. output_size is not 0 here, and
-  // this form of the word count cannot overflow.
-  shader.MainFunctionBody() << shader.GuardAgainstOutOfBoundsWorkgroupSizes("(uniforms.output_size - 1u) / 4u + 1u")
-                            << (is_bool ? "  var value = vec4<bool>(uniforms.constant_value != 0u);\n"
-                                        : "  var value = vec4<u32>(uniforms.constant_value);\n");
-
+  // Storage is flattened to u32 words. The index helpers describe the logical element shapes.
+  const ShaderIndicesHelper* data_indices = nullptr;
+  const ShaderIndicesHelper* output_indices = nullptr;
   if (!dim_value_zero_) {
-    const auto& data_indices = shader.AddIndices("data_indices");
-    const auto& output_indices = shader.AddIndices("output_indices");
-    const int rank = output_indices.Rank();
-    // Call Rank() on data_indices to ensure its shape/stride uniforms are emitted even when
-    // non-constant modes don't call data_indices.IndicesGet(...) for data_indices_shape.
-    ORT_IGNORE_RETURN_VALUE(data_indices.Rank());
-
-    // Returns the input element offset that output element `output_offset` reads, or
-    // USE_CONSTANT_VALUE if the element takes the constant value.
-    auto& impl = shader.AdditionalImplementation();
-    impl << "const USE_CONSTANT_VALUE = 0xFFFFFFFFu;\n"
-         << "fn get_input_offset(output_offset: u32) -> u32 {\n"
-         << "  let output_indices = " << output_indices.OffsetToIndices("output_offset") << ";\n"
-         << "  var input_offset = u32(0);\n"
-         << "  var in_coord = i32(0);\n"
-         << "  for (var dim = 0; dim < " << rank << "; dim++) {\n"
-         << "    let output_index = i32(" << output_indices.IndicesGet("output_indices", "dim") << ");\n"
-         << "    let lower_pads = " << GetElementAt("uniforms.lower_pads", "dim", rank) << ";\n";
-    switch (mode_) {
-      case Mode::Constant:
-        impl << "    let data_shape = i32(" << data_indices.IndicesGet("uniforms.data_indices_shape", "dim") << ");\n"
-             << "    if (output_index < lower_pads) {\n"
-             << "      return USE_CONSTANT_VALUE;\n"
-             << "    }\n"
-             << "    let coord = u32(output_index) - u32(lower_pads);\n"
-             << "    if (coord >= u32(data_shape)) {\n"
-             << "      return USE_CONSTANT_VALUE;\n"
-             << "    }\n"
-             << "    in_coord = i32(coord);\n";
-        break;
-      case Mode::Edge:
-        impl << "    let axis_offset = " << GetElementAt("uniforms.input_offsets", "dim", rank) << ";\n"
-             << "    let effective_extent = " << GetElementAt("uniforms.effective_extents", "dim", rank) << ";\n"
-             << "    in_coord = axis_offset + clamp(output_index - lower_pads, 0, effective_extent - 1);\n";
-        break;
-      case Mode::Reflect:
-        impl << "    let axis_offset = " << GetElementAt("uniforms.input_offsets", "dim", rank) << ";\n"
-             << "    let effective_extent = " << GetElementAt("uniforms.effective_extents", "dim", rank) << ";\n"
-             << "    if (effective_extent == 1) {\n"
-             << "      in_coord = axis_offset;\n"
-             << "    } else {\n"
-             << "      let rel_coord = output_index - lower_pads;\n"
-             << "      let dist = u32(select(rel_coord, -rel_coord, rel_coord < 0));\n"
-             << "      let period = 2u * u32(effective_extent - 1);\n"
-             << "      var rem = dist % period;\n"
-             << "      if (rem >= u32(effective_extent)) {\n"
-             << "        rem = period - rem;\n"
-             << "      }\n"
-             << "      in_coord = axis_offset + i32(rem);\n"
-             << "    }\n";
-        break;
-      case Mode::Wrap:
-        impl << "    let axis_offset = " << GetElementAt("uniforms.input_offsets", "dim", rank) << ";\n"
-             << "    let effective_extent = " << GetElementAt("uniforms.effective_extents", "dim", rank) << ";\n"
-             << "    let rel_coord = output_index - lower_pads;\n"
-             << "    let wrapped = rel_coord % effective_extent;\n"
-             << "    in_coord = axis_offset + select(wrapped, wrapped + effective_extent, wrapped < 0);\n";
-        break;
-      default:
-        return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "Unsupported pad mode: ", static_cast<int>(mode_));
-    }
-    if (rank > 1) {
-      // The stride of the innermost axis is 1 and is not part of the stride uniform.
-      impl << "    if (dim < " << rank - 1 << ") {\n"
-           << "      input_offset += u32(in_coord) * " << GetElementAt("uniforms.data_indices_stride", "dim", rank - 1) << ";\n"
-           << "    } else {\n"
-           << "      input_offset += u32(in_coord);\n"
-           << "    }\n";
-    } else {
-      impl << "    input_offset += u32(in_coord);\n";
-    }
-    impl << "  }\n"
-         << "  return input_offset;\n"
-         << "}\n";
-
-    const std::string input_word = data->GetByOffset("input_offset / 4u");
-    if (word_aligned_) {
-      // The four output elements are the four elements of one input word, or all take the constant value.
-      shader.MainFunctionBody() << "  let input_offset = get_input_offset(global_idx * 4u);\n"
-                                << "  if (input_offset != USE_CONSTANT_VALUE) {\n"
-                                << "    value = " << (is_bool ? input_word : MakeString("unpack4xU8(", input_word, ")")) << ";\n"
-                                << "  }\n";
-    } else {
-      const std::string input_element =
-          is_bool ? MakeString(input_word, "[input_offset % 4u]")
-                  : MakeString("(", input_word, " >> ((input_offset % 4u) * 8u)) & 0xFFu");
-      shader.MainFunctionBody() << "  for (var i = 0u; i < 4u; i++) {\n"
-                                << "    let output_offset = global_idx * 4u + i;\n"
-                                << "    if (output_offset >= uniforms.output_size) {\n"
-                                << "      break;\n"
-                                << "    }\n"
-                                << "    let input_offset = get_input_offset(output_offset);\n"
-                                << "    if (input_offset != USE_CONSTANT_VALUE) {\n"
-                                << "      value[i] = " << input_element << ";\n"
-                                << "    }\n"
-                                << "  }\n";
+    data_indices = &shader.AddIndices("data_indices");
+    output_indices = &shader.AddIndices("output_indices");
+    if (mode_ != Mode::Constant && mode_ != Mode::Edge && mode_ != Mode::Reflect && mode_ != Mode::Wrap) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "Unsupported pad mode: ", static_cast<int>(mode_));
     }
   }
 
-  // SetByOffset packs the four byte lanes into one u32 word.
-  shader.MainFunctionBody() << "  " << output.SetByOffset("global_idx", "value") << "\n";
-  return Status::OK();
+  const bool is_bool = Outputs()[0].var_type == ProgramVariableDataType::Boolx4;
+  return WGSL_TEMPLATE_APPLY(shader, "tensor/pad_packed.wgsl.template",
+                             WGSL_TEMPLATE_PARAMETER(dim_value_zero, dim_value_zero_),
+                             WGSL_TEMPLATE_PARAMETER(is_bool, is_bool),
+                             WGSL_TEMPLATE_PARAMETER(pad_mode, mode_),
+                             WGSL_TEMPLATE_PARAMETER(word_aligned, word_aligned_),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(data, data),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(data_indices, data_indices),
+                             WGSL_TEMPLATE_VARIABLE(output, output),
+                             WGSL_TEMPLATE_OPTIONAL_VARIABLE(output_indices, output_indices));
 }
 
 Status Pad::ComputeInternal(ComputeContext& context) const {

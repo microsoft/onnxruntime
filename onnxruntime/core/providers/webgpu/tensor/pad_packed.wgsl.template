@@ -1,0 +1,109 @@
+#define PAD_MODE_CONSTANT 0
+#define PAD_MODE_REFLECT 1
+#define PAD_MODE_EDGE 2
+#define PAD_MODE_WRAP 3
+
+#use guardAgainstOutOfBoundsWorkgroupSizes getElementAt
+#use .getByOffset .setByOffset .rank .offsetToIndices .indicesGet
+
+#param dim_value_zero is_bool pad_mode word_aligned
+
+#if !dim_value_zero
+const USE_CONSTANT_VALUE = 0xFFFFFFFFu;
+
+// Offsets and coordinates here are in logical elements, before packing.
+fn get_input_offset(output_offset: u32) -> u32 {
+  let output_indices = output_indices.offsetToIndices(output_offset);
+  var input_offset = u32(0);
+  var in_coord = i32(0);
+  for (var dim = 0; dim < output_indices.rank; dim++) {
+    let output_index = i32(output_indices.indicesGet(output_indices, dim));
+    let lower_pads = getElementAt(uniforms.lower_pads, dim, output_indices.rank);
+#if pad_mode == PAD_MODE_CONSTANT
+    let data_shape = i32(data_indices.indicesGet(uniforms.data_indices_shape, dim));
+    if (output_index < lower_pads) {
+      return USE_CONSTANT_VALUE;
+    }
+    let coord = u32(output_index) - u32(lower_pads);
+    if (coord >= u32(data_shape)) {
+      return USE_CONSTANT_VALUE;
+    }
+    in_coord = i32(coord);
+#else
+    let axis_offset = getElementAt(uniforms.input_offsets, dim, data_indices.rank);
+    let effective_extent = getElementAt(uniforms.effective_extents, dim, data_indices.rank);
+#if pad_mode == PAD_MODE_EDGE
+    in_coord = axis_offset + clamp(output_index - lower_pads, 0, effective_extent - 1);
+#elif pad_mode == PAD_MODE_REFLECT
+    if (effective_extent == 1) {
+      in_coord = axis_offset;
+    } else {
+      let rel_coord = output_index - lower_pads;
+      let dist = u32(select(rel_coord, -rel_coord, rel_coord < 0));
+      let period = 2u * u32(effective_extent - 1);
+      var rem = dist % period;
+      if (rem >= u32(effective_extent)) {
+        rem = period - rem;
+      }
+      in_coord = axis_offset + i32(rem);
+    }
+#elif pad_mode == PAD_MODE_WRAP
+    let rel_coord = output_index - lower_pads;
+    let wrapped = rel_coord % effective_extent;
+    in_coord = axis_offset + select(wrapped, wrapped + effective_extent, wrapped < 0);
+#endif
+#endif
+    // Reading data_indices.rank requests shape and stride uniforms in every mode.
+    // The innermost stride is implicitly one.
+#if data_indices.rank > 1
+    if (dim < data_indices.rank - 1) {
+      input_offset += u32(in_coord) * getElementAt(uniforms.data_indices_stride, dim, data_indices.rank - 1);
+    } else {
+      input_offset += u32(in_coord);
+    }
+#else
+    input_offset += u32(in_coord);
+#endif
+  }
+  return input_offset;
+}
+#endif
+
+$MAIN {
+  // output_size is nonzero. Avoid overflowing the u32 word count calculation.
+  guardAgainstOutOfBoundsWorkgroupSizes((uniforms.output_size - 1u) / 4u + 1u);
+#if is_bool
+  var value = vec4<bool>(uniforms.constant_value != 0u);
+#else
+  var value = vec4<u32>(uniforms.constant_value);
+#endif
+
+#if !dim_value_zero
+#if word_aligned
+  let input_offset = get_input_offset(global_idx * 4u);
+  if (input_offset != USE_CONSTANT_VALUE) {
+#if is_bool
+    value = data.getByOffset(input_offset / 4u);
+#else
+    value = unpack4xU8(data.getByOffset(input_offset / 4u));
+#endif
+  }
+#else
+  for (var i = 0u; i < 4u; i++) {
+    let output_offset = global_idx * 4u + i;
+    if (output_offset >= uniforms.output_size) {
+      break;
+    }
+    let input_offset = get_input_offset(output_offset);
+    if (input_offset != USE_CONSTANT_VALUE) {
+#if is_bool
+      value[i] = data.getByOffset(input_offset / 4u)[input_offset % 4u];
+#else
+      value[i] = (data.getByOffset(input_offset / 4u) >> ((input_offset % 4u) * 8u)) & 0xFFu;
+#endif
+    }
+  }
+#endif
+#endif
+  output.setByOffset(global_idx, value);
+}
