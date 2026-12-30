@@ -54,13 +54,23 @@ _DEADLY_SIGNAL_REPORT = textwrap.dedent(
 )
 
 
+_DEADLY_SIGNAL_ERROR = "==10== ERROR: libFuzzer: deadly signal"
+_OVERFLOW_ERROR = "==11==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x12345678 at pc 0x7ff6a1b2c3d4"
+_ALLOCATION_SIZE_ERROR = (
+    "==12==ERROR: AddressSanitizer: requested allocation size 0x71e0a6000000 (0x71e0a6001040 after adjustments for "
+    "alignment, red zones etc.) exceeds maximum supported size of 0x10000000000 (thread T0)"
+)
+
+
 class ForkModeTest(unittest.TestCase):
     def test_counts_every_finished_job_and_the_last_jobs_result(self):
         # Jobs finish out of order, and the last status line does not count the last job's crash.
-        log = _fork_log(*(_status(job) for job in (1, 2, 3, 5, 6, 7)), _status(4), exit_code=-2147483645)
+        log = _fork_log(
+            *(_status(job) for job in (1, 2, 3, 5, 6, 7)), _status(4), _DEADLY_SIGNAL_ERROR, exit_code=-2147483645
+        )
         result = run_libfuzzer.parse_fork_mode_log(log)
         self.assertEqual(result, run_libfuzzer.ForkModeResult(finished_jobs=7, crashes=1))
-        self.assertEqual(run_libfuzzer.fuzzing_errors(result, jobs=4, saved_crash_inputs=1), [])
+        self.assertEqual(run_libfuzzer.fuzzing_errors(result, jobs=4, saved_crashes=1), [])
 
     def test_last_job_timeout_and_out_of_memory_are_not_crashes(self):
         for exit_code, expected in (
@@ -77,7 +87,7 @@ class ForkModeTest(unittest.TestCase):
         interrupted = _fork_log(_status(1), "==12== libFuzzer: a child was interrupted; exiting", exit_code=72)
         self.assertIsNone(run_libfuzzer.parse_fork_mode_log(interrupted))
         self.assertEqual(
-            run_libfuzzer.fuzzing_errors(None, jobs=4, saved_crash_inputs=0),
+            run_libfuzzer.fuzzing_errors(None, jobs=4, saved_crashes=0),
             ["Fuzzing did not complete. See fuzz.log."],
         )
 
@@ -85,28 +95,81 @@ class ForkModeTest(unittest.TestCase):
         result = run_libfuzzer.parse_fork_mode_log(_fork_log())
         self.assertEqual(result, run_libfuzzer.ForkModeResult())
         self.assertEqual(
-            run_libfuzzer.fuzzing_errors(result, jobs=4, saved_crash_inputs=0),
+            run_libfuzzer.fuzzing_errors(result, jobs=4, saved_crashes=0),
             ["No fuzzing job finished. See fuzz.log."],
         )
 
     def test_some_failed_jobs_are_not_an_error(self):
         result = run_libfuzzer.ForkModeResult(finished_jobs=9, ooms=5)
-        self.assertEqual(run_libfuzzer.fuzzing_errors(result, jobs=4, saved_crash_inputs=0), [])
+        self.assertEqual(run_libfuzzer.fuzzing_errors(result, jobs=4, saved_crashes=0), [])
 
     def test_every_job_failing_is_an_error(self):
         result = run_libfuzzer.ForkModeResult(finished_jobs=9, ooms=5, timeouts=4)
         self.assertEqual(
-            run_libfuzzer.fuzzing_errors(result, jobs=4, saved_crash_inputs=0),
+            run_libfuzzer.fuzzing_errors(result, jobs=4, saved_crashes=0),
             ["Every fuzzing job ended in a crash, out-of-memory error or timeout."],
         )
 
-    def test_crashes_without_saved_inputs_are_an_error(self):
-        result = run_libfuzzer.ForkModeResult(finished_jobs=60, crashes=5)
-        self.assertEqual(
-            run_libfuzzer.fuzzing_errors(result, jobs=4, saved_crash_inputs=0),
-            ["5 fuzzing jobs crashed without saving their input. See fuzz.log."],
+    def test_classifies_each_crashed_job_by_its_error_report(self):
+        # Job 2 exhausts memory, job 4 ends without an error report (for example __fastfail), and job 5 reports a
+        # memory error. Each job's error lines follow its status line, and the next status line counts its crash.
+        log = _fork_log(
+            _status(1),
+            _status(2),
+            _ALLOCATION_SIZE_ERROR,
+            _status(3, crashes=1),
+            _status(4, crashes=1),
+            _status(5, crashes=2),
+            _OVERFLOW_ERROR,
+            _status(6, crashes=3),
         )
-        self.assertEqual(run_libfuzzer.fuzzing_errors(result, jobs=4, saved_crash_inputs=2), [])
+        self.assertEqual(
+            run_libfuzzer.parse_fork_mode_log(log),
+            run_libfuzzer.ForkModeResult(finished_jobs=6, crashes=3, exhaustion_crashes=1, unreported_crashes=1),
+        )
+
+    def test_saved_memory_exhaustion_does_not_hide_a_crash_without_a_saved_input(self):
+        # Two crashed jobs: one exhausted memory and saved its input, the other ended without an error report, so its
+        # input was not saved. Triage finds only memory exhaustion, which is not a failure, so no saved crash
+        # accounts for the second job.
+        log = _fork_log(
+            _status(1),
+            _status(2),
+            _ALLOCATION_SIZE_ERROR,
+            _status(3, crashes=1),
+            _status(4, crashes=1),
+            _status(5, crashes=2),
+            _status(6, crashes=2),
+        )
+        result = run_libfuzzer.parse_fork_mode_log(log)
+        self.assertEqual(
+            run_libfuzzer.fuzzing_errors(result, jobs=4, saved_crashes=0),
+            ["Fuzzing jobs that crashed without an error report, so their inputs were not saved: 1. See fuzz.log."],
+        )
+
+    def test_crashes_without_an_error_report_are_an_error_even_with_saved_crashes(self):
+        log = _fork_log(_status(1), _status(2), _status(3, crashes=1), exit_code=-1073740791)
+        result = run_libfuzzer.parse_fork_mode_log(log)
+        self.assertEqual(result, run_libfuzzer.ForkModeResult(finished_jobs=3, crashes=2, unreported_crashes=2))
+        self.assertEqual(
+            run_libfuzzer.fuzzing_errors(result, jobs=1, saved_crashes=1),
+            ["Fuzzing jobs that crashed without an error report, so their inputs were not saved: 2. See fuzz.log."],
+        )
+
+    def test_reported_crashes_need_a_saved_crash(self):
+        log = _fork_log(_status(1), _OVERFLOW_ERROR, _status(2, crashes=1))
+        result = run_libfuzzer.parse_fork_mode_log(log)
+        self.assertEqual(
+            run_libfuzzer.fuzzing_errors(result, jobs=1, saved_crashes=0),
+            ["Fuzzing jobs that reported a crash that no saved input reproduced: 1. See fuzz.log."],
+        )
+        self.assertEqual(run_libfuzzer.fuzzing_errors(result, jobs=1, saved_crashes=1), [])
+
+    def test_memory_exhaustion_crashes_are_not_errors(self):
+        log = _fork_log(_status(1), _ALLOCATION_SIZE_ERROR, _status(2, crashes=1))
+        result = run_libfuzzer.parse_fork_mode_log(log)
+        self.assertEqual(result, run_libfuzzer.ForkModeResult(finished_jobs=2, crashes=1, exhaustion_crashes=1))
+        self.assertEqual(run_libfuzzer.fuzzing_errors(result, jobs=1, saved_crashes=0), [])
 
 
 class CrashSignatureTest(unittest.TestCase):
@@ -148,27 +211,66 @@ class DirectoryTest(unittest.TestCase):
             with self.subTest(overlapping=overlapping):
                 self.assertIsNotNone(run_libfuzzer.overlapping_directories(*overlapping))
 
+    @staticmethod
+    def _corpus_with_files(root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, argparse.Namespace]:
+        corpus = root / "corpus"
+        corpus.mkdir()
+        for name in ("a", "b"):
+            (corpus / name).write_bytes(name.encode())
+        work_dir = root / "work"
+        work_dir.mkdir()
+        args = argparse.Namespace(fuzzer=root / "fuzzer.exe", corpus=corpus, timeout=1, rss_limit_mb=1, merge_timeout=1)
+        return corpus, work_dir, args
+
+    @staticmethod
+    def _merge(command, cwd, timeout):
+        (pathlib.Path(command[-2]) / "a").write_bytes(b"a")
+        return 0, ""
+
     def test_minimized_corpus_replaces_the_corpus(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = pathlib.Path(temp_dir)
-            corpus = root / "corpus"
-            corpus.mkdir()
-            for name in ("a", "b"):
-                (corpus / name).write_bytes(name.encode())
-            work_dir = root / "work"
-            work_dir.mkdir()
-
-            def merge(command, cwd, timeout):
-                (pathlib.Path(command[-2]) / "a").write_bytes(b"a")
-                return 0, ""
-
-            args = argparse.Namespace(
-                fuzzer=root / "fuzzer.exe", corpus=corpus, timeout=1, rss_limit_mb=1, merge_timeout=1
-            )
-            with mock.patch.object(run_libfuzzer, "run_with_timeout", side_effect=merge), mock.patch("sys.stdout"):
-                run_libfuzzer.minimize_corpus(args, work_dir)
+            corpus, work_dir, args = self._corpus_with_files(root)
+            with (
+                mock.patch.object(run_libfuzzer, "run_with_timeout", side_effect=self._merge),
+                mock.patch("sys.stdout"),
+            ):
+                self.assertIsNone(run_libfuzzer.minimize_corpus(args, work_dir))
             self.assertEqual(sorted(path.name for path in corpus.iterdir()), ["a"])
             self.assertEqual(sorted(path.name for path in root.iterdir()), ["corpus", "work"])
+
+    def _minimize_with_failing_renames(self, failing_sources: set[str]):
+        rename = pathlib.Path.rename
+
+        def failing_rename(path, target):
+            if path.name in failing_sources:
+                raise OSError(f"cannot rename {path.name}")
+            return rename(path, target)
+
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        root = pathlib.Path(temp_dir.name)
+        corpus, work_dir, args = self._corpus_with_files(root)
+        with (
+            mock.patch.object(run_libfuzzer, "run_with_timeout", side_effect=self._merge),
+            mock.patch.object(pathlib.Path, "rename", autospec=True, side_effect=failing_rename),
+            mock.patch("sys.stdout"),
+        ):
+            error = run_libfuzzer.minimize_corpus(args, work_dir)
+        return root, corpus, error
+
+    def test_failed_replacement_restores_the_corpus(self):
+        root, corpus, error = self._minimize_with_failing_renames({"minimized"})
+        self.assertIsNone(error)
+        self.assertEqual(sorted(path.name for path in corpus.iterdir()), ["a", "b"])
+        self.assertEqual(sorted(path.name for path in root.iterdir()), ["corpus", "work"])
+
+    def test_failed_restoration_keeps_the_only_copy_of_the_corpus(self):
+        root, corpus, error = self._minimize_with_failing_renames({"minimized", "previous"})
+        self.assertFalse(corpus.exists())
+        [staging] = [path for path in root.iterdir() if path.name not in ("corpus", "work")]
+        self.assertEqual(sorted(path.name for path in (staging / "previous").iterdir()), ["a", "b"])
+        self.assertIn(str(staging / "previous"), error)
 
 
 class TriageTest(unittest.TestCase):
