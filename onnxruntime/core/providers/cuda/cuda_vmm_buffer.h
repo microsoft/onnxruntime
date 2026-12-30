@@ -289,6 +289,18 @@ class CudaVmmMultiBankBuffer {
     return out;
   }
 
+  // Handles of the pages this buffer currently maps from another buffer (GrowToSlotsAliased).
+  std::vector<CUmemGenericAllocationHandle> ForeignHandles() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<CUmemGenericAllocationHandle> out;
+    for (size_t b = 0; b < num_banks_; ++b) {
+      for (size_t p = 0; p < bank_handles_[b].size(); ++p) {
+        if (bank_handles_[b][p] != 0 && bank_foreign_[b][p] != 0) out.push_back(bank_handles_[b][p]);
+      }
+    }
+    return out;
+  }
+
   // Like GrowToSlots, but backs unmapped pages with `donors` (popped from the back) before creating new ones. A donor
   // page is another buffer's physical page mapped here as well: it is shared, so it is neither charged to the budget
   // nor released by this buffer, which only unmaps it. The caller keeps the two buffers from using it at once.

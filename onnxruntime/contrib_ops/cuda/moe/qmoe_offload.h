@@ -62,7 +62,7 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   Status TryEvictElasticBytes(size_t min_bytes_to_free, size_t& out_freed) const noexcept {
     return TryEvictElasticBytesImpl(min_bytes_to_free, /*logical_target=*/-1, out_freed);
   }
-  Status TryRestoreElasticBytes(size_t& out_restored) const noexcept;
+  Status TryRestoreElasticBytes(size_t& out_restored, int target_slots = -1) const noexcept;
   size_t EvictElasticBytes(size_t min_bytes_to_free) const noexcept;
   size_t RestoreElasticBytes() const noexcept;
   size_t CurrentElasticEvictedBytes() const noexcept {
@@ -172,6 +172,9 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   bool StreamLookaheadEligible() const noexcept;
   size_t StreamLookaheadBufferBytes() const;
   void PostStreamLookahead(cudaStream_t copy_stream) const;
+  // Whether PostStreamLookahead would post: the next registered layer is eligible. Checked before the device loan is
+  // taken, so a prefill with no successor does not map or evict anything.
+  bool HasStreamLookaheadSuccessor() const;
   Status PromoteResident(cudaStream_t stream, const InlinedVector<InlinedVector<int>>& cold_routes,
                          int max_promotions = 0, const int* streamed_experts = nullptr,
                          int streamed_count = 0, bool allow_stream_reuse = true) const;
@@ -500,6 +503,7 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   mutable bool elastic_tail_aliased_ = false;
   mutable bool elastic_tail_loaned_ = false;
   mutable bool elastic_restore_empty_ = false;  // TryRestoreElasticBytes leaves the restored slots to promotions
+  mutable int elastic_loan_slots_ = 0;  // physical slots before the loan; the return restores to this count
   // With `logical_target >= 0`, empties the slots at and above it without unmapping their pages (the loan).
   Status TryEvictElasticBytesImpl(size_t min_bytes_to_free, int32_t logical_target, size_t& out_freed) const noexcept;
   void BorrowStreamLookahead(bool lend) const;

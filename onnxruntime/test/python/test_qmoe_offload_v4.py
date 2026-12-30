@@ -1678,36 +1678,60 @@ class TestQMoEOffloadV4(unittest.TestCase):
                             model_path, os.path.join(sub_dir, "graph.onnx"), hidden, num_experts
                         )
                         rows = 2
-                        sess_g = self._make_session(
-                            graph_model,
-                            offload_config("enabled"),
-                            cuda_options={"enable_cuda_graph": "1", "min_num_runs_before_cuda_graph_capture": "2"},
-                        )
-                        device_id = self._device_id(self._selected_plugin_device())
-                        x_ptr = _cuda_malloc(cudart, rows * hidden * 4, device_id)
-                        r_ptr = _cuda_malloc(cudart, rows * num_experts * 4, device_id)
-                        try:
-                            binding = sess_g.io_binding()
-                            binding.bind_input("X_f32", "cuda", device_id, np.float32, [rows, hidden], x_ptr.value)
-                            binding.bind_input("R_f32", "cuda", device_id, np.float32, [rows, num_experts], r_ptr.value)
-                            binding.bind_output("Y_f32", "cuda", device_id)
-                            rng = np.random.default_rng(4444)
-                            for step in range(6):
-                                x, r = make_inputs(rng, rows)
-                                _cuda_upload(cudart, x_ptr, x)
-                                _cuda_upload(cudart, r_ptr, r)
-                                sess_g.run_with_iobinding(binding)
-                                self._assert_parity(
-                                    self._run_bf16(ref, x, r),
-                                    binding.copy_outputs_to_cpu()[0],
-                                    f"bf16_cuda_graph_replay(step={step})",
-                                )
-                            del binding
-                        finally:
-                            cudart.cudaFree(x_ptr)
-                            cudart.cudaFree(r_ptr)
-                            del sess_g
-                            gc.collect()
+                        with (
+                            mock.patch.dict(
+                                os.environ,
+                                {
+                                    "ORT_QMOE_SHARED_RESIDENT_LOG": "1",
+                                    "ORT_QMOE_SHARED_PIN_EXPERTS": "0",
+                                    "ORT_QMOE_STREAM_LOOKAHEAD_DEVICE": "1",
+                                    "ORT_QMOE_STREAM_LOOKAHEAD_DEVICE_MIN_ROWS": "4096",
+                                },
+                            ),
+                            _capture_native_stderr() as captured,
+                        ):
+                            sess_g = self._make_session(
+                                graph_model,
+                                offload_config("enabled"),
+                                cuda_options={"enable_cuda_graph": "1", "min_num_runs_before_cuda_graph_capture": "2"},
+                            )
+                            device_id = self._device_id(self._selected_plugin_device())
+                            x_ptr = _cuda_malloc(cudart, rows * hidden * 4, device_id)
+                            r_ptr = _cuda_malloc(cudart, rows * num_experts * 4, device_id)
+                            try:
+                                binding = sess_g.io_binding()
+                                binding.bind_input("X_f32", "cuda", device_id, np.float32, [rows, hidden], x_ptr.value)
+                                binding.bind_input("R_f32", "cuda", device_id, np.float32, [rows, num_experts], r_ptr.value)
+                                binding.bind_output("Y_f32", "cuda", device_id)
+                                rng = np.random.default_rng(4444)
+                                for step in range(6):
+                                    if step == 3:
+                                        # A 4096-row prefill borrows the device buffer. The next graph replay must
+                                        # return that loan before it reads the elastic tail.
+                                        x, r = make_inputs(rng, 4096)
+                                        self._assert_parity(
+                                            self._run_bf16(ref, x, r),
+                                            self._run_bf16(sess_g, x, r),
+                                            "bf16_cuda_graph_prefill_between_replays",
+                                        )
+                                    x, r = make_inputs(rng, rows)
+                                    _cuda_upload(cudart, x_ptr, x)
+                                    _cuda_upload(cudart, r_ptr, r)
+                                    sess_g.run_with_iobinding(binding)
+                                    self._assert_parity(
+                                        self._run_bf16(ref, x, r),
+                                        binding.copy_outputs_to_cpu()[0],
+                                        f"bf16_cuda_graph_replay(step={step})",
+                                    )
+                                del binding
+                            finally:
+                                cudart.cudaFree(x_ptr)
+                                cudart.cudaFree(r_ptr)
+                                del sess_g
+                                gc.collect()
+                        log_text = captured[0]
+                        self.assertGreaterEqual(len(_LOOKAHEAD_LOAN_RE.findall(log_text)), 1, log_text)
+                        self.assertGreaterEqual(len(_LOOKAHEAD_RETURN_RE.findall(log_text)), 1, log_text)
                 finally:
                     del ref
                     gc.collect()

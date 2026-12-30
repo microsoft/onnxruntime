@@ -23,6 +23,7 @@
 #include <map>
 #include <mutex>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #if defined(_M_AMD64) || defined(__x86_64__)
@@ -1028,14 +1029,17 @@ class QMoEStreamLookahead final {
     loaned_ = true;
     return true;
   }
-  bool DeviceCapable() const noexcept { return device_vmm_ != nullptr && !failed_; }
+  bool DeviceCapable() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return device_vmm_ != nullptr && !failed_;
+  }
   bool DeviceMapped() const noexcept { return device_mapped_; }
-  // Maps the device buffer, taking pages from the back of `donors`. Returns how many donor pages it took.
-  size_t MapDevice(std::vector<CUmemGenericAllocationHandle> donors) {
-    const size_t offered = donors.size();
+  // Maps the device buffer, taking pages from the back of `donors`. Returns the donor handles that are mapped now: a
+  // page popped from `donors` can still be dropped (a failed map or an OOM rollback).
+  std::vector<CUmemGenericAllocationHandle> MapDevice(std::vector<CUmemGenericAllocationHandle> donors) {
     device_vmm_->GrowToSlotsAliased(device_vmm_->MaxSlots(), donors);
     device_mapped_ = true;
-    return offered - donors.size();
+    return device_vmm_->ForeignHandles();
   }
   // Enables the mapped slots for the loan's jobs, or none.
   int EndLoan(bool use_device) {
@@ -1264,7 +1268,7 @@ class QMoEStreamLookahead final {
 
   static constexpr int kBatchExperts = 8;
   static constexpr int kDeviceBatchExperts = 16;
-  std::mutex mutex_;
+  mutable std::mutex mutex_;
   std::condition_variable cv_;
   std::condition_variable idle_cv_;
   std::thread worker_;
@@ -4096,6 +4100,16 @@ size_t QMoEOffload::StreamLookaheadBufferBytes() const {
   return bytes == 0 ? 0 : std::min(cap_bytes, bytes + static_cast<size_t>(QMoEStreamLookahead::kBanks) * 256);
 }
 
+bool QMoEOffload::HasStreamLookaheadSuccessor() const {
+  if (!stream_lookahead_) return false;
+  const void* scope = session_controller_.get();
+  std::lock_guard<std::mutex> lock(g_stream_lookahead_mutex);
+  const auto it = g_stream_lookahead_layers.upper_bound({scope, layer_index_});
+  if (it == g_stream_lookahead_layers.end() || it->first.first != scope) return false;
+  const QMoEOffload* next = it->second;
+  return next->device_id_ == device_id_ && next->StreamLookaheadEligible();
+}
+
 void QMoEOffload::PostStreamLookahead(cudaStream_t copy_stream) const {
   if (!stream_lookahead_) return;
   const void* scope = session_controller_.get();
@@ -4154,18 +4168,24 @@ void QMoEOffload::BorrowStreamLookahead(bool lend) const {
     }
   }
   if (!stream_lookahead_->DeviceMapped()) {
-    std::vector<CUmemGenericAllocationHandle> donors;
-    std::vector<size_t> first_page(nodes.size());
-    for (size_t i = 0; i < nodes.size(); ++i) {
-      first_page[i] = donors.size();
-      const auto tail = nodes[i]->vmm_resident_slab_->TailPageHandles();
-      donors.insert(donors.end(), tail.begin(), tail.end());
-    }
     // MapDevice takes pages from the back: lend whole tails in layer order.
-    std::reverse(donors.begin(), donors.end());
-    const size_t used = stream_lookahead_->MapDevice(std::move(donors));
+    std::vector<std::vector<CUmemGenericAllocationHandle>> tails(nodes.size());
+    std::vector<CUmemGenericAllocationHandle> donors;
     for (size_t i = 0; i < nodes.size(); ++i) {
-      if (first_page[i] < used) nodes[i]->elastic_tail_aliased_ = true;
+      tails[i] = nodes[i]->vmm_resident_slab_->TailPageHandles();
+      donors.insert(donors.end(), tails[i].begin(), tails[i].end());
+    }
+    std::reverse(donors.begin(), donors.end());
+    const auto mapped = stream_lookahead_->MapDevice(std::move(donors));
+    const std::unordered_set<CUmemGenericAllocationHandle> mapped_set(mapped.begin(), mapped.end());
+    // A node's tail is aliased when any of its pages is mapped into the device buffer.
+    for (size_t i = 0; i < nodes.size(); ++i) {
+      for (const CUmemGenericAllocationHandle handle : tails[i]) {
+        if (mapped_set.count(handle) != 0) {
+          nodes[i]->elastic_tail_aliased_ = true;
+          break;
+        }
+      }
     }
   }
   const auto mapped_at = std::chrono::steady_clock::now();
@@ -4182,6 +4202,8 @@ void QMoEOffload::BorrowStreamLookahead(bool lend) const {
   bool lent = true;
   for (const QMoEOffload* node : nodes) {
     if (!node->elastic_tail_aliased_) continue;
+    // The return restores the slots the node had before this loan, not its full capacity.
+    node->elastic_loan_slots_ = node->physical_slots_;
     size_t freed = 0;
     const auto status = node->TryEvictElasticBytesImpl(0, node->vmm_resident_slab_->MinSlots(), freed);
     if (!status.IsOK()) {
@@ -4215,9 +4237,10 @@ void QMoEOffload::ReturnStreamLookahead() const {
       if (key.first != scope || !node->elastic_tail_loaned_) continue;
       node->elastic_tail_loaned_ = false;
       size_t restored = 0;
-      // Without the refill, decode promotions fill the returned slots with the experts decode routes to.
-      node->elastic_restore_empty_ = !refill;
-      const auto status = node->TryRestoreElasticBytes(restored);
+      // Without the refill, decode promotions fill the returned slots with the experts decode routes to. Without
+      // resident promotions nothing would fill them, so they are refilled eagerly.
+      node->elastic_restore_empty_ = !refill && node->resident_promotions_ > 0;
+      const auto status = node->TryRestoreElasticBytes(restored, node->elastic_loan_slots_);
       node->elastic_restore_empty_ = false;
       if (!status.IsOK()) {
         std::fprintf(stderr, "QMoEOffload device lookahead return: %s\n", status.ErrorMessage().c_str());
@@ -7775,6 +7798,9 @@ Status QMoEOffload::StepBetweenRuns(cudaStream_t stream) const {
                 "QMoEOffload async CPU expert path failed earlier: ", async_error_message_);
   ORT_RETURN_IF(decode_state_ && !decode_state_->pinned,
                 "QMoEOffload persistent decode pinned buffers were reclaimed; captured CUDA graph is invalid and must be recaptured before replay.");
+  // A captured graph replays without ComputeShared, so a prefill's device loan is returned here, before any launch.
+  // The return is a no-op once the loan is gone.
+  if (stream_lookahead_ && stream_lookahead_->Loaned()) ReturnStreamLookahead();
   const bool new_turn_env =
       (!IsInQMoEWarmup(session_controller_.get()) &&
        ConsumeQMoEPrefillNewTurn(session_controller_.get()));
@@ -8087,15 +8113,17 @@ size_t QMoEOffload::EvictElasticBytes(size_t min_bytes_to_free) const noexcept {
   return freed;
 }
 
-Status QMoEOffload::TryRestoreElasticBytes(size_t& out_restored) const noexcept {
+Status QMoEOffload::TryRestoreElasticBytes(size_t& out_restored, int target_slots) const noexcept {
   out_restored = 0;
+  // The default restores the full tail; a lookahead return passes the slot count from before its loan.
+  const int restore_target = target_slots >= 0 ? std::min(target_slots, max_physical_slots_) : max_physical_slots_;
   try {
     if (shared_primary_cache_ || !vmm_resident_slab_ || !slot_table_dev_) {
       return Status::OK();
     }
     // The device lookahead holds the tail until ReturnStreamLookahead clears the loan.
     if (elastic_tail_loaned_) return Status::OK();
-    if (physical_slots_ >= max_physical_slots_ && vmm_resident_slab_->EvictedBytes() == 0) {
+    if (physical_slots_ >= restore_target && vmm_resident_slab_->EvictedBytes() == 0) {
       return Status::OK();
     }
     vmm_lent_target_slots_ = 0;
@@ -8140,7 +8168,7 @@ Status QMoEOffload::TryRestoreElasticBytes(size_t& out_restored) const noexcept 
 
     const size_t before_bytes = vmm_resident_slab_->MappedBytes();
     const int old_phys = physical_slots_;
-    const int grown = vmm_resident_slab_->GrowToSlots(max_physical_slots_);
+    const int grown = vmm_resident_slab_->GrowToSlots(restore_target);
     if (grown <= old_phys) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
                              "QMoEOffload VMM GrowToSlots failed to grow past ", old_phys, " slots.");
@@ -8257,9 +8285,9 @@ Status QMoEOffload::TryRestoreElasticBytes(size_t& out_restored) const noexcept 
     }
     const size_t after_bytes = vmm_resident_slab_->MappedBytes();
     out_restored = after_bytes >= before_bytes ? (after_bytes - before_bytes) : 0;
-    if (copy_status.IsOK() && grown < max_physical_slots_) {
+    if (copy_status.IsOK() && grown < restore_target) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
-                             "QMoEOffload VMM partially restored ", grown, " of ", max_physical_slots_, " slots.");
+                             "QMoEOffload VMM partially restored ", grown, " of ", restore_target, " slots.");
     }
     return copy_status;
   } catch (const std::exception& ex) {
@@ -11990,7 +12018,8 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
   // calls of at least la_min_rows rows post jobs: smaller prefills route few of the cold experts, and their jobs would
   // hold the CPU pool into the decode steps after them.
   const int la_min_rows = StreamLookaheadMinRows();
-  const bool la_post = stream_lookahead_ && streaming && fp4_stage_eligible && !in_warmup && rows >= la_min_rows;
+  const bool la_post = stream_lookahead_ && streaming && fp4_stage_eligible && !in_warmup && rows >= la_min_rows &&
+                       HasStreamLookaheadSuccessor();
   const bool la_active = stream_lookahead_ && streaming && fp4_stage_eligible && stream_lookahead_->IsOwner(this);
   if (stream_lookahead_ && !la_active) stream_lookahead_->Cancel(this);
   int la_waves = 0;
@@ -12229,8 +12258,11 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
       // copies never wait behind all of them; whatever is left runs after the waves.
       if (!streaming) ORT_RETURN_IF_ERROR(run_hit_chunks(std::numeric_limits<int>::max()));
     }
-    const bool la_selective = la_active && StreamLookaheadSelective() && stream_lookahead_->IsDeviceJob() &&
-                              !stream_promotion_reuse_ && tile_rows == rows;
+    // Device-order sorting and skipping work across all device tiles; SkipUnrouted needs the whole prefill's routes, so
+    // it runs only when the call is a single tile.
+    const bool la_device_order = la_active && StreamLookaheadSelective() && stream_lookahead_->IsDeviceJob() &&
+                                 !stream_promotion_reuse_;
+    const bool la_selective = la_device_order && tile_rows == rows;
     if (la_selective) {
       stream_lookahead_->SkipUnrouted(
           [&](int expert) { return !expert_routes[static_cast<size_t>(expert)].empty(); });
@@ -12288,8 +12320,7 @@ Status QMoEOffload::ComputeShared(OpKernelContext* context) const {
           stream_skip[expert] = 1;
         }
       }
-      if (la_selective) {
-        // Waves follow the job's order; experts without a slot go last, so they do not make other waves miss.
+      if (la_device_order) {
         std::stable_sort(stream_list.begin(), stream_list.end(), [&](int a, int b) {
           return static_cast<unsigned>(stream_lookahead_->SlotOf(a)) < static_cast<unsigned>(stream_lookahead_->SlotOf(b));
         });
