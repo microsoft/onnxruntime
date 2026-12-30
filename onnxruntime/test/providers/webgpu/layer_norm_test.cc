@@ -218,15 +218,15 @@ TEST(LayerNorm_WebGPU, SkipSimplifiedLayerNormResidualChain) {
 }
 
 #if defined(ORT_ENABLE_STREAM) && !defined(__wasm__)
-TEST(LayerNorm_WebGPU, SkipSimplifiedLayerNormMultiStreamRepeatedInput) {
+void RunSkipSimplifiedLayerNormMultiStreamTest(bool use_view) {
   // Two nonempty streams on the same device select the multi-stream reuse planner.
   PathString config = ORT_TSTR("webgpu_skip_rms_norm_streams_XXXXXX");
   FILE* file = nullptr;
   ASSERT_NO_FATAL_FAILURE(CreateTestFile(file, config));
   ScopedFileDeleter cleanup{config};
-  const int written = std::fputs(R"({"type":"DeviceBasedPartitioner","devices":["1","1"],
-                                    "streams":[["produce","norm","consume"],["other"]]})",
-                                 file);
+  const int written = std::fprintf(file, R"({"type":"DeviceBasedPartitioner","devices":["1","1"],
+                                           "streams":[["produce",%s"norm","consume"],["other"]]})",
+                                   use_view ? R"("view",)" : "");
   ASSERT_EQ(std::fclose(file), 0);
   ASSERT_GE(written, 0);
   SessionOptions options;
@@ -236,7 +236,7 @@ TEST(LayerNorm_WebGPU, SkipSimplifiedLayerNormMultiStreamRepeatedInput) {
 
   for (bool consume_sum : {false, true}) {
     for (bool repeated : {false, true}) {
-      SCOPED_TRACE(MakeString("consume_sum=", consume_sum, ", repeated=", repeated));
+      SCOPED_TRACE(MakeString("use_view=", use_view, ", consume_sum=", consume_sum, ", repeated=", repeated));
       auto ep = DefaultWebGpuExecutionProvider();
       if (!ep) {
         GTEST_SKIP() << "WebGPU execution provider is not available.";
@@ -251,14 +251,22 @@ TEST(LayerNorm_WebGPU, SkipSimplifiedLayerNormMultiStreamRepeatedInput) {
       auto* t = builder.MakeIntermediate();
       auto* intermediate = builder.MakeIntermediate();
       graph.AddNode("produce", "Neg", "", {x}, {t});
-      // Only the intermediate can reuse t. Output 0 can reuse skip, output 3 can reuse input.
+      // A view has a different name but still shares t's allocation.
+      auto* candidate = t;
+      if (use_view) {
+        candidate = builder.MakeIntermediate();
+        auto* dims = builder.MakeInitializer<int64_t>({2}, {2, 4});
+        graph.AddNode("view", "Reshape", "", {t, dims}, {candidate});
+      }
+      // Output 0 can reuse skip, output 3 can reuse input.
       std::vector<NodeArg*> outputs{intermediate};
       if (consume_sum) {
         auto* unused = builder.MakeOptionalTensor();
         outputs = {builder.MakeOutput(), unused, unused, intermediate};
       }
-      auto* input = repeated || consume_sum ? t : s;
-      auto* skip = repeated || !consume_sum ? t : s;
+      auto* other = repeated ? t : s;
+      auto* input = consume_sum ? candidate : other;
+      auto* skip = consume_sum ? other : candidate;
       graph.AddNode("norm", "SkipSimplifiedLayerNormalization", "", {input, skip, gamma}, outputs, nullptr, kMSDomain)
           .AddAttribute("epsilon", 0.0f);
       graph.AddNode("consume", "Neg", "", {intermediate}, {builder.MakeOutput()});
@@ -277,6 +285,12 @@ TEST(LayerNorm_WebGPU, SkipSimplifiedLayerNormMultiStreamRepeatedInput) {
       OrtValueIndex source, target;
       ASSERT_STATUS_OK(state.GetOrtValueNameIdxMap().GetIdx(t->Name(), source));
       ASSERT_STATUS_OK(state.GetOrtValueNameIdxMap().GetIdx(intermediate->Name(), target));
+      if (use_view) {
+        OrtValueIndex view;
+        ASSERT_STATUS_OK(state.GetOrtValueNameIdxMap().GetIdx(candidate->Name(), view));
+        ASSERT_EQ(plan.GetAllocationPlan()[view].alloc_kind, AllocKind::kReuse);
+        ASSERT_EQ(plan.GetAllocationPlan()[view].reused_buffer, source);
+      }
       const auto& allocation = plan.GetAllocationPlan()[target];
       ASSERT_EQ(allocation.alloc_kind == AllocKind::kReuse && allocation.reused_buffer == source, !repeated);
 
@@ -295,6 +309,11 @@ TEST(LayerNorm_WebGPU, SkipSimplifiedLayerNormMultiStreamRepeatedInput) {
       }
     }
   }
+}
+
+TEST(LayerNorm_WebGPU, SkipSimplifiedLayerNormMultiStreamRepeatedInput) {
+  RunSkipSimplifiedLayerNormMultiStreamTest(false);
+  RunSkipSimplifiedLayerNormMultiStreamTest(true);
 }
 #endif
 #endif

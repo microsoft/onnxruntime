@@ -1291,17 +1291,53 @@ class PlannerImpl {
     InlinedHashMap<onnxruntime::OrtValueIndex, InlinedHashSet<onnxruntime::NodeIndex>> value_consumer_map;
     value_consumer_map.reserve(num_ml_values);
 
+    // The reuse walk visits consumers before producers. Record required aliases up front
+    // so a consumer cannot overwrite a view while its backing storage is still in use.
+    struct InputUsage {
+      OrtValueIndex alias_source{-1};
+      bool variadic_alias{false};
+      size_t uses{0};
+    };
+    std::vector<InputUsage> input_usage(num_ml_values);
+
     // iterate each stream from back, so the first element is the last consumer in single stream case
     for (auto& stream : stream_nodes_) {
       for (auto it = stream.rbegin(), end = stream.rend(); it != end; ++it) {
         NodeIndex node_index = *it;
         auto* node = graph_viewer_.GetNode(node_index);
 
+        const auto kci = kernel_create_info_map.find(node_index);
+        if (kci != kernel_create_info_map.end() && kci->second->kernel_def) {
+          const auto& ci = *kci->second;
+          const auto inputs = node->InputDefs();
+          const auto outputs = node->OutputDefs();
+          auto record_alias = [&](size_t input, size_t output, bool variadic) {
+            if (input < inputs.size() && output < outputs.size() &&
+                inputs[input]->Exists() && outputs[output]->Exists()) {
+              const auto source = Index(inputs[input]->Name());
+              const auto target = Index(outputs[output]->Name());
+              if (allocation_plan[target].alloc_kind == AllocKind::kAllocate && input_usage[target].alias_source == -1) {
+                input_usage[target].alias_source = source;
+                input_usage[target].variadic_alias = variadic;
+              }
+            }
+          };
+          for (const auto& [input, output] : GetAliasMap(*node, ci)) {
+            record_alias(input, output, false);
+          }
+          if (const auto& offsets = ci.kernel_def->VariadicAlias()) {
+            for (size_t i = offsets->first, j = offsets->second; i < inputs.size() && j < outputs.size(); ++i, ++j) {
+              record_alias(i, j, true);
+            }
+          }
+        }
+
         auto process_input = [&](const NodeArg& input, size_t /*arg_idx*/) {
           if (input.Exists()) {
             const auto& name = input.Name();
             int value_idx;
             ORT_RETURN_IF_ERROR(ort_value_name_idx_map_.GetIdx(name, value_idx));
+            ++input_usage[value_idx].uses;
             auto origin = AllocPlan(value_idx).reused_buffer;
             if (AllocPlan(origin).alloc_kind == AllocKind::kAllocate ||
                 AllocPlan(origin).alloc_kind == AllocKind::kAllocatedExternally) {
@@ -1316,6 +1352,17 @@ class PlannerImpl {
         ORT_RETURN_IF_ERROR(Node::ForEachWithIndex(node->ImplicitInputDefs(), process_input));
       }
     }
+
+    // Count input slots (including implicit inputs), since one consumer can read the
+    // same allocation more than once. Every link in a chain of views must be exclusive.
+    auto has_exclusive_use = [&](OrtValueIndex value) {
+      for (; value != -1; value = input_usage[value].alias_source) {
+        if (allocation_plan[value].alloc_kind != AllocKind::kAllocate || input_usage[value].uses != 1) {
+          return false;
+        }
+      }
+      return true;
+    };
 
     std::function<void(NodeIndex)> TryReuseInput = [&](NodeIndex node_index) {
       auto* node = graph_viewer.GetNode(node_index);
@@ -1339,8 +1386,6 @@ class PlannerImpl {
           continue;
         }
 
-        bool found_reusable = false;
-        const auto alias_map = GetAliasMap(*node, ci);
         auto input_args = node->InputDefs();
         for (auto* input_arg : input_args) {
           OrtValueIndex input_idx_global{};
@@ -1349,79 +1394,15 @@ class PlannerImpl {
           }
         }
 
-        for (auto& pair : alias_map) {
-          size_t alias_map_second = (size_t)pair.second;
-          if (alias_map_second == output_arg_num) {
-            // we _must_ reuse this input to satisfy aliasing requirement: (e.g., for reshape)
-            if ((0 <= pair.first) && (static_cast<size_t>(pair.first) < input_args.size())) {
-              auto p_input_arg = input_args[pair.first];
-              if (p_input_arg->Exists()) {
-#if !defined(ORT_MINIMAL_BUILD) || defined(ORT_EXTENDED_MINIMAL_BUILD)
-                // If the producer node does not has external outputs, we can reuse the input buffer;
-                // Otherwise, we cannot reuse the buffer.
-                const Node* producer_node = graph_viewer.GetProducerNode(p_input_arg->Name());
-                if (producer_node && HasExternalOutputs(*producer_node)) {
-                  LOGS(logger_, VERBOSE) << "Be noted input buffer " << p_output_arg->Name() << " of node "
-                                         << producer_node->Name() << " which has external outputs is reused. "
-                                         << "Be cautious the reuse MUST be a read-only usage.";
-                }
-#endif
-
-                OrtValueIndex reusable_input{};
-                if (value_map.GetIdx(p_input_arg->Name(), reusable_input).IsOK() /*&&
-                    allocation_plan[reusable_input].alloc_kind == AllocKind::kAllocate*/
-                ) {
-                  std::cout << p_input_arg->Name() << " reused by " << p_output_arg->Name() << " as input" << std::endl;
-                  allocation_plan[output_idx_global].alloc_kind = AllocKind::kReuse;
-                  allocation_plan[output_idx_global].reused_buffer = reusable_input;
-                  value_consumer_map[reusable_input].insert(value_consumer_map[output_idx_global].begin(),
-                                                            value_consumer_map[output_idx_global].end());
-                  reused.insert(reusable_input);
-                  found_reusable = true;
-                  break;
-                }
-              }
-            }
-          }
-        }
-
-        if (found_reusable) {
+        const auto& usage = input_usage[output_idx_global];
+        const auto source = usage.alias_source;
+        if (source != -1 && (!usage.variadic_alias || allocation_plan[source].alloc_kind == AllocKind::kAllocate)) {
+          allocation_plan[output_idx_global].alloc_kind = AllocKind::kReuse;
+          allocation_plan[output_idx_global].reused_buffer = source;
+          value_consumer_map[source].insert(value_consumer_map[output_idx_global].begin(),
+                                            value_consumer_map[output_idx_global].end());
+          reused.insert(source);
           continue;
-        }
-
-        const auto& variadic_alias_offsets = ci.kernel_def->VariadicAlias();
-        if (variadic_alias_offsets.has_value()) {
-          int input_offset = variadic_alias_offsets->first;
-          int output_offset = variadic_alias_offsets->second;
-          size_t alias_input_index = output_arg_num - output_offset + input_offset;
-
-          if (alias_input_index < input_args.size()) {
-            auto p_input_arg = input_args[alias_input_index];
-
-            if (p_input_arg->Exists()) {
-#if !defined(ORT_MINIMAL_BUILD) || defined(ORT_EXTENDED_MINIMAL_BUILD)
-              // If the producer node does not has external outputs, we can reuse the input buffer;
-              // Otherwise, we cannot reuse the buffer.
-              const Node* producer_node = graph_viewer.GetProducerNode(p_input_arg->Name());
-              if (producer_node && HasExternalOutputs(*producer_node)) {
-                LOGS(logger_, VERBOSE) << "Be noted input buffer " << p_output_arg->Name() << " of node "
-                                       << producer_node->Name() << " which has external outputs is reused. "
-                                       << "Be cautious the reuse MUST be a read-only usage.";
-              }
-#endif
-
-              OrtValueIndex reusable_input{};
-              if (value_map.GetIdx(p_input_arg->Name(), reusable_input).IsOK() &&
-                  allocation_plan[reusable_input].alloc_kind == AllocKind::kAllocate) {
-                allocation_plan[output_idx_global].alloc_kind = AllocKind::kReuse;
-                allocation_plan[output_idx_global].reused_buffer = reusable_input;
-                value_consumer_map[reusable_input].insert(value_consumer_map[output_idx_global].begin(),
-                                                          value_consumer_map[output_idx_global].end());
-                reused.insert(reusable_input);
-                continue;
-              }
-            }
-          }
         }
 
         const auto& inplace_map = ci.kernel_def->MayInplace();
@@ -1442,14 +1423,8 @@ class PlannerImpl {
                 if (!need_skip) {
                   OrtValueIndex input_arg_index{};
                   if (value_map.GetIdx(p_input_arg->Name(), input_arg_index).IsOK() &&
-                      allocation_plan[input_arg_index].alloc_kind == AllocKind::kAllocate) {
-                    // A single consumer node may read this value in multiple slots. Allow a mutable
-                    // alias only when the candidate is the node's sole use of the value.
-                    const auto& implicit_args = node->ImplicitInputDefs();
-                    if (value_consumer_map[input_arg_index].size() == 1 &&
-                        std::count(input_args.begin(), input_args.end(), p_input_arg) == 1 &&
-                        std::find(implicit_args.begin(), implicit_args.end(), p_input_arg) == implicit_args.end() &&
-                        SameSize(*p_input_arg, *p_output_arg)) {
+                      has_exclusive_use(input_arg_index)) {
+                    if (value_consumer_map[input_arg_index].size() == 1 && SameSize(*p_input_arg, *p_output_arg)) {
                       allocation_plan[output_idx_global].alloc_kind = AllocKind::kReuse;
                       allocation_plan[output_idx_global].reused_buffer = input_arg_index;
                       value_consumer_map[input_arg_index].insert(value_consumer_map[output_idx_global].begin(),
