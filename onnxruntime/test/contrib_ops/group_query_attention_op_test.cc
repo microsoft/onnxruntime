@@ -1221,7 +1221,7 @@ static void RunGQAQuerySeqlensTest(GqaTargetEp target_ep,
                         std::vector<T>(static_cast<size_t>(batch_size) * capacity * head_size, T(0.0f)));
   }
 
-  tester.SetCustomOutputVerifier([=](const std::vector<OrtValue>& fetches, const std::string& /*provider_type*/) {
+  tester.SetCustomOutputVerifier([=](const std::vector<OrtValue>& fetches, const std::string& provider_type) {
     ASSERT_EQ(fetches.size(), size_t{3});
     const T* output = fetches[0].Get<Tensor>().Data<T>();
     const T* present_key = fetches[1].Get<Tensor>().Data<T>();
@@ -1234,6 +1234,15 @@ static void RunGQAQuerySeqlensTest(GqaTargetEp target_ep,
           const float actual = static_cast<float>(output[(static_cast<size_t>(b) * sequence_length + s) * hidden_size + d]);
           EXPECT_NEAR(actual, expected, 0.1f) << "batch=" << b << " row=" << s << " channel=" << d
                                               << " past=" << past_length[b] << " valid=" << valid_length[b];
+        }
+      }
+      // Padding rows are not computed; the CPU kernel clears them instead of leaving stale buffer contents.
+      if (provider_type == kCpuExecutionProvider) {
+        for (int s = valid_length[b]; s < sequence_length; ++s) {
+          for (int d = 0; d < hidden_size; ++d) {
+            EXPECT_EQ(static_cast<float>(output[(static_cast<size_t>(b) * sequence_length + s) * hidden_size + d]), 0.0f)
+                << "padding batch=" << b << " row=" << s << " channel=" << d;
+          }
         }
       }
       // Rows [0, P + Q) of the cache are the past followed by the valid new rows; later rows are unspecified.
