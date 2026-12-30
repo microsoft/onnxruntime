@@ -509,13 +509,10 @@ __global__ void __launch_bounds__(kPromptThreads, 1) GatedDeltaNetMixerPromptKer
     const int out_slot = chunk % kOutWarps;
     const reg16::ScanStage<kHeadSize>& st = sm.in[slot];
     reg16::MbarWait(&sm.in_full[slot], (chunk / kPrepWarps) & 1);
-    const uint32_t v0 = *reinterpret_cast<const uint32_t*>(st.value + reg16::ValueIndex<kHeadSize>(g, column));
-    const uint32_t v1 = *reinterpret_cast<const uint32_t*>(st.value + reg16::ValueIndex<kHeadSize>(g + 8, column));
-    const float values[4] = {__uint_as_float(v0 << 16), __uint_as_float(v0 & 0xffff0000u), __uint_as_float(v1 << 16),
-                             __uint_as_float(v1 & 0xffff0000u)};
     float out[4];
     float delta[4];
-    reg16::ScanStep(state, st.qk.q, st.qk.k, st.control, values, lane, out, delta);
+    reg16::ScanDeltas(state, st, column, lane, out, delta);
+    reg16::ScanUpdateState(state, st, delta, lane);
     __syncwarp();
     if (lane == 0) reg16::MbarArrive(&sm.in_empty[slot]);
 

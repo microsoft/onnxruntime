@@ -74,6 +74,14 @@ static_assert(sizeof(Control) == 2304, "Control size");
 static_assert(sizeof(ControlTile) == 2192, "ControlTile size");
 static_assert(offsetof(Control, head) == offsetof(ControlTile, head), "ControlTile must be a prefix of Control");
 
+// What the scan of one chunk reads, in shared memory.
+template <int kDV>
+struct alignas(16) ScanStage {
+  QkTile qk;
+  ControlTile control;
+  __nv_bfloat16 value[kCK * kDV];
+};
+
 __host__ __device__ constexpr int VectorIndex(int row, int col) { return row * kS + (col ^ (row * 8)); }
 __host__ __device__ constexpr int SquareIndex(int row, int col) {
   return row * kCK + (col ^ (((row >> 1) & 3) * 4));
@@ -236,15 +244,18 @@ __device__ __forceinline__ void AbsRowSums(float (&sums)[2], const float* m, int
   }
 }
 
-// One chunk of the scan for the warp that owns 8 value columns of the state st. values holds the chunk's values, and out
-// (unscaled output) and d (the value deltas of the transitions) receive its results, all in MMA accumulator layout: the
-// rows (lane >> 2) and (lane >> 2) + 8 of the column pair 2 * (lane & 3). Trace is void except in the kernel tests, where
-// the warp calls Trace::Record(wide).
-template <typename Trace = void>
-__device__ __forceinline__ void ScanStep(float (&st)[kS / 16][4], const __nv_bfloat16* q_tile,
-                                         const __nv_bfloat16* k_tile, const ControlTile& ctl, const float (&values)[4],
-                                         int lane, float (&out)[4], float (&d)[4]) {
+// One chunk of the scan for the warp that owns 8 value columns of the state st. ScanDeltas computes the unscaled outputs
+// and the value deltas d of the transitions, and ScanUpdateState then advances the state. They are separate because the
+// split scan is about 10% slower if it stores its outputs after both. out and d are in MMA accumulator layout: the rows
+// (lane >> 2) and (lane >> 2) + 8 of the column pair at col, which is 8 * w + 2 * (lane & 3) for the w-th warp of the stage.
+// Trace is void except in the kernel tests, where the warp calls Trace::Record(wide).
+template <int kDV, typename Trace = void>
+__device__ __forceinline__ void ScanDeltas(float (&st)[kS / 16][4], const ScanStage<kDV>& stage, int col, int lane,
+                                           float (&out)[4], float (&d)[4]) {
   constexpr int kMT = kS / 16;  // 8 key tiles of 16
+  const __nv_bfloat16* q_tile = stage.qk.q;
+  const __nv_bfloat16* k_tile = stage.qk.k;
+  const ControlTile& ctl = stage.control;
   const int g = lane >> 2;
   const int t = lane & 3;
   // The state products run on a BF16 copy of exp(G_0) * S (see Control). Pack it range-normalized, as
@@ -296,6 +307,11 @@ __device__ __forceinline__ void ScanStep(float (&st)[kS / 16][4], const __nv_bfl
     MmaBf16(hist, qa[0], qa[1], qa[2], qa[3], b0, b1);
   }
 
+  const float2 v0p = __bfloat1622float2(
+      *reinterpret_cast<const __nv_bfloat162*>(stage.value + ValueIndex<kDV>(g, col)));
+  const float2 v1p = __bfloat1622float2(
+      *reinterpret_cast<const __nv_bfloat162*>(stage.value + ValueIndex<kDV>(g + 8, col)));
+  const float values[4] = {v0p.x, v0p.y, v1p.x, v1p.y};
   float r[4];
   bool needs_wide = loses_range && head_decay != 0.0f;
   float p_scaled[4];
@@ -419,8 +435,15 @@ __device__ __forceinline__ void ScanStep(float (&st)[kS / 16][4], const __nv_bfl
     st[m][2] *= head_decay;
     st[m][3] *= head_decay;
   }
+}
 
-  // S = exp(G_last - G_0) * (exp(G_0) * S) + K^T * diag(suffix) * Delta (state stays FP32 in registers).
+// S = exp(G_last - G_0) * (exp(G_0) * S) + K^T * diag(suffix) * Delta (state stays FP32 in registers).
+template <int kDV>
+__device__ __forceinline__ void ScanUpdateState(float (&st)[kS / 16][4], const ScanStage<kDV>& stage,
+                                                const float (&d)[4], int lane) {
+  constexpr int kMT = kS / 16;
+  const int g = lane >> 2;
+  const ControlTile& ctl = stage.control;
   const uint32_t db0 = MovmatrixTrans(PackBf16x2(d[0] * ctl.suffix[g], d[1] * ctl.suffix[g]));
   const uint32_t db1 = MovmatrixTrans(PackBf16x2(d[2] * ctl.suffix[g + 8], d[3] * ctl.suffix[g + 8]));
   const float decay = ctl.prefix[kCK - 1];
@@ -431,7 +454,7 @@ __device__ __forceinline__ void ScanStep(float (&st)[kS / 16][4], const __nv_bfl
     st[m][2] *= decay;
     st[m][3] *= decay;
     uint32_t af[4];
-    LoadBf16ATrans(k_tile, m * 16, lane, af);
+    LoadBf16ATrans(stage.qk.k, m * 16, lane, af);
     MmaBf16(st[m], af[0], af[1], af[2], af[3], db0, db1);
   }
 }
@@ -447,13 +470,6 @@ struct PrepareShared {
   float lower[kG][kCK * kCK];
   float inv[kG][kCK * kCK];
   float sumsq[kPrepThreads / 32][kCK];
-};
-
-template <int kDV>
-struct alignas(16) ScanStage {
-  QkTile qk;
-  ControlTile control;
-  __nv_bfloat16 value[kCK * kDV];
 };
 
 template <int kDV>
@@ -796,17 +812,9 @@ __global__ void __launch_bounds__((kDV / 8 + 1) * 32, kScanBlocksPerSm) GatedDel
   for (int c_local = 0; c_local < run_chunks; ++c_local) {
     const int slot = c_local % kStages;
     MbarWait(&sm.full[slot], (c_local / kStages) & 1);
-    const ScanStage<kDV>& sg = sm.stage[slot];
-    const ControlTile& ctl = sg.control;
-
-    const float2 v0p = __bfloat1622float2(
-        *reinterpret_cast<const __nv_bfloat162*>(sg.value + ValueIndex<kDV>(g, col)));
-    const float2 v1p = __bfloat1622float2(
-        *reinterpret_cast<const __nv_bfloat162*>(sg.value + ValueIndex<kDV>(g + 8, col)));
-    const float values[4] = {v0p.x, v0p.y, v1p.x, v1p.y};
     float out[4];
     float d[4];
-    ScanStep<Trace>(st, sg.qk.q, sg.qk.k, ctl, values, lane, out, d);
+    ScanDeltas<kDV, Trace>(st, sm.stage[slot], col, lane, out, d);
 
     const int t0 = (chunk_base + c_local) * kCK + g;
     if (t0 < seq_len) {
@@ -819,6 +827,7 @@ __global__ void __launch_bounds__((kDV / 8 + 1) * 32, kScanBlocksPerSm) GatedDel
       *reinterpret_cast<__nv_bfloat162*>(o1) = __floats2bfloat162_rn(out[2] * p.scale, out[3] * p.scale);
     }
 
+    ScanUpdateState(st, sm.stage[slot], d, lane);
     __syncwarp();
     if (lane == 0) MbarArrive(&sm.empty[slot]);
   }
