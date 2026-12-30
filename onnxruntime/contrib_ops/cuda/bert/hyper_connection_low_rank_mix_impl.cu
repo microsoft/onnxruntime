@@ -3707,7 +3707,7 @@ Status LaunchHyperConnectionLowRankMixFused(const cudaDeviceProp& device_prop, c
         cudaFuncAttributes tc8_attr{};
         // Where the device can run the cluster-fused Hc8Tc8 kernels, use them for both (2560, 320) and (2048, 256),
         // else Tc8Hc8.
-        if (!config.hc8_noncluster && device_prop.major >= 9) {
+        if (!config.hc8_noncluster) {
           const bool has_prologue = tensors.prev_block_output != nullptr;
           if (config.hidden == 2560) {
             if (has_prologue ? CanLaunchHc8Tc8<true, 2560, 320>() : CanLaunchHc8Tc8<false, 2560, 320>()) {
@@ -3716,6 +3716,8 @@ Status LaunchHyperConnectionLowRankMixFused(const cudaDeviceProp& device_prop, c
           } else if (has_prologue ? CanLaunchHc8Tc8<true, 2048, 256>() : CanLaunchHc8Tc8<false, 2048, 256>()) {
             return LaunchFusedHc8Tc8<2048, 256>(use_pdl, stream, tensors, partial, inv_rms, down, up);
           }
+          ORT_RETURN_IF(config.require_hc8_cluster,
+                        "ORT_TEST_ONLY_HC_REQUIRE_HC8_CLUSTER=1 but the device or build cannot run the cluster kernels");
         }
         if (g.splits == 8 && (g.partial_stride & 3) == 0 && (reinterpret_cast<uintptr_t>(partial) & 15u) == 0 &&
             !config.require_hc8_cluster) {

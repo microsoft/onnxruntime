@@ -11,11 +11,13 @@
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "core/session/inference_session.h"
 #include "test/common/cuda_op_test_utils.h"
 #include "test/common/tensor_op_test_utils.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/util/include/default_providers.h"
 #include "test/util/include/scoped_env_vars.h"
+#include "test/util/include/test_environment.h"
 
 namespace onnxruntime::test {
 namespace {
@@ -302,13 +304,45 @@ std::vector<float> QuantizeHc8AlongRows(const std::vector<float>& src, int64_t r
   return out;
 }
 
-// Runs a BFloat16 problem with 4 branches and hc8 weights (ep.cuda.hyper_connection_hc8=1) against the reference
-// computed with the hc8-rounded weights.
-void RunHc8Problem(int64_t rows, int64_t H, int64_t R, bool prologue, unsigned seed) {
+// A BFloat16 problem with 4 branches and hc8 weights (ep.cuda.hyper_connection_hc8=1), and the reference computed with
+// the hc8-rounded weights.
+class Hc8Tester : public OpTester {
+ public:
+  Hc8Tester(int64_t rows, int64_t H, int64_t R, bool prologue, unsigned seed);
+
+  // Checks the outputs.
+  void Run() {
+    std::vector<std::unique_ptr<IExecutionProvider>> providers;
+    providers.push_back(DefaultCudaExecutionProvider());
+    OpTester::Run(options_, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+  }
+
+  // Returns the status instead.
+  Status TryRun() {
+    SetTestFunctionCalled();
+    Model& model = BuildModel();
+    ORT_RETURN_IF_ERROR(model.MainGraph().Resolve());
+    std::string bytes;
+    ORT_RETURN_IF_NOT(model.ToProto().SerializeToString(&bytes), "The model cannot be serialized");
+    InferenceSession session(options_, GetEnvironment());
+    ORT_RETURN_IF_ERROR(session.RegisterExecutionProvider(DefaultCudaExecutionProvider()));
+    ORT_RETURN_IF_ERROR(session.Load(bytes.data(), static_cast<int>(bytes.size())));
+    ORT_RETURN_IF_ERROR(session.Initialize());
+    NameMLValMap feeds;
+    std::vector<std::string> output_names;
+    FillFeedsAndOutputNames(feeds, output_names);
+    std::vector<OrtValue> fetches;
+    return session.Run(feeds, output_names, &fetches);
+  }
+
+ private:
+  SessionOptions options_;
+};
+
+Hc8Tester::Hc8Tester(int64_t rows, int64_t H, int64_t R, bool prologue, unsigned seed)
+    : OpTester("HyperConnectionLowRankMix", 1, kMSDomain) {
   constexpr int64_t C = 4;
   const int64_t K = C * H;
-  auto cuda = DefaultCudaExecutionProvider();
-  if (!cuda) GTEST_SKIP() << "HyperConnectionLowRankMix is only implemented for CUDA";
   const Attrs a;
   const Problem p = MakeProblem<BFloat16>(rows, C, H, R, prologue, seed);
   Problem p_quant = p;
@@ -316,35 +350,41 @@ void RunHc8Problem(int64_t rows, int64_t H, int64_t R, bool prologue, unsigned s
   p_quant.up = QuantizeHc8AlongRows(p.up, R, K);
   const Expected e = Reference<BFloat16>(p_quant, a);
 
-  OpTester test("HyperConnectionLowRankMix", 1, kMSDomain);
-  test.AddAttribute<int64_t>("num_branches", C);
-  test.AddAttribute<float>("epsilon", a.epsilon);
-  test.AddAttribute<float>("reduction_scale", a.reduction_scale);
-  test.AddAttribute<float>("silu_alpha", a.silu_alpha);
-  test.AddAttribute<float>("gate_div", a.gate_div);
-  test.AddAttribute<float>("gate_mul", a.gate_mul);
-  test.AddInput<BFloat16>("streams", {rows, K}, ToTensorType<BFloat16>(p.streams));
-  test.AddInput<BFloat16>("norm_scale", {K}, ToTensorType<BFloat16>(p.norm), true);
-  test.AddInput<BFloat16>("down_weight", {K, R}, ToTensorType<BFloat16>(p.down), true);
-  test.AddInput<BFloat16>("up_weight", {R, K}, ToTensorType<BFloat16>(p.up), true);
-  test.AddInput<BFloat16>("inject_weight", {K, C}, ToTensorType<BFloat16>(p.inject), true);
+  AddAttribute<int64_t>("num_branches", C);
+  AddAttribute<float>("epsilon", a.epsilon);
+  AddAttribute<float>("reduction_scale", a.reduction_scale);
+  AddAttribute<float>("silu_alpha", a.silu_alpha);
+  AddAttribute<float>("gate_div", a.gate_div);
+  AddAttribute<float>("gate_mul", a.gate_mul);
+  AddInput<BFloat16>("streams", {rows, K}, ToTensorType<BFloat16>(p.streams));
+  AddInput<BFloat16>("norm_scale", {K}, ToTensorType<BFloat16>(p.norm), true);
+  AddInput<BFloat16>("down_weight", {K, R}, ToTensorType<BFloat16>(p.down), true);
+  AddInput<BFloat16>("up_weight", {R, K}, ToTensorType<BFloat16>(p.up), true);
+  AddInput<BFloat16>("inject_weight", {K, C}, ToTensorType<BFloat16>(p.inject), true);
   if (prologue) {
-    test.AddInput<BFloat16>("prev_block_output", {rows, H}, ToTensorType<BFloat16>(p.prev_out));
-    test.AddInput<BFloat16>("prev_post_gate", {rows, C}, ToTensorType<BFloat16>(p.prev_gate));
+    AddInput<BFloat16>("prev_block_output", {rows, H}, ToTensorType<BFloat16>(p.prev_out));
+    AddInput<BFloat16>("prev_post_gate", {rows, C}, ToTensorType<BFloat16>(p.prev_gate));
   } else {
-    test.AddOptionalInputEdge<BFloat16>();
-    test.AddOptionalInputEdge<BFloat16>();
+    AddOptionalInputEdge<BFloat16>();
+    AddOptionalInputEdge<BFloat16>();
   }
-  test.AddOutput<BFloat16>("pre_output", {rows, H}, ToTensorType<BFloat16>(e.pre));
-  test.AddOutput<BFloat16>("post_gate", {rows, C}, ToTensorType<BFloat16>(e.gate));
-  test.AddOutput<BFloat16>("streams_out", {rows, K}, ToTensorType<BFloat16>(e.streams));
-  test.SetOutputTolerance(kBf16Tol, kBf16Tol);
+  AddOutput<BFloat16>("pre_output", {rows, H}, ToTensorType<BFloat16>(e.pre));
+  AddOutput<BFloat16>("post_gate", {rows, C}, ToTensorType<BFloat16>(e.gate));
+  AddOutput<BFloat16>("streams_out", {rows, K}, ToTensorType<BFloat16>(e.streams));
+  SetOutputTolerance(kBf16Tol, kBf16Tol);
 
-  SessionOptions so;
-  ASSERT_STATUS_OK(so.config_options.AddConfigEntry("ep.cuda.hyper_connection_hc8", "1"));
-  std::vector<std::unique_ptr<IExecutionProvider>> providers;
-  providers.push_back(std::move(cuda));
-  test.Run(so, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+  ORT_THROW_IF_ERROR(options_.config_options.AddConfigEntry("ep.cuda.hyper_connection_hc8", "1"));
+}
+
+void RunHc8Problem(int64_t rows, int64_t H, int64_t R, bool prologue, unsigned seed) {
+  if (!DefaultCudaExecutionProvider()) GTEST_SKIP() << "HyperConnectionLowRankMix is only implemented for CUDA";
+  Hc8Tester(rows, H, R, prologue, seed).Run();
+}
+
+constexpr std::pair<int64_t, int64_t> kHc8DecodeShapes[] = {{2560, 320}, {2048, 256}};  // hidden size, rank
+
+unsigned Hc8Seed(int64_t hidden, int64_t rank, bool prologue) {
+  return static_cast<unsigned>(hidden + rank + (prologue ? 1 : 0));
 }
 
 }  // namespace
@@ -367,38 +407,57 @@ TEST(HyperConnectionLowRankMixTest, FusedBFloat16Hc8DecodeRank256) {
   }
 }
 
-// Forces each hc8 decode launch path instead of the one the GPU selects by default: the non-cluster Tc8Hc8 kernels
-// (SM80+) and the cluster Hc8Tc8 kernels (SM90+). ORT_TEST_ONLY_HC_REQUIRE_TC8 fails a run that falls back to the
-// generic kernels, ORT_TEST_ONLY_HC_REQUIRE_HC8_CLUSTER one that runs anything but the cluster kernels. Prefill rows
-// above the fused limit run the cuBLAS fallback on the dequantized hc8 weights; every path is checked against the same
-// hc8 reference.
+// The two launch paths of hc8 decode that do not need clusters: the Tc8Hc8 kernels (SM80+), and for prefill rows above
+// the fused limit the cuBLAS fallback on the dequantized hc8 weights. ORT_TEST_ONLY_HC_REQUIRE_TC8 fails a run that
+// falls back to the generic kernels. Every path is checked against the same hc8 reference.
 TEST(HyperConnectionLowRankMixTest, Hc8DecodeLaunchPathsAndCublasPrefill) {
   if (!CudaHasBF16Support()) {
     GTEST_SKIP() << "BFloat16 requires CUDA compute capability 8.0 or higher";
   }
-#if defined(HAS_SM90_OR_LATER)
-  const bool cluster_capable = GetCudaArchitecture() >= 900;
-#else
-  const bool cluster_capable = false;
-#endif
-  const std::pair<int64_t, int64_t> shapes[] = {{2560, 320}, {2048, 256}};
-  for (const auto& [hidden, rank] : shapes) {
+  for (const auto& [hidden, rank] : kHc8DecodeShapes) {
     for (bool prologue : {false, true}) {
       SCOPED_TRACE(testing::Message() << "hidden=" << hidden << " rank=" << rank << " prologue=" << prologue);
-      const unsigned seed = static_cast<unsigned>(hidden + rank + (prologue ? 1 : 0));
+      const unsigned seed = Hc8Seed(hidden, rank, prologue);
       {
         ScopedEnvironmentVariables env_vars({{"ORT_HC8_NONCLUSTER", "1"}, {"ORT_TEST_ONLY_HC_REQUIRE_TC8", "1"}});
-        RunHc8Problem(8, hidden, rank, prologue, seed);
-      }
-      if (cluster_capable) {
-        ScopedEnvironmentVariables env_vars({{"ORT_HC8_NONCLUSTER", "0"},
-                                             {"ORT_TEST_ONLY_HC_REQUIRE_HC8_CLUSTER", "1"}});
         RunHc8Problem(8, hidden, rank, prologue, seed);
       }
       RunHc8Problem(11, hidden, rank, prologue, seed);
     }
   }
 }
+
+// The cluster kernels of hc8 decode. An SM 9.0 or later device alone does not mean that they can run, so the operator
+// asks the driver and the loaded image. ORT_TEST_ONLY_HC_REQUIRE_HC8_CLUSTER fails a call that runs anything else, with
+// a separate error if they cannot run. Only that error is a reason to skip, and without the variable the same call must
+// then succeed with other kernels.
+TEST(HyperConnectionLowRankMixTest, Hc8DecodeClusterKernels) {
+  if (!DefaultCudaExecutionProvider() || !CudaHasBF16Support()) {
+    GTEST_SKIP() << "BFloat16 requires CUDA compute capability 8.0 or higher";
+  }
+  std::string unavailable;
+  for (const auto& [hidden, rank] : kHc8DecodeShapes) {
+    for (bool prologue : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "hidden=" << hidden << " rank=" << rank << " prologue=" << prologue);
+      const unsigned seed = Hc8Seed(hidden, rank, prologue);
+      {
+        ScopedEnvironmentVariables env_vars({{"ORT_HC8_NONCLUSTER", "0"},
+                                             {"ORT_TEST_ONLY_HC_REQUIRE_HC8_CLUSTER", "1"}});
+        const Status status = Hc8Tester(8, hidden, rank, prologue, seed).TryRun();
+        if (status.IsOK()) {
+          RunHc8Problem(8, hidden, rank, prologue, seed);
+          continue;
+        }
+        ASSERT_NE(status.ErrorMessage().find("cannot run the cluster kernels"), std::string::npos)
+            << status.ErrorMessage();
+        unavailable = status.ErrorMessage();
+      }
+      RunHc8Problem(8, hidden, rank, prologue, seed);
+    }
+  }
+  if (!unavailable.empty()) GTEST_SKIP() << unavailable;
+}
+
 TEST(HyperConnectionLowRankMixTest, UnfusedManyRows) {
   RunTest<MLFloat16>(9, 4, 16, 8, true, true, kFp16Tol);
   RunTest<MLFloat16>(9, 4, 16, 8, true, false, kFp16Tol);
