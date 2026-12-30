@@ -219,13 +219,30 @@ class DirectoryTest(unittest.TestCase):
             (corpus / name).write_bytes(name.encode())
         work_dir = root / "work"
         work_dir.mkdir()
-        args = argparse.Namespace(fuzzer=root / "fuzzer.exe", corpus=corpus, timeout=1, rss_limit_mb=1, merge_timeout=1)
+        args = argparse.Namespace(
+            fuzzer=root / "fuzzer.exe", corpus=corpus, timeout=1, rss_limit_mb=1, merge_timeout=1, libfuzzer_args=[]
+        )
         return corpus, work_dir, args
 
     @staticmethod
     def _merge(command, cwd, timeout):
         (pathlib.Path(command[-2]) / "a").write_bytes(b"a")
         return 0, ""
+
+    def test_minimization_uses_the_options_that_change_coverage(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            _, work_dir, args = self._corpus_with_files(pathlib.Path(temp_dir))
+            args.libfuzzer_args = ["-use_value_profile=1", "-fork=8", "-max_len=65536", "-runs=5", "-dict=onnx.dict"]
+            with (
+                mock.patch.object(run_libfuzzer, "run_with_timeout", side_effect=self._merge) as merge,
+                mock.patch("sys.stdout"),
+            ):
+                run_libfuzzer.minimize_corpus(args, work_dir)
+            command = merge.call_args.args[0]
+            self.assertIn("-merge=1", command)
+            self.assertEqual(
+                [arg for arg in command if arg in args.libfuzzer_args], ["-use_value_profile=1", "-max_len=65536"]
+            )
 
     def test_minimized_corpus_replaces_the_corpus(self):
         with tempfile.TemporaryDirectory() as temp_dir:

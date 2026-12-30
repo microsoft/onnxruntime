@@ -61,6 +61,10 @@ _FORK_JOB_ERROR_RE = re.compile(r"ERROR:|runtime error:")
 # libFuzzer's default exit codes for timeouts and out-of-memory errors.
 _TIMEOUT_EXIT_CODE = 70
 _OOM_EXIT_CODE = 71
+# libFuzzer options that change the features of an input: value profiling, counters, and the length that inputs are
+# truncated to. Other options, such as -fork and -runs, select what libFuzzer does.
+_COVERAGE_OPTIONS = ("use_value_profile", "use_counters", "max_len")
+_OPTION_RE = re.compile(r"^-(\w+)=")
 
 
 @dataclasses.dataclass
@@ -195,6 +199,11 @@ def overlapping_directories(
     return None
 
 
+def coverage_options(libfuzzer_args: list[str]) -> list[str]:
+    """Returns the libFuzzer options that change which features an input covers, which a corpus merge must also use."""
+    return [arg for arg in libfuzzer_args if (match := _OPTION_RE.match(arg)) and match[1] in _COVERAGE_OPTIONS]
+
+
 def minimize_corpus(args: argparse.Namespace, work_dir: pathlib.Path) -> str | None:
     """Replaces --corpus with a minimized copy of it, if minimizing works.
 
@@ -208,6 +217,7 @@ def minimize_corpus(args: argparse.Namespace, work_dir: pathlib.Path) -> str | N
         f"-timeout={args.timeout}",
         f"-rss_limit_mb={args.rss_limit_mb}",
         f"-artifact_prefix={work_dir}{os.sep}",
+        *coverage_options(args.libfuzzer_args),
         str(minimized),
         str(args.corpus),
     ]
@@ -397,7 +407,10 @@ def main() -> int:
     )
     parser.add_argument("--no_minimize", action="store_true", help="Do not minimize the corpus after fuzzing.")
     parser.add_argument(
-        "libfuzzer_args", nargs="*", help="Additional libFuzzer options, after '--', for example -max_len=65536."
+        "libfuzzer_args",
+        nargs="*",
+        help="Additional libFuzzer options, after '--', for example -max_len=65536. Corpus minimization also uses "
+        "-use_value_profile, -use_counters and -max_len.",
     )
     args = parser.parse_args()
 
