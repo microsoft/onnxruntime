@@ -470,6 +470,17 @@ Status GroupQueryAttention<T>::Compute(OpKernelContext* context) const {
                            "GroupQueryAttention (CPU): qk_output is not implemented with sliding_window_cache=1.");
   }
 
+  if (do_rotary_) {
+    ORT_ENFORCE(cos_cache != nullptr && sin_cache != nullptr, "cos_cache and sin_cache must be provided when do_rotary is true");
+  }
+  if (parameters.is_windowed_kv_cache) {
+    ORT_RETURN_IF(present_k == nullptr || present_v == nullptr,
+                  "sliding_window_cache=1 requires the present_key and present_value outputs.");
+  }
+  if (batch_size == 0) {
+    return Status::OK();
+  }
+
   AllocatorPtr allocator;
   ORT_RETURN_IF_ERROR(context->GetTempSpaceAllocator(&allocator));
 
@@ -499,7 +510,6 @@ Status GroupQueryAttention<T>::Compute(OpKernelContext* context) const {
   T* k_rotary = packed_qkv ? nullptr : K.GetMutable<Tensor>()->MutableData<T>();
   if (do_rotary_) {
     // When kv_sequence_length == 0 (shared KV), only Q needs RoPE — K is skipped below.
-    ORT_ENFORCE(cos_cache != nullptr && sin_cache != nullptr, "cos_cache and sin_cache must be provided when do_rotary is true");
     // Validation of seqlens_k against rotary cache size is performed in CheckInputs()
     // when seqlens_k is on CPU. GPU EPs where seqlens_k resides on device rely on
     // RunRotaryEmbedding's position_ids validation for OOB protection.
@@ -669,8 +679,6 @@ Status GroupQueryAttention<T>::Compute(OpKernelContext* context) const {
   }
 
   if (parameters.is_windowed_kv_cache) {
-    ORT_RETURN_IF(present_k == nullptr || present_v == nullptr,
-                  "sliding_window_cache=1 requires the present_key and present_value outputs.");
     windowed_capacity = parameters.kv_cache_capacity;
     PlanWindowedKvCache(seqlens_k->Data<int32_t>(), query_seqlens_data, batch_size, sequence_length,
                         windowed_capacity, local_window_size_, windowed_steps,
