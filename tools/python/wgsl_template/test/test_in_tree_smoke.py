@@ -572,6 +572,8 @@ class IndicesBindingTest(unittest.TestCase):
 $MAIN {
   let rank = output.rank;
 #if has_input
+  let logical_rank = logical.rank;
+  let logical_components = logical.numComponents;
   var pos = logical.offsetToIndices(global_idx);
   logical.indicesSet(pos, 0, logical.indicesGet(pos, 0));
   let offset = logical.indicesToOffset(pos);

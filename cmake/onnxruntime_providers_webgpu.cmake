@@ -365,7 +365,7 @@
     if(NOT onnxruntime_DISABLE_CONTRIB_OPS)
         list(APPEND WGSL_SEARCH_PATHS "${ONNXRUNTIME_ROOT}/contrib_ops/webgpu/*.wgsl.template")
     endif()
-    file(GLOB_RECURSE WGSL_TEMPLATE_FILES ${WGSL_SEARCH_PATHS})
+    file(GLOB_RECURSE WGSL_TEMPLATE_FILES CONFIGURE_DEPENDS ${WGSL_SEARCH_PATHS})
 
     # Set wgsl-gen command line options as a list
     set(WGSL_GEN_OPTIONS
