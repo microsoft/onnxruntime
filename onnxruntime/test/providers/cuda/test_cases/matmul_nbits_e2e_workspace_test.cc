@@ -1510,6 +1510,8 @@ size_t RunFromCudaMemory(InferenceSessionWrapper& session, const RunOptions& run
   const auto a_buffer = IAllocator::MakeUniquePtr<uint8_t>(allocator, a_bytes + offset);
   ORT_ENFORCE(reinterpret_cast<uintptr_t>(a_buffer.get()) % 256 == 0);
   ORT_ENFORCE(cudaMemcpy(a_buffer.get() + offset, ones.data(), a_bytes, cudaMemcpyHostToDevice) == cudaSuccess);
+  // cudaMemcpy returns before the last data from pageable memory has arrived, and the provider's stream does not wait for it.
+  ORT_ENFORCE(cudaStreamSynchronize(nullptr) == cudaSuccess);
   OrtValue a_value;
   Tensor::InitOrtValue(DataTypeImpl::GetType<MLFloat16>(), TensorShape({rows, kE2eK}), a_buffer.get() + offset,
                        allocator->Info(), a_value);
