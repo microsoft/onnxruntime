@@ -15,7 +15,7 @@ CudaGraphSet::~CudaGraphSet() {
 
 void CudaGraphSet::Clear() {
   for (auto& it : cuda_graphs_) {
-    CUDA_CALL_THROW(cudaGraphExecDestroy(it.second));
+    ORT_IGNORE_RETURN_VALUE(CUDA_CALL(cudaGraphExecDestroy(it.second)));
   }
   cuda_graphs_.clear();
 }

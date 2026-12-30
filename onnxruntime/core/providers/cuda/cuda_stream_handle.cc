@@ -38,7 +38,7 @@ struct CudaNotification : public synchronize::Notification {
 
   ~CudaNotification() {
     if (event_)
-      CUDA_CALL_THROW(cudaEventDestroy(event_));
+      ORT_IGNORE_RETURN_VALUE(CUDA_CALL(cudaEventDestroy(event_)));
   }
 
   void Activate() override {

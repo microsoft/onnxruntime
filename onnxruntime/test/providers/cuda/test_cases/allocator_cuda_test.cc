@@ -79,6 +79,16 @@ TEST(AllocatorTest, CUDAAllocatorTest) {
   pinned_allocator->Free(pinned_addr);
 }
 
+TEST(AllocatorTest, CUDAPinnedFreeFailureDoesNotThrow) {
+  CUDA_CALL_THROW(cudaSetDevice(0));
+  int not_pinned = 0;
+  ASSERT_NE(cudaFreeHost(&not_pinned), cudaSuccess);
+  static_cast<void>(cudaGetLastError());
+
+  CUDAPinnedAllocator allocator(0, CUDA_PINNED);
+  EXPECT_NO_THROW(allocator.Free(&not_pinned));
+}
+
 // test that we fallback to smaller allocations if the growth of the arena exceeds the available memory
 TEST(AllocatorTest, CUDAAllocatorFallbackTest) {
   OrtDevice::DeviceId cuda_device_id = 0;

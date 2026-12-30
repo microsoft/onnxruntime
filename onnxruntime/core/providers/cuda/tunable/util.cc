@@ -32,8 +32,8 @@ float Timer::Duration() {
 }
 
 Timer::~Timer() {
-  CUDA_CALL_THROW(cudaEventDestroy(start_));
-  CUDA_CALL_THROW(cudaEventDestroy(end_));
+  ORT_IGNORE_RETURN_VALUE(CUDA_CALL(cudaEventDestroy(start_)));
+  ORT_IGNORE_RETURN_VALUE(CUDA_CALL(cudaEventDestroy(end_)));
 }
 
 }  // namespace tunable

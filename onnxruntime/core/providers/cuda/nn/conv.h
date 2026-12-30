@@ -241,7 +241,7 @@ struct CudnnConvState {
 
   ~CudnnConvState() {
     if (b_zero) {
-      CUDA_CALL_THROW(cudaFree(b_zero));
+      ORT_IGNORE_RETURN_VALUE(CUDA_CALL(cudaFree(b_zero)));
       b_zero = nullptr;
     }
   }

@@ -194,7 +194,7 @@ void* CUDAPinnedAllocator::Alloc(size_t size) {
 }
 
 void CUDAPinnedAllocator::Free(void* p) {
-  CUDA_CALL_THROW(cudaFreeHost(p));
+  ORT_IGNORE_RETURN_VALUE(CUDA_CALL(cudaFreeHost(p)));
 }
 
 }  // namespace onnxruntime

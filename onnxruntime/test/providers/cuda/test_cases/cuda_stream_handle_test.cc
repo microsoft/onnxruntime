@@ -15,6 +15,7 @@
 #include <thread>
 
 #include "core/providers/shared_library/provider_api.h"
+#include "core/providers/cuda/cuda_graph.h"
 #include "core/providers/cuda/cuda_stream_handle.h"
 
 namespace onnxruntime {
@@ -80,6 +81,20 @@ TEST_F(CudaBorrowedStreamTest, FlushDoesNotBreakGraphCapture) {
   if (graph != nullptr) {
     EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
   }
+}
+
+TEST_F(CudaBorrowedStreamTest, GraphCleanupContinuesAfterDestroyFailure) {
+  ASSERT_NE(cudaGraphExecDestroy(nullptr), cudaSuccess);
+  static_cast<void>(cudaGetLastError());
+
+  CudaGraphSet graphs;
+  graphs.Put(1, nullptr);
+  graphs.Put(2, nullptr);
+  EXPECT_NO_THROW(graphs.Clear());
+  EXPECT_FALSE(graphs.Contains(1));
+  EXPECT_FALSE(graphs.Contains(2));
+
+  graphs.Put(3, nullptr);
 }
 
 }  // namespace test
