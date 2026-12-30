@@ -716,13 +716,56 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
         self.assertEqual(np.unique(np.nonzero(~np.isfinite(actual[0]))[0]).tolist(), [5, 70, 1023])
 
     @unittest.skipUnless(has_lazy_norm_support(), "the lazy pre-norm prefill needs compute capability 9.0")
+    def test_hc8_lazy_norm_overflowing_squares(self):
+        """A branch whose squares overflow float32 is normalized to zeros, or to NaN where it is infinite.
+
+        The cuBLAS path normalizes it first. The lazy path multiplies it by the weights first, which overflows, too.
+        """
+        if not provider_has_lazy_norm_kernels():
+            self.skipTest("the CUDA provider was built without the SM 9.0 lazy pre-norm kernels")
+        C, H, R = 4, 2048, 256
+        dtype = DTYPES[TP.BFLOAT16]
+        rtol, atol = tolerances(TP.BFLOAT16)
+        largest = torch.finfo(dtype).max
+        weights = make_inputs(dtype, 1, C, H, R, False, seed=29)
+        weights = {k: weights[k] for k in WEIGHT_NAMES}
+        for prologue in (False, True):
+            with self.subTest(prologue=prologue):
+                inputs = make_inputs(dtype, 1100, C, H, R, prologue, seed=54)
+                streams = inputs["streams"].view(-1, C, H)
+                streams[3, 1] = largest
+                streams[64] = -largest
+                streams[65, 2, 9] = 2.0**64
+                streams[66] *= 2.0**50  # in range
+                streams[130, 0] = largest
+                streams[130, 0, 7] = np.inf
+                streams[1099, 3] = largest  # in the partial last tile
+                nan_rows = [130]
+                if prologue:
+                    # The post-mix makes these rows large and infinite.
+                    inputs["prev_post_gate"][200:202] = 2.0
+                    inputs["prev_block_output"][200] = largest / 4
+                    inputs["prev_block_output"][201] = largest
+                    nan_rows.append(201)
+                model = build_model(TP.BFLOAT16, C, H, R, prologue, ATTRS, weights=weights).SerializeToString()
+                feeds = {k: v.numpy() for k, v in inputs.items() if k not in WEIGHT_NAMES}
+                actual = self._run_lazy_norm(lazy_norm_session(model, None, None), feeds)
+                cublas = lazy_norm_session(model, "0", None).run(None, feeds)
+                for a, e in zip(actual, cublas, strict=True):
+                    np.testing.assert_allclose(a, e, rtol=rtol, atol=atol, equal_nan=True)
+                for a in actual[:2]:
+                    self.assertEqual(np.unique(np.nonzero(~np.isfinite(a))[0]).tolist(), nan_rows)
+                np.testing.assert_array_equal(actual[0][64], np.float32(0.0))
+                np.testing.assert_array_equal(actual[1][64], np.float32(ATTRS["gate_mul"] * 0.5))
+
+    @unittest.skipUnless(has_lazy_norm_support(), "the lazy pre-norm prefill needs compute capability 9.0")
     def test_hc8_lazy_norm_keeps_inject_precision(self):
         """norm_scale * inject_weight keeps all its bits, so products that cancel give the reference's gate exactly."""
         if not provider_has_lazy_norm_kernels():
             self.skipTest("the CUDA provider was built without the SM 9.0 lazy pre-norm kernels")
         C, H, R = 4, 2048, 256
         dtype = DTYPES[TP.BFLOAT16]
-        attrs = {**ATTRS, "epsilon": 0.0, "gate_div": 1.0, "gate_mul": 1.0}
+        attrs = {**ATTRS, "epsilon": 1e-30, "gate_div": 1.0, "gate_mul": 1.0}
         weights = make_inputs(dtype, 1, C, H, R, False, seed=29)
         weights = {k: weights[k] for k in WEIGHT_NAMES}
         even = torch.arange(C * H) % 2 == 0
@@ -785,6 +828,14 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
                 for a, e in zip(actual[:2], expected[:2], strict=True):
                     self.assertTrue(np.isfinite(a).all())
                     np.testing.assert_allclose(a, e.numpy(), rtol=rtol, atol=atol)
+
+        # Squares that underflow without an epsilon: normalizing first gives infinities whose products are NaN.
+        model = build_model(TP.BFLOAT16, C, H, R, False, {**ATTRS, "epsilon": 0.0}, weights=base).SerializeToString()
+        streams = make_inputs(dtype, 1024, C, H, R, False, seed=55)["streams"].numpy() * np.float32(2.0**-90)
+        actual = self._run_lazy_norm(lazy_norm_session(model, None, None), {"streams": streams}, expected=False)
+        self.assertTrue(np.isnan(actual[1]).all())
+        for a, e in zip(actual, lazy_norm_session(model, "0", None).run(None, {"streams": streams}), strict=True):
+            np.testing.assert_array_equal(a, e)
 
         # norm_scale as a graph input: PrePack cannot check it.
         model = build_model(TP.BFLOAT16, C, H, R, False, ATTRS, weights=base, dynamic=("norm_scale",))

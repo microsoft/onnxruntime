@@ -9,9 +9,9 @@
 // scales each branch's product once at the end. The column-wise norm_scale is folded into the weights: rounded to BF16
 // for the hc8 down weights, and as two BF16 numbers that hold all bits of the product for the inject weights. The raw
 // products must stay in the FP32 range, which the operator checks on its constant weights
-// (HyperConnectionLazyNormWeightsInRange). The up kernel recomputes the normalized streams it needs for the pre-mix
-// from the streams and the stored inv_rms. Compared with the cuBLAS path this removes two intermediates of
-// [rows, 4 * 2048] (134 MB each for 8192 rows).
+// (HyperConnectionLazyNormWeightsInRange), except those of a row whose squares overflow: it is normalized to zeros. The
+// up kernel recomputes the normalized streams it needs for the pre-mix from the streams and the stored inv_rms.
+// Compared with the cuBLAS path this removes two intermediates of [rows, 4 * 2048] (134 MB each for 8192 rows).
 //
 //   HcLazyImagesKernel   hc8 weights -> WGMMA operands
 //   HcLazyDownKernel     post-mix, streams_out, squares, down and inject products of one branch
@@ -386,19 +386,37 @@ __global__ void __launch_bounds__(kWarpgroups * 128, 1)
   }
   gmma::wait_group<0>();
 
+  const bf16* mixed = kPostMix ? streams_out : streams;
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
 #pragma unroll
     for (int off = 4; off > 0; off >>= 1) {
       squares[i] += __shfl_xor_sync(0xffffffffu, squares[i], off);
     }
-    if (vec == 0) {
-      const int row = row_base + 16 * i;
-      const float scale = rsqrtf(squares[i] * (1.0f / kHidden) + epsilon);
-      row_scale[wg][row] = scale;
-      if (row0 + row < rows) {
-        inv_rms[(row0 + row) * kBranches + branch] = scale;
+    const int row = row_base + 16 * i;
+    const int64_t r = row0 + row;
+    float scale = rsqrtf(squares[i] * (1.0f / kHidden) + epsilon);
+    if (vec == 0 && r < rows) {
+      inv_rms[r * kBranches + branch] = scale;
+    }
+    if (scale == 0.0f && r < rows) {
+      // The squares overflowed, and so may the raw products have, even if the row is finite. Normalized first, the row
+      // consists of zeros, and of NaN where it is infinite, which makes every product 0 or NaN. The sum of the
+      // normalized row is the same 0 or NaN and replaces the scale.
+      float sum = 0.0f;
+      for (int f = vec * 8; f < kHidden; f += kChunk) {
+        const uint4 v = *reinterpret_cast<const uint4*>(mixed + (r * kBranches + branch) * kHidden + f);
+        sum += Lo(v.x) * scale + Hi(v.x) * scale + Lo(v.y) * scale + Hi(v.y) * scale;
+        sum += Lo(v.z) * scale + Hi(v.z) * scale + Lo(v.w) * scale + Hi(v.w) * scale;
       }
+#pragma unroll
+      for (int off = 4; off > 0; off >>= 1) {
+        sum += __shfl_xor_sync(0xffu << (t & 24), sum, off);
+      }
+      scale = sum;
+    }
+    if (vec == 0) {
+      row_scale[wg][row] = scale;
     }
   }
   WarpgroupSync(wg);
@@ -410,14 +428,15 @@ __global__ void __launch_bounds__(kWarpgroups * 128, 1)
     if (row0 + row >= rows) {
       continue;
     }
-    const float scale = row_scale[wg][row];
+    const float scale = row_scale[wg][row];  // zero: the products are zero, whatever acc holds
+    auto normalized = [scale](const float (&product)[2]) {
+      return scale == 0.0f ? make_float2(0.0f, 0.0f) : make_float2(product[0] * scale, product[1] * scale);
+    };
 #pragma unroll
     for (int i = 0; i < kRank / 8; ++i) {
-      *reinterpret_cast<float2*>(PartialAt(partial, row0 + row, branch, i) + col) =
-          make_float2(acc[i][h][0] * scale, acc[i][h][1] * scale);
+      *reinterpret_cast<float2*>(PartialAt(partial, row0 + row, branch, i) + col) = normalized(acc[i][h]);
     }
-    *reinterpret_cast<float2*>(PartialAt(partial, row0 + row, branch, kRank / 8) + col) =
-        make_float2(acc_inject[0][h][0] * scale, acc_inject[0][h][1] * scale);
+    *reinterpret_cast<float2*>(PartialAt(partial, row0 + row, branch, kRank / 8) + col) = normalized(acc_inject[0][h]);
   }
 }
 
@@ -632,8 +651,10 @@ bool PrepareKernels() {
 }  // namespace
 
 bool CanUseHyperConnectionLazyNorm(const cudaDeviceProp& device_prop, const HyperConnectionLowRankMixConfig& config) {
+  // Without an epsilon, squares that underflow to zero would make inv_rms infinite, which does not commute with a sum.
   return device_prop.major == 9 && device_prop.minor == 0 && config.branches == kBranches &&
          config.hidden == kHidden && config.rank == kRank && config.rows >= kHyperConnectionLazyNormMinRows &&
+         config.epsilon > 0.0f &&
          (config.rows + 255) / 256 <= device_prop.maxGridSize[1] &&
          std::max(sizeof(DownShared), sizeof(UpShared)) <= device_prop.sharedMemPerBlockOptin && PrepareKernels();
 }

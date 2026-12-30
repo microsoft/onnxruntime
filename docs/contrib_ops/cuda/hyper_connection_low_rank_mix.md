@@ -54,7 +54,9 @@ they are normalized, the raw products must stay in the FP32 range. The path ther
 `inject_weight` as constant initializers, and it falls back to the cuBLAS path unless `max|norm_scale|` times the
 largest 2-norm of a branch's column of the inject weights, and of the hc8 down weights (below 2^28.5 with finite FP16
 scales), is at most 2^62. Any row whose sum of squares is finite in FP32 then keeps every product and partial sum below
-2^127.
+2^127. If the sum of squares of a branch overflows, normalizing first gives zeros, or NaN where the branch is infinite;
+the down kernel checks such a row for infinities and gives the same result. `epsilon` must be positive, so that squares
+that underflow do not make `inv_rms` infinite.
 
 H200, one node, random BF16 inputs (error of `pre_output` relative to an FP64 evaluation in parentheses):
 
