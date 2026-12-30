@@ -346,6 +346,92 @@ TEST(QDQTransformerTests, QDQ_S8_to_U8_ExplicitEmptyDQZeroPoint) {
   RunQDQOmittedDQZeroPointTest(true);
 }
 
+// Opset 21+ Q nodes may set output_dtype. It must be converted along with the zero point, or the
+// graph fails type inference ("output_dtype INT8 does not match y_zero_point type UINT8").
+TEST(QDQTransformerTests, QDQ_S8_to_U8_QOutputDtype) {
+  auto build_test_case = [](ModelTestBuilder& builder) {
+    auto* input = builder.MakeInput<float>({4}, {-1.0f, 0.0f, 0.5f, 1.0f});
+    auto* scale = builder.MakeScalarInitializer<float>(0.1f);
+    auto* zero_point = builder.MakeScalarInitializer<int8_t>(1);
+    auto* q_output = builder.MakeIntermediate();
+    Node& q_node = builder.AddNode("QuantizeLinear", {input, scale, zero_point}, {q_output});
+    q_node.AddAttribute("output_dtype", static_cast<int64_t>(ONNX_NAMESPACE::TensorProto_DataType_INT8));
+    builder.AddNode("DequantizeLinear", {q_output, scale, zero_point}, {builder.MakeOutput()});
+  };
+
+  auto pre_graph_checker = [](Graph&) { return Status::OK(); };
+  auto post_graph_checker = [](Graph& graph) {
+    const Node* q_node = nullptr;
+    for (const auto& node : graph.Nodes()) {
+      if (node.OpType() == "QuantizeLinear") {
+        q_node = &node;
+      }
+    }
+    ORT_RETURN_IF_NOT(q_node != nullptr, "Expected a QuantizeLinear node");
+
+    const ONNX_NAMESPACE::TensorProto* zero_point = nullptr;
+    ORT_RETURN_IF_NOT(graph.GetInitializedTensor(q_node->InputDefs()[2]->Name(), zero_point) &&
+                          zero_point->data_type() == ONNX_NAMESPACE::TensorProto_DataType_UINT8,
+                      "Expected the Q zero point to be converted to uint8");
+    const auto* output_dtype = graph_utils::GetNodeAttribute(*q_node, "output_dtype");
+    ORT_RETURN_IF_NOT(output_dtype != nullptr &&
+                          output_dtype->i() == ONNX_NAMESPACE::TensorProto_DataType_UINT8,
+                      "Expected Q output_dtype to be converted to uint8");
+    return Status::OK();
+  };
+
+  std::unique_ptr<GraphTransformer> transformer = std::make_unique<QDQS8ToU8Transformer>(false);
+  ASSERT_STATUS_OK(TestGraphTransformer(build_test_case, 21, DefaultLoggingManager().DefaultLogger(),
+                                        std::move(transformer), TransformerLevel::Level1, 1,
+                                        pre_graph_checker, post_graph_checker));
+}
+
+// QDQPropagationTransformer gives the Q nodes it inserts an output_dtype from opset 21.
+// With int8 QDQ disallowed, QDQS8ToU8Transformer then converts those nodes, so session creation
+// must still succeed and match the unoptimized result.
+TEST(QDQTransformerTests, QDQ_S8_to_U8_AfterQDQPropagation_Opset21) {
+  auto build_test_case = [](ModelTestBuilder& builder) {
+    auto* input = builder.MakeInput<float>({1, 2, 2, 2}, -1.0f, 1.0f);
+    auto* scale = builder.MakeScalarInitializer<float>(0.1f);
+    auto* zero_point = builder.MakeScalarInitializer<int8_t>(1);
+    auto* q_output = builder.MakeIntermediate();
+    builder.AddNode("QuantizeLinear", {input, scale, zero_point}, {q_output});
+    auto* dq_output = builder.MakeIntermediate();
+    builder.AddNode("DequantizeLinear", {q_output, scale, zero_point}, {dq_output});
+    auto* shape = builder.MakeInitializer<int64_t>({2}, {1, 8});
+    builder.AddNode("Reshape", {dq_output, shape}, {builder.MakeOutput()});
+  };
+
+  auto check_graph = [](InferenceSessionWrapper& session) {
+    const Graph& graph = session.GetGraph();
+    int uint8_q_count = 0;
+    for (const auto& node : graph.Nodes()) {
+      if (node.OpType() != "QuantizeLinear") {
+        continue;
+      }
+      const auto* zero_point_type = node.InputDefs().size() > 2 ? node.InputDefs()[2]->TypeAsProto() : nullptr;
+      if (zero_point_type != nullptr &&
+          zero_point_type->tensor_type().elem_type() == ONNX_NAMESPACE::TensorProto_DataType_UINT8) {
+        ++uint8_q_count;
+      }
+      // 0 (the default) means the type comes from the zero point; any explicit type must be uint8 now.
+      const auto* output_dtype = graph_utils::GetNodeAttribute(node, "output_dtype");
+      if (output_dtype != nullptr && output_dtype->i() != ONNX_NAMESPACE::TensorProto_DataType_UNDEFINED) {
+        EXPECT_EQ(output_dtype->i(), ONNX_NAMESPACE::TensorProto_DataType_UINT8);
+      }
+    }
+    EXPECT_GT(uint8_q_count, 0) << "Expected QDQS8ToU8Transformer to convert at least one Q node";
+  };
+
+  auto add_session_options = [](SessionOptions& so) {
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsQDQIsInt8Allowed, "0"));
+  };
+
+  TransformerTester(build_test_case, check_graph, TransformerLevel::Level1, TransformerLevel::Level2,
+                    21 /*opset_version*/, 0.0 /*per_sample_tolerance*/, 0.0 /*relative_per_sample_tolerance*/,
+                    nullptr, add_session_options);
+}
+
 TEST(QDQTransformerTests, DQ_S8_to_U8) {
   auto test_case = [](bool use_contrib_qdq) {
     const std::vector<int64_t>& input_shape = {19, 37};
