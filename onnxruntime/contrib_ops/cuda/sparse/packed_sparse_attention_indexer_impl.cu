@@ -819,7 +819,7 @@ __global__ void __launch_bounds__(128, 4)
        token_base += static_cast<int>(gridDim.x) * kTokensPerCta) {
     if (tid < kTokensPerCta) {
       const int tok = token_base + tid;
-      if (tok < params.total_tokens && overflowed == 0) {
+      if (tok < params.end_row && overflowed == 0) {
         const int64_t abs_pos = params.has_position_ids
                                     ? position_ids[tok]
                                     : static_cast<int64_t>(past_len) + (tok - seq_start);
@@ -850,10 +850,10 @@ __global__ void __launch_bounds__(128, 4)
     const int tok_lo = token_base + warp * 4 + (g >> 2);
     const int tok_hi = token_base + warp * 4 + 2 + (g >> 2);
     const int q_head = g & 3;
-    const float* q_lo_ptr = (tok_lo < params.total_tokens)
+    const float* q_lo_ptr = (tok_lo < params.end_row)
                                 ? query_rotated + (static_cast<int64_t>(tok_lo) * kQwenNumHeads + q_head) * kQwenHeadSize
                                 : nullptr;
-    const float* q_hi_ptr = (tok_hi < params.total_tokens)
+    const float* q_hi_ptr = (tok_hi < params.end_row)
                                 ? query_rotated + (static_cast<int64_t>(tok_hi) * kQwenNumHeads + q_head) * kQwenHeadSize
                                 : nullptr;
 
@@ -969,10 +969,10 @@ __global__ void __launch_bounds__(128, 4)
         if constexpr (kHalf) {
           // The columns of a lane are adjacent and the first is even.
           const auto store = [&](int tok, int bc, float x, float y) {
-            if (tok >= params.total_tokens || b_col0 >= bc) return;
+            if (tok >= params.end_row || b_col0 >= bc) return;
             const half2 v = __floats2half2_rn(x * params.scale, y * params.scale);
-            __half* dst =
-                reinterpret_cast<__half*>(block_scores + static_cast<int64_t>(tok) * params.state_capacity) + b_col0;
+            float* row_scores = block_scores + static_cast<int64_t>(tok - params.first_row) * params.state_capacity;
+            __half* dst = reinterpret_cast<__half*>(row_scores) + b_col0;
             if (b_col1 < bc) {
               *reinterpret_cast<half2*>(dst) = v;
             } else {
@@ -984,8 +984,8 @@ __global__ void __launch_bounds__(128, 4)
             store(tok_hi, bc_hi, s2, s3);
           }
         } else if (is_head0) {
-          if (tok_lo < params.total_tokens) {
-            float* dst = block_scores + static_cast<int64_t>(tok_lo) * params.state_capacity;
+          if (tok_lo < params.end_row) {
+            float* dst = block_scores + static_cast<int64_t>(tok_lo - params.first_row) * params.state_capacity;
             if (b_col0 < bc_lo) {
               const float v = s0 * params.scale;
               dst[b_col0] = v == 0.0f ? 0.0f : v;
@@ -995,8 +995,8 @@ __global__ void __launch_bounds__(128, 4)
               dst[b_col1] = v == 0.0f ? 0.0f : v;
             }
           }
-          if (tok_hi < params.total_tokens) {
-            float* dst = block_scores + static_cast<int64_t>(tok_hi) * params.state_capacity;
+          if (tok_hi < params.end_row) {
+            float* dst = block_scores + static_cast<int64_t>(tok_hi - params.first_row) * params.state_capacity;
             if (b_col0 < bc_hi) {
               const float v = s2 * params.scale;
               dst[b_col0] = v == 0.0f ? 0.0f : v;
@@ -1999,7 +1999,7 @@ __global__ void __launch_bounds__(qsa_topk::kThreads) QsaCompactRadixTopKKernel(
 // One block per query token. Emits the token indices of the highest scoring blocks followed by the
 // causally visible tokens of the trailing incomplete block, and the exact active count. A request
 // whose update step was rejected for exceeding state_capacity this call (overflow_flags[batch] set)
-// always gets the safe empty result: indices stay -1 (already reset below) and count is 0. With `rows` only the tokens
+// always gets the safe empty result: indices stay -1 (already reset below) and count is 0. With `rows` only the rows
 // whose entry is nonzero.
 __global__ void QsaSelectKernel(const float* block_scores, const int32_t* topk_indices,
                                 const int32_t* cumulative_sequence_lengths,
@@ -2016,7 +2016,8 @@ __global__ void QsaSelectKernel(const float* block_scores, const int32_t* topk_i
 
   for (int token = params.first_row + static_cast<int>(blockIdx.x); token < params.end_row;
        token += static_cast<int>(gridDim.x)) {
-    if (rows != nullptr && rows[token] == 0) continue;
+    const int row = token - params.first_row;
+    if (rows != nullptr && rows[row] == 0) continue;
     int32_t* out_row = selected_indices + static_cast<int64_t>(token) * params.output_capacity;
     for (int p = static_cast<int>(threadIdx.x); p < params.output_capacity; p += static_cast<int>(blockDim.x)) {
       out_row[p] = -1;
@@ -2042,11 +2043,11 @@ __global__ void QsaSelectKernel(const float* block_scores, const int32_t* topk_i
     const int visible_block_count = static_cast<int>(visible_64 < 0 ? 0 : visible_64);
     const int selected = params.block_topk < visible_block_count ? params.block_topk : visible_block_count;
 
-    const float* scores_row = block_scores + static_cast<int64_t>(token) * params.state_capacity;
+    const float* scores_row = block_scores + static_cast<int64_t>(row) * params.state_capacity;
 
     int emitted_blocks = selected;
     if (topk_indices != nullptr) {
-      const int32_t* topk_row = topk_indices + static_cast<int64_t>(token) * params.state_capacity;
+      const int32_t* topk_row = topk_indices + static_cast<int64_t>(row) * params.state_capacity;
       for (int rank = 0; rank < selected; ++rank) {
         const int selected_block = topk_row[rank];
         for (int t = static_cast<int>(threadIdx.x); t < params.compress_ratio;
@@ -2111,7 +2112,7 @@ __global__ void QsaSelectKernel(const float* block_scores, const int32_t* topk_i
 
 // One block per packed query token. Radix-selects a bounded candidate set, then sorts only that
 // set. The output aliases the corresponding score row after all scores for that row have been read. With `rows` only
-// the tokens whose entry is nonzero.
+// the rows whose entry is nonzero.
 __global__ void QsaPartialTopKKernel(float* block_scores, const int32_t* cumulative_sequence_lengths,
                                      const int32_t* past_sequence_lengths, const int64_t* position_ids,
                                      const int32_t* present_state_lengths, const int32_t* overflow_flags,
@@ -2130,7 +2131,8 @@ __global__ void QsaPartialTopKKernel(float* block_scores, const int32_t* cumulat
 
   for (int token = params.first_row + static_cast<int>(blockIdx.x); token < params.end_row;
        token += static_cast<int>(gridDim.x)) {
-    if (rows != nullptr && rows[token] == 0) continue;
+    const int row = token - params.first_row;
+    if (rows != nullptr && rows[row] == 0) continue;
     const int batch = PackedBatchOfToken(cumulative_sequence_lengths, params.batch_size, token);
     if (overflow_flags[batch] != 0) {
       continue;
@@ -2147,7 +2149,7 @@ __global__ void QsaPartialTopKKernel(float* block_scores, const int32_t* cumulat
     if (selected == 0) {
       continue;
     }
-    float* scores = block_scores + static_cast<int64_t>(token) * params.state_capacity;
+    float* scores = block_scores + static_cast<int64_t>(row) * params.state_capacity;
 
     if (threadIdx.x == 0) {
       prefix = 0;
@@ -3298,8 +3300,6 @@ Status LaunchQsaPackedSparseAttentionIndexerImpl(
     group.end_row = std::min(group.first_row + score_rows, params.total_tokens);
     const int rows = group.end_row - group.first_row;
     const int row_blocks = static_cast<int>(std::min<int64_t>(rows, kSaiMaxGridDimX));
-    // The groups share the score matrix, but the kernels index it by token.
-    float* group_scores = block_scores - static_cast<int64_t>(group.first_row) * params.state_capacity;
     const int32_t* topk_rows = nullptr;  // the rows that QsaPartialTopKKernel still has to select, null for all
     if (use_ragged_prefill) {
       const dim3 tc_grid(static_cast<unsigned int>(std::min<int64_t>((rows + 15) / 16, kSaiMaxGridDimX)),
@@ -3322,7 +3322,7 @@ Status LaunchQsaPackedSparseAttentionIndexerImpl(
         if (tc_kernel_ready) {
           QsaRaggedPrefillScoreTcKernel<TState><<<tc_grid, 128, 0, stream>>>(
               present_key_state, query_rotated, cumulative_sequence_lengths, past_sequence_lengths, position_ids,
-              present_state_lengths, overflow_flags, group_scores, group);
+              present_state_lengths, overflow_flags, block_scores, group);
         } else if (warp_heads) {
           const int token_tile_blocks =
               static_cast<int>(std::min<int64_t>((params.total_tokens + 7) / 8, kSaiMaxGridDimX));
@@ -3348,12 +3348,12 @@ Status LaunchQsaPackedSparseAttentionIndexerImpl(
         }
         QsaRaggedPrefillScoreTcKernel<TState, true><<<tc_grid, 128, 0, stream>>>(
             present_key_state, query_rotated, cumulative_sequence_lengths, past_sequence_lengths, position_ids,
-            present_state_lengths, overflow_flags, group_scores, group, half_keys);
+            present_state_lengths, overflow_flags, block_scores, group, half_keys);
         QsaTwoPassTopKKernel<TState><<<row_blocks, kTwoPassThreads, 0, stream>>>(
             present_key_state, query_rotated, max_key_norm, cumulative_sequence_lengths, past_sequence_lengths,
-            position_ids, present_state_lengths, overflow_flags, group_scores, exact_rows - group.first_row,
-            selected_indices, selected_counts, group);
-        topk_rows = exact_rows - group.first_row;
+            position_ids, present_state_lengths, overflow_flags, block_scores, exact_rows, selected_indices,
+            selected_counts, group);
+        topk_rows = exact_rows;
       } else if (warp_heads) {
         const int token_tile_blocks =
             static_cast<int>(std::min<int64_t>((params.total_tokens + 7) / 8, kSaiMaxGridDimX));
@@ -3375,17 +3375,17 @@ Status LaunchQsaPackedSparseAttentionIndexerImpl(
     }
 
     const bool use_bounded_topk = params.block_topk > kSaiFastTopKMax && params.block_topk <= kBoundedTopKMax;
-    int32_t* topk_indices = use_bounded_topk ? reinterpret_cast<int32_t*>(group_scores) : nullptr;
+    int32_t* topk_indices = use_bounded_topk ? reinterpret_cast<int32_t*>(block_scores) : nullptr;
     if (use_bounded_topk) {
       QsaPartialTopKKernel<<<row_blocks, kThreads, 0, stream>>>(
-          group_scores, cumulative_sequence_lengths, past_sequence_lengths, position_ids, present_state_lengths,
+          block_scores, cumulative_sequence_lengths, past_sequence_lengths, position_ids, present_state_lengths,
           overflow_flags, topk_rows, group);
     }
     const int topk_shared_entries =
         !use_bounded_topk && params.block_topk <= kSaiFastTopKMax ? kThreads * params.block_topk : kThreads;
     QsaSelectKernel<<<row_blocks, kThreads,
                       static_cast<size_t>(topk_shared_entries) * (sizeof(float) + sizeof(int)), stream>>>(
-        group_scores, topk_indices, cumulative_sequence_lengths, past_sequence_lengths, position_ids,
+        block_scores, topk_indices, cumulative_sequence_lengths, past_sequence_lengths, position_ids,
         present_state_lengths, overflow_flags, selected_indices, selected_counts, topk_rows, group);
   }
 

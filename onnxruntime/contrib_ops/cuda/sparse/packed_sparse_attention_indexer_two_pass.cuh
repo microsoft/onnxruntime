@@ -146,14 +146,15 @@ __global__ void __launch_bounds__(kTwoPassThreads, 4)
 
   for (int token = params.first_row + static_cast<int>(blockIdx.x); token < params.end_row;
        token += static_cast<int>(gridDim.x)) {
-    if (tid == 0) exact_rows[token] = 0;
+    const int row = token - params.first_row;
+    if (tid == 0) exact_rows[row] = 0;
     const QsaEmitMeta meta = QsaLoadEmitMeta(token, cumulative_sequence_lengths, past_sequence_lengths, position_ids,
                                              present_state_lengths, overflow_flags, params);
     const int block_count = meta.block_count;
     const int selected = min(params.block_topk, block_count);
     const int batch = PackedBatchOfToken(cumulative_sequence_lengths, params.batch_size, token);
     // The row holds the approximate scores in FP16. The exact ones replace them if the bound cannot serve the row.
-    float* exact_row = block_scores + static_cast<int64_t>(token) * params.state_capacity;
+    float* exact_row = block_scores + static_cast<int64_t>(row) * params.state_capacity;
     const __half* scores = reinterpret_cast<const __half*>(exact_row);
     const TState* key_row = keys + static_cast<int64_t>(batch) * params.state_capacity * kQwenHeadSize;
     // The query of this row: four dimensions of every head per lane, in all warps.
@@ -324,7 +325,7 @@ __global__ void __launch_bounds__(kTwoPassThreads, 4)
           const float result = exact_scores(blocks);
           if ((lane & 7) == 0 && block + lane / 8 < block_count) exact_row[block + lane / 8] = result;
         }
-        if (tid == 0) exact_rows[token] = 1;
+        if (tid == 0) exact_rows[row] = 1;
         __syncthreads();
         continue;
       }
