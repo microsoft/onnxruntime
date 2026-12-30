@@ -142,12 +142,16 @@ jobs:
         shell: pwsh
         # The default working directory may not exist if an earlier step failed.
         working-directory: ${{ github.workspace }}
+        env:
+          JOB_STATUS: ${{ job.status }}
         run: |
           if (Test-Path -LiteralPath $env:ORT_WEBGPU_EP_SHADER_DUMP_FILE -PathType Leaf) {
             "available=true" >> $env:GITHUB_OUTPUT
-          } else {
+          } elseif ($env:JOB_STATUS -eq "success") {
             Write-Output "::error::No shader dump was produced."
             exit 1
+          } else {
+            Write-Output "::warning::No shader dump was produced."
           }
 
       - name: Validate shader keys
