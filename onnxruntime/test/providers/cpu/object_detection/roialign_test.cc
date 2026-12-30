@@ -886,6 +886,36 @@ TEST(RoiAlignTest, RoiCoordinatesMustBeFinite) {
            {}, nullptr, &execution_providers);
 }
 
+TEST(RoiAlignTest, SamplingGridTooLarge) {
+  struct TestCase {
+    int64_t sampling_ratio;
+    std::vector<float> rois;
+  };
+  const std::vector<TestCase> cases{
+      {std::numeric_limits<int64_t>::max(), {3.f, 3.f, 4.f, 4.f}},
+      {0, {0.f, 0.f, 3e38f, 3e38f}},
+  };
+
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(test_case.sampling_ratio);
+    OpTester test("RoiAlign", 16);
+    test.AddAttribute<int64_t>("output_height", 1);
+    test.AddAttribute<int64_t>("output_width", 1);
+    test.AddAttribute<int64_t>("sampling_ratio", test_case.sampling_ratio);
+    test.AddAttribute<float>("spatial_scale", 1.0f);
+
+    test.AddInput<float>("X", {1, 1, 1, 1}, {1.f});
+    test.AddInput<float>("rois", {1, 4}, test_case.rois);
+    test.AddInput<int64_t>("batch_indices", {1}, {0});
+    test.AddOutput<float>("Y", {1, 1, 1, 1}, {0.f});
+
+    std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+    execution_providers.push_back(DefaultCpuExecutionProvider());
+    test.Run(OpTester::ExpectResult::kExpectFailure, "RoiAlign sampling grid size is too large",
+             {}, nullptr, &execution_providers);
+  }
+}
+
 class RoiAlignInputValidationTest : public testing::TestWithParam<bool> {
  protected:
   std::unique_ptr<IExecutionProvider> CreateProvider() const {

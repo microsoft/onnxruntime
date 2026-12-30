@@ -17,7 +17,9 @@
 
 #include "roialign.h"
 
+#include <atomic>
 #include <cmath>
+#include <limits>
 #include <core/common/safeint.h>
 #include "core/util/math_cpuonly.h"
 #include "core/common/common.h"
@@ -157,9 +159,36 @@ static void PreCalcForBilinearInterpolate(const int64_t height, const int64_t wi
 }
 
 template <typename T>
-void RoiAlignForward(const TensorShape& output_shape, const T* bottom_data, float spatial_scale, int64_t height,
-                     int64_t width, int64_t sampling_ratio, const T* bottom_rois, int64_t num_roi_cols, T* top_data,
-                     RoiAlignMode mode, bool half_pixel, const int64_t* batch_indices_ptr, ThreadPool* ttp) {
+bool TryGetBinGridSize(int64_t sampling_ratio, T roi_extent, int64_t pooled_extent, int64_t& grid_size) {
+  if (sampling_ratio > 0) {
+    grid_size = sampling_ratio;
+    return true;
+  }
+
+  const T adaptive_size = std::ceil(roi_extent / pooled_extent);
+  if (!(adaptive_size >= static_cast<T>(std::numeric_limits<int64_t>::min()) &&
+        adaptive_size < static_cast<T>(std::numeric_limits<int64_t>::max()))) {
+    return false;
+  }
+
+  grid_size = static_cast<int64_t>(adaptive_size);
+  return true;
+}
+
+// Number of PreCalc entries written by PreCalcForBilinearInterpolate. Negative grid sizes produce no samples.
+bool TryGetPreCalcSize(int64_t roi_bin_grid_h, int64_t roi_bin_grid_w, int64_t pooled_height, int64_t pooled_width,
+                       size_t& pre_calc_size) {
+  int64_t size = 0;
+  return SafeMultiply(std::max<int64_t>(roi_bin_grid_h, 0), std::max<int64_t>(roi_bin_grid_w, 0), size) &&
+         SafeMultiply(size, pooled_height, size) &&
+         SafeMultiply(size, pooled_width, size) &&
+         SafeCast(size, pre_calc_size);
+}
+
+template <typename T>
+Status RoiAlignForward(const TensorShape& output_shape, const T* bottom_data, float spatial_scale, int64_t height,
+                       int64_t width, int64_t sampling_ratio, const T* bottom_rois, int64_t num_roi_cols, T* top_data,
+                       RoiAlignMode mode, bool half_pixel, const int64_t* batch_indices_ptr, ThreadPool* ttp) {
   int64_t n_rois = output_shape[0];
   int64_t channels = output_shape[1];
   int64_t pooled_height = output_shape[2];
@@ -167,6 +196,9 @@ void RoiAlignForward(const TensorShape& output_shape, const T* bottom_data, floa
 
   // 100 is a random chosed value, need be tuned
   double cost = static_cast<double>(channels * pooled_width * pooled_height * 100);
+
+  // Exceptions cannot propagate out of the thread pool, so record failures and report them after the loop.
+  std::atomic<bool> grid_too_large{false};
 
   ThreadPool::TryParallelFor(ttp, static_cast<ptrdiff_t>(n_rois), cost, [&](ptrdiff_t n, ptrdiff_t end) {
     for (; n != end; ++n) {
@@ -194,16 +226,24 @@ void RoiAlignForward(const TensorShape& output_shape, const T* bottom_data, floa
       T bin_size_w = static_cast<T>(roi_width) / static_cast<T>(pooled_width);
 
       // We use roi_bin_grid to sample the grid and mimic integral
-      int64_t roi_bin_grid_h = (sampling_ratio > 0) ? sampling_ratio : static_cast<int64_t>(std::ceil(roi_height / pooled_height));  // e.g., = 2
-      int64_t roi_bin_grid_w =
-          (sampling_ratio > 0) ? sampling_ratio : static_cast<int64_t>(std::ceil(roi_width / pooled_width));
+      int64_t roi_bin_grid_h = 0;  // e.g., = 2
+      int64_t roi_bin_grid_w = 0;
+      int64_t bin_grid_size = 0;
+      size_t pre_calc_size = 0;
+      if (!TryGetBinGridSize(sampling_ratio, roi_height, pooled_height, roi_bin_grid_h) ||
+          !TryGetBinGridSize(sampling_ratio, roi_width, pooled_width, roi_bin_grid_w) ||
+          !SafeMultiply(roi_bin_grid_h, roi_bin_grid_w, bin_grid_size) ||
+          !TryGetPreCalcSize(roi_bin_grid_h, roi_bin_grid_w, pooled_height, pooled_width, pre_calc_size)) {
+        grid_too_large.store(true, std::memory_order_relaxed);
+        continue;
+      }
 
       // We do average (integral) pooling inside a bin
-      const int64_t count = std::max(roi_bin_grid_h * roi_bin_grid_w, static_cast<int64_t>(1));  // e.g. = 4
+      const int64_t count = std::max(bin_grid_size, static_cast<int64_t>(1));  // e.g. = 4
 
       // we want to precalculate indices and weights shared by all channels,
       // this is the key point of optimization
-      std::vector<PreCalc<T>> pre_calc(roi_bin_grid_h * roi_bin_grid_w * pooled_width * SafeInt<size_t>(pooled_height));
+      std::vector<PreCalc<T>> pre_calc(pre_calc_size);
       PreCalcForBilinearInterpolate(height, width, pooled_height, pooled_width, roi_bin_grid_h, roi_bin_grid_w,
                                     roi_start_h, roi_start_w, bin_size_h, bin_size_w, roi_bin_grid_h,
                                     roi_bin_grid_w, pre_calc);
@@ -257,6 +297,10 @@ void RoiAlignForward(const TensorShape& output_shape, const T* bottom_data, floa
       }  // for c
     }  // for n
   });
+
+  ORT_RETURN_IF(grid_too_large.load(), "RoiAlign sampling grid size is too large. sampling_ratio: ", sampling_ratio,
+                ", output_height: ", pooled_height, ", output_width: ", pooled_width);
+  return Status::OK();
 }
 }  // namespace
 
@@ -291,11 +335,12 @@ Status RoiAlign<T>::Compute(OpKernelContext* context) const {
 
   ORT_RETURN_IF_ERROR(CheckSpatialDimensions(x_dims[2], x_dims[3]));
 
-  RoiAlignForward<T>(Y.Shape(), X_ptr->Data<T>(), this->spatial_scale_,
-                     x_dims[2],  // height
-                     x_dims[3],  // width
-                     this->sampling_ratio_, rois_data, num_roi_cols, Y.template MutableData<T>(), this->mode_, this->half_pixel_,
-                     batch_indices_ptr->Data<int64_t>(), context->GetOperatorThreadPool());
+  ORT_RETURN_IF_ERROR(RoiAlignForward<T>(Y.Shape(), X_ptr->Data<T>(), this->spatial_scale_,
+                                         x_dims[2],  // height
+                                         x_dims[3],  // width
+                                         this->sampling_ratio_, rois_data, num_roi_cols, Y.template MutableData<T>(),
+                                         this->mode_, this->half_pixel_, batch_indices_ptr->Data<int64_t>(),
+                                         context->GetOperatorThreadPool()));
 
   return Status::OK();
 }
