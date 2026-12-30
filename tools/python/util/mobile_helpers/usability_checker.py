@@ -397,6 +397,15 @@ def _check_partitioning_for_graph(
     return info
 
 
+def _missing_intermediate_info(graph: onnx.GraphProto) -> bool:
+    if graph.value_info or len(graph.node) <= 1:
+        return False
+
+    # Shape inference does not add value_info for values already declared as graph outputs.
+    outputs = {output.name for output in graph.output}
+    return any(name and name not in outputs for node in graph.node for name in node.output)
+
+
 def check_partitioning(
     main_graph: onnx.GraphProto,
     supported_ops_checker: _SupportedOpsChecker,
@@ -420,7 +429,7 @@ def check_partitioning(
     :return PartitioningInfo instance with details
     """
 
-    if require_fixed_input_sizes and len(main_graph.value_info) == 0 and len(main_graph.node) > 1:
+    if require_fixed_input_sizes and _missing_intermediate_info(main_graph):
         raise ValueError("Run onnx.shape_inference.infer_shapes on the model to populate the shape information.")
 
     # create lookup map from ValueInfo for efficiency
@@ -564,10 +573,7 @@ def check_shapes(graph: onnx.GraphProto, logger: logging.Logger | None = None):
         else:
             num_fixed_values += 1
 
-    # check we have value info.
-    # special case some test graphs with a single node which only have graph input and output values, and
-    # a model where all inputs are dynamic (results in no value_info)
-    if not graph.value_info and not (len(graph.node) == 1 or len(dynamic_inputs) == len(graph.input)):
+    if logger and len(dynamic_inputs) != len(graph.input) and _missing_intermediate_info(graph):
         logger.warning(
             "Unable to check shapes within model. ONNX shape inferencing should be run on the model prior to checking."
         )
