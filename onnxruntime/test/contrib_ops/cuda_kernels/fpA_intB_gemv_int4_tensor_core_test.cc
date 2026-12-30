@@ -463,7 +463,7 @@ TEST_F(Int4TensorCoreGemvTest, WideRowCountsMatchReference) {
     SCOPED_TRACE(testing::Message() << "n=" << shape.n << " k=" << shape.k);
     Problem p(32, shape.n, shape.k, 16);
     const std::vector<float> w = ProbeWeights(p);
-    for (int rows : {19, 32}) {
+    for (int rows : {19, shape.n >= 65536 ? 24 : 32}) {
       ASSERT_NO_FATAL_FAILURE(ExpectMatchesReference(p, w, rows));
     }
   }
@@ -471,9 +471,10 @@ TEST_F(Int4TensorCoreGemvTest, WideRowCountsMatchReference) {
     SCOPED_TRACE("LM head, fp16");
     ProblemT<f16> p(32, 65536, 2048, 17);
     const std::vector<float> w = ProbeWeights(p);
-    for (int rows : {24, 32}) {
+    for (int rows : {17, 24}) {
       ASSERT_NO_FATAL_FAILURE(ExpectMatchesReference(p, w, rows));
     }
+    EXPECT_THROW(Run(p, 32, 0, true), std::runtime_error);  // left to CUTLASS
   }
   Problem p(32, 512, 1024, 15);
   EXPECT_THROW(Run(p, 32, 0, true), std::runtime_error);  // K is below 2048: left to CUTLASS

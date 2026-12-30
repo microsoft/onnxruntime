@@ -520,7 +520,7 @@ bool LaunchInt4TcGemv(const Params& p, KernelType type, cudaStream_t stream) {
 
 // 17..32 rows on SM 9.0, with three or four row tiles: large draft trees, and the q/k/v of a drafter that projects the context
 // rows of the last step together with its draft block. H200, us at 24 / 32 rows; the four projections of a Muse Glimmer layer
-// take 131 / 158 us together, against about 220 / 235 us with the profiled CUTLASS tactics. A small K leaves the columns too
+// take 134 / 169 us together, against 213 / 230 us with the profiled CUTLASS tactics. A small K leaves the columns too
 // little work per activation and stays with CUTLASS. False without launching when the shape or the parameters are unsupported.
 template <typename T>
 bool LaunchInt4TcGemvWide(const Params& p, KernelType type, cudaStream_t stream) {
@@ -531,8 +531,8 @@ bool LaunchInt4TcGemvWide(const Params& p, KernelType type, cudaStream_t stream)
       (three_tiles ? LaunchTcGemvSplit<T, 4, 3, 4, 1, 1, 4>(p, stream) : LaunchTcGemvSplit<T, 4, 4, 4, 1, 1, 4>(p, stream))) {
     return true;
   }
-  // LM head of a drafter, N = 147456, K = 2048, FP16: 64.2 / 106.
-  if (p.n >= 65536) return three_tiles ? LaunchTcGemv<T, 2, 3, 4, 1, 6>(p, stream) : LaunchTcGemv<T, 2, 4, 4, 1, 6>(p, stream);
+  // LM head of a drafter, N = 147456, K = 2048, FP16: 64.2 at 24 rows. At 32 rows it takes 106 and a CUTLASS GEMM 103.
+  if (p.n >= 65536) return three_tiles && LaunchTcGemv<T, 2, 3, 4, 1, 6>(p, stream);
   // Gate/up, N = 39936: 65.9 / 78.7.
   if (p.n >= 32768) {
     return three_tiles ? LaunchTcGemv<T, 4, 3, 4, 1, 3>(p, stream) : LaunchTcGemv<T, 8, 4, 4, 1, 1>(p, stream);

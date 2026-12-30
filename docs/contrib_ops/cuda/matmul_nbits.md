@@ -1104,6 +1104,15 @@ keeps the scalar kernel's tuned variants.
   to start early, which can give back its own gain (a `cp.async` weight ring cut
   q/k/v/gate from 22.9 to 20.3 us at 16 rows but delayed the QK norm kernel
   after it by 1.7 us, and the 16-row verify graph got 70 us slower).
+- **17 to 64 rows** (`LaunchInt4TcGemvWide`, SM 9.0). Several requests that
+  verify their drafts in one step need more than 16 rows. Blocks with three or
+  four row tiles serve 17..24 and 25..32 rows; the reduction over the K-split
+  runs in two rounds where the shared memory of a block would exceed 48 KB. A
+  deep and narrow projection (K >= 32768, N <= 4096) splits K over a cluster of
+  four blocks. Projections of up to 32M weights take 33..64 rows in two passes.
+  CUTLASS keeps `K < 2048`, `N % 64 != 0`, LM heads (`N >= 65536`) above 24 rows
+  and `N > 8192` with `2048 < K <= 4096` above 24 rows. H200, all projections of
+  a Muse Glimmer layer: 213 -> 134 us at 24 rows and 230 -> 169 us at 32 rows.
 - **Programmatic dependent launch.** The first weight stages load before
   `griddepcontrol.wait`; activations are read and the output written after it.
 - **Effect.** On H200 with the Muse Glimmer projections at `M = 8` (an 8-row
