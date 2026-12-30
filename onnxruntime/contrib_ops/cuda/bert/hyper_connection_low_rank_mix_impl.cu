@@ -2571,12 +2571,15 @@ __global__ void __launch_bounds__(kThreads, 2)
       qp_pre[it][3] = load_q(qb + 9 * kRank);
     }
     // The weights of the later iterations are only requested for the L2 cache. A 128-byte line holds a row of four
-    // CTAs.
+    // CTAs, and two lines hold their scales. The last group of rank 320 has only two CTAs and one line of scales.
     if ((j & 3) == 0) {
+      const bool has_second_line = j * kColBlock + 64 < kRank;
       for (int row = kDownPre * 128 + tid; row < kLen; row += kThreads) {
         PrefetchL2(w_down_q8 + (k0 + row) * kRank + j * kColBlock);
         if ((row & 31) == 0) PrefetchL2(w_down_scale + ((k0 + row) >> 5) * kRank + j * kColBlock);
-        if ((row & 31) == 1) PrefetchL2(w_down_scale + ((k0 + row) >> 5) * kRank + j * kColBlock + 64);
+        if ((row & 31) == 1 && has_second_line) {
+          PrefetchL2(w_down_scale + ((k0 + row) >> 5) * kRank + j * kColBlock + 64);
+        }
       }
     }
   } else {
