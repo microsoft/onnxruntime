@@ -536,11 +536,15 @@ bool LaunchInt4TcGemvWide(const Params& p, KernelType type, cudaStream_t stream)
       (three_tiles ? LaunchTcGemvSplit<T, 4, 3, 4, 1, 1, 4>(p, stream) : LaunchTcGemvSplit<T, 4, 4, 4, 1, 1, 4>(p, stream))) {
     return true;
   }
+  // LM head of a drafter, N = 147456, K = 2048, FP16: 64.2 / 106.
+  if (p.n >= 65536) return three_tiles ? LaunchTcGemv<T, 2, 3, 4, 1, 6>(p, stream) : LaunchTcGemv<T, 2, 4, 4, 1, 6>(p, stream);
   // Gate/up, N = 39936: 65.9 / 78.7.
   if (p.n >= 32768) {
     return three_tiles ? LaunchTcGemv<T, 4, 3, 4, 1, 3>(p, stream) : LaunchTcGemv<T, 8, 4, 4, 1, 1>(p, stream);
   }
   if (p.k > 4096 && p.k < 16384) {
+    // Down of a narrow drafter, N = 2048, K = 6144: 7.6 / 9.0, with the time of an ORT run.
+    if (p.n <= 4096 && (three_tiles ? LaunchTcGemvSplit<T, 8, 3, 2, 1, 1, 2>(p, stream) : LaunchTcGemvSplit<T, 8, 4, 2, 1, 1, 2>(p, stream))) return true;
     // Q/K/V/gate, N = 8704: 20.1 / 27.1.
     if (p.n > 8192) {
       if (three_tiles && LaunchTcGemvSplit<T, 4, 3, 4, 1, 3, 2>(p, stream)) return true;
@@ -549,10 +553,12 @@ bool LaunchInt4TcGemvWide(const Params& p, KernelType type, cudaStream_t stream)
     // A drafter's q/k/v, N = 6144, K = 6656: 13.8 / 17.7.
     if (!three_tiles && LaunchTcGemvSplit<T, 4, 4, 4, 1, 2, 2>(p, stream)) return true;
   }
-  if (!three_tiles && p.k <= 4096) {
-    if (p.n > 8192) return false;  // not measured against CUTLASS
-    // A narrower drafter's q/k/v, N = 4096, K = 2048: 6.7.
-    if (p.n <= 4096) return LaunchTcGemv<T, 8, 4, 2, 1, 1>(p, stream);
+  if (p.k <= 4096) {
+    // The projections of a narrow drafter (K = 2048, with the time of an ORT run): q/k/v, N = 4096, 5.3 / 6.1; gate/up,
+    // N = 12288, 10.6 / 12.8. O, N = 2048, K = 4096, 6.9 / 8.2. CUTLASS takes 13 to 22 for them.
+    if (p.n <= 4096) return three_tiles ? LaunchTcGemv<T, 8, 3, 2, 1, 1>(p, stream) : LaunchTcGemv<T, 8, 4, 2, 1, 1>(p, stream);
+    if (p.k <= 2048) return three_tiles ? LaunchTcGemv<T, 4, 3, 4, 1, 2>(p, stream) : LaunchTcGemv<T, 4, 4, 4, 1, 2>(p, stream);
+    if (!three_tiles && p.n > 8192) return false;  // not measured against CUTLASS
   }
   // Down, K = 19968: 35.2 / 40.8. O, K = 4096: 9.9 / 11.0.
   return three_tiles ? LaunchTcGemv<T, 8, 3, 4, 1, 1>(p, stream) : LaunchTcGemv<T, 8, 4, 4, 1, 1>(p, stream);

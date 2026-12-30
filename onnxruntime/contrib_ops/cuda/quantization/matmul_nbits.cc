@@ -1452,7 +1452,7 @@ Status MatMulNBits<T>::DeclareWorkspaceRequirements(
       // The W8A8 route also applies to total M; its scratch grows with M up to the rows of one launch.
       if (w8a8_min_m_ > 0 && (!has_m || m_or_max >= w8a8_min_m_)) {
         declared_bytes = std::max(declared_bytes, MatMulNBitsW8A8ScratchBytes(m_or_max, N_, K_, w8a8_fused_,
-                                                                             this->GetDeviceProp()));
+                                                                              this->GetDeviceProp()));
       }
       // The FP8 prefill route replaces the dequantize + cuBLAS route at the same M; its scratch grows with M up to one
       // chunk of FP8 activation rows.
@@ -1708,12 +1708,16 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
                                          : KernelType::BF16Int2Groupwise;
       }
 
-      if constexpr (std::is_same_v<T, BFloat16>) {
+      if constexpr (std::is_same_v<T, BFloat16> || std::is_same_v<T, MLFloat16>) {
         // 17..32 rows: the tensor-core GEMV's three- and four-row-tile kernels beat every CUTLASS tactic there, and the tactic
-        // profiler only weighs the GEMV up to 16 rows.
-        if (sm_ == 90 && nbits_ == 4 && m > 16 && m <= 32 && tensor_core_gemv_ && !bias_data &&
+        // profiler only weighs the GEMV up to 16 rows. The small projections of a drafter get up to 64 rows with several requests,
+        // context and draft blocks; two passes beat CUTLASS there, too.
+        constexpr int kMaxPassRows = 32;
+        const int max_wide_rows = static_cast<int64_t>(n) * k <= int64_t{16384} * 2048 ? 2 * kMaxPassRows : kMaxPassRows;
+        if (sm_ == 90 && nbits_ == 4 && m > 16 && m <= max_wide_rows && tensor_core_gemv_ && !bias_data &&
             !has_zero_points_ && FpAIntBPackingSmForKernel() == 80 && !ctx->GetUseDeterministicCompute()) {
-          onnxruntime::llm::kernels::fpA_intB_gemv::Params params(
+          namespace gemv = onnxruntime::llm::kernels::fpA_intB_gemv;
+          gemv::Params params(
               a_data, nullptr, fpA_intB_weight, fpA_intB_scale_buffer_.get(), nullptr, nullptr, out_data, 1.f, m, n, k,
               static_cast<int>(block_size_), cuda_kernel_type);
           params.swiglu = swiglu_;
@@ -1721,7 +1725,18 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
           params.short_scales = short_scales_;
           params.device_sm = sm_;
           params.device_sm_count = GetDeviceProp().multiProcessorCount;
-          if (onnxruntime::llm::kernels::fpA_intB_gemv::LaunchBf16Int4TcGemvWide(params, stream)) {
+          bool launched = true;
+          for (int row = 0; row < m && launched; row += params.m) {
+            params.m = std::min(m - row, kMaxPassRows);
+            params.act = const_cast<T*>(a_data + static_cast<size_t>(row) * k);
+            params.out = out_data + static_cast<size_t>(row) * (swiglu_ ? n / 2 : n);
+            if constexpr (std::is_same_v<T, BFloat16>) {
+              launched = params.m > 16 ? gemv::LaunchBf16Int4TcGemvWide(params, stream) : gemv::LaunchBf16Int4TcGemv(params, stream);
+            } else {
+              launched = params.m > 16 ? gemv::LaunchFp16Int4TcGemvWide(params, stream) : gemv::LaunchFp16Int4TcGemv(params, stream);
+            }
+          }
+          if (launched) {
             last_compute_workspace_bytes_.store(0, std::memory_order_relaxed);
             if (fpA_intB_debug) {
               std::cout << "[fpA_intB_debug] M=" << m << " N=" << n << " K=" << k << " nbits=" << nbits_
