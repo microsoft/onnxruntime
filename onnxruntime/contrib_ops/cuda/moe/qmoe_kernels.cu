@@ -155,6 +155,18 @@ cudaError_t LaunchQMoEOffloadMetadata(
   return cudaGetLastError();
 }
 
+__global__ void QMoEOffloadRebaseIdsKernel(const int* ids, int* rebased, int count, int base) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count) rebased[i] = ids[i] - base;
+}
+
+cudaError_t LaunchQMoEOffloadRebaseIds(
+    const int* ids, int* rebased, int count, int base, cudaStream_t stream) {
+  if (count <= 0) return cudaSuccess;
+  QMoEOffloadRebaseIdsKernel<<<count / 256 + (count % 256 != 0), 256, 0, stream>>>(ids, rebased, count, base);
+  return cudaGetLastError();
+}
+
 cudaError_t LaunchQMoEOffloadSourceRows(
     int* source_rows, int route_count, int k, cudaStream_t stream) {
   if (route_count <= 0) return cudaSuccess;
@@ -1868,6 +1880,46 @@ __device__ __forceinline__ float LoadRouterVal(const void* ptr, int dtype, int64
   return __bfloat162float(__ldg(static_cast<const __nv_bfloat16*>(ptr) + idx));
 }
 
+__device__ __forceinline__ uint32_t OrderedScoreKey(float f) {
+  const uint32_t b = __float_as_uint(f);
+  return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+
+// Loads slot i = expert lane + 32 * i of one row; a null pointer yields zeros (absent router bias).
+template <int kPerLane>
+__device__ __forceinline__ void LoadRouterSlots(const void* ptr, int dtype, int64_t row_offset, int lane,
+                                                int num_experts, float (&out)[kPerLane]) {
+  if (ptr == nullptr) {
+#pragma unroll
+    for (int i = 0; i < kPerLane; ++i) out[i] = 0.0f;
+  } else if (dtype == 0) {
+    const float* p = static_cast<const float*>(ptr) + row_offset;
+#pragma unroll
+    for (int i = 0; i < kPerLane; ++i) {
+      const int e = lane + (i << 5);
+      out[i] = e < num_experts ? __ldg(p + e) : 0.0f;
+    }
+  } else if (dtype == 1) {
+    const half* p = static_cast<const half*>(ptr) + row_offset;
+#pragma unroll
+    for (int i = 0; i < kPerLane; ++i) {
+      const int e = lane + (i << 5);
+      out[i] = e < num_experts ? __half2float(__ldg(p + e)) : 0.0f;
+    }
+  } else {
+    const __nv_bfloat16* p = static_cast<const __nv_bfloat16*>(ptr) + row_offset;
+#pragma unroll
+    for (int i = 0; i < kPerLane; ++i) {
+      const int e = lane + (i << 5);
+      out[i] = e < num_experts ? __bfloat162float(__ldg(p + e)) : 0.0f;
+    }
+  }
+}
+
+// One warp per row; expert e lives in lane e % 32, slot e / 32. Scores become order-preserving uint32 keys (every
+// finite or -inf score maps above 0, so 0 marks a taken or absent slot). Each step reduces the lanes' best keys with
+// warp reduce instructions and picks the smallest expert id among equal keys, matching a stable descending top-k.
+template <int kPerLane>
 __global__ __launch_bounds__(32) void SigmoidBiasTopKKernel(
     const void* __restrict__ logits,
     int logits_dtype,
@@ -1882,70 +1934,82 @@ __global__ __launch_bounds__(32) void SigmoidBiasTopKKernel(
     float routed_scaling_factor,
     float min_expert_weight,
     bool renormalize_after_prune) {
+  __shared__ float probs[kPerLane * 32];
   const int row = static_cast<int>(blockIdx.x);
   if (row >= num_rows) return;
   const int lane = static_cast<int>(threadIdx.x);
 
-  constexpr int kMaxPerLane = 16;  // up to 512 experts
-  float p_val[kMaxPerLane];
-  float s_val[kMaxPerLane];
-  int e_id[kMaxPerLane];
-  const int iters = (num_experts + 31) >> 5;
-  for (int i = 0; i < iters; ++i) {
+  // Branch on dtype once per tensor so that all of a lane's loads issue back to back.
+  float lg[kPerLane];
+  float bias[kPerLane];
+  LoadRouterSlots<kPerLane>(logits, logits_dtype, static_cast<int64_t>(row) * num_experts, lane, num_experts, lg);
+  LoadRouterSlots<kPerLane>(router_bias, bias_dtype, 0, lane, num_experts, bias);
+  uint32_t key[kPerLane];
+#pragma unroll
+  for (int i = 0; i < kPerLane; ++i) {
     const int e = lane + (i << 5);
+    key[i] = 0u;
     if (e < num_experts) {
-      const float lg = LoadRouterVal(logits, logits_dtype, static_cast<int64_t>(row) * num_experts + e);
-      const float p = 1.0f / (1.0f + expf(-lg));
-      const float b = (router_bias != nullptr) ? LoadRouterVal(router_bias, bias_dtype, e) : 0.0f;
-      const float raw_s = p + b;
-      p_val[i] = p;
-      s_val[i] = isnan(raw_s) ? -INFINITY : raw_s;
-      e_id[i] = e;
-    } else {
-      p_val[i] = 0.0f;
-      s_val[i] = -INFINITY;
-      e_id[i] = 0x7fffffff;
+      const float p = 1.0f / (1.0f + expf(-lg[i]));
+      const float raw_s = p + bias[i];
+      probs[e] = p;
+      key[i] = OrderedScoreKey(isnan(raw_s) ? -INFINITY : raw_s);
     }
   }
+  __syncwarp();
 
-  float sel_p = 0.0f;
-  int sel_e = -1;
-  for (int step = 0; step < k; ++step) {
-    float best_s = -INFINITY;
-    float best_p = 0.0f;
-    int best_e = 0x7fffffff;
-    int best_slot = -1;
-    for (int i = 0; i < iters; ++i) {
-      if (s_val[i] > best_s || (s_val[i] == best_s && e_id[i] < best_e)) {
-        best_s = s_val[i];
-        best_p = p_val[i];
-        best_e = e_id[i];
-        best_slot = i;
-      }
+  // Lane-local argmax as a pairwise tree; the right operand wins only on a strictly larger key, so ties keep
+  // the smaller slot (smaller expert id).
+  const auto lane_best = [&](uint32_t& best_key, int& best_slot) {
+    uint32_t k_tree[kPerLane];
+    int s_tree[kPerLane];
+#pragma unroll
+    for (int i = 0; i < kPerLane; ++i) {
+      k_tree[i] = key[i];
+      s_tree[i] = i;
     }
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-      const float o_s = __shfl_xor_sync(0xffffffffu, best_s, off);
-      const float o_p = __shfl_xor_sync(0xffffffffu, best_p, off);
-      const int o_e = __shfl_xor_sync(0xffffffffu, best_e, off);
-      if (o_s > best_s || (o_s == best_s && o_e < best_e)) {
-        best_s = o_s;
-        best_p = o_p;
-        best_e = o_e;
+    for (int width = 1; width < kPerLane; width <<= 1) {
+#pragma unroll
+      for (int i = 0; i + width < kPerLane; i += 2 * width) {
+        const bool right = k_tree[i + width] > k_tree[i];
+        k_tree[i] = right ? k_tree[i + width] : k_tree[i];
+        s_tree[i] = right ? s_tree[i + width] : s_tree[i];
       }
     }
-    if (lane == step) {
-      sel_p = best_p;
-      sel_e = best_e;
-    }
-    for (int i = 0; i < iters; ++i) {
-      if (e_id[i] == best_e && best_slot == i) {
-        s_val[i] = -INFINITY;
-        e_id[i] = 0x7fffffff;
+    best_key = k_tree[0];
+    best_slot = s_tree[0];
+  };
+
+  uint32_t lane_key;
+  int lane_slot;
+  lane_best(lane_key, lane_slot);
+  int sel_e = -1;
+  for (int step = 0; step < k; ++step) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t max_key = __reduce_max_sync(0xffffffffu, lane_key);
+    const uint32_t candidate = lane_key == max_key ? static_cast<uint32_t>(lane + (lane_slot << 5)) : 0xffffffffu;
+    const uint32_t win_e = __reduce_min_sync(0xffffffffu, candidate);
+#else
+    uint32_t max_key = lane_key;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) max_key = max(max_key, __shfl_xor_sync(0xffffffffu, max_key, off));
+    uint32_t win_e = lane_key == max_key ? static_cast<uint32_t>(lane + (lane_slot << 5)) : 0xffffffffu;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) win_e = min(win_e, __shfl_xor_sync(0xffffffffu, win_e, off));
+#endif
+    if (lane == step) sel_e = static_cast<int>(win_e);
+    if (lane == static_cast<int>(win_e & 31u)) {
+      const int slot = static_cast<int>(win_e >> 5);
+#pragma unroll
+      for (int i = 0; i < kPerLane; ++i) {
+        if (i == slot) key[i] = 0u;
       }
+      lane_best(lane_key, lane_slot);
     }
   }
 
+  float sel_p = (lane < k) ? probs[sel_e] : 0.0f;
   float scale = sel_p;
   if (normalize_scales) {
     float sum_p = (lane < k) ? sel_p : 0.0f;
@@ -1999,10 +2063,23 @@ void LaunchSigmoidBiasTopK(
     float min_expert_weight,
     bool renormalize_after_prune) {
   if (num_rows <= 0 || k <= 0 || k > num_experts || num_experts > 512 || k > 32) return;
-  SigmoidBiasTopKKernel<<<static_cast<unsigned int>(num_rows), 32, 0, stream>>>(
-      logits, logits_dtype, router_bias, bias_dtype, topk_scales, topk_indices,
-      num_rows, num_experts, k, normalize_scales, routed_scaling_factor,
-      min_expert_weight, renormalize_after_prune);
+  const unsigned int grid = static_cast<unsigned int>(num_rows);
+#define ORT_SIGMOID_BIAS_TOPK(PER_LANE)                                                                \
+  SigmoidBiasTopKKernel<PER_LANE><<<grid, 32, 0, stream>>>(                                            \
+      logits, logits_dtype, router_bias, bias_dtype, topk_scales, topk_indices, num_rows, num_experts, \
+      k, normalize_scales, routed_scaling_factor, min_expert_weight, renormalize_after_prune)
+  if (num_experts <= 32) {
+    ORT_SIGMOID_BIAS_TOPK(1);
+  } else if (num_experts <= 64) {
+    ORT_SIGMOID_BIAS_TOPK(2);
+  } else if (num_experts <= 128) {
+    ORT_SIGMOID_BIAS_TOPK(4);
+  } else if (num_experts <= 256) {
+    ORT_SIGMOID_BIAS_TOPK(8);
+  } else {
+    ORT_SIGMOID_BIAS_TOPK(16);
+  }
+#undef ORT_SIGMOID_BIAS_TOPK
 }
 
 namespace {

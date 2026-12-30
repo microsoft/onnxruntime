@@ -28,6 +28,23 @@ int ComputeSparsePagedAttentionSplits(
     int max_candidate_count,
     int multi_processor_count);
 
+// Whether the tensor-core path for selected-only attention over 16-bit or INT8 caches with 16 query heads per KV
+// head applies. It needs its own split count (ComputeSparsePagedAttentionMqaSplits) because one block serves a whole
+// head group.
+bool CanUseSparsePagedAttentionMqa(
+    const contrib::PagedAttentionParameters& parameters,
+    SparseAttentionMode attention_mode,
+    SelectedKvSource selected_kv_source,
+    bool has_head_sink,
+    bool cache_supported,
+    int device_sm);
+
+int ComputeSparsePagedAttentionMqaSplits(
+    int token_count,
+    int kv_num_heads,
+    int max_candidate_count,
+    int multi_processor_count);
+
 template <typename T, typename TCACHE>
 Status SparseQkvToContext(
     const cudaDeviceProp& device_prop,

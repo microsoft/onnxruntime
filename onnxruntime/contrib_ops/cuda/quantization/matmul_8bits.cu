@@ -33,7 +33,12 @@ bool TryMatMul8Bits(
   constexpr int kElementsPerThreadPerIteration = 8;
   constexpr int kWarpSize = onnxruntime::cuda::GPU_WARP_SIZE;
 
-  if (!IsMatMul8BitsSmallM(m, n, k, block_size, device_sm, std::is_same_v<T, half>) ||
+  // FP32 has no INT8 tensor-core GEMV, so the streaming small-M kernel also covers M = 1 and batched decode or
+  // speculative verify rows that would otherwise dequantize the whole weight for a GEMM.
+  constexpr bool kIsFloat = std::is_same_v<T, float>;
+  const bool small_m = kIsFloat ? (m >= 1 && m <= kMatMul8BitsFp32MaxRows)
+                                : IsMatMul8BitsSmallM(m, n, k, block_size, device_sm, std::is_same_v<T, half>);
+  if (!small_m ||
       n % kColsPerThreadBlock != 0 ||
       k % kElementsPerThreadPerIteration != 0) {
     return false;
@@ -43,7 +48,7 @@ bool TryMatMul8Bits(
     return false;
   }
 
-  if (m >= 2) {
+  if (kIsFloat || m >= 2) {
     return TryMatMul8BitsBatched(output, a_data, b_data_quant, scales_data, zero_points,
                                  m, n, k, block_size, stream);
   }

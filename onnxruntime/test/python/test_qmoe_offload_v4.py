@@ -614,6 +614,122 @@ def _build_canonical_nvfp4_qmoe_model(
     return model_path
 
 
+def _build_mxfp4_relu2_qmoe_model(
+    model_dir: str,
+    num_experts: int,
+    hidden_size: int,
+    inter_size: int,
+    top_k: int,
+    seed: int,
+    use_fp16: bool,
+    swiglu_limit: float | None = None,
+) -> str:
+    """Builds one MXFP4 relu2 QMoE node with the schema N-packed layout and external-data initializers.
+
+    FC1 is [E, H, I/2] (relu2 is not gated, so its width is I) and FC2 is [E, I, H/2]. Block scales are nonuniform
+    E8M0 codes and the per-expert global scales differ between experts and between FC1 and FC2.
+    """
+    rng = np.random.default_rng(seed)
+    ext_filename = "weights.data"
+    act_onnx_dtype = TensorProto.FLOAT16 if use_fp16 else TensorProto.BFLOAT16
+    blk = 32
+    # E8M0 codes 124/125/126 are 2^-3, 2^-2 and 2^-1.
+    scale_choices = np.array([124, 125, 126], dtype=np.uint8)
+    tensors = [
+        (
+            "fc1_w",
+            rng.integers(0, 256, size=(num_experts, hidden_size, inter_size // 2), dtype=np.uint8),
+            TensorProto.UINT8,
+        ),
+        (
+            "fc1_s",
+            rng.choice(scale_choices, size=(num_experts, inter_size, hidden_size // blk)),
+            TensorProto.FLOAT8E8M0,
+        ),
+        (
+            "fc2_w",
+            rng.integers(0, 256, size=(num_experts, inter_size, hidden_size // 2), dtype=np.uint8),
+            TensorProto.UINT8,
+        ),
+        (
+            "fc2_s",
+            rng.choice(scale_choices, size=(num_experts, hidden_size, inter_size // blk)),
+            TensorProto.FLOAT8E8M0,
+        ),
+        ("fc1_g", rng.uniform(0.2, 0.4, size=(num_experts,)).astype(np.float32), TensorProto.FLOAT),
+        ("fc2_g", rng.uniform(0.05, 0.15, size=(num_experts,)).astype(np.float32), TensorProto.FLOAT),
+    ]
+    initializers = []
+    offset = 0
+    with open(os.path.join(model_dir, ext_filename), "wb") as wf:
+        for name, arr, onnx_dtype in tensors:
+            pad = (4096 - (offset % 4096)) % 4096
+            wf.write(b"\x00" * pad)
+            offset += pad
+            raw = np.ascontiguousarray(arr).tobytes()
+            wf.write(raw)
+            t = helper.make_tensor(name=name, data_type=onnx_dtype, dims=list(arr.shape), vals=raw, raw=True)
+            onnx.external_data_helper.set_external_data(t, location=ext_filename, offset=offset, length=len(raw))
+            t.data_location = TensorProto.EXTERNAL
+            t.ClearField("raw_data")
+            offset += len(raw)
+            initializers.append(t)
+
+    node_kwargs = {
+        "activation_type": "relu2",
+        "k": top_k,
+        "normalize_routing_weights": 1,
+        "expert_weight_bits": 4,
+        "block_size": blk,
+        "quant_type": "fp4",
+        "weights_prepacked": 0,
+    }
+    if swiglu_limit is not None:
+        node_kwargs["swiglu_limit"] = swiglu_limit
+    node = helper.make_node(
+        "QMoE",
+        inputs=[
+            "X",
+            "router_probs",
+            "fc1_w",
+            "fc1_s",
+            "",
+            "fc2_w",
+            "fc2_s",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "fc1_g",
+            "fc2_g",
+        ],
+        outputs=["Y"],
+        name="model/layers.0/mlp/QMoE_node_0",
+        domain="com.microsoft",
+        **node_kwargs,
+    )
+    graph = helper.make_graph(
+        [node],
+        "qmoe_v4_mxfp4_relu2_test",
+        [
+            helper.make_tensor_value_info("X", act_onnx_dtype, ["T", hidden_size]),
+            helper.make_tensor_value_info("router_probs", act_onnx_dtype, ["T", num_experts]),
+        ],
+        [helper.make_tensor_value_info("Y", act_onnx_dtype, ["T", hidden_size])],
+        initializer=initializers,
+    )
+    model = helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("", 20), helper.make_opsetid("com.microsoft", 1)]
+    )
+    model_path = os.path.join(model_dir, "model.onnx")
+    onnx.save_model(model, model_path)
+    return model_path
+
+
 class TestQMoEOffloadV4(unittest.TestCase):
     _use_plugin_ep = False
     _nvfp4_supported = True
@@ -1194,8 +1310,9 @@ class TestQMoEOffloadV4(unittest.TestCase):
         return out.astype(np.float32)
 
     def test_v4_mxfp4_offload_is_rejected_when_required_and_ignored_when_auto(self):
-        # Only NVFP4 with weights_prepacked=1 defines the K-packed row-major layout the offload kernels read, so
-        # MXFP4 nodes must neither be relocated nor reinterpreted.
+        # MXFP4 offload is limited to the schema N-packed layout (weights_prepacked!=1) with relu2 and GPU-only
+        # execution. These MXFP4 nodes use weights_prepacked=1 (and SwiGLU), so they must be rejected in
+        # mode="required" with the layout-specific reason and neither relocated nor reinterpreted in mode="auto".
         with tempfile.TemporaryDirectory() as tmpdir:
             for use_fp16 in (False, True):
                 sub_dir = os.path.join(tmpdir, "fp16" if use_fp16 else "bf16")
@@ -1212,7 +1329,7 @@ class TestQMoEOffloadV4(unittest.TestCase):
                     quant_type="fp4",
                     use_fp16=use_fp16,
                 )
-                with self.assertRaisesRegex(Exception, "expected 'nvfp4'"):
+                with self.assertRaisesRegex(Exception, r"MXFP4 offload requires .*weights_prepacked!=1"):
                     self._make_session(model_path, {"session.moe.offload.mode": "required"})
 
                 sess_base = self._make_session(model_path, {"session.moe.offload.mode": "disabled"})
@@ -2588,6 +2705,90 @@ int main() {
             log_text = captured[0]
             self.assertRegex(log_text, r"stream budget layer=0 tile=\d+->\d+ wave=8->[1-7]\b")
             self.assertGreater(_stream_tiles_per_layer(log_text).get(0, 0), 0, log_text)
+
+    def test_v4_mxfp4_relu2_offload_matches_gpu_path(self):
+        # GPU-only MXFP4 relu2 offload must match the ordinary CUDA QMoE path on the same N-packed bytes, both when every
+        # expert is resident and when cold experts stream in multiple waves through pinned staging or registered banks.
+        num_experts, hidden, inter, top_k = 16, 128, 64, 4
+        slot_bytes = inter * hidden // 2 + hidden * inter // 2 + inter * hidden // 32 + hidden * inter // 32 + 8
+        fixed_table_bytes = 2 * num_experts * 4
+        configs = {
+            "resident": ({"session.moe.offload.device_expert_bytes": str(64 << 20)}, "1"),
+            # One resident slot (plus alignment slack), two-expert waves, banks staged through pinned buffers.
+            "streamed_pinned_stage": (
+                {
+                    "session.moe.offload.device_expert_bytes": str(fixed_table_bytes + slot_bytes + 1024),
+                    "session.moe.offload.prefill_wave_experts": "2",
+                },
+                "0",
+            ),
+            # Same streaming, but the host banks are registered, so waves copy from them without pinned staging.
+            "streamed_registered_banks": (
+                {
+                    "session.moe.offload.device_expert_bytes": str(fixed_table_bytes + slot_bytes + 1024),
+                    "session.moe.offload.prefill_wave_experts": "2",
+                },
+                "1",
+            ),
+        }
+        for use_fp16 in (False, True):
+            for swiglu_limit in (None, 3.0):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    model_path = _build_mxfp4_relu2_qmoe_model(
+                        tmpdir,
+                        num_experts,
+                        hidden,
+                        inter,
+                        top_k,
+                        seed=4242 + int(use_fp16) + (2 if swiglu_limit else 0),
+                        use_fp16=use_fp16,
+                        swiglu_limit=swiglu_limit,
+                    )
+                    runner = self._run_fp16 if use_fp16 else self._run_bf16
+                    rng = np.random.default_rng(4343 + int(use_fp16))
+                    inputs = [
+                        (
+                            rng.standard_normal((rows, hidden), dtype=np.float32) * 0.5,
+                            rng.standard_normal((rows, num_experts), dtype=np.float32),
+                        )
+                        for rows in (1, 8, 96)
+                    ]
+                    base = self._make_session(model_path, {"session.moe.offload.mode": "disabled"})
+                    expected = [runner(base, x, r) for x, r in inputs]
+                    del base
+                    for name, (extra_config, pin_experts) in configs.items():
+                        label = f"mxfp4_relu2({name}, fp16={use_fp16}, limit={swiglu_limit})"
+                        with (
+                            self.subTest(label),
+                            mock.patch.dict(
+                                os.environ,
+                                {"ORT_QMOE_SHARED_RESIDENT_LOG": "1", "ORT_QMOE_SHARED_PIN_EXPERTS": pin_experts},
+                            ),
+                            _capture_native_stderr() as captured,
+                        ):
+                            sess = self._make_session(
+                                model_path,
+                                {
+                                    "session.moe.offload.mode": "required",
+                                    "session.moe.offload.placement": "static",
+                                    "session.moe.offload.cpu_execution": "disabled",
+                                    "session.moe.offload.pinned_bytes": str(8 << 20),
+                                    **extra_config,
+                                },
+                            )
+                            try:
+                                for (x, r), y_ref in zip(inputs, expected, strict=True):
+                                    self._assert_parity(y_ref, runner(sess, x, r), f"{label}(rows={x.shape[0]})")
+                            finally:
+                                del sess
+                                gc.collect()
+                        if name != "resident":
+                            log_text = captured[0]
+                            self.assertGreater(_stream_tiles_per_layer(log_text).get(0, 0), 0, log_text)
+                            if name == "streamed_pinned_stage":
+                                staging = re.search(r"staging layer=0 weight_banks=(\d+)", log_text)
+                                self.assertIsNotNone(staging, log_text)
+                                self.assertGreater(int(staging[1]), 0, log_text)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "QMoE background threads are enumerated through /proc")
     def test_v4_background_threads_are_joined_when_the_cuda_ep_library_is_unregistered(self):
