@@ -978,6 +978,36 @@ TEST(MultiHeadAttentionTest, EmptyBatch) {
   tester.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
 }
 
+TEST(MultiHeadAttentionTest, ZeroHiddenSize) {
+  OpTester tester("MultiHeadAttention", 1, onnxruntime::kMSDomain);
+  tester.AddAttribute<int64_t>("num_heads", 2);
+
+  tester.AddInput<float>("query", {1, 2, 0}, {});
+  tester.AddInput<float>("key", {1, 2, 0}, {});
+  tester.AddInput<float>("value", {1, 2, 0}, {});
+  tester.AddOutput<float>("output", {1, 2, 0}, {});
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  tester.Run(OpTester::ExpectResult::kExpectFailure, "hidden_size and head_size must be positive",
+             {}, nullptr, &execution_providers);
+}
+
+TEST(MultiHeadAttentionTest, ZeroHeadSize) {
+  OpTester tester("MultiHeadAttention", 1, onnxruntime::kMSDomain);
+  tester.AddAttribute<int64_t>("num_heads", 2);
+
+  tester.AddInput<float>("query", {1, 2, 1}, {1.0f, 2.0f});
+  tester.AddInput<float>("key", {1, 2, 1}, {1.0f, 2.0f});
+  tester.AddInput<float>("value", {1, 2, 1}, {1.0f, 2.0f});
+  tester.AddOutput<float>("output", {1, 2, 1}, {0.0f, 0.0f});
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  tester.Run(OpTester::ExpectResult::kExpectFailure, "hidden_size and head_size must be positive",
+             {}, nullptr, &execution_providers);
+}
+
 TEST(MultiHeadAttentionTest, EmptyQuerySequence) {
   OpTester tester("MultiHeadAttention", 1, onnxruntime::kMSDomain);
   tester.AddAttribute<int64_t>("num_heads", 1);
