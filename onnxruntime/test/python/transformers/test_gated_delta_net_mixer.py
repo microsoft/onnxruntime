@@ -861,8 +861,9 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
 
     def test_cuda_graph_replay_defers_the_active_rows(self):
         # With three active rows of eight, seven captured transitions cover the call: it keeps the states before its
-        # tokens although the window is longer. The next call applies them once, and is not covered itself.
-        geo, seq_len, capacity, elem_type = _Geometry(2, 8), 8, 7, TensorProto.FLOAT16
+        # tokens although the window is longer. The next call applies them once, and is not covered itself. Before SM 9.0 the
+        # separate kernels run, which support an active row count in a CUDA graph only for 16 key and 32 or 48 value heads.
+        geo, seq_len, capacity, elem_type = _Geometry(16, 32), 8, 7, TensorProto.FLOAT16
         args = (elem_type, capacity, True, "sigmoid", False, True, False)
         windows = []
         for seed in range(3):
