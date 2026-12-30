@@ -151,14 +151,15 @@ return WGSL_TEMPLATE_APPLY(shader, "tensor/concat.wgsl.template",
 
 The generated parameter is a non-owning `std::span<const ShaderVariableHelper* const>`.
 Keep the pointer array and its helpers alive and stable until `WGSL_TEMPLATE_APPLY`
-returns. The template retains neither. Use `.length` to iterate over logical
-helpers, independent of the number of physical storage segments.
+returns. The template retains neither. Use `bindingCount(inputs)` to count logical
+helpers independently of physical storage segments. WGSL field reads such as
+`uniforms.length` are preserved.
 
 ```wgsl
-#use loop .length .getByOffset .setByOffset
+#use loop bindingCount .getByOffset .setByOffset
 #param is_int64
 
-loop(k, 0, inputs.length) {
+loop(k, 0, bindingCount(inputs)) {
   output.setByOffset(dst[k], inputs[k].getByOffset(src, is_int64), is_int64)
 }
 ```

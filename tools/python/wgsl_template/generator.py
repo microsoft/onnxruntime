@@ -404,6 +404,13 @@ def _generate_impl(state: _GeneratorState, preserve_code_reference: bool) -> Non
             state.used_params[matched] = pattern.param_type or "int"
             output("expression", cg.param(matched))
 
+        elif ptype == "binding-count":
+            name = match.group(1)
+            if not name or any(p.type in ("param", "loop-index") and p.pattern.fullmatch(name) for p in patterns):
+                raise loop_error("bindingCount expects a single helper list name")
+            register_variable(name, "shader-variable-list")
+            output("expression", cg.list_length(name))
+
         elif ptype == "variable":
             variable_name = matched
             if isinstance(pattern.replace, list) and pattern.replace and pattern.replace[0]:
@@ -461,9 +468,6 @@ def _generate_impl(state: _GeneratorState, preserve_code_reference: bool) -> Non
                 span = match.span(1)
                 caller = restline[span[0] : span[1]]
             register_variable(caller, pattern.variable_type)
-            if pattern.variable_type == "shader-variable-list":
-                output("expression", cg.list_length(caller))
-                return
             if isinstance(pattern.replace, list) and len(pattern.replace) > 1 and pattern.replace[1]:
                 name = pattern.replace[1]
             else:

@@ -1,5 +1,5 @@
 #use guardAgainstOutOfBoundsWorkgroupSizes getElementAt loop
-#use .length .getByOffset .setByOffset
+#use bindingCount .getByOffset .setByOffset
 
 $MAIN {
   guardAgainstOutOfBoundsWorkgroupSizes(uniforms.output_size)
@@ -10,9 +10,9 @@ $MAIN {
   let within_outer = global_idx % uniforms.group_elements;
   let input_offset = outer_index * uniforms.total_segment_elements + uniforms.group_start + within_outer;
   var segment_start = 0u;
-  loop(k, 0, outputs.length) {
+  loop(k, 0, bindingCount(outputs)) {
     {
-      let segment_size = getElementAt(uniforms.segment_sizes, k, outputs.length);
+      let segment_size = getElementAt(uniforms.segment_sizes, k, bindingCount(outputs));
       if (within_outer < segment_start + segment_size) {
         outputs[k].setByOffset(outer_index * segment_size + within_outer - segment_start, input.getByOffset(input_offset))
         return;

@@ -30,6 +30,7 @@ class CodePattern:
       * "function" — function call: name followed by ``(``.
       * "method"   — method call on a shader variable: ``var.name(...)``.
       * "property" — property access on a shader variable: ``var.prop``.
+      * "binding-count" — integer metadata for a named shader helper list.
     """
 
     type: str
@@ -74,6 +75,14 @@ DEFAULT_PATTERNS: list[CodePattern] = [
 _BUILT_IN_PATTERNS: list[tuple[str, CodePattern]] = [
     ("loop", CodePattern(type="loop", pattern=re.compile(r"\bloop\s*\("))),
     (
+        "bindingCount",
+        CodePattern(
+            type="binding-count",
+            # Match the opening even on invalid calls so the generator can report the error.
+            pattern=re.compile(r"\bbindingCount\s*\(\s*(?:([_a-zA-Z][_a-zA-Z0-9]*)\s*\))?"),
+        ),
+    ),
+    (
         "guardAgainstOutOfBoundsWorkgroupSizes",
         CodePattern(
             type="function",
@@ -104,14 +113,6 @@ _BUILT_IN_PATTERNS: list[tuple[str, CodePattern]] = [
 _OFFSET_RECEIVER = r"\b([_a-zA-Z][_a-zA-Z0-9]*)(?:\s*\[(?P<index>[^\[\]]*)\])?\s*\.\s*"
 
 _INDICES_HELPER_PATTERNS: list[tuple[str, CodePattern]] = [
-    (
-        ".length",
-        CodePattern(
-            type="property",
-            pattern=re.compile(r"\b([_a-zA-Z][_a-zA-Z0-9]*)\s*\.\s*(length)\b"),
-            variable_type="shader-variable-list",
-        ),
-    ),
     (
         ".rank",
         CodePattern(

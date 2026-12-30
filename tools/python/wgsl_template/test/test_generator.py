@@ -120,16 +120,22 @@ class GeneratorVariableListTest(unittest.TestCase):
                 ):
                     _gen(f"#use .getByOffset\n{first}.getByOffset(i);\n{second}.getByOffset(i);\n", generator=mode)
 
+    def test_invalid_binding_count(self) -> None:
+        for arg in ("", "inputs[0]", "inputs, outputs", "uniforms.length", "SELECT"):
+            with self.subTest(arg=arg), self.assertRaisesRegex(WgslTemplateGenerateError, "single helper list"):
+                _gen(f"#use bindingCount\n#param SELECT\nlet count = bindingCount({arg});\n")
+
     def test_execute_indexed_helpers(self) -> None:
         compiler = find_cpp_compiler()
         if compiler is None:
             self.skipTest("C++ compiler unavailable")
-        template = """#use loop .length .getByOffset .setByOffset
+        template = """#use loop bindingCount .getByOffset .setByOffset
 #param SELECT
 $MAIN {
-loop(k, 0, inputs.length) {
+loop(k, 0, bindingCount(inputs)) {
   outputs[k].setByOffset(local[k], inputs[k].getByOffset(src, true), true)
   single.setByOffset(dst, inputs[SELECT].getByOffset(k))
+  { let n = uniforms.length; }
 }
 }
 """
@@ -206,6 +212,7 @@ int main() {
                 root = Path(tmp)
                 _write(root / "src/test.wgsl.template", template)
                 build(source_dirs=[root / "src"], out_dir=root, generator=mode)
+                self.assertNotIn("var_uniforms", (root / "index.h").read_text(encoding="utf-8"))
                 _write(root / "test.cc", source)
                 command = (
                     [compiler, "/nologo", "/EHsc", "/std:c++20", "test.cc", "/Fe:test.exe"]
@@ -217,7 +224,8 @@ int main() {
                 result = subprocess.run([str(root / "test.exe")], check=True, capture_output=True, text=True)
                 self.assertEqual(
                     re.sub(r"\s+", "", result.stdout),
-                    "a.raw[local[(0)]]=b.raw[src];c[dst]=a[0];b.raw[local[(1)]]=a.raw[src];c[dst]=a[1];",
+                    "a.raw[local[(0)]]=b.raw[src];c[dst]=a[0];{letn=uniforms.length;}"
+                    "b.raw[local[(1)]]=a.raw[src];c[dst]=a[1];{letn=uniforms.length;}",
                 )
 
 
