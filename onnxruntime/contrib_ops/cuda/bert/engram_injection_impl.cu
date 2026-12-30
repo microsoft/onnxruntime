@@ -186,7 +186,8 @@ __global__ void __launch_bounds__(kConvThreads) EngramConvKernel(Args<T> a, int 
   const int64_t batch = blockIdx.z;
   const int position = blockIdx.y;
   const bool used = channel < channels;
-  const int64_t first_row = batch * a.length;
+  const int64_t first_row = a.row_offsets != nullptr ? a.row_offsets[batch] : batch * a.length;
+  const int length = a.row_offsets != nullptr ? max(0, min(a.row_offsets[batch + 1] - a.row_offsets[batch], a.max_length)) : a.length;
   const T* rows = a.normed + first_row * channels + channel;
   const int64_t state_offset = (batch * channels + channel) * a.state_length;
   // The old state counts back from its end: source -1 is the row in front of the first one.
@@ -194,9 +195,9 @@ __global__ void __launch_bounds__(kConvThreads) EngramConvKernel(Args<T> a, int 
     return a.past_state != nullptr ? a.past_state[state_offset + a.state_length + source] : static_cast<T>(0.0f);
   };
 
-  if (position >= a.length) {
-    const int slot = position - a.length;
-    const int source = position - a.state_length;
+  if (position >= a.max_length) {
+    const int slot = position - a.max_length;
+    const int source = slot + length - a.state_length;
     T value = used && source < 0 ? old_value(source) : static_cast<T>(0.0f);
     GridWait();
     if (used) {
@@ -206,9 +207,13 @@ __global__ void __launch_bounds__(kConvThreads) EngramConvKernel(Args<T> a, int 
     return;
   }
 
+  if (position >= length) {  // a request with fewer rows than the grid
+    GridWait();
+    return;
+  }
   bool tree = false;
   if (a.tree_parents != nullptr) {
-    if (threadIdx.x < a.length) parents[threadIdx.x] = a.tree_parents[first_row + threadIdx.x];
+    if (threadIdx.x < length) parents[threadIdx.x] = a.tree_parents[first_row + threadIdx.x];
     __syncthreads();
     tree = parents[0] != -2;
   }
@@ -255,7 +260,7 @@ template <auto kKernel, typename T>
 cudaError_t LaunchBlocks(cudaStream_t stream, dim3 grid, int threads, bool programmatic, const Args<T>& args) {
   onnxruntime::cuda::PreferSharedMemory<kKernel>();
   // The blocks of a prompt do not wait long, and there are many.
-  const int first_pass = programmatic && args.length <= kMaxTreeRows ? 0 : 1;
+  const int first_pass = programmatic && args.max_length <= kMaxTreeRows ? 0 : 1;
   if (programmatic) {
     return onnxruntime::cuda::LaunchOverlapped<kKernel>(grid, dim3(threads), stream, args, first_pass);
   }
@@ -267,7 +272,10 @@ cudaError_t LaunchBlocks(cudaStream_t stream, dim3 grid, int threads, bool progr
 template <typename T>
 Status Launch(cudaStream_t stream, const Args<T>& args, bool constant_weights) {
   const int channels = args.branches * args.hidden;
-  if (args.state_update != nullptr && args.length < args.state_update_capacity) {
+  if (args.state_update != nullptr && args.row_offsets != nullptr) {
+    CUDA_RETURN_IF_ERROR(cudaMemsetAsync(args.state_update, 0,
+                                         static_cast<size_t>(args.batch) * args.state_update_capacity * channels * sizeof(T), stream));
+  } else if (args.state_update != nullptr && args.length < args.state_update_capacity) {
     // The rows behind the step must not show old contents of the memory.
     const size_t row_bytes = static_cast<size_t>(channels) * sizeof(T);
     CUDA_RETURN_IF_ERROR(cudaMemset2DAsync(args.state_update + static_cast<size_t>(args.length) * channels,
@@ -286,7 +294,7 @@ Status Launch(cudaStream_t stream, const Args<T>& args, bool constant_weights) {
                            ? LaunchBlocks<kAlignedGate>(stream, gate_grid, kGateThreads, constant_weights, args)
                            : LaunchBlocks<kGate>(stream, gate_grid, kGateThreads, constant_weights, args));
   onnxruntime::cuda::StreamLaunchOrder::NoteBarrier(stream);
-  const dim3 conv_grid((channels + kConvThreads - 1) / kConvThreads, args.length + args.state_length, args.batch);
+  const dim3 conv_grid((channels + kConvThreads - 1) / kConvThreads, args.max_length + args.state_length, args.batch);
   constexpr auto kConv = EngramConvKernel<T>;
   CUDA_RETURN_IF_ERROR(LaunchBlocks<kConv>(stream, conv_grid, kConvThreads, true, args));
   return Status::OK();

@@ -164,6 +164,8 @@ struct DynamicSparseAttentionData {
   // MoE offload computes); a value in [1, rows) lets the decode path skip the later rows, whose outputs are zero.
   // Null otherwise.
   const int64_t* active_rows = nullptr;
+  // [batch_size + 1] or null: the first row of every request, for decode steps whose requests have different numbers of rows.
+  const int32_t* row_offsets = nullptr;
   const DsaKvHotCacheMap* hot_cache = nullptr;
   const DsaKvPrefillStage* prefill_stage = nullptr;
   bool use_hot_cache_decode = false;
@@ -204,7 +206,8 @@ Status ValidateDynamicSparseAttentionOnDevice(
     const float* value_scale = nullptr,
     const int32_t* committed_length = nullptr,
     int committed_length_stride = 0,
-    const int64_t* active_rows = nullptr);
+    const int64_t* active_rows = nullptr,
+    const int32_t* row_offsets = nullptr);
 
 template <typename T>
 Status LaunchDynamicSparseAttention(

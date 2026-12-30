@@ -129,16 +129,19 @@ __global__ void ValidateInputsKernel(const int32_t* selected_indices,
                                      int cache_channels,
                                      const int32_t* committed_length,
                                      int committed_length_stride,
-                                     const int64_t* active_rows = nullptr) {
+                                     const int64_t* active_rows = nullptr,
+                                     const int32_t* row_offsets = nullptr) {
   const int row = static_cast<int>(blockIdx.x);
-  const int b = row / sequence_length;
-  const int s = row - b * sequence_length;
+  const int row_count = batch_size * sequence_length;
+  int b = row / sequence_length;
+  int s = row - b * sequence_length;
   if (b >= batch_size) {
     return;
   }
+  if (row_offsets != nullptr) dsa_prefill::LocateRow(row_offsets, row, b, s, sequence_length);
   // Rows past the active count of a batch-1 verify window are not computed (their selections are not produced),
   // so they are not validated either.
-  if (row >= dsa_prefill::ActiveRows(active_rows, batch_size * sequence_length)) {
+  if (row >= dsa_prefill::ActiveRows(active_rows, row_count)) {
     return;
   }
   if (row == 0 && key_scale != nullptr) {
@@ -331,7 +334,8 @@ __global__ void PrepareQueryKernel(const T* query,
                                    bool query_fp16 = false,
                                    bool rotary_fp32 = false,
                                    bool norm_fp32 = false,
-                                   const int64_t* active_rows = nullptr) {
+                                   const int64_t* active_rows = nullptr,
+                                   const int32_t* row_offsets = nullptr) {
   onnxruntime::cuda::GridLaunchDependents();
   const int block = static_cast<int>(blockIdx.x);
   if (block >= block_count) {
@@ -342,8 +346,9 @@ __global__ void PrepareQueryKernel(const T* query,
   if (row >= dsa_prefill::ActiveRows(active_rows, block_count / num_heads)) {
     return;
   }
-  const int b = row / sequence_length;
-  const int s = row - b * sequence_length;
+  int b = row / sequence_length;
+  int s = row - b * sequence_length;
+  if (row_offsets != nullptr) dsa_prefill::LocateRow(row_offsets, row, b, s, sequence_length);
   const int h = static_cast<int>(threadIdx.x);
 
   extern __shared__ unsigned char shared_bytes[];
@@ -448,7 +453,8 @@ __global__ void AppendKvKernel(const T* query,
                                const int32_t* page_table = nullptr,
                                int hot_capacity = 0,
                                bool rotary_fp32 = false,
-                               bool norm_fp32 = false) {
+                               bool norm_fp32 = false,
+                               const int32_t* row_offsets = nullptr) {
   onnxruntime::cuda::GridLaunchDependents();
   const int block = static_cast<int>(blockIdx.x);
   if (block >= block_count) {
@@ -461,8 +467,9 @@ __global__ void AppendKvKernel(const T* query,
   if (row >= dsa_prefill::ActiveRows(active_rows, block_count / kv_num_heads)) {
     return;
   }
-  const int b = row / sequence_length;
-  const int s = row - b * sequence_length;
+  int b = row / sequence_length;
+  int s = row - b * sequence_length;
+  if (row_offsets != nullptr) dsa_prefill::LocateRow(row_offsets, row, b, s, sequence_length);
   const int64_t destination_sequence_64 =
       static_cast<int64_t>(seqlens_k[b]) + 1 - sequence_length + s;
   if (destination_sequence_64 < 0 || destination_sequence_64 >= cache_capacity) {
@@ -2411,7 +2418,8 @@ Status ValidateDynamicSparseAttentionOnDevice(
     const float* value_scale,
     const int32_t* committed_length,
     int committed_length_stride,
-    const int64_t* active_rows) {
+    const int64_t* active_rows,
+    const int32_t* row_offsets) {
   const int64_t row_count =
       static_cast<int64_t>(parameters.batch_size) * parameters.sequence_length;
   const size_t validation_hash_entries = GetValidationHashEntries(parameters);
@@ -2444,7 +2452,7 @@ Status ValidateDynamicSparseAttentionOnDevice(
       parameters.selected_kv_source == DynamicSparseAttentionKvSource::kAuxiliary,
       validation_bitmap, validation_hash_entries, use_shared_hash_table, error_flag,
       key_scale, value_scale, parameters.kv_num_heads * parameters.head_size,
-      committed_length, committed_length_stride, active_rows);
+      committed_length, committed_length_stride, active_rows, row_offsets);
   CUDA_RETURN_IF_ERROR(cudaGetLastError());
 
   if (!copy_result_to_host) {
@@ -3985,7 +3993,7 @@ Status LaunchDynamicSparseAttention(
         parameters.rotary_interleaved, parameters.is_packed_qkv,
         parameters.qk_norm_epsilon, data.quantized_cache, data.fp16_cache,
         data.query_fp16, data.key_fp16, data.value_fp16, data.key_scale, data.value_scale,
-        data.active_rows, nullptr, nullptr, nullptr, 0, data.rotary_fp32, data.norm_fp32);
+        data.active_rows, nullptr, nullptr, nullptr, 0, data.rotary_fp32, data.norm_fp32, data.row_offsets);
     CUDA_RETURN_IF_ERROR(cudaGetLastError());
     onnxruntime::cuda::StreamLaunchOrder::NoteBarrier(stream);  // a plain launch
     append_is_last = true;
@@ -4148,7 +4156,7 @@ Status LaunchDynamicSparseAttention(
                     parameters.is_packed_qkv ? packed_stride : parameters.query_hidden_size,
                     parameters.rotary_dim, parameters.rotary_max_position, parameters.rotary_offset,
                     parameters.rotary_interleaved, parameters.qk_norm_epsilon,
-                    query_for_attn_fp16, data.query_fp16, data.rotary_fp32, data.norm_fp32, data.active_rows);
+                    query_for_attn_fp16, data.query_fp16, data.rotary_fp32, data.norm_fp32, data.active_rows, data.row_offsets);
     };
     CUDA_RETURN_IF_ERROR(prepare([&](auto... args) -> cudaError_t {
       if (append_is_last) {
@@ -4237,6 +4245,8 @@ Status LaunchDynamicSparseAttention(
       }
     }
   }
+  ORT_RETURN_IF(data.row_offsets != nullptr && !use_int8_tc_decode,
+                "DynamicSparseAttention: row_offsets need the tensor-core decode kernel over an INT8 cache.");
   bool use_fp16_tc_decode = false;
   bool use_fp16_tc_decode_tile32 = false;
   int fp16_tc_decode_resident_ctas = 0;
@@ -4366,7 +4376,7 @@ Status LaunchDynamicSparseAttention(
               data.key_scale, data.value_scale, query_for_attn_fp16, static_cast<const int32_t*>(attn_page_table),
               attn_kv_stride, reinterpret_cast<const int8_t*>(attn_fallback_key),
               reinterpret_cast<const int8_t*>(attn_fallback_value), static_cast<const __nv_bfloat16*>(nullptr),
-              dsa_prefill::InlineQPrepParams{}, data.active_rows, static_cast<const int32_t*>(nullptr), 0, 0);
+              dsa_prefill::InlineQPrepParams{}, data.active_rows, static_cast<const int32_t*>(nullptr), 0, 0, data.row_offsets);
         };
         if (use_int8_tc_decode_two_buffer) {
           CUDA_RETURN_IF_ERROR(attend(dsa_prefill::DynamicSparseAttentionInt8TcKernel<true, true>,

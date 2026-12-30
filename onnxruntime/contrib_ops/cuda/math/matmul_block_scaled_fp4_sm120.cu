@@ -172,6 +172,7 @@ constexpr int MultiplyStageBytes(int terms) { return kWeightStageBytes + terms *
 
 template <typename T, int Terms, bool SwiGlu>
 __global__ void __launch_bounds__(kThreads, 1) MultiplyKernel(const __grid_constant__ CUtensorMap weight_map, const KernelArgs p) {
+#if __CUDA_ARCH__ == 1200  // the routes need SM 12.0, and ptxas before CUDA 13.5 rejects this much shared memory for SM 12.1
   constexpr int kStages = MultiplyStages(Terms);
   constexpr int kStageBytes = MultiplyStageBytes(Terms);
   extern __shared__ __align__(128) uint8_t staging[];
@@ -276,6 +277,7 @@ __global__ void __launch_bounds__(kThreads, 1) MultiplyKernel(const __grid_const
     const int r = i / (kOutColumns / 8), c = i % (kOutColumns / 8) * 8, row = row_tile * kTileRows + r;
     if (row < p.m && c < columns) *reinterpret_cast<uint4*>(static_cast<uint16_t*>(p.out) + static_cast<size_t>(row) * width + first + c) = *reinterpret_cast<const uint4*>(tile + r * kOutColumns + c);
   }
+#endif
 }
 
 // ---- 2 to 64 rows, the verification of draft trees ----
@@ -346,6 +348,7 @@ constexpr int kTermActStages = 2;
 template <typename T, TermsMode Mode, int Terms, int RowTiles, int Splits>
 __global__ void __launch_bounds__(kThreads, 1) __cluster_dims__(Splits)
     TermsKernel(const __grid_constant__ CUtensorMap weight_map, const __grid_constant__ CUtensorMap scale_map, const TermsArgs p) {
+#if __CUDA_ARCH__ == 1200  // the routes need SM 12.0, and ptxas before CUDA 13.5 rejects this much shared memory for SM 12.1
   constexpr bool kGateUp = Mode == TermsMode::kGateUp, kDown = Mode == TermsMode::kDown;
   if constexpr (!kGateUp) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   constexpr int kStages = TermStages(RowTiles), kActStages = kTermActStages, kRows = 8 * RowTiles;
@@ -527,6 +530,7 @@ __global__ void __launch_bounds__(kThreads, 1) __cluster_dims__(Splits)
 #pragma unroll
     for (int r = 0; r < RowTiles; ++r) acc[r][0] = acc[r][1] = acc[r][2] = acc[r][3] = 0.f;
   }
+#endif
 }
 
 int StageCount(int k) { return k / (kStepValues * kStageSteps); }

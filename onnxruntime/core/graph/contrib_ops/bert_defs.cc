@@ -801,6 +801,12 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "the attention output is multiplied elementwise by sigmoid(output_gate) in float32 before rounding to T. "
                "CUDA only.",
                "T", OpSchema::Optional)
+        .Input(21, "row_offsets",
+               "Optional first row of every request among the batch * sequence rows, shape [batch + 1], starting at 0 and ending "
+               "at the number of rows. Requests of a decode step then may have different numbers of rows, from 1 to 8, and "
+               "seqlens_k counts the rows of its own request. Ignored for one request and for more than 8 rows per request. "
+               "Needs an INT8 cache and the tensor-core decode kernel. Absent: sequence rows each. CUDA only.",
+               "M", OpSchema::Optional)
         .Output(0, "output", "Attention output [batch, sequence, num_heads * head_size].", "T")
         .Output(1, "present_key", "Updated main key cache in BNSH layout.", "TCacheK", OpSchema::Optional)
         .Output(2, "present_value", "Updated main value cache in BNSH layout.", "TCacheV", OpSchema::Optional)
@@ -7311,6 +7317,12 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "32. An eager run rejects a malformed tree. A replayed CUDA graph gives it NaN outputs, keeps its past "
                "recurrent state and captures no transitions.",
                "TI", OpSchema::Optional)
+        .Input(16, "row_offsets",
+               "Optional first row of every request among the batch_size * sequence_length rows, shape (batch_size + 1), "
+               "starting at 0 and ending at the number of rows. Requests then may have different numbers of rows, from 1 to "
+               "8, and request b owns the rows row_offsets[b] to row_offsets[b + 1] - 1 of every input and of the output. "
+               "Ignored for one request and when sequence_length exceeds 8. Absent: sequence_length rows each.",
+               "TI", OpSchema::Optional)
         .Output(0, "output",
                 "Normalized and gated recurrence output, shape (batch_size, sequence_length, num_heads_v * head_size_v).",
                 "T")
@@ -7331,7 +7343,7 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .TypeConstraint("TS", {"tensor(float)"}, "The recurrent state, its updates and the gate parameters are float.")
         .TypeConstraint("TG", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
                         "Decay and beta are float or the element type of projected. Gate arithmetic is float.")
-        .TypeConstraint("TI", {"tensor(int32)"}, "Constrain the counts and tree_parent_ids to int32.")
+        .TypeConstraint("TI", {"tensor(int32)"}, "Constrain the counts, tree_parent_ids and row_offsets to int32.")
         .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
           propagateElemTypeFromInputToOutput(ctx, 0, 0);
           propagateElemTypeFromInputToOutput(ctx, 0, 1);

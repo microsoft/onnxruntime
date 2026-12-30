@@ -1137,12 +1137,17 @@ parent of every row of a speculative tree, -1 for the root, and starts with -2 w
         .Input(7, "conv_weight", "Shape (R * H, 1, kernel_size).", "T")
         .Input(8, "past_state", "Shape (batch, R * H, state_length). Zeros when absent.", "T", OpSchema::Optional)
         .Input(9, "tree_parent_ids", "Shape (batch * length).", "TI", OpSchema::Optional)
+        .Input(10, "row_offsets",
+               "Optional first row of every request among the batch * length rows, shape (batch + 1), starting at 0 and ending at "
+               "the number of rows. Requests then may have different numbers of rows, from 1 to state_update_capacity. Ignored "
+               "for one request and when length exceeds state_update_capacity. Absent: length rows each.",
+               "TI", OpSchema::Optional)
         .Output(0, "output", "Shape (batch, length, R * H).", "T")
         .Output(1, "present_state", "Shape (batch, R * H, state_length).", "T")
         .Output(2, "state_update", "Shape (batch, state_update_capacity, R * H).", "T", OpSchema::Optional)
         .TypeConstraint("T", {"tensor(bfloat16)", "tensor(float16)"}, "Constrain the data type to 16-bit floats.")
         .TypeConstraint("M", {"tensor(float)"}, "Constrain the scales to float.")
-        .TypeConstraint("TI", {"tensor(int32)"}, "Constrain the tree to 32-bit integers.")
+        .TypeConstraint("TI", {"tensor(int32)"}, "Constrain the tree and the row offsets to 32-bit integers.")
         .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
           const int outputs = static_cast<int>(ctx.getNumOutputs());
           for (int i = 0; i < outputs; ++i) propagateElemTypeFromInputToOutput(ctx, 0, i);

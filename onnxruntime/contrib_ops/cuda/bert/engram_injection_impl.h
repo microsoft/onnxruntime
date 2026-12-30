@@ -32,6 +32,7 @@ struct Args {
   const T* conv_weight;         // [branches * hidden, 1, kTaps]
   const T* past_state;          // [batch, branches * hidden, state_length] or null
   const int32_t* tree_parents;  // [batch * length] or null, for at most kMaxTreeRows rows
+  const int32_t* row_offsets;   // [batch + 1] or null: the first row of every request, for requests of different lengths
   T* output;                    // [batch, length, branches * hidden]
   T* present_state;             // [batch, branches * hidden, state_length]
   T* state_update;              // [batch, state_update_capacity, branches * hidden] or null
@@ -39,6 +40,7 @@ struct Args {
   T* gates;                     // scratch, [batch, length, branches]
   int batch;
   int length;
+  int max_length;  // rows of the longest request: length without row_offsets, else at most state_update_capacity
   int branches;
   int hidden;
   int dilation;

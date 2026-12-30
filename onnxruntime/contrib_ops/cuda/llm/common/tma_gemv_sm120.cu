@@ -136,7 +136,7 @@ struct Ops<__half> {
 template <WeightFormat F, typename T, int RowTiles, int Splits, int Stages>
 __global__ void __launch_bounds__(kWarps * 32, 2) __cluster_dims__(Splits)
     TmaGemvKernel(const __grid_constant__ CUtensorMap weight_map, const __grid_constant__ CUtensorMap scale_map, const KernelArgs p) {
-#if __CUDA_ARCH__ >= 1200
+#if __CUDA_ARCH__ == 1200  // the route needs SM 12.0, and ptxas before CUDA 13.5 rejects this much shared memory for SM 12.1
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   constexpr int kRows = 8 * RowTiles;
   extern __shared__ __align__(128) uint8_t staging[];

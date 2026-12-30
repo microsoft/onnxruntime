@@ -141,6 +141,7 @@ Status GatedDeltaNetMixer<T>::ComputeInternal(OpKernelContext* context) const {
   const Tensor* pending_state = optional_input(13);
   const Tensor* pending_count = optional_input(14);
   const Tensor* tree_parent_ids = optional_input(15);
+  const Tensor* row_offsets = optional_input(16);
 
   ORT_RETURN_IF_NOT((state_update_capacity_ > 0) == (capture_count != nullptr),
                     "capture_count must be present exactly when state_update_capacity is positive");
@@ -213,6 +214,12 @@ Status GatedDeltaNetMixer<T>::ComputeInternal(OpKernelContext* context) const {
   ORT_RETURN_IF_NOT(capture_count == nullptr || capture_count->Shape() == TensorShape({batch}),
                     "capture_count must be [batch]");
 
+  // Requests of different lengths: only a decode step has them. A request keeps the whole captured window within the capacity.
+  if (row_offsets != nullptr) {
+    ORT_RETURN_IF_NOT(row_offsets->Shape() == TensorShape({static_cast<int64_t>(batch) + 1}), "row_offsets must be [batch + 1]");
+    if (batch == 1 || seq_len > mixer::kMaxTokens) row_offsets = nullptr;  // one request, or a prompt: all have seq_len rows
+  }
+
   if (pending_count != nullptr) {
     ORT_RETURN_IF_NOT(pending_conv->Shape() == TensorShape({batch, state_update_capacity_, conv_channels}),
                       "pending_conv_state_update must be [batch, state_update_capacity, conv_channels]");
@@ -231,7 +238,9 @@ Status GatedDeltaNetMixer<T>::ComputeInternal(OpKernelContext* context) const {
                       "tree_parent_ids must be [batch * sequence_length]");
     bool has_tree_rows = true;
     ORT_RETURN_IF_ERROR(ValidateTreeParentIdsCuda(Stream(context), "GatedDeltaNetMixer",
-                                                  tree_parent_ids->Data<int32_t>(), nullptr, batch, tokens, seq_len,
+                                                  tree_parent_ids->Data<int32_t>(),
+                                                  row_offsets != nullptr ? row_offsets->Data<int32_t>() : nullptr, batch, tokens,
+                                                  row_offsets != nullptr ? 0 : seq_len,
                                                   &has_tree_rows));
     if (!has_tree_rows) tree_parent_ids = nullptr;
   }
@@ -325,12 +334,14 @@ Status GatedDeltaNetMixer<T>::ComputeInternal(OpKernelContext* context) const {
   }
   if (!aligned || (!prompt_kernel && !mixer::SupportsFused(batch, seq_len, num_heads_qk, num_heads_v, head_size_qk,
                                                            head_size_v, kernel_size, state_length, sizeof(T)))) {
+    ORT_RETURN_IF(row_offsets != nullptr, "GatedDeltaNetMixer: row_offsets need the fused decode kernel");
     return ComputeUnfused(context, layout);
   }
 
   if constexpr (sizeof(T) == 2) {
     typedef typename OrtToCudaType<T>::type CudaT;
     if (!prompt_kernel && !mixer::FusedKernelAvailable<CudaT>(GetDeviceProp().major)) {
+      ORT_RETURN_IF(row_offsets != nullptr, "GatedDeltaNetMixer: row_offsets need the fused decode kernel (sm_90 or later)");
       return ComputeUnfused(context, layout);
     }
     ORT_RETURN_IF_ERROR(CheckPendingUpdates(pending_conv, pending_state, conv_update, capsule));
@@ -364,6 +375,7 @@ Status GatedDeltaNetMixer<T>::ComputeInternal(OpKernelContext* context) const {
     p.norm_weight = reinterpret_cast<const CudaT*>(norm_weight->Data<T>());
     p.active_rows = active_rows;
     p.tree_parent_ids = layout.tree_parent_ids;
+    p.row_offsets = row_offsets != nullptr ? row_offsets->Data<int32_t>() : nullptr;
     p.output = reinterpret_cast<CudaT*>(output->MutableData<T>());
     p.projected_stride = projected_width;
     p.z_stride = layout.z_stride;

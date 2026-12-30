@@ -246,8 +246,8 @@ __device__ __forceinline__ float ConvOnPath(const ConvChannel<T>& c, const float
 // Writes the channel's present state, which ends with its last state_length active inputs, and its compact state update.
 template <typename T>
 __device__ __forceinline__ void StoreConvState(const Params<T>& p, int b, int conv_channels, int ch,
-                                               const ConvChannel<T>& c, const T (&x_raw)[kMaxTokens], int eff_len,
-                                               bool deferred) {
+                                               const ConvChannel<T>& c, const T (&x_raw)[kMaxTokens], int seq_len,
+                                               int eff_len, bool deferred) {
   const int64_t row = (static_cast<int64_t>(b) * conv_channels + ch) * p.state_length;
   T* present = p.present_conv + row;
   // Position pos holds history entry pos + advance, or an input past the end of the history. A deferred request keeps
@@ -264,7 +264,7 @@ __device__ __forceinline__ void StoreConvState(const Params<T>& p, int b, int co
     for (int t = 0; t < kMaxTokens; ++t) {
       if (t < p.capacity) {
         p.conv_update[(static_cast<int64_t>(b) * p.capacity + t) * conv_channels + ch] =
-            t < p.seq_len ? x_raw[t] : from_float<T>(0.0f);
+            t < seq_len ? x_raw[t] : from_float<T>(0.0f);
       }
     }
   }
@@ -363,7 +363,8 @@ __global__ void __launch_bounds__(Layout<kGroups>::kThreads) __cluster_dims__(kG
   const int group_size = p.num_heads_v / p.num_heads_qk;
   const int hk = hv / group_size;
   const bool first_of_key_head = hv == hk * group_size;
-  const int seq_len = p.seq_len;
+  const int64_t token0 = p.row_offsets != nullptr ? p.row_offsets[b] : static_cast<int64_t>(b) * p.seq_len;
+  const int seq_len = p.row_offsets != nullptr ? max(0, min(p.row_offsets[b + 1] - p.row_offsets[b], kMaxTokens)) : p.seq_len;
   const int key_width = p.num_heads_qk * kHeadSize;
   const int conv_channels = 2 * key_width + p.num_heads_v * kHeadSize;
   // Recurrence warp w carries local columns w * kColGroups + lane / kLanesPerCol + c * kColStride.
@@ -404,7 +405,7 @@ __global__ void __launch_bounds__(Layout<kGroups>::kThreads) __cluster_dims__(kG
     int32_t parent[kMaxTokens];
 #pragma unroll
     for (int t = 0; t < kMaxTokens; ++t) {
-      parent[t] = t < seq_len ? p.tree_parent_ids[static_cast<int64_t>(b) * seq_len + t] : 0;
+      parent[t] = t < seq_len ? p.tree_parent_ids[token0 + t] : 0;
     }
     const bool linear = parent[0] == tree_verify::kLinearRowSentinel;
 #pragma unroll
@@ -486,7 +487,6 @@ __global__ void __launch_bounds__(Layout<kGroups>::kThreads) __cluster_dims__(kG
 
   // Issue every load of the producers' outputs before any of them is used. The convolution outputs and compact
   // conv_update cover the whole window, while present_conv and the recurrence advance only by run_len.
-  const int64_t token0 = static_cast<int64_t>(b) * seq_len;
   T raw[kConvSlots][kMaxTokens];
 #pragma unroll
   for (int slot = 0; slot < kConvSlots; ++slot) {
@@ -566,7 +566,7 @@ __global__ void __launch_bounds__(Layout<kGroups>::kThreads) __cluster_dims__(kG
         }
       }
     }
-    if (writes_state[slot]) StoreConvState(p, b, conv_channels, ch[slot], conv[slot], raw[slot], run_len, deferred);
+    if (writes_state[slot]) StoreConvState(p, b, conv_channels, ch[slot], conv[slot], raw[slot], seq_len, run_len, deferred);
   }
   __syncthreads();
 

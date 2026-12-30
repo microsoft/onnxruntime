@@ -52,6 +52,9 @@ struct Params {
   bool early_loads = false;
   // [B * S] or null: the parents of the rows of speculative trees (see the op); -2 in every row of a linear request.
   const int32_t* tree_parent_ids = nullptr;
+  // [B + 1] or null: the first row of every request among the B * S rows, so that requests may have different numbers of
+  // rows. Null: S rows each. Only the fused decode kernel takes it, with at most kMaxTokens rows per request.
+  const int32_t* row_offsets = nullptr;
   // Device scalar with the number of leading rows a batch-1 verify window computes (see GatedDeltaNet); null otherwise.
   const int64_t* active_rows = nullptr;
   T* output = nullptr;  // [B, S, Hv * Dv]

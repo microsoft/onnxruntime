@@ -709,6 +709,7 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
   const Tensor* key_scale = context->InputCount() > 18 ? context->Input<Tensor>(18) : nullptr;
   const Tensor* value_scale = context->InputCount() > 19 ? context->Input<Tensor>(19) : nullptr;
   const Tensor* output_gate = context->InputCount() > 20 ? context->Input<Tensor>(20) : nullptr;
+  const Tensor* row_offsets = context->InputCount() > 21 ? context->Input<Tensor>(21) : nullptr;
   const bool dynamic_kv = dynamic_kv_mode_ != DsaDynamicKvMode::kNone;
   const bool quantized_cache = !dynamic_kv && past_key != nullptr && past_key->IsDataType<int8_t>();
   // Without past inputs, the schema infers the present cache type from query.
@@ -951,6 +952,12 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
   data.present_key = reinterpret_cast<CudaT*>(key_cache);
   data.present_value = reinterpret_cast<CudaT*>(value_cache);
   data.output = reinterpret_cast<CudaT*>(output->MutableData<T>());
+  if (row_offsets != nullptr) {
+    ORT_RETURN_IF_NOT(row_offsets->Shape() == TensorShape({static_cast<int64_t>(parameters.batch_size) + 1}),
+                      "DynamicSparseAttention: row_offsets must have shape (batch_size + 1).");
+    // One request, or prompts: every request has sequence_length rows.
+    if (parameters.batch_size > 1 && parameters.sequence_length <= 8) data.row_offsets = row_offsets->Data<int32_t>();
+  }
   // A batch-1 verify window only needs the rows the MoE offload computes (see DynamicSparseAttentionData). The QSA
   // indexer skips the same rows under the same switch, so their selections are never read.
   static const bool use_active_rows = ParseEnvironmentVariableWithDefault<int>("ORT_QSA_ACTIVE_ROWS", 1) != 0;
@@ -1058,7 +1065,7 @@ Status DynamicSparseAttention<T>::ComputeInternal(OpKernelContext* context) cons
         data.position_ids, parameters, validation_error, validation_workspace.get(),
         GetDeviceProp().sharedMemPerBlock, strict_validation_, data.key_scale, data.value_scale,
         committed_length == nullptr ? nullptr : committed_length->Data<int32_t>(),
-        committed_length_stride, data.active_rows));
+        committed_length_stride, data.active_rows, data.row_offsets));
   }
 
   const bool initialize_key_cache = data.past_key != data.present_key;

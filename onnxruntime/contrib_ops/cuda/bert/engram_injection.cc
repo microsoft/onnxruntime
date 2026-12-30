@@ -68,6 +68,7 @@ Status EngramInjection<T>::ComputeInternal(OpKernelContext* context) const {
   const Tensor* conv_weight = context->Input<Tensor>(7);
   const Tensor* past_state = context->InputCount() > 8 ? context->Input<Tensor>(8) : nullptr;
   const Tensor* tree_parents = context->InputCount() > 9 ? context->Input<Tensor>(9) : nullptr;
+  const Tensor* row_offsets = context->InputCount() > 10 ? context->Input<Tensor>(10) : nullptr;
 
   const TensorShape& shape = streams->Shape();
   ORT_RETURN_IF_NOT(shape.NumDimensions() == 3, "streams must have rank 3");
@@ -98,6 +99,11 @@ Status EngramInjection<T>::ComputeInternal(OpKernelContext* context) const {
                     "past_state must have shape (batch, num_branches * H, state_length)");
   ORT_RETURN_IF_NOT(tree_parents == nullptr || tree_parents->Shape() == TensorShape({batch * length}),
                     "tree_parent_ids must have shape (batch * length)");
+  if (row_offsets != nullptr) {
+    ORT_RETURN_IF_NOT(row_offsets->Shape() == TensorShape({batch + 1}), "row_offsets must have shape (batch + 1)");
+    // One request, or prompts: every request has `length` rows.
+    if (batch == 1 || length > state_update_capacity_) row_offsets = nullptr;
+  }
   // As in CausalConvWithState: a longer step is a prompt chunk, never a tree.
   if (length > engram::kMaxTreeRows) tree_parents = nullptr;
 
@@ -125,6 +131,7 @@ Status EngramInjection<T>::ComputeInternal(OpKernelContext* context) const {
   args.conv_weight = data(conv_weight);
   args.past_state = data(past_state);
   args.tree_parents = tree_parents != nullptr ? tree_parents->Data<int32_t>() : nullptr;
+  args.row_offsets = row_offsets != nullptr ? row_offsets->Data<int32_t>() : nullptr;
   args.output = mutable_data(output);
   args.present_state = mutable_data(present_state);
   args.state_update = mutable_data(state_update);
@@ -132,6 +139,7 @@ Status EngramInjection<T>::ComputeInternal(OpKernelContext* context) const {
   args.gates = args.normed + rows * static_cast<size_t>(channels);
   args.batch = narrow<int>(batch);
   args.length = narrow<int>(length);
+  args.max_length = row_offsets != nullptr ? narrow<int>(state_update_capacity_) : args.length;
   args.branches = narrow<int>(num_branches_);
   args.hidden = narrow<int>(hidden);
   args.dilation = narrow<int>(dilation_);

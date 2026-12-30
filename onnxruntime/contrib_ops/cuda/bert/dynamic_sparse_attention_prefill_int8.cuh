@@ -363,7 +363,8 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
     const int64_t* __restrict__ active_rows = nullptr,
     const int32_t* __restrict__ union_tile_counts = nullptr,
     int union_tile_stride_ints = 0,
-    int union_tiles_per_batch = 0) {
+    int union_tiles_per_batch = 0,
+    const int32_t* __restrict__ row_offsets = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   // The merge of the splits is launched behind this kernel and waits for it.
   if constexpr (kSplitK) onnxruntime::cuda::GridLaunchDependents();
@@ -400,8 +401,11 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
     }
   }
   const int kv_head = blockIdx.y;
-  const int batch = row / sequence_length;
-  const int s = row - batch * sequence_length;
+  int batch = row / sequence_length;
+  int s = row - batch * sequence_length;
+  if constexpr (kSplitK) {
+    if (row_offsets != nullptr) LocateRow(row_offsets, row, batch, s, sequence_length);
+  }
   if constexpr (!kSplitK) {
     if (union_tile_counts != nullptr) {
       const int tile_idx = batch * union_tiles_per_batch + (s >> 3);
@@ -1157,6 +1161,7 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
   (void)kv_stride_capacity;
   (void)fallback_key;
   (void)fallback_value;
+  (void)row_offsets;
 #endif
 }
 
