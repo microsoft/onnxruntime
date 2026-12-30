@@ -27,11 +27,15 @@
 #include <utility>
 #include <vector>
 
+#include <gsl/gsl>
+
 #include "gtest/gtest.h"
 
 #include "contrib_ops/cpu/sparse/packed_sparse_attention_indexer_common.h"
+#include "core/common/logging/logging.h"
 #include "core/graph/constants.h"
 #include "core/graph/model.h"
+#include "test/common/cuda_op_test_utils.h"
 #include "test/common/tensor_op_test_utils.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/test_environment.h"
@@ -1449,20 +1453,35 @@ QsaPackedProblem MakeQsaTwoPassPrefillProblem(int tokens, int past_blocks, int s
   return problem;
 }
 
-// Whether this build and device select the blocks of a long prompt chunk in two passes. Only that emits them in block
-// order: the later blocks have the higher scores here.
+// Whether this build and device have the two-pass selection, the default for a long prompt chunk.
 bool HasQsaTwoPassPrefill() {
-  QsaPackedProblem problem = MakeQsaTwoPassPrefillProblem(65, 1000, 1024);
-  problem.verify = false;
-  std::fill(problem.query.begin(), problem.query.end(), 1.0f);
-  for (size_t i = 0; i < problem.past_key_state.size(); ++i) {
-    problem.past_key_state[i] = static_cast<float>(i / problem.head_size) / 1024.0f;
+#ifdef HAS_SM80_OR_LATER
+  return HasCudaEnvironment(800);
+#else
+  return false;
+#endif
+}
+
+// Runs a prompt chunk and checks that the operator selects its blocks in two passes.
+template <typename T, typename TState>
+void RunQsaPrefillTest(QsaPackedProblem problem) {
+  const logging::Severity severity = logging::LoggingManager::DefaultLogger().GetSeverity();
+  std::string log;
+  {
+    testing::internal::CaptureStderr();
+    logging::LoggingManager::SetDefaultLoggerSeverity(logging::Severity::kVERBOSE);
+    const auto restore = gsl::finally([&]() {
+      logging::LoggingManager::SetDefaultLoggerSeverity(severity);
+      log = testing::internal::GetCapturedStderr();
+    });
+    RunQsaPackedTest<T, TState>(2.0e-2f, std::move(problem), ProviderKind::Cuda);
   }
-  const int capacity = problem.Capacity();
-  QsaPackedResult result;
-  RunQsaPackedTest<BFloat16, float>(0.0f, std::move(problem), ProviderKind::Cuda, &result);
-  const std::vector<int32_t>& indices = result.selected_indices;
-  return !indices.empty() && std::is_sorted(indices.end() - capacity, indices.end() - capacity + 4 * 128);
+#ifdef ORT_UNIT_TEST_HAS_CUDA_PLUGIN_EP
+  // The logger of a plugin EP keeps the severity that the process started with.
+  if (severity != logging::Severity::kVERBOSE) return;
+#endif
+  EXPECT_NE(log.find("PackedSparseAttentionIndexer: using the two-pass prompt selection"), std::string::npos)
+      << "The operator did not select the blocks in two passes.";
 }
 
 // The two-pass selection scores the blocks in FP16 and those near the threshold again in FP32. It must select what the
@@ -1497,7 +1516,7 @@ TEST(PackedSparseAttentionIndexerTest, QsaTwoPassPrefillSelectsLikeExactScores) 
                     problem.past_key_state.begin() + (block + copy) * width);
       }
     }
-    RunQsaPackedTest<BFloat16, float>(2.0e-2f, std::move(problem), ProviderKind::Cuda);
+    RunQsaPrefillTest<BFloat16, float>(std::move(problem));
     if (::testing::Test::HasFatalFailure() || ::testing::Test::IsSkipped()) return;
   }
 }
@@ -1536,7 +1555,7 @@ TEST(PackedSparseAttentionIndexerTest, QsaTwoPassPrefillEstimatesThreshold) {
       std::fill_n(problem.past_key_state.begin() + static_cast<size_t>(block) * problem.head_size, problem.head_size,
                   value);
     }
-    RunQsaPackedTest<BFloat16, float>(2.0e-2f, std::move(problem), ProviderKind::Cuda);
+    RunQsaPrefillTest<BFloat16, float>(std::move(problem));
     if (::testing::Test::HasFatalFailure() || ::testing::Test::IsSkipped()) return;
   }
 }
@@ -1562,7 +1581,7 @@ TEST(PackedSparseAttentionIndexerTest, QsaTwoPassPrefillAllowsForSubnormalQuerie
   // The new blocks have a score of 0.
   std::fill(problem.key.begin(), problem.key.end(), -1.0f);
   std::fill(problem.past_kv_buffer.begin(), problem.past_kv_buffer.end(), -1.0f);
-  RunQsaPackedTest<BFloat16, float>(2.0e-2f, std::move(problem), ProviderKind::Cuda);
+  RunQsaPrefillTest<BFloat16, float>(std::move(problem));
 }
 
 // A key that overflows FP16 leaves the selection to the exact kernels, also when NaN and finite keys follow it.
@@ -1581,7 +1600,7 @@ TEST(PackedSparseAttentionIndexerTest, QsaTwoPassPrefillFallsBackForOverflowingK
   for (int d = 0; d < problem.head_size; ++d) {
     problem.past_key_state[static_cast<size_t>(5) * problem.head_size + d] = d % 2 == 0 ? 2.0e5f : -1.0e5f;
   }
-  RunQsaPackedTest<BFloat16, float>(2.0e-2f, std::move(problem), ProviderKind::Cuda);
+  RunQsaPrefillTest<BFloat16, float>(std::move(problem));
 }
 
 // BF16 ragged prefill (batch 1, more than 64 tokens), the configuration of the opt-in BF16 tensor-core scorer

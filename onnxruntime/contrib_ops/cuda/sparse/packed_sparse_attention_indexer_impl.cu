@@ -3292,6 +3292,7 @@ Status LaunchQsaPackedSparseAttentionIndexerImpl(
             present_state_lengths, overflow_flags, block_scores, params);
       }
     } else if (UseTwoPassQsaPrefill(params)) {
+      LOGS_DEFAULT(VERBOSE) << "PackedSparseAttentionIndexer: using the two-pass prompt selection";
       float* max_key_norm = block_scores + static_cast<int64_t>(params.total_tokens) * params.state_capacity;
       int32_t* exact_rows = reinterpret_cast<int32_t*>(max_key_norm) + 1;
       CUDA_RETURN_IF_ERROR(cudaMemsetAsync(max_key_norm, 0, sizeof(float), stream));
