@@ -18,6 +18,7 @@
 #include "test/util/include/default_providers.h"
 #include "test/util/include/test_environment.h"
 #if defined(USE_WEBGPU) && !defined(ORT_MINIMAL_BUILD) && !defined(ENABLE_TRAINING_CORE)
+#include "core/session/IOBinding.h"
 #include "test/util/include/file_util.h"
 #include "test/util/include/inference_session_wrapper.h"
 #include "test/util/include/test_utils.h"
@@ -214,6 +215,58 @@ TEST(LayerNorm_WebGPU, SkipSimplifiedLayerNormResidualChain) {
   ASSERT_EQ(actual.size(), expected.size());
   for (size_t i = 0; i < expected.size(); ++i) {
     VerifyOutput(builder.output_names_[i], expected[i].Get<Tensor>(), actual[i].Get<Tensor>(), 1e-5f);
+  }
+}
+
+TEST(LayerNorm_WebGPU, SkipSimplifiedLayerNormRejectsBroadcastSkipAlias) {
+  auto ep = DefaultWebGpuExecutionProvider();
+  if (!ep) {
+    GTEST_SKIP() << "WebGPU execution provider is not available.";
+  }
+  const auto device = ep->GetDevice();
+  Model model("SkipRMSNorm", false, ModelMetaData(), PathString(), IOnnxRuntimeOpSchemaRegistryList(),
+              {{kOnnxDomain, 17}, {kMSDomain, 1}}, {}, DefaultLoggingManager().DefaultLogger());
+  ModelTestBuilder builder(model.MainGraph());
+  auto* x = builder.MakeInput<float>({2, 1, 8}, std::vector<float>(16, 0.0f));
+  auto* skip = builder.MakeInput<float>({1, 1, 8}, {1, -1, 1, -1, 1, -1, 1, -1});
+  auto* gamma = builder.MakeInitializer<float>({8}, std::vector<float>(8, 1.0f));
+  auto* y = builder.MakeOutput();
+  builder.AddNode("SkipSimplifiedLayerNormalization", {x, skip, gamma}, {y}, kMSDomain)
+      .AddAttribute("epsilon", 0.0f);
+  builder.SetGraphOutputs();
+  ASSERT_STATUS_OK(model.MainGraph().Resolve());
+  const auto data = model.ToProto().SerializeAsString();
+  SessionOptions options;
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  InferenceSessionWrapper session(options, GetEnvironment());
+  ASSERT_STATUS_OK(session.RegisterExecutionProvider(std::move(ep)));
+  ASSERT_STATUS_OK(session.Load(data.data(), static_cast<int>(data.size())));
+  ASSERT_STATUS_OK(session.Initialize());
+
+  // Bind a one-row skip view of the two-row output allocation.
+  const auto allocator = session.GetSessionState().GetAllocator(device);
+  ASSERT_NE(allocator, nullptr);
+  OrtValue output, skip_view;
+  const auto& source = builder.feeds_.at(skip->Name()).Get<Tensor>();
+  Tensor::InitOrtValue(source.DataType(), {2, 1, 8}, allocator, output);
+  auto& storage = *output.GetMutable<Tensor>();
+  Tensor::InitOrtValue(source.DataType(), source.Shape(), storage.MutableDataRaw(), storage.Location(), skip_view);
+  ASSERT_STATUS_OK(session.GetDataTransferManager().CopyTensor(source, *skip_view.GetMutable<Tensor>()));
+  std::unique_ptr<IOBinding> binding;
+  ASSERT_STATUS_OK(session.NewIOBinding(&binding));
+  ASSERT_STATUS_OK(binding->BindInput(x->Name(), builder.feeds_.at(x->Name())));
+  ASSERT_STATUS_OK(binding->BindInput(skip->Name(), skip_view));
+  ASSERT_STATUS_OK(binding->BindOutput(y->Name(), output));
+  const auto status = session.Run(RunOptions{}, *binding);
+  ASSERT_EQ(status.Code(), common::FAIL) << status.ErrorMessage();
+  EXPECT_NE(status.ErrorMessage().find("broadcast skip"), std::string::npos) << status.ErrorMessage();
+
+  // A separate output must still read the original skip row twice.
+  ASSERT_STATUS_OK(binding->BindOutput(y->Name()));
+  ASSERT_STATUS_OK(session.Run(RunOptions{}, *binding));
+  const auto& result = binding->GetOutputs()[0].Get<Tensor>();
+  for (int i = 0; i < 16; ++i) {
+    EXPECT_NEAR(result.Data<float>()[i], source.Data<float>()[i % 8], 1e-5f);
   }
 }
 

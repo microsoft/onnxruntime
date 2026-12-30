@@ -100,7 +100,7 @@ Status SkipLayerNormProgram::GenerateShaderCode(ShaderHelper& shader) const {
     // writing the same values to both outputs before normalization.
     const auto& sums = input_skip_bias_sum ? *input_skip_bias_sum : output;
     const int components = x.NumComponents();
-    // The planner can reuse skip only if its shape matches the output (no broadcasting).
+    // In-place skip access is one-to-one. Only a separate skip can broadcast.
     const char* skip_offset = reuse_skip_ ? "offset + i" : "(offset + i) % (uniforms.skip_size / uniforms.components)";
 
     // Each workgroup row reduces independently. Inactive rows in the last workgroup or a
@@ -235,6 +235,10 @@ Status RunSkipLayerNormProgram(ComputeContext& context,
   const bool reuse_skip = skip->DataRaw() == output->DataRaw();
   ORT_RETURN_IF((reuse_input || reuse_skip) && x->DataRaw() == skip->DataRaw(),
                 "SkipLayerNorm cannot write in place when input and skip share a WebGPU buffer.");
+  // I/O binding can alias different views of one buffer. Other rows still need the broadcast values.
+  ORT_RETURN_IF(reuse_skip && skip->Shape().Size() != output->Shape().Size(),
+                "SkipLayerNorm cannot overwrite a broadcast skip buffer. Bind a separate output.");
+
   // The single-row split rereads the entire row in each workgroup. In-place writes
   // would race those reads, so use the row-local reduction when either input is reused.
   const bool split_hidden_dim = hidden_size % 512 == 0 && norm_count == 1 && !reuse_input && !reuse_skip;
