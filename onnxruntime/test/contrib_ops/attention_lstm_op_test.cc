@@ -586,8 +586,8 @@ TEST(AttnLSTMTest, BidirectionLstmWithBahdanauAM2BatchShortenSeqLen) {
 }
 
 TEST(AttnLSTMTest, RejectsMemorySizeAboveIntMax) {
-  // batch_size * max_memory_step = 4 * (2^30 + 1) does not fit in int; memory_depth = 0 keeps M empty.
-  constexpr int64_t batch_size = 4;
+  // num_batches * max_memory_step = 4 * (2^30 + 1) does not fit in int; memory_depth = 0 keeps M empty.
+  constexpr int64_t num_batches = 4;
   constexpr int64_t max_memory_step = (int64_t{1} << 30) + 1;
 
   OpTester test("AttnLSTM", 1, onnxruntime::kMSDomain);
@@ -596,7 +596,7 @@ TEST(AttnLSTMTest, RejectsMemorySizeAboveIntMax) {
   test.AddAttribute<std::string>("direction", "forward");
   test.AddAttribute<int64_t>("hidden_size", 1);
 
-  test.AddInput<float>("X", {1, batch_size, 1}, {1.0f, 1.0f, 1.0f, 1.0f});
+  test.AddInput<float>("X", {1, num_batches, 1}, {1.0f, 1.0f, 1.0f, 1.0f});
   test.AddInput<float>("W", {1, 4, 2}, std::vector<float>(8, 0.1f));
   test.AddInput<float>("R", {1, 4, 1}, std::vector<float>(4, 0.1f));
   test.AddOptionalInputEdge<float>();  // B
@@ -607,12 +607,12 @@ TEST(AttnLSTMTest, RejectsMemorySizeAboveIntMax) {
   test.AddInput<float>("QW", {1, 1, 1}, {0.1f});
   test.AddInput<float>("MW", {1, 0, 1}, {});
   test.AddInput<float>("V", {1, 1}, {0.1f});
-  test.AddInput<float>("M", {batch_size, max_memory_step, 0}, {});
+  test.AddInput<float>("M", {num_batches, max_memory_step, 0}, {});
   test.AddOptionalInputEdge<int>();  // memory_seq_lens
   test.AddInput<float>("AW", {1, 1, 1}, {0.1f});
 
   test.AddOptionalOutputEdge<float>();  // Y
-  test.AddOutput<float>("Y_h", {1, batch_size, 1}, {0.0f, 0.0f, 0.0f, 0.0f});
+  test.AddOutput<float>("Y_h", {1, num_batches, 1}, {0.0f, 0.0f, 0.0f, 0.0f});
 
   test.Run(OpTester::ExpectResult::kExpectFailure, "Attention memory size is too large");
 }
