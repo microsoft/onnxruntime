@@ -655,6 +655,12 @@ void MakeRandomCase(int64_t m, int64_t n, int64_t k, std::vector<uint8_t>& b, st
   }
 }
 
+std::vector<float> ToFloats(const std::vector<double>& values) {
+  std::vector<float> floats(values.size());
+  std::transform(values.begin(), values.end(), floats.begin(), [](double x) { return static_cast<float>(x); });
+  return floats;
+}
+
 // The codes of B in the order of weight_prepacked = 1, field by field as the operator schema describes it.
 std::vector<uint8_t> PrepackCodes(const std::vector<uint8_t>& b, int64_t n, int64_t k) {
   std::vector<uint8_t> packed(b.size(), 0);
@@ -688,7 +694,7 @@ TEST(MatMulBlockQuantizedFp4WeightOpTest, DecodeRows) {
       std::vector<float> a;
       std::vector<double> product;
       MakeRandomCase(m, n, k, b, weight_scale, a, product, kGlobalScale, /*negative_scales=*/true);
-      const std::vector<float> expected(product.begin(), product.end());
+      const std::vector<float> expected = ToFloats(product);
 
       OpTester test("MatMulBlockQuantizedFp4Weight", 1, onnxruntime::kMSDomain);
       if (fp16) {
@@ -734,7 +740,7 @@ TEST(MatMulBlockQuantizedFp4WeightOpTest, PrepackedWeights) {
       std::vector<float> a;
       std::vector<double> product;
       MakeRandomCase(m, n, k, b, weight_scale, a, product, kGlobalScale);
-      std::vector<float> expected(product.begin(), product.end());
+      std::vector<float> expected = ToFloats(product);
       const std::vector<float> bias(n, 1.5f);
       if (variant == kBf16Bias) {
         for (float& y : expected) y += 1.5f;
