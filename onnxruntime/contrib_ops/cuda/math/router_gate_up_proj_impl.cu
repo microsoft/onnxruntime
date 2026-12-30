@@ -256,7 +256,7 @@ bool RouterGateUpProjUsesFusedKernel(int sm_major, int64_t rows, int64_t k, int6
   constexpr int64_t kMaxDim = std::numeric_limits<int>::max() / 2;
   // The kernel loads W as uint4/uint32_t and X as uint32_t; every offset it adds is a multiple of that width.
   const bool aligned = (reinterpret_cast<uintptr_t>(x) % 4 == 0) && (reinterpret_cast<uintptr_t>(w) % 16 == 0);
-  if (!aligned || rows < 1 || rows > router_gate_up::kMaxRows || k > kMaxDim || router > kMaxDim || inter > kMaxDim) {
+  if (!aligned || rows < 1 || rows > router_gate_up::kMaxGroupedRows || k > kMaxDim || router > kMaxDim || inter > kMaxDim) {
     return false;
   }
   if (sm_major >= 9 &&

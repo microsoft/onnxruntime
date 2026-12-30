@@ -3047,11 +3047,11 @@ __global__ void __launch_bounds__(kThreads, 2)
   constexpr int kBranches = 4;
   constexpr int kLen = kHidden / kSplitPieces;
   constexpr int kVecs = kLen / 8;
-  constexpr int kRowGroups = kThreads / kVecs;     // rows that one pass of the block covers
-  constexpr int kItems = kRows / kRowGroups;       // 16-byte vectors per thread
-  constexpr int kKIters = kLen / 128;              // 128 K rows (8 warps x 16) per MMA step
+  constexpr int kRowGroups = kThreads / kVecs;  // rows that one pass of the block covers
+  constexpr int kItems = kRows / kRowGroups;    // 16-byte vectors per thread
+  constexpr int kKIters = kLen / 128;           // 128 K rows (8 warps x 16) per MMA step
   constexpr int kColBlock = 32;
-  constexpr int kColBlocks = kRank / kColBlock;    // blockIdx.x == kColBlocks computes the inject columns
+  constexpr int kColBlocks = kRank / kColBlock;  // blockIdx.x == kColBlocks computes the inject columns
   constexpr int kStride = HcSplitPartialStride(kRank);
   constexpr int64_t K = static_cast<int64_t>(kBranches) * kHidden;
   static_assert(kLen % 128 == 0 && kVecs >= 32 && kThreads % kVecs == 0 && kRows % kRowGroups == 0, "unsupported slice");
@@ -3327,7 +3327,8 @@ __global__ void __launch_bounds__(kThreads, 2)
   const uint32_t norm_bits = __ldg(reinterpret_cast<const uint32_t*>(norm_w + static_cast<int64_t>(b_ep) * kHidden + h0) + pair_ep);
   const float inv = __ldcg(inv_rms_in + r_ep * kBranches + b_ep);
   const uint32_t x_bits = __ldcg(reinterpret_cast<const uint32_t*>(streams + static_cast<int64_t>(r_ep) * K +
-                                                                   static_cast<int64_t>(b_ep) * kHidden + h0) + pair_ep);
+                                                                   static_cast<int64_t>(b_ep) * kHidden + h0) +
+                                 pair_ep);
   for (int i = tid; i < kRows * kRank / 8; i += kThreads) {
     reinterpret_cast<uint4*>(sf)[i] = __ldcg(reinterpret_cast<const uint4*>(activated) + i);
   }
@@ -3417,9 +3418,11 @@ Status LaunchFusedSplitHc8(cudaStream_t stream, const HyperConnectionLowRankMixT
 // (hidden, rank) = (2560, 320) or (2048, 256) (BF16). Combines hc8's -50% weight DRAM traffic & VRAM footprint with
 // single-wave grid=(rank/32+1, 8, 1) / grid=(hidden/32, 1, 1) m16n8k16 Tensor-Core execution. The down kernel finishes
 // the K reduction across its cluster and writes the up kernel's activated bf16 input (and the post gate).
+// kGrouped: the grid's z dimension runs over groups of eight rows, for the verify steps of several requests. The last group may
+// have fewer rows; it repeats the last one and does not store the copies.
 constexpr int kDownThreads = 256;
 
-template <bool kPost, int kHidden = 2560, int kRank = 320>
+template <bool kPost, int kHidden = 2560, int kRank = 320, bool kGrouped = false>
 __global__ void __launch_bounds__(kDownThreads, 2)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     __cluster_dims__(1, 8, 1)
@@ -3452,6 +3455,9 @@ __global__ void __launch_bounds__(kDownThreads, 2)
   const int t = lane & 3;
   const int c = s >> 1;
   const int piece = s & 1;
+  const int first_row = kGrouped ? 8 * static_cast<int>(blockIdx.z) : 0;
+  const auto row_of = [&](int r) { return kGrouped ? min(first_row + r, static_cast<int>(p.rows) - 1) : r; };
+  const auto is_live = [&](int r) { return !kGrouped || first_row + r < p.rows; };
   const int h0 = piece * kLen;
   const int64_t k0 = static_cast<int64_t>(c) * kHidden + h0;
   const bool is_inject = (j == kInjectBlock);
@@ -3541,7 +3547,7 @@ __global__ void __launch_bounds__(kDownThreads, 2)
   {
     const int r = warp;
     const uint4* sp =
-        reinterpret_cast<const uint4*>(streams + static_cast<int64_t>(r) * K + static_cast<int64_t>(c) * kHidden);
+        reinterpret_cast<const uint4*>(streams + static_cast<int64_t>(row_of(r)) * K + static_cast<int64_t>(c) * kHidden);
     auto row_pass = [&](auto piece_tag) {
       constexpr int kPiece = decltype(piece_tag)::value;
       constexpr int kVec = (kHidden == 2560) ? (kPiece == 0 ? 7 : 5) : 4;
@@ -3561,7 +3567,7 @@ __global__ void __launch_bounds__(kDownThreads, 2)
 #pragma unroll
         for (int k = 0; k < kVec; ++k) sv[k] = __ldcg(sp + vec_of_p(k));
         if constexpr (kPost) {
-          gate_c = BitsToFloat<__nv_bfloat16>(__ldcg(reinterpret_cast<const uint16_t*>(prev_gate + r * kBranches + c)));
+          gate_c = BitsToFloat<__nv_bfloat16>(__ldcg(reinterpret_cast<const uint16_t*>(prev_gate + row_of(r) * kBranches + c)));
         }
       };
       const bool early = kPost && p.prologue_is_written;
@@ -3569,7 +3575,7 @@ __global__ void __launch_bounds__(kDownThreads, 2)
       GridWait();
       if (!early) load_streams();
       if constexpr (kPost) {
-        const uint4* bp = reinterpret_cast<const uint4*>(prev_out + static_cast<int64_t>(r) * kHidden);
+        const uint4* bp = reinterpret_cast<const uint4*>(prev_out + static_cast<int64_t>(row_of(r)) * kHidden);
 #pragma unroll
         for (int k = 0; k < kVec; ++k) bv[k] = __ldcg(bp + vec_of_p(k));
       }
@@ -3621,10 +3627,10 @@ __global__ void __launch_bounds__(kDownThreads, 2)
     }
   }
   if constexpr (kPost) {
-    if (!is_inject && warp == j) {
+    if (!is_inject && warp == j && is_live(warp)) {
 #pragma unroll
       for (int k = 0; k < kKeepVecs; ++k) {
-        *reinterpret_cast<uint4*>(streams_out + static_cast<int64_t>(warp) * K + static_cast<int64_t>(c) * kHidden +
+        *reinterpret_cast<uint4*>(streams_out + static_cast<int64_t>(row_of(warp)) * K + static_cast<int64_t>(c) * kHidden +
                                   vec_of(k) * 8) = keep[k];
       }
     }
@@ -3639,7 +3645,7 @@ __global__ void __launch_bounds__(kDownThreads, 2)
     for (int w = 0; w < 8; ++w) total += sq_red[w][r];
     const float inv_rms = rsqrtf(total / static_cast<float>(kHidden) + p.epsilon);
     if (j == 0 && piece == 0 && lane == 0) {
-      inv_rms_out[r * kBranches + c] = inv_rms;
+      inv_rms_out[(first_row + r) * kBranches + c] = inv_rms;
     }
 #pragma unroll
     for (int k = 0; k < kKeepVecs; ++k) {
@@ -3735,12 +3741,12 @@ __global__ void __launch_bounds__(kDownThreads, 2)
     for (int u = 0; u < 8; ++u) v += cpart_in[u][tid];
     if (!is_inject) {
       const float z = Rnd<__nv_bfloat16>(Rnd<__nv_bfloat16>(v) * p.silu_alpha);
-      reinterpret_cast<uint16_t*>(partial)[s * kRank + j * kColBlock + tid] =
+      reinterpret_cast<uint16_t*>(partial)[(first_row + s) * kRank + j * kColBlock + tid] =
           FloatToBits<__nv_bfloat16>(z * Rnd<__nv_bfloat16>(SigmoidF32(z)));
-    } else {
+    } else if (is_live(s)) {
       const float inject = Rnd<__nv_bfloat16>(v);
       const float u = Rnd<__nv_bfloat16>(SigmoidF32(Rnd<__nv_bfloat16>(inject / p.gate_div)));
-      gate_out[s * kBranches + tid] = from_float<__nv_bfloat16>(u * p.gate_mul);
+      gate_out[row_of(s) * kBranches + tid] = from_float<__nv_bfloat16>(u * p.gate_mul);
     }
   }
   // A CTA may exit only when no peer can still store into its shared memory: every CTA arrives here after its own
@@ -3762,7 +3768,7 @@ __global__ void __launch_bounds__(kDownThreads, 2)
 #endif  // defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 }
 
-template <int kHidden = 2560, int kRank = 320>
+template <int kHidden = 2560, int kRank = 320, bool kGrouped = false>
 __global__ void __launch_bounds__(kThreads, 2)
     HcUpPreHc8Tc8Kernel(const __nv_bfloat16* __restrict__ streams, const __nv_bfloat16* __restrict__ norm_w,
                         const int8_t* __restrict__ w_up_q8, const half* __restrict__ w_up_scale,
@@ -3774,6 +3780,9 @@ __global__ void __launch_bounds__(kThreads, 2)
   constexpr int kRankIters = kRank / 64;  // 5 or 4
   constexpr int64_t K = static_cast<int64_t>(kBranches) * kHidden;
   (void)gate_out;  // written by the down kernel
+  const int first_row = kGrouped ? 8 * static_cast<int>(blockIdx.y) : 0;
+  const int row_out = kGrouped ? min(first_row + static_cast<int>(threadIdx.x >> 5), static_cast<int>(p.rows) - 1)
+                               : static_cast<int>(threadIdx.x >> 5);
 
   const int hb = static_cast<int>(blockIdx.x);
   const int h0 = hb * 32;
@@ -3831,12 +3840,12 @@ __global__ void __launch_bounds__(kThreads, 2)
 
   GridWait();
 
-  const float4 inv = __ldcg(reinterpret_cast<const float4*>(inv_rms_in + warp * kBranches));
+  const float4 inv = __ldcg(reinterpret_cast<const float4*>(inv_rms_in + (first_row + warp) * kBranches));
   float x[kBranches];
 #pragma unroll
   for (int b = 0; b < kBranches; ++b) {
     x[b] = BitsToFloat<__nv_bfloat16>(__ldcg(reinterpret_cast<const uint16_t*>(
-        streams + static_cast<int64_t>(warp) * K + static_cast<int64_t>(b) * kHidden + h0 + lane)));
+        streams + static_cast<int64_t>(row_out) * K + static_cast<int64_t>(b) * kHidden + h0 + lane)));
   }
 
   const uint16_t* sf_in = reinterpret_cast<const uint16_t*>(partial);
@@ -3846,7 +3855,7 @@ __global__ void __launch_bounds__(kThreads, 2)
     if (q < kRows * kRank / 8) {
       const int r = q / (kRank / 8);
       const int col = (q % (kRank / 8)) * 8;
-      *reinterpret_cast<uint4*>(&sf[r][col]) = __ldcg(reinterpret_cast<const uint4*>(sf_in + r * kRank + col));
+      *reinterpret_cast<uint4*>(&sf[r][col]) = __ldcg(reinterpret_cast<const uint4*>(sf_in + (first_row + r) * kRank + col));
     }
   }
   __syncthreads();
@@ -3882,7 +3891,9 @@ __global__ void __launch_bounds__(kThreads, 2)
     const float s = Rnd<__nv_bfloat16>(SigmoidF32(Rnd<__nv_bfloat16>(v)));
     sum = fmaf(Rnd<__nv_bfloat16>(x[b] * inv_rms[b] * nw[b]), s, sum);
   }
-  pre_out[static_cast<int64_t>(warp) * kHidden + h0 + lane] = from_float<__nv_bfloat16>(sum * p.reduction_scale);
+  if (!kGrouped || first_row + warp < p.rows) {
+    pre_out[static_cast<int64_t>(row_out) * kHidden + h0 + lane] = from_float<__nv_bfloat16>(sum * p.reduction_scale);
+  }
 }
 
 template <int kHidden = 2560, int kRank = 320>
@@ -3939,18 +3950,18 @@ bool DeviceRunsHc8Tc8Clusters() {
   return cached_result;
 }
 
-template <int kHidden = 2560, int kRank = 320>
+template <int kHidden = 2560, int kRank = 320, bool kGrouped = false>
 Status LaunchFusedHc8Tc8(bool use_pdl, cudaStream_t stream,
                          const HyperConnectionLowRankMixTensors<__nv_bfloat16>& tensors,
                          float* partial, float* inv_rms, const DownParams& down, const UpParams& up) {
   static const bool carveout_set = []() {
-    (void)cudaFuncSetAttribute(HcDownHc8Tc8Kernel<true, kHidden, kRank>,
+    (void)cudaFuncSetAttribute(HcDownHc8Tc8Kernel<true, kHidden, kRank, kGrouped>,
                                cudaFuncAttributePreferredSharedMemoryCarveout,
                                cudaSharedmemCarveoutMaxShared);
-    (void)cudaFuncSetAttribute(HcDownHc8Tc8Kernel<false, kHidden, kRank>,
+    (void)cudaFuncSetAttribute(HcDownHc8Tc8Kernel<false, kHidden, kRank, kGrouped>,
                                cudaFuncAttributePreferredSharedMemoryCarveout,
                                cudaSharedmemCarveoutMaxShared);
-    (void)cudaFuncSetAttribute(HcUpPreHc8Tc8Kernel<kHidden, kRank>,
+    (void)cudaFuncSetAttribute(HcUpPreHc8Tc8Kernel<kHidden, kRank, kGrouped>,
                                cudaFuncAttributePreferredSharedMemoryCarveout,
                                cudaSharedmemCarveoutMaxShared);
     (void)cudaGetLastError();
@@ -3960,28 +3971,81 @@ Status LaunchFusedHc8Tc8(bool use_pdl, cudaStream_t stream,
   use_pdl = use_pdl && IsHc8Tc8ProgrammaticLaunchAvailable<kHidden, kRank>();
   const auto* down_sc = static_cast<const half*>(tensors.down_scale_f16);
   const auto* up_sc = static_cast<const half*>(tensors.up_scale_f16);
-  const dim3 down_grid(kRank / 32 + 1, 8, 1);
-  const dim3 up_grid(kHidden / 32, 1, 1);
+  const unsigned groups = kGrouped ? static_cast<unsigned>((down.rows + 7) / 8) : 1;
+  const dim3 down_grid(kRank / 32 + 1, 8, groups);
+  const dim3 up_grid(kHidden / 32, groups, 1);
   if (tensors.prev_block_output != nullptr) {
     ORT_RETURN_IF_ERROR(LaunchWithProgrammaticSerialization(
-        use_pdl, HcDownHc8Tc8Kernel<true, kHidden, kRank>, down_grid, dim3(kDownThreads), stream, tensors.streams,
+        use_pdl, HcDownHc8Tc8Kernel<true, kHidden, kRank, kGrouped>, down_grid, dim3(kDownThreads), stream, tensors.streams,
         tensors.prev_block_output, tensors.prev_post_gate, tensors.norm_scale, tensors.down_q8, down_sc,
         tensors.inject_weight, tensors.streams_out, partial, inv_rms, tensors.post_gate, down));
   } else {
     ORT_RETURN_IF_ERROR(LaunchWithProgrammaticSerialization(
-        use_pdl, HcDownHc8Tc8Kernel<false, kHidden, kRank>, down_grid, dim3(kDownThreads), stream, tensors.streams,
+        use_pdl, HcDownHc8Tc8Kernel<false, kHidden, kRank, kGrouped>, down_grid, dim3(kDownThreads), stream, tensors.streams,
         static_cast<const __nv_bfloat16*>(nullptr), static_cast<const __nv_bfloat16*>(nullptr), tensors.norm_scale,
         tensors.down_q8, down_sc, tensors.inject_weight, static_cast<__nv_bfloat16*>(nullptr), partial, inv_rms,
         tensors.post_gate, down));
   }
   const __nv_bfloat16* up_streams = tensors.prev_block_output != nullptr ? tensors.streams_out : tensors.streams;
   return LaunchWithProgrammaticSerialization(
-      use_pdl, HcUpPreHc8Tc8Kernel<kHidden, kRank>, up_grid, dim3(kThreads), stream, up_streams, tensors.norm_scale,
+      use_pdl, HcUpPreHc8Tc8Kernel<kHidden, kRank, kGrouped>, up_grid, dim3(kThreads), stream, up_streams, tensors.norm_scale,
       tensors.up_q8, up_sc, static_cast<const float*>(partial), static_cast<const float*>(inv_rms),
       tensors.pre_output, tensors.post_gate, up);
 }
 
+template <int kHidden, int kRank>
+bool HasHc8Tc8Kernels() {
+  cudaFuncAttributes attributes{};
+  const bool ready = DeviceRunsHc8Tc8Clusters<kHidden, kRank>() &&
+                     cudaFuncGetAttributes(&attributes, HcDownHc8Tc8Kernel<true, kHidden, kRank, true>) == cudaSuccess &&
+                     attributes.ptxVersion >= 90;
+  (void)cudaGetLastError();
+  return ready;
+}
+
 }  // namespace
+
+bool CanUseGroupedHyperConnectionLowRankMix(const cudaDeviceProp& device_prop, const HyperConnectionLowRankMixConfig& config,
+                                            const HyperConnectionLowRankMixTensors<__nv_bfloat16>& tensors) {
+  static const bool enabled = onnxruntime::ParseEnvironmentVariableWithDefault<bool>("ORT_HC8_GROUPED_ROWS", true);
+  const auto aligned = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0; };
+  if (!enabled || device_prop.major < 9 || config.hc8_noncluster || config.branches != 4 ||
+      config.rows <= kHyperConnectionLowRankMixMaxFusedRows || config.rows > kHyperConnectionLowRankMixMaxGroupedRows ||
+      tensors.down_q8 == nullptr || tensors.up_q8 == nullptr || tensors.down_scale_f16 == nullptr ||
+      tensors.up_scale_f16 == nullptr || !aligned(tensors.streams) || !aligned(tensors.norm_scale) ||
+      !aligned(tensors.inject_weight) || !aligned(tensors.down_scale_f16) || !aligned(tensors.up_scale_f16) ||
+      !aligned(tensors.prev_block_output) || !aligned(tensors.streams_out)) {
+    return false;
+  }
+  return (config.hidden == 2560 && config.rank == 320 && HasHc8Tc8Kernels<2560, 320>()) ||
+         (config.hidden == 2048 && config.rank == 256 && HasHc8Tc8Kernels<2048, 256>());
+}
+
+size_t HyperConnectionLowRankMixGroupedScratchElements(const HyperConnectionLowRankMixConfig& config) {
+  const size_t rows = static_cast<size_t>((config.rows + 7) / 8 * 8);
+  return rows * static_cast<size_t>(config.rank / 2 + config.branches);  // 16-bit activations of the up kernel, inverse RMS
+}
+
+Status LaunchHyperConnectionLowRankMixGrouped(cudaStream_t stream, const HyperConnectionLowRankMixConfig& config,
+                                              const HyperConnectionLowRankMixTensors<__nv_bfloat16>& tensors, float* scratch,
+                                              bool weights_are_constant) {
+  DownParams down{};
+  down.rows = config.rows;
+  down.epsilon = config.epsilon;
+  down.silu_alpha = config.silu_alpha;
+  down.gate_div = config.gate_div;
+  down.gate_mul = config.gate_mul;
+  down.prologue_is_written = tensors.prologue_is_written;
+  UpParams up{};
+  up.rows = config.rows;
+  up.rank = config.rank;
+  up.reduction_scale = config.reduction_scale;
+  static const bool enable_pdl = onnxruntime::ParseEnvironmentVariableWithDefault<bool>("ORT_HYPER_CONNECTION_PDL", true);
+  const bool use_pdl = enable_pdl && weights_are_constant;
+  float* inv_rms = scratch + static_cast<size_t>((config.rows + 7) / 8 * 8) * static_cast<size_t>(config.rank / 2);
+  return config.hidden == 2560 ? LaunchFusedHc8Tc8<2560, 320, true>(use_pdl, stream, tensors, scratch, inv_rms, down, up)
+                               : LaunchFusedHc8Tc8<2048, 256, true>(use_pdl, stream, tensors, scratch, inv_rms, down, up);
+}
 
 template <typename T>
 bool CanUseFusedHyperConnectionLowRankMix(const cudaDeviceProp& device_prop,

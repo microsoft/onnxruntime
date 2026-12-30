@@ -9,7 +9,7 @@ namespace onnxruntime {
 namespace contrib {
 namespace cuda {
 
-// True when the single-kernel tensor-core path can run this call on the current device: a supported shape (rows <= 8,
+// True when the single-kernel tensor-core path can run this call on the current device: a supported shape (rows <= 8, on sm_90+ rows <= 64,
 // k > 0), operands aligned for its vector loads (W to 16 bytes, X to 4 bytes; a tensor can be a view at any 2-byte
 // offset into a larger buffer), and a kernel image compiled for sm_90+. A build with only older PTX still loads on an
 // sm_90 device through PTX JIT, but its kernel body is empty there.

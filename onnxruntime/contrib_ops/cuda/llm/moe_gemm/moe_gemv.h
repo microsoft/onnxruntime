@@ -19,6 +19,9 @@ namespace kernels {
 namespace moe_gemv {
 
 inline constexpr int64_t kMaxProfiledExpandedRows = 80;
+// The BF16 INT4 tensor-core kernel reads the weights of an expert once for up to eight rows, so its cost follows the experts and
+// not the rows: it serves the verify steps of several requests as well.
+inline constexpr int64_t kMaxTensorCoreExpandedRows = 512;
 inline constexpr int64_t kMaxProfiledExpandedRowsForSmallProblemDim = 4;
 inline constexpr int64_t kMinProfiledProblemDim = 512;
 // Lowered from 704 to 512 so block-wise decode shapes (e.g. Qwen top_k=8,
@@ -30,7 +33,7 @@ inline constexpr int64_t kMinProfiledProblemDimForExpandedRowsAbove4 = 512;
 // Requirements: FP16/BF16 activations, sm >= 80, small expanded_num_rows, supported
 // INT weight type, supported group size, and n divisible by the kernel tile width.
 bool is_moe_gemv_supported(int sm, int64_t expanded_num_rows, int64_t n, int64_t k,
-                           int weight_bits, int group_size);
+                           int weight_bits, int group_size, int64_t max_expanded_rows = kMaxProfiledExpandedRows);
 
 // Backward-compatible per-channel INT4 shape check.
 bool is_moe_gemv_supported(int sm, int64_t expanded_num_rows, int64_t n, int64_t k);

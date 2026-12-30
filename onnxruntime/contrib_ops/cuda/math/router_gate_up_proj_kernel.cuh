@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-// Skinny (M <= 8) 16-bit projection for a MoE layer that produces the router logits and the shared-expert
+// Skinny (M <= 8, or up to 64 as groups of eight rows on sm_90+) 16-bit projection for a MoE layer that produces the router logits and the shared-expert
 // gated activation in one kernel:
 //   Y = X[M, K] * W[K, N], N = router + 2 * inter
 //   router_out[M, router]  = T(Y[:, :router])
@@ -36,9 +36,10 @@ namespace onnxruntime::contrib::cuda::router_gate_up {
 
 constexpr int kThreads = 256;
 constexpr int kWarps = kThreads / 32;
-constexpr int kKSplit = 8;  // CTAs per cluster; also the maximum number of rows (one finalized per rank)
-constexpr int kMaxRows = 8;
-constexpr int kTilesPerCta = 2;  // 64-column MMA tiles per CTA (router: two router tiles; gated: gate and up)
+constexpr int kKSplit = 8;           // CTAs per cluster; also the maximum number of rows (one finalized per rank)
+constexpr int kMaxRows = 8;          // per thread block
+constexpr int kMaxGroupedRows = 64;  // of the sm_90 kernels, whose grid has a y dimension over groups of kMaxRows rows
+constexpr int kTilesPerCta = 2;      // 64-column MMA tiles per CTA (router: two router tiles; gated: gate and up)
 constexpr int kWarpsPerTile = kWarps / kTilesPerCta;
 constexpr int kTileCols = 64;
 constexpr int kRouterUnit = kTilesPerCta * kTileCols;
@@ -71,7 +72,7 @@ struct Params {
 // Shapes the kernel handles; everything else must use the generic path. The kernel also needs `w` aligned to 16 bytes
 // and `x` to 4 bytes (vector loads), which the caller checks.
 inline bool Supports(int rows, int k, int router, int inter) {
-  return rows >= 1 && rows <= kMaxRows && k > 0 && k % (kKSplit * kKPerIter) == 0 &&
+  return rows >= 1 && rows <= kMaxGroupedRows && k > 0 && k % (kKSplit * kKPerIter) == 0 &&
          k / kKSplit / kKPerIter <= kMaxIters && router > 0 && router % kRouterUnit == 0 && inter > 0 &&
          inter % kGatedUnit == 0;
 }
@@ -154,11 +155,21 @@ __global__ void RouterGateUpProjKernel32(Params) {}
 // registers, so a CTA fits on an SM next to one of the hyper-connection kernels that run before it; with all NI
 // iterations in registers (206 registers at NI = 5) its clusters only found SMs as those kernels exited. The MMAs and
 // their order are the same either way.
+// Points `p` at the rows of a group.
+__device__ __forceinline__ void SelectRowGroup(Params& p, unsigned group) {
+  const size_t first = static_cast<size_t>(group) * kMaxRows;
+  p.x += first * p.k;
+  p.router_out += first * p.router;
+  p.act_out += first * p.inter;
+  p.rows = min(p.rows - static_cast<int>(first), kMaxRows);
+}
+
 template <int NI, bool kBf16, int kPre>
 __global__ void __launch_bounds__(kThreads, kPre < NI ? 2 : 1) __cluster_dims__(kKSplit, 1, 1)
     RouterGateUpProjKernel(Params p) {
   namespace cg = cooperative_groups;
   cg::cluster_group cluster = cg::this_cluster();
+  SelectRowGroup(p, blockIdx.y);
   const int rank = static_cast<int>(cluster.block_rank());
   const int unit = blockIdx.x / kKSplit;
   const int router_units = p.router / kRouterUnit;
@@ -383,6 +394,7 @@ __global__ void __launch_bounds__(kThreads, 2) __cluster_dims__(kKSplit, 1, 1)
   constexpr int kHalfGatedUnit = kHalfTileCols;                  // 32
   namespace cg = cooperative_groups;
   cg::cluster_group cluster = cg::this_cluster();
+  SelectRowGroup(p, blockIdx.y);
   const int rank = static_cast<int>(cluster.block_rank());
   const int unit = blockIdx.x / kKSplit;
   const int router_units = p.router / kHalfRouterUnit;
@@ -569,6 +581,7 @@ __global__ void __launch_bounds__(kThreads, 2) __cluster_dims__(kKSplit, 1, 1)
 template <int NI, bool kBf16, int kPre>
 inline cudaError_t LaunchIters(const Params& p, cudaStream_t stream, bool use_pdl) {
   const int units = p.router / kRouterUnit + p.inter / kGatedUnit;
+  const int groups = (p.rows + kMaxRows - 1) / kMaxRows;
   cudaLaunchConfig_t config = {};
   config.blockDim = dim3(kThreads, 1, 1);
   config.dynamicSmemBytes = 0;
@@ -579,10 +592,10 @@ inline cudaError_t LaunchIters(const Params& p, cudaStream_t stream, bool use_pd
   config.attrs = attr;
   config.numAttrs = use_pdl ? 1 : 0;
   if (units * kKSplit < 128) {
-    config.gridDim = dim3(units * 2 * kKSplit, 1, 1);
+    config.gridDim = dim3(units * 2 * kKSplit, groups, 1);
     return cudaLaunchKernelEx(&config, RouterGateUpProjKernel32<NI, kBf16>, p);
   }
-  config.gridDim = dim3(units * kKSplit, 1, 1);
+  config.gridDim = dim3(units * kKSplit, groups, 1);
   return cudaLaunchKernelEx(&config, RouterGateUpProjKernel<NI, kBf16, kPre>, p);
 }
 

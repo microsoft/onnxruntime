@@ -345,6 +345,17 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
 
   const size_t rows = static_cast<size_t>(params.rows);
 
+  if constexpr (std::is_same_v<T, BFloat16>) {
+    if (aligned && CanUseGroupedHyperConnectionLowRankMix(device_prop, config, tensors)) {
+      if (has_prologue && tensors.streams_out == nullptr) {
+        streams_scratch = GetScratchBuffer<T>(rows * static_cast<size_t>(features), GetComputeStream(context));
+        tensors.streams_out = reinterpret_cast<CudaT*>(streams_scratch.get());
+      }
+      auto scratch = GetScratchBuffer<float>(HyperConnectionLowRankMixGroupedScratchElements(config), GetComputeStream(context));
+      return LaunchHyperConnectionLowRankMixGrouped(Stream(context), config, tensors, scratch.get(), weights_are_constant_);
+    }
+  }
+
 #if defined(COMPILE_HOPPER_TMA_GEMMS)
   if constexpr (std::is_same_v<T, BFloat16>) {
     if (enable_lazy_norm_ && aligned && aligned16(tensors.pre_output) && aligned16(tensors.post_gate) &&

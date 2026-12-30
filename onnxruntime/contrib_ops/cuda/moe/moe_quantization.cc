@@ -2345,23 +2345,27 @@ Status QMoE::ComputeExperts(OpKernelContext* context, bool* shared_expert_done) 
   // starts while FC1 still runs. The generic runner needs three kernels for the sum, and none of these overlap.
   static const bool int4_decode_enabled =
       onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_INT4_FUSED_DECODE", 1) != 0;
+  static const int int4_decode_max_rows =
+      onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_INT4_FUSED_DECODE_MAX_ROWS", 64);
   const bool use_int4_decode =
       int4_decode_enabled && quant_type_ == "int" && !has_int3_ && !is_mixed_width && expert_weight_bits_ == 4 &&
       block_size_ == 32 && input->IsDataType<BFloat16>() && router_probs->IsDataType<BFloat16>() && sm_ >= 90 &&
       shared_expert_scales_ != nullptr && offload_backend_ == nullptr && routing_type_ == 0 && is_fused_swiglu &&
       swiglu_fusion == 1 && !has_any_zero_point && fc1_experts_bias_optional == nullptr &&
       fc2_experts_bias_optional == nullptr && moe_tc_min_rows_ > 0 && moe_params.num_rows >= 1 &&
-      moe_params.num_rows <= 8 && moe_params.num_rows * k_ >= moe_tc_min_rows_;
+      moe_params.num_rows <= int4_decode_max_rows && moe_params.num_rows * k_ >= moe_tc_min_rows_;
   const bool weights_from_input = preloaded_int2_or_mixed || (use_int4_decode && packed_fc1_weights_ == nullptr);
   const void* packed_int_fc1 = weights_from_input ? fc1_experts_weights->DataRaw() : packed_fc1_weights_.get();
   const void* packed_int_fc2 = weights_from_input ? fc2_experts_weights->DataRaw() : packed_fc2_weights_.get();
   const int64_t packed_int_expanded = moe_params.num_rows * static_cast<int64_t>(k_);
+  const int64_t packed_int_max_expanded = use_int4_decode ? onnxruntime::llm::kernels::moe_gemv::kMaxTensorCoreExpandedRows
+                                                          : onnxruntime::llm::kernels::moe_gemv::kMaxProfiledExpandedRows;
   const bool packed_int_fc1_shape_supported = onnxruntime::llm::kernels::moe_gemv::is_moe_gemv_supported(
       sm_, packed_int_expanded, moe_params.inter_size * 2, moe_params.hidden_size,
-      static_cast<int>(fc1_expert_weight_bits_), static_cast<int>(block_size_));
+      static_cast<int>(fc1_expert_weight_bits_), static_cast<int>(block_size_), packed_int_max_expanded);
   const bool packed_int_fc2_shape_supported = onnxruntime::llm::kernels::moe_gemv::is_moe_gemv_supported(
       sm_, packed_int_expanded, moe_params.hidden_size, moe_params.inter_size,
-      static_cast<int>(fc2_expert_weight_bits_), static_cast<int>(block_size_));
+      static_cast<int>(fc2_expert_weight_bits_), static_cast<int>(block_size_), packed_int_max_expanded);
   const bool packed_int_routing_supported =
       moe_params.num_rows <= 256 && moe_params.num_experts <= 512 &&
       (k_ == 1 || k_ == 2 || k_ == 4 || k_ == 6 || k_ == 8 || k_ == 10);

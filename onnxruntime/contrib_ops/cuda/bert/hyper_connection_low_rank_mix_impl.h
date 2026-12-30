@@ -59,6 +59,7 @@ Status DequantizeHyperConnectionHc8AlongRows(cudaStream_t stream, const int8_t* 
 
 // Rows up to this value use the two-kernel fused path; larger inputs use the cuBLAS based path.
 constexpr int64_t kHyperConnectionLowRankMixMaxFusedRows = 8;
+constexpr int64_t kHyperConnectionLowRankMixMaxGroupedRows = 64;
 
 // True when the fused two-kernel path supports this problem on the given device.
 template <typename T>
@@ -79,6 +80,15 @@ Status LaunchHyperConnectionLowRankMixFused(const cudaDeviceProp& device_prop, c
                                             const HyperConnectionLowRankMixConfig& config,
                                             const HyperConnectionLowRankMixTensors<T>& tensors,
                                             float* scratch, bool weights_are_constant = false);
+
+// The hc8 kernels of the fused path over groups of eight rows, for 9 to 64 rows on sm_90+: the verify steps of several requests.
+// `tensors` must have streams_out when there is a prologue. The scratch memory is in floats and 16-byte aligned.
+bool CanUseGroupedHyperConnectionLowRankMix(const cudaDeviceProp& device_prop, const HyperConnectionLowRankMixConfig& config,
+                                            const HyperConnectionLowRankMixTensors<__nv_bfloat16>& tensors);
+size_t HyperConnectionLowRankMixGroupedScratchElements(const HyperConnectionLowRankMixConfig& config);
+Status LaunchHyperConnectionLowRankMixGrouped(cudaStream_t stream, const HyperConnectionLowRankMixConfig& config,
+                                              const HyperConnectionLowRankMixTensors<__nv_bfloat16>& tensors, float* scratch,
+                                              bool weights_are_constant);
 
 // General path built from cuBLAS GEMMs and elementwise kernels. Scratch buffers (in elements of T):
 // hn [rows, C * H], down [rows, R], up [rows, C * H].
