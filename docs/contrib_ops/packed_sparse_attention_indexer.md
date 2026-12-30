@@ -24,7 +24,8 @@ prefill is eligible when `total_tokens > 64`, `head_size == 128`, `compress_rati
 
 The packed-QSA tests re-run the hierarchical, stable-tie, partial-merge-group
 and ragged-prefill cases in fresh processes for every non-default mode
-(`COMPACT_TOPK=0`, `WARP_HEADS=0`; `QsaAlternateTopKModesInFreshProcess`).
+(`COMPACT_TOPK=0`, `WARP_HEADS=0`: `QsaAlternateTopKModesInFreshProcess`;
+`TWO_PASS=0`: `QsaFp32ScorersInFreshProcess`).
 
 ### Benchmark
 

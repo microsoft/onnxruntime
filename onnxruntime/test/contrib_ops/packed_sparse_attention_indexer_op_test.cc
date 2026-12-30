@@ -35,6 +35,7 @@
 #include "core/common/logging/logging.h"
 #include "core/graph/constants.h"
 #include "core/graph/model.h"
+#include "core/platform/env_var_utils.h"
 #include "test/common/cuda_op_test_utils.h"
 #include "test/common/tensor_op_test_utils.h"
 #include "test/contrib_ops/packed_sparse_attention_indexer_test_data.h"
@@ -1451,7 +1452,8 @@ QsaPackedProblem MakeQsaTwoPassPrefillProblem(int tokens, int past_blocks, int s
   return problem;
 }
 
-// Whether this build and device have the two-pass selection, the default for a long prompt chunk.
+// Whether this build and device have the two-pass selection, the default for a long prompt chunk, and the opt-in BF16
+// scorer.
 bool HasQsaTwoPassPrefill() {
 #ifdef HAS_SM80_OR_LATER
   return HasCudaEnvironment(800);
@@ -1460,9 +1462,34 @@ bool HasQsaTwoPassPrefill() {
 #endif
 }
 
-// Runs a prompt chunk and checks whether the operator selects its blocks in two passes or with the exact kernels.
+constexpr const char* kQsaTwoPassScorer = "two-pass prompt selection";
+
+std::string QsaFp32Scorer() {
+  return ParseEnvironmentVariableWithDefault<bool>("ORT_PACKED_SPARSE_INDEXER_WARP_HEADS", true)
+             ? "warp-heads FP32 prompt scorer"
+             : "FP32 prompt scorer";
+}
+
+// The scorer that this device must use for a prompt chunk of one request under the switches of this process, as the
+// operator names it in its log. `two_pass`: the chunk is one for the two-pass selection.
 template <typename T, typename TState>
-void RunQsaPrefillTest(QsaPackedProblem problem, bool two_pass = true, QsaPackedResult* actual = nullptr) {
+std::string ExpectedQsaScorer(bool two_pass) {
+  constexpr bool bf16_inputs = std::is_same_v<T, BFloat16> && std::is_same_v<TState, BFloat16>;
+  if (HasQsaTwoPassPrefill()) {
+    if (bf16_inputs && ParseEnvironmentVariableWithDefault<bool>("ORT_PACKED_SPARSE_INDEXER_TC_SCORE", false)) {
+      return "BF16 prompt scorer";
+    }
+    if (two_pass && ParseEnvironmentVariableWithDefault<bool>("ORT_PACKED_SPARSE_INDEXER_TWO_PASS", true)) {
+      return kQsaTwoPassScorer;
+    }
+  }
+  return QsaFp32Scorer();
+}
+
+// Runs a prompt chunk and checks that the operator scores its blocks with `scorer`.
+template <typename T, typename TState>
+void RunQsaPrefillTest(QsaPackedProblem problem, const std::string& scorer = kQsaTwoPassScorer,
+                       QsaPackedResult* actual = nullptr) {
   const logging::Severity severity = logging::LoggingManager::DefaultLogger().GetSeverity();
   std::string log;
   {
@@ -1478,7 +1505,8 @@ void RunQsaPrefillTest(QsaPackedProblem problem, bool two_pass = true, QsaPacked
   // The logger of a plugin EP keeps the severity that the process started with.
   if (severity != logging::Severity::kVERBOSE) return;
 #endif
-  EXPECT_EQ(log.find("PackedSparseAttentionIndexer: using the two-pass prompt selection") != std::string::npos, two_pass);
+  EXPECT_NE(log.find("PackedSparseAttentionIndexer: using the " + scorer), std::string::npos)
+      << "The operator did not use the " << scorer << ".";
 }
 
 // The selection of a prompt chunk must be the one of the exact kernels, element by element. An empty second request makes
@@ -1487,7 +1515,7 @@ template <typename T, typename TState>
 void CheckQsaTwoPassPrefillAgainstExactKernels(QsaPackedProblem problem) {
   problem.verify = false;  // the reference adds the products in another order, which can swap blocks of similar scores
   QsaPackedResult two_pass;
-  RunQsaPrefillTest<T, TState>(problem, true, &two_pass);
+  RunQsaPrefillTest<T, TState>(problem, kQsaTwoPassScorer, &two_pass);
   problem.batch_size = 2;
   problem.cumulative_sequence_lengths.push_back(problem.TotalTokens());
   problem.past_sequence_lengths.push_back(0);
@@ -1495,7 +1523,7 @@ void CheckQsaTwoPassPrefillAgainstExactKernels(QsaPackedProblem problem) {
   problem.past_key_state.resize(2 * problem.past_key_state.size(), 0.0f);
   problem.past_kv_buffer.resize(2 * problem.past_kv_buffer.size(), 0.0f);
   QsaPackedResult exact;
-  RunQsaPrefillTest<T, TState>(problem, false, &exact);
+  RunQsaPrefillTest<T, TState>(problem, QsaFp32Scorer(), &exact);
   EXPECT_EQ(two_pass.selected_counts, exact.selected_counts);
   const std::vector<int32_t>& expected = exact.selected_indices;
   ASSERT_EQ(expected.size(), static_cast<size_t>(problem.TotalTokens()) * problem.Capacity());
@@ -1514,14 +1542,17 @@ TEST(PackedSparseAttentionIndexerTest, QsaTwoPassPrefillSelectsLikeExactScores) 
     int tokens;
     int past_blocks;
     std::optional<float> scale;
+    int state_capacity = 6603;  // rows of scores that are not 8-byte aligned
   };
-  for (const Case& c : {Case{70, 100, {}},           // fewer blocks than selected for the first rows
-                        Case{130, 1000, {}},         // every block is a candidate
-                        Case{97, 6001, {}},          // the candidates come from a sampled threshold
-                        Case{65, 6001, 1000.0f}}) {  // the scores exceed FP16, so the exact kernels select every row
+  for (const Case& c : {Case{70, 100, {}},        // fewer blocks than selected for the first rows
+                        Case{130, 1000, {}},      // every block is a candidate
+                        Case{97, 6001, {}},       // the candidates come from a sampled threshold
+                        Case{65, 6001, 1000.0f},  // the scores exceed FP16, so the exact kernels select every row
+                        // The scores of 1200 rows do not fit in the scratch: the rows are selected in two groups.
+                        Case{1200, 300, {}, 65536},
+                        Case{1200, 300, 1000.0f, 65536}}) {
     SCOPED_TRACE("tokens=" + std::to_string(c.tokens) + " past_blocks=" + std::to_string(c.past_blocks));
-    // The capacity gives rows of scores that are not 8-byte aligned.
-    QsaPackedProblem problem = MakeQsaTwoPassPrefillProblem(c.tokens, c.past_blocks, 6603);
+    QsaPackedProblem problem = MakeQsaTwoPassPrefillProblem(c.tokens, c.past_blocks, c.state_capacity);
     problem.scale = c.scale;
     std::mt19937 rng(static_cast<uint32_t>(c.tokens));
     std::normal_distribution<float> normal(0.0f, 1.0f);
@@ -1646,20 +1677,39 @@ void RunQsaBFloat16RaggedPrefillScorerCase(int tokens, bool float_state) {
                 value);
   }
   if (float_state) {
-    RunQsaPackedTest<BFloat16, float>(2.0e-2f, std::move(problem), ProviderKind::Cuda);
+    RunQsaPrefillTest<BFloat16, float>(std::move(problem), ExpectedQsaScorer<BFloat16, float>(false));
   } else {
-    RunQsaPackedTest<BFloat16>(2.0e-2f, std::move(problem), ProviderKind::Cuda);
+    RunQsaPrefillTest<BFloat16, BFloat16>(std::move(problem), ExpectedQsaScorer<BFloat16, BFloat16>(false));
   }
 }
 
 TEST(PackedSparseAttentionIndexerTest, QsaBFloat16RaggedPrefillScorer) {
+  if (DefaultCudaExecutionProvider() == nullptr) GTEST_SKIP() << "CUDA EP not available.";
   for (int tokens : {65, 80, 97, 130}) {
     for (bool float_state : {false, true}) {
       SCOPED_TRACE("tokens=" + std::to_string(tokens) + " float_state=" + std::to_string(float_state));
       RunQsaBFloat16RaggedPrefillScorerCase(tokens, float_state);
-      if (::testing::Test::HasFatalFailure() || ::testing::Test::IsSkipped()) return;
+      if (::testing::Test::HasFatalFailure()) return;
     }
   }
+}
+
+// The scores of 1200 rows with a large state. The tensor-core scorers handle them in two groups that share the scratch,
+// and the FP32 scorers all at once. The switches of the process decide which scorer runs, see the fresh-process tests
+// below. Every scorer computes these scores exactly, and many of them tie.
+TEST(PackedSparseAttentionIndexerTest, QsaPrefillInGroups) {
+  if (DefaultCudaExecutionProvider() == nullptr) GTEST_SKIP() << "CUDA EP not available.";
+  constexpr int kPastBlocks = 300;
+  QsaPackedProblem problem = MakeQsaTwoPassPrefillProblem(1200, kPastBlocks, 65536);
+  for (auto* values : {&problem.query, &problem.key, &problem.past_kv_buffer}) {
+    std::fill(values->begin(), values->end(), 1.0f);
+  }
+  for (int block = 0; block < kPastBlocks; ++block) {
+    std::fill_n(problem.past_key_state.begin() + static_cast<size_t>(block) * problem.head_size, problem.head_size,
+                static_cast<float>(block * 37 % 23 - 11) / 8.0f + 1.0f / 16.0f);
+  }
+  RunQsaPrefillTest<MLFloat16, MLFloat16>(problem, ExpectedQsaScorer<MLFloat16, MLFloat16>(true));
+  RunQsaPrefillTest<BFloat16, BFloat16>(std::move(problem), ExpectedQsaScorer<BFloat16, BFloat16>(true));
 }
 
 TEST(PackedSparseAttentionIndexerTest, QsaMalformedStateLengthsAreClamped) {
@@ -1819,21 +1869,38 @@ TEST(PackedSparseAttentionIndexerTest, QsaAlternateTopKModesInFreshProcess) {
         {"ORT_PACKED_SPARSE_INDEXER_COMPACT_TOPK", mode.compact},
         {"ORT_PACKED_SPARSE_INDEXER_WARP_HEADS", mode.warp_heads},
     }};
-    ASSERT_EQ(RunGTestFilterInFreshProcess(filter), 0);
+    ASSERT_TRUE(RunGTestFilterInFreshProcess(filter));
   }
 }
 
 // ORT_PACKED_SPARSE_INDEXER_TC_SCORE is also cached in a function-local static and defaults to off, so the opt-in BF16
 // tensor-core ragged-prefill scorer is exercised by re-running the BF16 ragged-prefill cases in a fresh process with it
-// set. The FP32-state cases of that test check that FP32 key state keeps the exact scorer even when opted in.
+// set. The FP32-state cases of that test check that FP32 key state keeps the exact scorer even when opted in. The process
+// logs verbosely from its start, so that the tests see the scorer in the log of a plugin EP, too.
 TEST(PackedSparseAttentionIndexerTest, QsaBFloat16TensorCoreScorerInFreshProcess) {
   if (DefaultCudaExecutionProvider() == nullptr) {
     GTEST_SKIP() << "CUDA EP not available.";
   }
-  ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{{"ORT_PACKED_SPARSE_INDEXER_TC_SCORE", "1"}}};
-  ASSERT_EQ(RunGTestFilterInFreshProcess("PackedSparseAttentionIndexerTest.QsaBFloat16RaggedPrefillScorer:"
-                                         "PackedSparseAttentionIndexerTest.QsaRaggedPrefill"),
-            0);
+  ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{{"ORT_PACKED_SPARSE_INDEXER_TC_SCORE", "1"},
+                                                       {"ORT_UNIT_TEST_MAIN_LOG_LEVEL", "0"}}};
+  ASSERT_TRUE(RunGTestFilterInFreshProcess(
+      "PackedSparseAttentionIndexerTest.QsaBFloat16RaggedPrefillScorer:"
+      "PackedSparseAttentionIndexerTest.QsaPrefillInGroups:"
+      "PackedSparseAttentionIndexerTest.QsaRaggedPrefill"));
+}
+
+// Without the two-pass selection the FP32 scorers need the scores of the whole chunk.
+TEST(PackedSparseAttentionIndexerTest, QsaFp32ScorersInFreshProcess) {
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP not available.";
+  }
+  for (const char* warp_heads : {"1", "0"}) {
+    SCOPED_TRACE(std::string("WARP_HEADS=") + warp_heads);
+    ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{{"ORT_PACKED_SPARSE_INDEXER_TWO_PASS", "0"},
+                                                         {"ORT_PACKED_SPARSE_INDEXER_WARP_HEADS", warp_heads},
+                                                         {"ORT_UNIT_TEST_MAIN_LOG_LEVEL", "0"}}};
+    ASSERT_TRUE(RunGTestFilterInFreshProcess("PackedSparseAttentionIndexerTest.QsaPrefillInGroups"));
+  }
 }
 #endif  // USE_CUDA
 
