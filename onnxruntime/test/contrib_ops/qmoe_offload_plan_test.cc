@@ -50,6 +50,29 @@ TEST(QMoEOffloadPlanTest, LegacyFp4BankShapesResolveHiddenAndIntermediateSizes) 
   EXPECT_EQ(dims.inter, 64);
 }
 
+TEST(QMoEOffloadPlanTest, Relu2Mxfp4BankShapesResolveWithSingleWidthFc1) {
+  // relu2 N-packed MXFP4: FC1 [E, H, I/2] and FC2 [E, I, H/2] with E8M0 scales over 32-element blocks.
+  constexpr int64_t kMxGroup = 32;
+  const TensorShape fc1({4, 256, 32});
+  const TensorShape fc2({4, 64, 128});
+  const uint64_t fc1_scale_bytes = 4 * 64 * (256 / kMxGroup);
+  const uint64_t fc2_scale_bytes = 4 * 256 * (64 / kMxGroup);
+  const auto dims = qmoe::ResolveNvfp4BankDims(fc1, fc2, kMxGroup, fc1_scale_bytes, fc2_scale_bytes,
+                                               /*scale_elem_bytes=*/1, /*pack_factor=*/2, /*min_k_tile=*/32,
+                                               /*fc1_mult=*/1);
+  ASSERT_TRUE(dims.valid);
+  EXPECT_EQ(dims.hidden, 256);
+  EXPECT_EQ(dims.inter, 64);
+
+  // The same banks are not a gated (2*I) FC1, and only widths 1 and 2 are accepted.
+  EXPECT_FALSE(qmoe::ResolveNvfp4BankDims(fc1, fc2, kMxGroup, fc1_scale_bytes, fc2_scale_bytes, 1, 2, 32,
+                                          /*fc1_mult=*/2)
+                   .valid);
+  EXPECT_FALSE(qmoe::ResolveNvfp4BankDims(fc1, fc2, kMxGroup, fc1_scale_bytes, fc2_scale_bytes, 1, 2, 32,
+                                          /*fc1_mult=*/3)
+                   .valid);
+}
+
 TEST(QMoEOffloadPlanTest, RejectsShapesThatMatchNeitherLayout) {
   const TensorShape fc1({4, 128, 128});
   const TensorShape transposed_fc2({4, 32, 256});

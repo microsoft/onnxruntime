@@ -226,15 +226,22 @@ inline Plan SelectPlan(const Descriptor& desc, size_t smem_per_block_optin) {
   // ~30 tokens (chunked 46.5 us at T=1 against 17.9 us for a sequential recurrence).
   const bool long_enough = !desc.tree_verify && desc.total_tokens >= kChunkedMinTokens * batch;
 
-  const bool shape_ok = desc.head_size_qk == 128 && desc.head_size_v == 128 &&
+  // The fused chunked engine is generic in the value width (it tiles V by v_block), so it can also run
+  // head_size_v == 64, but only on request: for a 64-wide value head (e.g. gated DeltaProduct rows) its 16-bit
+  // mma operands drift measurably further from an FP32 recurrence than the recurrent engine does. The split
+  // engines and their tail kernels are written for 128 x 128 heads.
+  const bool value_width_ok =
+      desc.head_size_v == 128 || (desc.head_size_v == 64 && desc.preferred_engine == Engine::kChunked);
+  const bool shape_ok = desc.head_size_qk == 128 && value_width_ok &&
                         desc.num_heads_q == desc.num_heads_k && desc.num_heads_q > 0 &&
                         desc.num_heads_v % desc.num_heads_q == 0;
+  const bool split_shape_ok = shape_ok && desc.head_size_v == 128;
 
   // Its GEMM operands are 16-bit mma fragments (fp16 or bf16), so float input would be
   // silently narrowed; float stays on the scalar engine.
   const bool type_ok = desc.io_type == IoType::kFloat16 || desc.io_type == IoType::kBFloat16;
 
-  if (long_enough && shape_ok && desc.decay_per_key_dim && type_ok && desc.sm_major >= 8 &&
+  if (long_enough && split_shape_ok && desc.decay_per_key_dim && type_ok && desc.sm_major >= 8 &&
       desc.preferred_engine != Engine::kChunked) {
     constexpr int bt = 16;
     const size_t prep = KdaSplitPrepareSmemBytes(bt, desc.head_size_qk, desc.head_size_v);
@@ -296,7 +303,8 @@ inline Plan SelectPlan(const Descriptor& desc, size_t smem_per_block_optin) {
                                   is_sm120_discrete &&
                                   longest_seq >= 1024 &&
                                   batch * desc.num_heads_v <= 64;
-    const bool want_split = desc.preferred_engine == Engine::kChunkedSplit || auto_split_sm120;
+    const bool want_split =
+        split_shape_ok && (desc.preferred_engine == Engine::kChunkedSplit || auto_split_sm120);
     if (want_split) {
       const int bt_candidates[2] = {64, 32};
       for (int bt : bt_candidates) {

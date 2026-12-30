@@ -84,6 +84,7 @@ struct MoEPackedParams {
   bool bf16_tc_supported{false};
   bool sm90_wgmma_supported{false};
   bool relu_squared{false};
+  float relu2_softcap{0.0f};  // > 0 selects relu(c * tanh(x / c))^2
   bool situ_activation{false};
   float situ_beta{4.0f};
   float situ_linear_beta{25.0f};
@@ -451,6 +452,7 @@ class MoEPacked final : public CudaKernel, public onnxruntime::moe_offload::IMoe
   std::string activation_type_;
   std::string routing_type_;
   float situ_beta_{4.0f};
+  float relu2_softcap_{0.0f};
   float situ_linear_beta_{25.0f};
   int64_t gate_type_{-1};
   int64_t up_type_{-1};

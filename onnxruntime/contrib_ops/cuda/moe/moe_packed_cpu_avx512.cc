@@ -889,6 +889,67 @@ void SwiGLURoundActAvx512(const float* gate, const float* up, bool is_bf16, int 
   }
 }
 
+namespace {
+
+// tanh(x) for x in [0, 9] as the rational approximation used by Eigen and MLAS (a few ulp, exact near zero).
+MOE_PACKED_AVX512_INLINE __m512 TanhNonNeg512(__m512 x) noexcept {
+  x = _mm512_min_ps(x, _mm512_set1_ps(9.0f));
+  const __m512 x2 = _mm512_mul_ps(x, x);
+  __m512 p = _mm512_set1_ps(-2.76076847742355e-16f);
+  p = _mm512_fmadd_ps(p, x2, _mm512_set1_ps(2.00018790482477e-13f));
+  p = _mm512_fmadd_ps(p, x2, _mm512_set1_ps(-8.60467152213735e-11f));
+  p = _mm512_fmadd_ps(p, x2, _mm512_set1_ps(5.12229709037114e-08f));
+  p = _mm512_fmadd_ps(p, x2, _mm512_set1_ps(1.48572235717979e-05f));
+  p = _mm512_fmadd_ps(p, x2, _mm512_set1_ps(6.37261928875436e-04f));
+  p = _mm512_fmadd_ps(p, x2, _mm512_set1_ps(4.89352455891786e-03f));
+  p = _mm512_mul_ps(p, x);
+  __m512 q = _mm512_set1_ps(1.19825839466702e-06f);
+  q = _mm512_fmadd_ps(q, x2, _mm512_set1_ps(1.18534705686654e-04f));
+  q = _mm512_fmadd_ps(q, x2, _mm512_set1_ps(2.26843463243900e-03f));
+  q = _mm512_fmadd_ps(q, x2, _mm512_set1_ps(4.89352518554385e-03f));
+  return _mm512_div_ps(p, q);
+}
+
+// relu(c * tanh(g / c))^2 (or relu(g)^2 when c == 0) rounded to the activation type. tanh is odd and increasing, so
+// clamping g at zero first gives the same result as clamping the soft-capped value.
+template <bool kBf16>
+MOE_PACKED_AVX512_INLINE __m512 Relu2SoftcapRound16(__m512 gate, float softcap, float inv_softcap) noexcept {
+  __m512 g = _mm512_max_ps(gate, _mm512_setzero_ps());
+  if (softcap > 0.0f) {
+    g = _mm512_mul_ps(_mm512_set1_ps(softcap), TanhNonNeg512(_mm512_mul_ps(g, _mm512_set1_ps(inv_softcap))));
+  }
+  const __m512 sq = _mm512_mul_ps(g, g);
+  if constexpr (kBf16) {
+    return RoundBf16NearestEven512(sq);
+  } else {
+    return _mm512_cvtph_ps(_mm512_cvtps_ph(sq, _MM_FROUND_TO_NEAREST_INT));
+  }
+}
+
+}  // namespace
+
+ORT_MOE_PACKED_CPU_KERNEL
+void Relu2SoftcapRoundActAvx512(const float* gate, bool is_bf16, int count, float softcap, float* out) noexcept {
+  const float inv_softcap = softcap > 0.0f ? 1.0f / softcap : 0.0f;
+  int i = 0;
+  if (is_bf16) {
+    for (; i + 16 <= count; i += 16) {
+      _mm512_storeu_ps(out + i, Relu2SoftcapRound16<true>(_mm512_loadu_ps(gate + i), softcap, inv_softcap));
+    }
+  } else {
+    for (; i + 16 <= count; i += 16) {
+      _mm512_storeu_ps(out + i, Relu2SoftcapRound16<false>(_mm512_loadu_ps(gate + i), softcap, inv_softcap));
+    }
+  }
+  if (i < count) {
+    const __mmask16 m = static_cast<__mmask16>((1u << (count - i)) - 1u);
+    const __m512 g = _mm512_maskz_loadu_ps(m, gate + i);
+    _mm512_mask_storeu_ps(out + i, m,
+                          is_bf16 ? Relu2SoftcapRound16<true>(g, softcap, inv_softcap)
+                                  : Relu2SoftcapRound16<false>(g, softcap, inv_softcap));
+  }
+}
+
 ORT_MOE_PACKED_CPU_KERNEL
 void QuantizeRowQ8Avx512(const float* x, int K, GgufQ8Block* out_q8) noexcept {
   const int nb = K / 32;

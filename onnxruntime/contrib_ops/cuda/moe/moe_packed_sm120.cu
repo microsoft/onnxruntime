@@ -259,7 +259,8 @@ __device__ __forceinline__ __nv_bfloat16 EvalFc1ActSm120(
   const float g_val = __bfloat162float(__float2bfloat16_rn(g_raw));
   const float u_val = __bfloat162float(__float2bfloat16_rn(u_raw));
   if (p.relu_squared) {
-    const float pos = g_val < 0.0f ? 0.0f : g_val;
+    const float clamped = p.relu2_softcap > 0.0f ? p.relu2_softcap * tanhf(g_val / p.relu2_softcap) : g_val;
+    const float pos = clamped < 0.0f ? 0.0f : clamped;
     return __float2bfloat16_rn(pos * pos);
   }
   if (p.situ_activation) {

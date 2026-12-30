@@ -2156,8 +2156,8 @@ bool MakeNvfp4ExpertBlockLayout(int64_t hidden, int64_t inter, Nvfp4ExpertBlockL
   return true;
 }
 
-bool MakeMxfp4ExpertBlockLayout(int64_t hidden, int64_t inter, Nvfp4ExpertBlockLayout* layout) {
-  if (layout == nullptr || hidden <= 0 || inter <= 0) return false;
+bool MakeMxfp4ExpertBlockLayout(int64_t hidden, int64_t inter, Nvfp4ExpertBlockLayout* layout, int64_t fc1_mult) {
+  if (layout == nullptr || hidden <= 0 || inter <= 0 || (fc1_mult != 1 && fc1_mult != 2)) return false;
   if (hidden > static_cast<int64_t>(std::numeric_limits<int>::max()) ||
       inter > static_cast<int64_t>(std::numeric_limits<int>::max() / 2)) {
     return false;
@@ -2166,7 +2166,7 @@ bool MakeMxfp4ExpertBlockLayout(int64_t hidden, int64_t inter, Nvfp4ExpertBlockL
   const size_t h = static_cast<size_t>(hidden);
   const size_t i = static_cast<size_t>(inter);
   size_t n1 = 0;
-  if (!CheckedMulSize(2, i, &n1)) return false;
+  if (!CheckedMulSize(static_cast<size_t>(fc1_mult), i, &n1)) return false;
 
   auto add_bank = [](size_t current_off, size_t raw_bytes, size_t* bank_off, size_t* next_off) -> bool {
     *bank_off = current_off;

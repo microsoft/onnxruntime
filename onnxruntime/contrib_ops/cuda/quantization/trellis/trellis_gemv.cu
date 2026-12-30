@@ -606,7 +606,7 @@ int SelectGemvSplitTiles(const DeviceInfo& dev, int k_tiles, int n_tiles, int ro
   if (num_cbs >= 2 * sm_count) {
     return k_tiles;
   }
-  const int target_ctas = (dev.sm_arch == 89 || dev.sm_arch >= 120) ? (3 * sm_count) : (2 * sm_count);
+  const int target_ctas = (dev.sm_arch == 89 || dev.sm_arch == 90 || dev.sm_arch >= 120) ? (3 * sm_count) : (2 * sm_count);
   const int desired_splits = std::min(max_s, std::max(1, (target_ctas + num_cbs - 1) / num_cbs));
   const int raw_kb = (k_tiles + desired_splits - 1) / desired_splits;
   return std::min(k_tiles, ((raw_kb + kTilesPerChunk - 1) / kTilesPerChunk) * kTilesPerChunk);
@@ -909,8 +909,8 @@ __device__ __forceinline__ void ExecuteCptcImmaGemvTile(const GemvKernelArgs& ar
 
   extern __shared__ __align__(16) uint32_t smem[];
   __shared__ int is_last_split;
-  __shared__ uint32_t cptc_lut[128];
-  InitCptcInt8Lut(cptc_lut);
+  __shared__ uint8_t cptc_lut[128];
+  InitCptcInt8LutU8(cptc_lut);
 
   const int warp = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -1034,9 +1034,13 @@ __device__ __forceinline__ void ExecuteCptcImmaGemvTile(const GemvKernelArgs& ar
 
 #pragma unroll
       for (int p = 0; p < 4; ++p) {
+        uint32_t w0[LaneBitMeta<kRateCode>::kLoadWords];
+        uint32_t w1[LaneBitMeta<kRateCode>::kLoadWords];
+        LoadLaneWordsAligned<kRateCode>(tile_base + (2 * p) * kTileWords, bit_meta, w0);
+        LoadLaneWordsAligned<kRateCode>(tile_base + (2 * p + 1) * kTileWords, bit_meta, w1);
         uint32_t frag_a[4];
-        DecodeCptcInt8PairAligned<kRateCode>(tile_base + (2 * p) * kTileWords, tile_base + (2 * p + 1) * kTileWords,
-                                             bit_meta, cptc_lut, frag_a);
+        DecodeCptcInt8HalfFromWordsU8<kRateCode>(w0, bit_meta, cptc_lut, frag_a[0], frag_a[1]);
+        DecodeCptcInt8HalfFromWordsU8<kRateCode>(w1, bit_meta, cptc_lut, frag_a[2], frag_a[3]);
 #pragma unroll
         for (int r = 0; r < kRowGroups; ++r) {
           if (r == 0 || r < num_groups) {

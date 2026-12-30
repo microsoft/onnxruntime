@@ -907,17 +907,40 @@ __global__ __launch_bounds__(32 * kWarps) void GatedDeltaNetDecodeWarpKernel(
     }
   }
 
+  // The inputs of token t + 1 do not depend on the recurrence, so they are loaded before token t is computed: their
+  // global-memory latency then overlaps token t's dependent shuffle chain instead of stalling every token. Long rows
+  // run here whenever the chunked engine cannot serve the head geometry (for example 64-wide value heads in prefill).
+  // Only the load order changes; the arithmetic is the same.
+  const bool scalar_decay = needs_decay && !decay_per_key_dim;
+  float kv_next[kRegs], qv_next[kRegs];
+  float gate_next = 0.0f, beta_next = 0.0f, v_next = 0.0f;
+  auto load_token = [&](int64_t tok) {
+    const int64_t gi = tok * p.num_heads_v + hv;
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i) {
+      const int k = lane + i * 32;
+      kv_next[i] = static_cast<float>(pack.key[tok * k_stride + hk * DK + k]);
+      qv_next[i] = static_cast<float>(pack.query[tok * q_stride + hq * DK + k]);
+    }
+    if (scalar_decay) gate_next = LoadGate<T>(pack.decay, gi, InputTypeGates);
+    if (pack.beta != nullptr) beta_next = LoadGate<T>(pack.beta, gi, InputTypeGates);
+    v_next = static_cast<float>(pack.value[tok * v_input_stride + hv * d_v + col]);
+  };
+  if (seq_len > 0) load_token(tok_base);
+
   for (int t = 0; t < seq_len; ++t) {
     const int64_t tok = tok_base + t;
-    const int64_t gi = tok * p.num_heads_v + hv;
 
     float kv[kRegs], qv[kRegs];
 #pragma unroll
     for (int i = 0; i < kRegs; ++i) {
-      const int k = lane + i * 32;
-      kv[i] = static_cast<float>(pack.key[tok * k_stride + hk * DK + k]);
-      qv[i] = static_cast<float>(pack.query[tok * q_stride + hq * DK + k]);
+      kv[i] = kv_next[i];
+      qv[i] = qv_next[i];
     }
+    const float gate_raw = gate_next;
+    const float beta_raw = beta_next;
+    const float vv = v_next;
+    if (t + 1 < seq_len) load_token(tok + 1);
 
     if (p.qk_l2_norm) {
       float nq = 0.0f, nk = 0.0f;
@@ -937,8 +960,8 @@ __global__ __launch_bounds__(32 * kWarps) void GatedDeltaNetDecodeWarpKernel(
     }
 
     float decay_scalar = 1.0f;
-    if (needs_decay && !decay_per_key_dim) {
-      decay_scalar = __expf(EffectiveDecay(LoadGate<T>(pack.decay, gi, InputTypeGates), pack.a_log, pack.dt_bias, hv,
+    if (scalar_decay) {
+      decay_scalar = __expf(EffectiveDecay(gate_raw, pack.a_log, pack.dt_bias, hv,
                                            p.gate_activation, p.gate_lower_bound));
     }
     float g_regs[kRegs];
@@ -964,9 +987,7 @@ __global__ __launch_bounds__(32 * kWarps) void GatedDeltaNetDecodeWarpKernel(
       r = WarpReduceK<DK>(r);
     }
 
-    const float beta_t =
-        pack.beta != nullptr ? EffectiveBeta(LoadGate<T>(pack.beta, gi, InputTypeGates), p.beta_activation) : 1.0f;
-    const float vv = static_cast<float>(pack.value[tok * v_input_stride + hv * d_v + col]);
+    const float beta_t = pack.beta != nullptr ? EffectiveBeta(beta_raw, p.beta_activation) : 1.0f;
     const float delta = beta_t * (vv - r);
 
     if (t < capture_count) {
@@ -2143,13 +2164,19 @@ static Status LaunchGatedDeltaNetTypedGates(const Descriptor& desc, const Plan& 
       p.short_row_tail_pass = plan.short_row_tail_pass;
       const int dvb = plan.v_block == 32 ? 32 : kDVB;
       const dim3 grid(desc.batch, desc.num_heads_v, desc.head_size_v / dvb);
-      auto launch_chunked = [&]<int BT, Bf16Precision kPrec, int DVB>() -> Status {
+      auto launch_chunked_dv = [&]<int DV, int BT, Bf16Precision kPrec, int DVB>() -> Status {
         static DynamicSmemConfig smem_config;
         ORT_RETURN_IF_ERROR(SetMaxDynamicSmem(
-            GatedDeltaNetChunkedKernel<T, 128, 128, BT, InputTypeGates, kPrec, DVB>, plan.smem_bytes, smem_config));
-        GatedDeltaNetChunkedKernel<T, 128, 128, BT, InputTypeGates, kPrec, DVB>
+            GatedDeltaNetChunkedKernel<T, 128, DV, BT, InputTypeGates, kPrec, DVB>, plan.smem_bytes, smem_config));
+        GatedDeltaNetChunkedKernel<T, 128, DV, BT, InputTypeGates, kPrec, DVB>
             <<<grid, kChunkedThreads, plan.smem_bytes, stream>>>(pack, p);
         return CUDA_CALL(cudaGetLastError());
+      };
+      auto launch_chunked = [&]<int BT, Bf16Precision kPrec, int DVB>() -> Status {
+        if (desc.head_size_v == 64) {
+          return launch_chunked_dv.template operator()<64, BT, kPrec, DVB>();
+        }
+        return launch_chunked_dv.template operator()<128, BT, kPrec, DVB>();
       };
       auto dispatch_prec = [&]<int BT, int DVB>() -> Status {
         if constexpr (std::is_same_v<T, __nv_bfloat16>) {
@@ -2179,8 +2206,6 @@ static Status LaunchGatedDeltaNetTypedGates(const Descriptor& desc, const Plan& 
 
       // The rows the pass above skipped are emitted by the recurrent engine. Same stream, and
       // the two row sets are disjoint, so the merged result is deterministic.
-      // The chunked engine only accepts head_size_qk == head_size_v == 128, so the warp
-      // kernel is always the right shape here.
       return LaunchRecurrent<T, InputTypeGates>(desc, /*warp_specialized=*/true, pack, p,
                                                 max_shared_memory_per_block, stream);
     }
