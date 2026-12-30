@@ -41,8 +41,8 @@ constexpr int kOutStride = kHeadSize + 4;  // staggers the rows over the shared-
 constexpr int kStreams = 3;                // query, key, value
 
 struct PrepScratch {
-  float lower[kChunk * kChunk];
-  float prefix[kChunk];
+  float lower[kChunk * kChunk];  // [r][c] is first the decay of the tokens after c up to r, then L of the solve
+  float log_decay[kChunk];
   float beta[kChunk];
 };
 
@@ -274,39 +274,46 @@ __device__ __forceinline__ void PrepareControl(const Params<BF16>& p, reg16::Sca
                                                PrepScratch& scratch, int b, int hv, int chunk0, float* decay_update,
                                                int captured, int lane) {
   constexpr uint32_t kAll = 0xffffffffu;
-  float g = 0.0f;
+  float log_decay = 0.0f;
   float beta = 0.0f;
   const int t = chunk0 + lane;
   if (lane < kChunk && t < p.seq_len) {
     const int64_t token = static_cast<int64_t>(b) * p.seq_len + t;
-    g = gdn::EffectiveDecay(gdn::LoadGate<BF16>(p.decay, token * p.decay_stride + hv, p.gates_in_input_type), p.a_log,
-                            p.dt_bias, hv, gdn::GateActivation::kSoftplusDecay, 0.0f);
+    log_decay = gdn::EffectiveDecay(gdn::LoadGate<BF16>(p.decay, token * p.decay_stride + hv, p.gates_in_input_type),
+                                    p.a_log, p.dt_bias, hv, gdn::GateActivation::kSoftplusDecay, 0.0f);
     beta = gdn::EffectiveBeta(gdn::LoadGate<BF16>(p.beta, token * p.beta_stride + hv, p.gates_in_input_type),
                               gdn::BetaActivation::kSigmoid);
     if (decay_update != nullptr && lane < captured) {
-      decay_update[static_cast<int64_t>(lane) * p.num_heads_v] = reg16::FastEx2(g * reg16::kLog2E);
+      decay_update[static_cast<int64_t>(lane) * p.num_heads_v] = reg16::FastEx2(log_decay * reg16::kLog2E);
     }
   }
-#pragma unroll
-  for (int o = 1; o < kChunk; o <<= 1) {
-    const float previous = __shfl_up_sync(kAll, g, o);
-    if (lane >= o) g += previous;
-  }
-  const float first = __shfl_sync(kAll, g, 0);
-  const float last = __shfl_sync(kAll, g, kChunk - 1);
   reg16::ControlTile& ctl = st.control;
   if (lane < kChunk) {
-    scratch.prefix[lane] = g;
+    scratch.log_decay[lane] = log_decay;
     scratch.beta[lane] = beta;
-    ctl.prefix[lane] = reg16::FastEx2((g - first) * reg16::kLog2E);
-    ctl.suffix[lane] = reg16::FastEx2((last - g) * reg16::kLog2E);
-    if (lane < 4) ctl.head[lane] = lane == 0 ? reg16::FastEx2(first * reg16::kLog2E) : 0.0f;
+    if (lane < 4) ctl.head[lane] = lane == 0 ? reg16::FastEx2(log_decay * reg16::kLog2E) : 0.0f;
   }
   __syncwarp();
 
+  // Lane c adds up the steps after token c. A difference of prefix sums would lose the small steps after a large one.
+  if (lane < kChunk) {
+    float sum = 0.0f;
+    float decay = 1.0f;
+#pragma unroll
+    for (int r = 0; r < kChunk; ++r) {
+      if (r > lane) sum += scratch.log_decay[r];
+      decay = reg16::FastEx2(sum * reg16::kLog2E);
+      scratch.lower[r * kChunk + lane] = decay;
+      if (lane == 0) ctl.prefix[r] = decay;
+    }
+    ctl.suffix[lane] = decay;
+  }
+  __syncwarp();
+
+  // The product of the keys replaces the decays, so it goes last.
 #pragma unroll
   for (int product = 0; product < 2; ++product) {
-    const BF16* a = product == 0 ? st.qk.k : st.qk.q;
+    const BF16* a = product == 0 ? st.qk.q : st.qk.k;
     float acc[2][4] = {};
 #pragma unroll
     for (int off = 0; off < kHeadSize; off += 16) {
@@ -326,11 +333,11 @@ __device__ __forceinline__ void PrepareControl(const Params<BF16>& p, reg16::Sca
       for (int i = 0; i < 4; ++i) {
         const int r = (lane >> 2) + (i >> 1) * 8;
         const int c = n * 8 + (lane & 3) * 2 + (i & 1);
-        const float decay = reg16::FastEx2((scratch.prefix[r] - scratch.prefix[c]) * reg16::kLog2E);
+        float& entry = scratch.lower[r * kChunk + c];
         if (product == 0) {
-          scratch.lower[r * kChunk + c] = r > c ? scratch.beta[r] * acc[n][i] * decay : 0.0f;
+          ctl.mqk[reg16::FragmentIndex(r, c)] = r >= c ? acc[n][i] * entry : 0.0f;
         } else {
-          ctl.mqk[reg16::FragmentIndex(r, c)] = r >= c ? acc[n][i] * decay : 0.0f;
+          entry = r > c ? scratch.beta[r] * acc[n][i] * entry : 0.0f;
         }
       }
     }

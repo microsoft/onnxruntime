@@ -552,7 +552,7 @@ def _numpy_reference(geo, feeds, elem_type, transpose, activation, scale=None):
     v = conv[..., 2 * geo.key_width :].reshape(batch, seq_len, geo.hv, geo.dv)
     q = q / np.sqrt(np.sum(q * q, axis=-1, keepdims=True) + 1e-12)
     k = k / np.sqrt(np.sum(k * k, axis=-1, keepdims=True) + 1e-12)
-    softplus = np.log1p(np.exp(gates[..., : geo.hv] + dt_bias))
+    softplus = np.logaddexp(0.0, gates[..., : geo.hv] + dt_bias)
     decay = np.exp(-np.exp(a_log) * softplus)
     beta = 1.0 / (1.0 + np.exp(-gates[..., geo.hv :]))
     scale = scale if scale is not None else 1.0 / np.sqrt(geo.dk)
@@ -840,6 +840,25 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
                 got = self._run(session, feeds)
                 output, _ = _numpy_reference(geo, feeds, bf16, True, "sigmoid")
                 np.testing.assert_allclose(got["output_f32"], output, rtol=5e-2, atol=5e-2)
+
+    def test_bf16_prompt_with_weak_decays_after_a_reset(self):
+        # A log decay of -1e8 clears the state. In a running sum it also rounds away the log decays of the tokens behind it,
+        # so differences of such sums would leave the later tokens of its chunk without any decay.
+        geo, seq_len, bf16 = _Geometry(2, 4), 70, TensorProto.BFLOAT16
+        rng = np.random.default_rng(5)
+        feeds = _make_feeds(geo, 1, seq_len, bf16, 0, False, True, False, rng)
+        feeds["a_log"][:] = 0
+        feeds["dt_bias"][:] = 0
+        decay = feeds["gates_f32"][0, :, : geo.hv]
+        decay[:] = rng.uniform(-3, -1, decay.shape)  # log decays from -0.31 to -0.05
+        for head, resets in enumerate(([5], [16], [31, 40], [64])):  # chunks have 16 tokens, and the last one 6
+            decay[resets, head] = 1e8
+        decay[:] = _round_bf16(decay)
+        args = (geo, 1, seq_len, bf16, 0, True, "sigmoid", False, True, False)
+        got = self._run(self._bf16_session(_build_model(*args, fused=True)), feeds)
+        output, state = _numpy_reference(geo, feeds, bf16, True, "sigmoid")
+        np.testing.assert_allclose(got["output_f32"], output, rtol=3e-2, atol=3e-2)
+        np.testing.assert_allclose(got["present_recurrent_state"], state, rtol=1e-2, atol=5e-3)
 
     def test_bf16_prompt_with_vanishing_queries_and_keys(self):
         # SiLU(-32) is about -4e-13, far below the epsilon of the L2 normalization, so the tokens neither read nor write
