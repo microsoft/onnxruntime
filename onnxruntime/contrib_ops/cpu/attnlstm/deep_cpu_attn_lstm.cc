@@ -532,18 +532,18 @@ Status DeepCpuAttnLstmOp::ValidateInputs(
   int aw_attn_size = memory_depth;
   if (has_attention_layer) {
     auto attn_layer_shape = attn_layer_weights->Shape();
+    const int64_t attn_layer_rows = static_cast<int64_t>(memory_depth) + hidden_size_;
     if (attn_layer_shape.NumDimensions() != 3 ||
         attn_layer_shape[0] != num_directions_ ||
-        attn_layer_shape[1] != memory_depth + hidden_size_) {
+        attn_layer_shape[1] != attn_layer_rows) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                              "Attention layer weight shape error! Expected: {", num_directions_, ", ",
-                             memory_depth + hidden_size_, ", aw_attn_size}. Got:", attn_layer_shape);
+                             attn_layer_rows, ", aw_attn_size}. Got:", attn_layer_shape);
     }
     aw_attn_size = narrow<int>(attn_layer_shape[2]);
 
     // The attention state buffer holds batch_size * aw_attn_size elements, and each direction's attention layer
     // weights hold (memory_depth + hidden_size) * aw_attn_size elements; both are indexed with int arithmetic.
-    const int64_t attn_layer_rows = static_cast<int64_t>(memory_depth) + hidden_size_;
     if (aw_attn_size > 0 &&
         (static_cast<int64_t>(batch_size) > std::numeric_limits<int>::max() / aw_attn_size ||
          attn_layer_rows > std::numeric_limits<int>::max() / aw_attn_size)) {
