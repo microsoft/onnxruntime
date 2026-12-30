@@ -318,6 +318,9 @@ jobs:
 
       - name: Run tests
         shell: pwsh
+        env:
+          # Check shader cache hits and builds in one lane, keeping the other on the default reuse path.
+          ORT_WEBGPU_EP_VALIDATE_SHADER_CACHE: ${{ matrix.vcpkg_option == 'vcpkg' && '1' || '0' }}
         run: |
           python.exe "${{ github.workspace }}\tools\ci_build\test_resume.py" run-ctest-sharded `
             --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" `
