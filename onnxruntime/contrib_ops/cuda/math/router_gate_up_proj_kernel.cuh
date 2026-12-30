@@ -438,6 +438,21 @@ __global__ void __launch_bounds__(kThreads, 2) __cluster_dims__(kKSplit, 1, 1)
   const int shexp_n = 2 * p.inter;
   const int sc_col0 = ti * p.inter + (unit - router_units) * kHalfGatedUnit + g * 4;
 
+  // Before this CTA's own loads: next to them, the requests would raise the register count of the kernel, and fewer
+  // CTAs would fit on an SM.
+  if (p.resident_units > 0 && p.w_shexp_q8 != nullptr) {
+    constexpr int kLineBytes = kGatedUnitsPerLine * kHalfGatedUnit;
+    static_assert(kLineBytes == 128);
+    const Q8Lines lines = RequestedQ8Lines(unit, p.resident_units, router_units, p.inter / kHalfGatedUnit);
+    if (lines.gate >= 0 || lines.up >= 0) {
+      for (int row = k0 + tid; row < k0 + kc; row += kThreads) {
+        const int8_t* q = p.w_shexp_q8 + static_cast<size_t>(row) * shexp_n;
+        if (lines.gate >= 0) asm volatile("prefetch.global.L2 [%0];" ::"l"(q + lines.gate * kLineBytes));
+        if (lines.up >= 0) asm volatile("prefetch.global.L2 [%0];" ::"l"(q + lines.up * kLineBytes));
+      }
+    }
+  }
+
   uint2 wv[NI][4];
 #pragma unroll
   for (int it = 0; it < NI; ++it) {
@@ -467,19 +482,6 @@ __global__ void __launch_bounds__(kThreads, 2) __cluster_dims__(kKSplit, 1, 1)
         const uint32_t p0 = ToBits2<kBf16>(S8ToFloat4(q_rows[rr], 0) * sf[0], S8ToFloat4(q_rows[rr], 1) * sf[1]);
         const uint32_t p1 = ToBits2<kBf16>(S8ToFloat4(q_rows[rr], 2) * sf[2], S8ToFloat4(q_rows[rr], 3) * sf[3]);
         wv[it][rr] = make_uint2(p0, p1);
-      }
-    }
-  }
-
-  if (p.resident_units > 0 && p.w_shexp_q8 != nullptr) {
-    constexpr int kLineBytes = kGatedUnitsPerLine * kHalfGatedUnit;
-    static_assert(kLineBytes == 128);
-    const Q8Lines lines = RequestedQ8Lines(unit, p.resident_units, router_units, p.inter / kHalfGatedUnit);
-    if (lines.gate >= 0 || lines.up >= 0) {
-      for (int row = k0 + tid; row < k0 + kc; row += kThreads) {
-        const int8_t* q = p.w_shexp_q8 + static_cast<size_t>(row) * shexp_n;
-        if (lines.gate >= 0) asm volatile("prefetch.global.L2 [%0];" ::"l"(q + lines.gate * kLineBytes));
-        if (lines.up >= 0) asm volatile("prefetch.global.L2 [%0];" ::"l"(q + lines.up * kLineBytes));
       }
     }
   }
