@@ -1,5 +1,4 @@
 name: "Windows Web CI Workflow"
-description: "Windows Web CI pipeline for building and testing ONNX Runtime Web"
 
 on:
   workflow_call:
@@ -21,22 +20,22 @@ on:
         default: "NPM_packages"
 
 jobs:
-  build_onnxruntime_web:
-    runs-on: [ort-github-win-webgpu-6-a10-scus-ss]
-
+  prepare_onnxruntime_web:
+    runs-on: [ort-github-win-16-amd-scus-ss]
+    timeout-minutes: 60
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
     env:
       webgpu_commandline_extra_flags: "--chromium-flags=--ignore-gpu-blocklist --chromium-flags=--gpu-vendor-id=0x10de"
-      CHROME_BIN: 'C:\Program Files\Google\Chrome\Application\chrome.exe'
-
-    timeout-minutes: 60
-
     steps:
-      - name: Checkout repository
+      - &checkout
+        name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: false
 
-      - name: Read commit SHA and checkout
+      - &checkout_override
+        name: Read commit SHA and checkout
         if: ${{ inputs.commit_override != '' }}
         shell: cmd
         run: |
@@ -64,7 +63,8 @@ jobs:
           git checkout -- js/**
           git checkout -- .gitattributes
 
-      - name: Setup Node.js
+      - &setup_node
+        name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "24.x"
@@ -109,6 +109,176 @@ jobs:
         run: |
           . ${{ github.workspace }}\tools\ci_build\github\js\pack-npm-packages.ps1 ${{ inputs.npm_packaging_mode }} ${{ github.workspace }} web
 
+      - name: Prepare all-backends
+        working-directory: js/web
+        env:
+          ORT_WEB_TEST_PREPARE_DIR: test-bundles/all-backends
+        shell: cmd
+        run: npm test -- -e=chrome -b=webgl,wasm,webgpu ${{ env.webgpu_commandline_extra_flags }} --chromium-flags=--enable-logging --chromium-flags=--v=1
+
+      - name: Prepare jsep-gpu-tensor
+        working-directory: js/web
+        env:
+          ORT_WEB_TEST_PREPARE_DIR: test-bundles/jsep-gpu-tensor
+        shell: cmd
+        run: npm test -- suite1 -e=chrome -b=webgpu --io-binding=gpu-tensor ${{ env.webgpu_commandline_extra_flags }} --chromium-flags=--enable-logging --chromium-flags=--v=1
+
+      - name: Prepare jsep-gpu-location
+        working-directory: js/web
+        env:
+          ORT_WEB_TEST_PREPARE_DIR: test-bundles/jsep-gpu-location
+        shell: cmd
+        run: npm test -- suite1 -e=chrome -b=webgpu --io-binding=gpu-location ${{ env.webgpu_commandline_extra_flags }} --chromium-flags=--enable-logging --chromium-flags=--v=1
+
+      - name: Prepare webgl-packed
+        working-directory: js/web
+        env:
+          ORT_WEB_TEST_PREPARE_DIR: test-bundles/webgl-packed
+        shell: cmd
+        run: npm test -- --webgl.pack -b=webgl -e=chrome --chromium-flags=--enable-logging --chromium-flags=--v=1
+
+      - name: Prepare wasm-proxy
+        if: ${{ inputs.build_config == 'Release' }}
+        working-directory: js/web
+        env:
+          ORT_WEB_TEST_PREPARE_DIR: test-bundles/wasm-proxy
+        shell: cmd
+        run: npm test -- --wasm.proxy -b=wasm -e=chrome --chromium-flags=--enable-logging --chromium-flags=--v=1
+
+      - name: Prepare webgpu-ep
+        working-directory: js/web
+        env:
+          ORT_WEB_TEST_PREPARE_DIR: test-bundles/webgpu-ep
+        shell: cmd
+        run: npm test --webgpu-ep -- suite1 ${{ inputs.build_config == 'Debug' && '--log-verbose' || '' }} -b=webgpu -e=chrome ${{ env.webgpu_commandline_extra_flags }} --chromium-flags=--enable-logging --chromium-flags=--v=1
+
+      - name: Prepare webgpu-ep-gpu-tensor
+        working-directory: js/web
+        env:
+          ORT_WEB_TEST_PREPARE_DIR: test-bundles/webgpu-ep-gpu-tensor
+        shell: cmd
+        run: npm test --webgpu-ep -- suite1 -b=webgpu --io-binding=gpu-tensor -e=chrome ${{ env.webgpu_commandline_extra_flags }} --chromium-flags=--enable-logging --chromium-flags=--v=1
+
+      - name: Prepare webgpu-ep-gpu-location
+        working-directory: js/web
+        env:
+          ORT_WEB_TEST_PREPARE_DIR: test-bundles/webgpu-ep-gpu-location
+        shell: cmd
+        run: npm test --webgpu-ep -- suite1 -b=webgpu --io-binding=gpu-location -e=chrome ${{ env.webgpu_commandline_extra_flags }} --chromium-flags=--enable-logging --chromium-flags=--v=1
+
+      - name: Prepare webgpu-ep-proxy
+        if: ${{ inputs.build_config == 'Release' }}
+        working-directory: js/web
+        env:
+          ORT_WEB_TEST_PREPARE_DIR: test-bundles/webgpu-ep-proxy
+        shell: cmd
+        run: npm test --webgpu-ep -- suite1 -b=webgpu --wasm.proxy -e=chrome ${{ env.webgpu_commandline_extra_flags }} --chromium-flags=--enable-logging --chromium-flags=--v=1
+
+      - name: Prepare webgpu-ep-full
+        working-directory: js/web
+        env:
+          ORT_WEB_TEST_PREPARE_DIR: test-bundles/webgpu-ep-full
+        shell: cmd
+        run: npm test --webgpu-ep --asyncify-full -- suite1 -b=webgpu -e=chrome ${{ env.webgpu_commandline_extra_flags }} --chromium-flags=--enable-logging --chromium-flags=--v=1
+
+      - name: Prepare webgpu-ep-full-unittest
+        working-directory: js/web
+        env:
+          ORT_WEB_TEST_PREPARE_DIR: test-bundles/webgpu-ep-full-unittest
+        shell: cmd
+        run: npm test --webgpu-ep --asyncify-full -- unittest -e=chrome ${{ env.webgpu_commandline_extra_flags }} --chromium-flags=--enable-logging --chromium-flags=--v=1
+
+      - name: Prepare webnn-jsep
+        working-directory: js/web
+        env:
+          ORT_WEB_TEST_PREPARE_DIR: test-bundles/webnn-jsep
+        shell: cmd
+        run: npm test -- suite0 -b=webnn --webnn-device-type=cpu -e=chrome --chromium-flags=--enable-logging --chromium-flags=--v=1
+
+      - name: Prepare webnn-webgpu-ep
+        working-directory: js/web
+        env:
+          ORT_WEB_TEST_PREPARE_DIR: test-bundles/webnn-webgpu-ep
+        shell: cmd
+        run: npm test --webgpu-ep -- suite0 -b=webnn --webnn-device-type=cpu -e=chrome --chromium-flags=--enable-logging --chromium-flags=--v=1
+
+      - name: Archive ONNX test data
+        run: tar -cf js/node-tests.tar -C js/test data/node
+
+      - name: Upload browser test inputs
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.job_name }}-browser-inputs
+          if-no-files-found: error
+          path: |
+            js/node-tests.tar
+            js/web/test-bundles
+            js/web/script/run-prebuilt-browser-test.js
+            js/web/dist/ort-*.wasm
+            js/web/dist/ort-*.mjs
+            js/common/onnxruntime-common-*.tgz
+            js/web/onnxruntime-web-*.tgz
+
+  # Keep the existing check on the GPU job, including when the CPU job fails.
+  build_onnxruntime_web:
+    needs: prepare_onnxruntime_web
+    if: ${{ !cancelled() }}
+    runs-on: [ort-github-win-webgpu-6-a10-scus-ss]
+    timeout-minutes: 60
+    env:
+      CHROME_BIN: 'C:\Program Files\Google\Chrome\Application\chrome.exe'
+      ORT_DISABLE_TEST_RESUME: ${{ vars.ORT_DISABLE_TEST_RESUME }}
+      ORT_TEST_BUILD_ARTIFACT_ID: ${{ needs.prepare_onnxruntime_web.outputs.artifact_id }}
+    steps:
+      - &require_inputs
+        name: Require successful browser build
+        if: needs.prepare_onnxruntime_web.result != 'success'
+        run: exit 1
+      - *checkout
+      - *checkout_override
+      - *setup_node
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - &download
+        name: Download browser test inputs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ env.ORT_TEST_BUILD_ARTIFACT_ID }}
+          name: ${{ env.ORT_TEST_BUILD_ARTIFACT_ID == '' && format('{0}-browser-inputs', inputs.job_name) || '' }}
+          path: js
+
+      - &install
+        name: Install browser test dependencies
+        shell: cmd
+        run: |
+          if not exist js\test mkdir js\test
+          tar -xf js\node-tests.tar -C js\test || exit /b 1
+          rem npm can run prepare for linked packages even with --ignore-scripts.
+          call npm pkg delete scripts.prepare --prefix js/common || exit /b 1
+          cd js && call npm ci --ignore-scripts || exit /b 1
+          cd web && call npm ci --ignore-scripts || exit /b 1
+
+      - &verify_browser
+        name: Verify downloaded browser test inputs
+        shell: pwsh
+        run: |
+          Get-Item -ErrorAction Stop js/test/data/node/__generated_onnx_node_tests, js/web/script/run-prebuilt-browser-test.js
+          foreach ($variant in @("", ".jsep", ".asyncify", ".jspi", "-full.asyncify")) {
+            foreach ($ext in @("wasm", "mjs")) {
+              Get-Item -ErrorAction Stop "js/web/dist/ort-wasm-simd-threaded$variant.$ext"
+            }
+          }
+
+      - name: Restore test resume state
+        uses: ./.github/actions/restore-test-resume-state
+        with:
+          job_key: ${{ inputs.job_name }}_build_onnxruntime_web
+          state_file: ${{ runner.temp }}/test-resume/test-resume-state.json
+
       - name: Check active Chrome processes (before test)
         if: ${{ runner.debug == '1' }}
         shell: pwsh
@@ -116,54 +286,50 @@ jobs:
           Get-WmiObject Win32_Process -Filter "name = 'chrome.exe'" | Format-List CommandLine
 
       - name: Run ort-web tests (ALL backends)
-        shell: cmd
-        run: |
-          mkdir ${{ runner.temp }}\web\test\all-backends
-          dir ${{ runner.temp }}\web\test\all-backends
-          npm test -- -e=chrome -b=webgl,wasm,webgpu ${{ env.webgpu_commandline_extra_flags }} --user-data-dir=${{ runner.temp }}\web\test\all-backends --chromium-flags=--enable-logging --chromium-flags=--v=1
-        working-directory: ${{ github.workspace }}\js\web
+        working-directory: js/web
+        run: >-
+          python ../../tools/ci_build/test_resume.py run-step --step-id all-backends
+          --state-file "${{ runner.temp }}/test-resume/test-resume-state.json"
+          --job-key "${{ inputs.job_name }}_build_onnxruntime_web"
+          -- node script/run-prebuilt-browser-test.js all-backends
 
       - name: Run ort-web tests (Suite1, webgpu, IO-binding=gpu-tensor)
-        shell: cmd
-        run: |
-          mkdir ${{ runner.temp }}\web\test\jsep-gpu-tensor
-          dir ${{ runner.temp }}\web\test\jsep-gpu-tensor
-          npm test -- suite1 -e=chrome -b=webgpu --io-binding=gpu-tensor ${{ env.webgpu_commandline_extra_flags }} --user-data-dir=${{ runner.temp }}\web\test\jsep-gpu-tensor --chromium-flags=--enable-logging --chromium-flags=--v=1
-        working-directory: ${{ github.workspace }}\js\web
+        working-directory: js/web
+        run: >-
+          python ../../tools/ci_build/test_resume.py run-step --step-id jsep-gpu-tensor
+          --state-file "${{ runner.temp }}/test-resume/test-resume-state.json"
+          --job-key "${{ inputs.job_name }}_build_onnxruntime_web"
+          -- node script/run-prebuilt-browser-test.js jsep-gpu-tensor
 
       - name: Run ort-web tests (Suite1, webgpu, IO-binding=gpu-location)
-        shell: cmd
-        run: |
-          mkdir ${{ runner.temp }}\web\test\jsep-gpu-location
-          dir ${{ runner.temp }}\web\test\jsep-gpu-location
-          npm test -- suite1 -e=chrome -b=webgpu --io-binding=gpu-location ${{ env.webgpu_commandline_extra_flags }} --user-data-dir=${{ runner.temp }}\web\test\jsep-gpu-location --chromium-flags=--enable-logging --chromium-flags=--v=1
-        working-directory: ${{ github.workspace }}\js\web
+        working-directory: js/web
+        run: >-
+          python ../../tools/ci_build/test_resume.py run-step --step-id jsep-gpu-location
+          --state-file "${{ runner.temp }}/test-resume/test-resume-state.json"
+          --job-key "${{ inputs.job_name }}_build_onnxruntime_web"
+          -- node script/run-prebuilt-browser-test.js jsep-gpu-location
 
       - name: Run ort-web tests - WebGL packed mode
-        shell: cmd
-        run: |
-          mkdir ${{ runner.temp }}\web\test\webgl-packed
-          dir ${{ runner.temp }}\web\test\webgl-packed
-          npm test -- --webgl.pack -b=webgl -e=chrome --user-data-dir=${{ runner.temp }}\web\test\webgl-packed --chromium-flags=--enable-logging --chromium-flags=--v=1
-        working-directory: ${{ github.workspace }}\js\web
+        working-directory: js/web
+        run: >-
+          python ../../tools/ci_build/test_resume.py run-step --step-id webgl-packed
+          --state-file "${{ runner.temp }}/test-resume/test-resume-state.json"
+          --job-key "${{ inputs.job_name }}_build_onnxruntime_web"
+          -- node script/run-prebuilt-browser-test.js webgl-packed
 
       - name: Run ort-web tests - WebAssembly proxy
         if: ${{ inputs.build_config == 'Release' }}
-        shell: cmd
-        run: |
-          mkdir ${{ runner.temp }}\web\test\wasm-proxy
-          dir ${{ runner.temp }}\web\test\wasm-proxy
-          npm test -- --wasm.proxy -b=wasm -e=chrome --user-data-dir=${{ runner.temp }}\web\test\wasm-proxy --chromium-flags=--enable-logging --chromium-flags=--v=1
-        working-directory: ${{ github.workspace }}\js\web
+        working-directory: js/web
+        run: >-
+          python ../../tools/ci_build/test_resume.py run-step --step-id wasm-proxy
+          --state-file "${{ runner.temp }}/test-resume/test-resume-state.json"
+          --job-key "${{ inputs.job_name }}_build_onnxruntime_web"
+          -- node script/run-prebuilt-browser-test.js wasm-proxy
 
-      # WebGPU EP tests
+      # Always rerun the EP suite with its shader validation so the log is fresh.
       - name: Run ort-web tests - WebGPU EP
-        shell: cmd
-        run: |
-          mkdir ${{ runner.temp }}\web\test\webgpu-ep
-          dir ${{ runner.temp }}\web\test\webgpu-ep
-          npm test --webgpu-ep -- suite1 ${{ inputs.build_config == 'Debug' && '--log-verbose' || '' }} -b=webgpu -e=chrome ${{ env.webgpu_commandline_extra_flags }} --user-data-dir=${{ runner.temp }}\web\test\webgpu-ep --chromium-flags=--enable-logging --chromium-flags=--v=1
-        working-directory: ${{ github.workspace }}\js\web
+        working-directory: js/web
+        run: node script/run-prebuilt-browser-test.js webgpu-ep
 
       - name: Validate shader keys - WebGPU EP
         if: ${{ inputs.build_config == 'Debug' }}
@@ -178,49 +344,50 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: webgpu-shader-validation-logs
+          overwrite: true
           path: ${{ runner.temp }}\web\test\webgpu-ep\chrome_debug.log
 
       - name: Run ort-web tests - WebGPU EP IO-binding=gpu-tensor
-        shell: cmd
-        run: |
-          mkdir ${{ runner.temp }}\web\test\webgpu-ep-gpu-tensor
-          dir ${{ runner.temp }}\web\test\webgpu-ep-gpu-tensor
-          npm test --webgpu-ep -- suite1 -b=webgpu --io-binding=gpu-tensor -e=chrome ${{ env.webgpu_commandline_extra_flags }} --user-data-dir=${{ runner.temp }}\web\test\webgpu-ep-gpu-tensor --chromium-flags=--enable-logging --chromium-flags=--v=1
-        working-directory: ${{ github.workspace }}\js\web
+        working-directory: js/web
+        run: >-
+          python ../../tools/ci_build/test_resume.py run-step --step-id webgpu-ep-gpu-tensor
+          --state-file "${{ runner.temp }}/test-resume/test-resume-state.json"
+          --job-key "${{ inputs.job_name }}_build_onnxruntime_web"
+          -- node script/run-prebuilt-browser-test.js webgpu-ep-gpu-tensor
 
       - name: Run ort-web tests - WebGPU EP IO-binding=gpu-location
-        shell: cmd
-        run: |
-          mkdir ${{ runner.temp }}\web\test\webgpu-ep-gpu-location
-          dir ${{ runner.temp }}\web\test\webgpu-ep-gpu-location
-          npm test --webgpu-ep -- suite1 -b=webgpu --io-binding=gpu-location -e=chrome ${{ env.webgpu_commandline_extra_flags }} --user-data-dir=${{ runner.temp }}\web\test\webgpu-ep-gpu-location --chromium-flags=--enable-logging --chromium-flags=--v=1
-        working-directory: ${{ github.workspace }}\js\web
+        working-directory: js/web
+        run: >-
+          python ../../tools/ci_build/test_resume.py run-step --step-id webgpu-ep-gpu-location
+          --state-file "${{ runner.temp }}/test-resume/test-resume-state.json"
+          --job-key "${{ inputs.job_name }}_build_onnxruntime_web"
+          -- node script/run-prebuilt-browser-test.js webgpu-ep-gpu-location
 
       - name: Run ort-web tests - WebGPU EP proxy
         if: ${{ inputs.build_config == 'Release' }}
-        shell: cmd
-        run: |
-          mkdir ${{ runner.temp }}\web\test\webgpu-ep-proxy
-          dir ${{ runner.temp }}\web\test\webgpu-ep-proxy
-          npm test --webgpu-ep -- suite1 -b=webgpu --wasm.proxy -e=chrome ${{ env.webgpu_commandline_extra_flags }} --user-data-dir=${{ runner.temp }}\web\test\webgpu-ep-proxy --chromium-flags=--enable-logging --chromium-flags=--v=1
-        working-directory: ${{ github.workspace }}\js\web
+        working-directory: js/web
+        run: >-
+          python ../../tools/ci_build/test_resume.py run-step --step-id webgpu-ep-proxy
+          --state-file "${{ runner.temp }}/test-resume/test-resume-state.json"
+          --job-key "${{ inputs.job_name }}_build_onnxruntime_web"
+          -- node script/run-prebuilt-browser-test.js webgpu-ep-proxy
 
       # Full (unreduced) native WebGPU Asyncify build (ort-wasm-simd-threaded-full.asyncify.*)
       - name: Run ort-web tests - WebGPU EP (full build)
-        shell: cmd
-        run: |
-          mkdir ${{ runner.temp }}\web\test\webgpu-ep-full
-          dir ${{ runner.temp }}\web\test\webgpu-ep-full
-          npm test --webgpu-ep --asyncify-full -- suite1 -b=webgpu -e=chrome ${{ env.webgpu_commandline_extra_flags }} --user-data-dir=${{ runner.temp }}\web\test\webgpu-ep-full --chromium-flags=--enable-logging --chromium-flags=--v=1
-        working-directory: ${{ github.workspace }}\js\web
+        working-directory: js/web
+        run: >-
+          python ../../tools/ci_build/test_resume.py run-step --step-id webgpu-ep-full
+          --state-file "${{ runner.temp }}/test-resume/test-resume-state.json"
+          --job-key "${{ inputs.job_name }}_build_onnxruntime_web"
+          -- node script/run-prebuilt-browser-test.js webgpu-ep-full
 
       - name: Run ort-web unit tests - WebGPU EP (full build)
-        shell: cmd
-        run: |
-          mkdir ${{ runner.temp }}\web\test\webgpu-ep-full-unittest
-          dir ${{ runner.temp }}\web\test\webgpu-ep-full-unittest
-          npm test --webgpu-ep --asyncify-full -- unittest -e=chrome ${{ env.webgpu_commandline_extra_flags }} --user-data-dir=${{ runner.temp }}\web\test\webgpu-ep-full-unittest --chromium-flags=--enable-logging --chromium-flags=--v=1
-        working-directory: ${{ github.workspace }}\js\web
+        working-directory: js/web
+        run: >-
+          python ../../tools/ci_build/test_resume.py run-step --step-id webgpu-ep-full-unittest
+          --state-file "${{ runner.temp }}/test-resume/test-resume-state.json"
+          --job-key "${{ inputs.job_name }}_build_onnxruntime_web"
+          -- node script/run-prebuilt-browser-test.js webgpu-ep-full-unittest
 
       - name: E2E package consuming test
         if: ${{ inputs.build_config == 'Release' }}
@@ -264,91 +431,35 @@ jobs:
             )
           )
 
-  # WebNN runs in a separate job to keep the main job within its timeout. Stable Chrome exposes WebNN only behind the
-  # WebMachineLearningNeuralNetwork feature flag, which the test runner adds for `-b=webnn`. The CPU device does not
-  # require a GPU.
-  test_onnxruntime_web_webnn:
-    runs-on: [ort-github-win-webgpu-6-a10-scus-ss]
+      - name: Save test resume state on failure
+        if: failure()
+        uses: ./.github/actions/save-test-resume-state
+        with:
+          job_key: ${{ inputs.job_name }}_build_onnxruntime_web
+          state_file: ${{ runner.temp }}/test-resume/test-resume-state.json
 
+  test_onnxruntime_web_webnn:
+    needs: prepare_onnxruntime_web
+    if: ${{ !cancelled() }}
+    runs-on: [ort-github-win-webgpu-6-a10-scus-ss]
+    timeout-minutes: 60
     env:
       CHROME_BIN: 'C:\Program Files\Google\Chrome\Application\chrome.exe'
-
-    timeout-minutes: 60
-
+      ORT_TEST_BUILD_ARTIFACT_ID: ${{ needs.prepare_onnxruntime_web.outputs.artifact_id }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: false
+      - *require_inputs
+      - *checkout
+      - *checkout_override
+      - *setup_node
+      - *download
+      - *install
+      - *verify_browser
 
-      - name: Read commit SHA and checkout
-        if: ${{ inputs.commit_override != '' }}
-        shell: cmd
-        run: |
-          git fetch origin +${{ inputs.commit_override }}:refs/remotes/origin/${{ inputs.commit_override }}
-          git checkout --force ${{ inputs.commit_override }}
-
-      - name: Checkout submodule onnx
-        shell: cmd
-        run: |
-          git submodule sync -- cmake\external\onnx
-          git submodule update --init -- cmake\external\onnx
-
-      - name: Force EOL to LF on windows for /js/**
-        shell: cmd
-        run: |
-          echo.>>.gitattributes
-          echo /js/** text=auto eol=lf>>.gitattributes
-          rd /s /q js
-          git checkout -- js/**
-          git checkout -- .gitattributes
-
-      - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: "24.x"
-
-      - name: Download WebAssembly artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ${{ inputs.build_config }}_wasm
-          path: ${{ github.workspace }}/artifacts_wasm
-
-      - name: Binplace dist files
-        shell: cmd
-        run: |
-          mkdir ${{ github.workspace }}\js\web\dist
-          copy ${{ github.workspace }}\artifacts_wasm\ort-*.wasm ${{ github.workspace }}\js\web\dist\
-          copy ${{ github.workspace }}\artifacts_wasm\ort-*.mjs ${{ github.workspace }}\js\web\dist\
-
-      - name: npm ci for /js/
-        run: npm ci
-        working-directory: ${{ github.workspace }}/js
-
-      - name: npm ci for /js/common/
-        run: npm ci
-        working-directory: ${{ github.workspace }}/js/common
-
-      - name: npm ci for /js/web/
-        run: npm ci
-        working-directory: ${{ github.workspace }}/js/web
-
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ github.workspace }}/js/test/
-          key: onnxnodetests-${{ hashFiles('js/scripts/prepare-onnx-node-tests.ts') }}
-
-      # suite0 includes the unit tests, which check WebNN session creation and inference without CPU fallback.
+      # suite0 checks WebNN session creation and inference without CPU fallback.
       - name: Run ort-web tests - WebNN (JSEP)
-        shell: cmd
-        run: |
-          mkdir ${{ runner.temp }}\web\test\webnn-jsep
-          npm test -- suite0 -b=webnn --webnn-device-type=cpu -e=chrome --user-data-dir=${{ runner.temp }}\web\test\webnn-jsep --chromium-flags=--enable-logging --chromium-flags=--v=1
-        working-directory: ${{ github.workspace }}\js\web
+        working-directory: js/web
+        run: node script/run-prebuilt-browser-test.js webnn-jsep
 
       - name: Run ort-web tests - WebNN (WebGPU EP build)
-        shell: cmd
-        run: |
-          mkdir ${{ runner.temp }}\web\test\webnn-webgpu-ep
-          npm test --webgpu-ep -- suite0 -b=webnn --webnn-device-type=cpu -e=chrome --user-data-dir=${{ runner.temp }}\web\test\webnn-webgpu-ep --chromium-flags=--enable-logging --chromium-flags=--v=1
-        working-directory: ${{ github.workspace }}\js\web
+        working-directory: js/web
+        run: node script/run-prebuilt-browser-test.js webnn-webgpu-ep

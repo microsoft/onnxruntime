@@ -1,5 +1,4 @@
 name: "Linux WASM CI Reusable Workflow for build and test"
-description: "This is a reusable workflow for Linux WASM CI pipelines to build and test"
 
 on:
   workflow_call:
@@ -44,11 +43,12 @@ on:
         default: false
 
 jobs:
-  build-wasm:
+  compile-wasm:
+    outputs:
+      test_inputs: ${{ steps.upload-tests.outputs.artifact-id }}
     runs-on: [ort-github-linux-32-amd-scus-ss]
     timeout-minutes: 120
     env:
-      buildArch: x64
       common_build_args: >-
         --parallel
         --use_cache
@@ -77,11 +77,12 @@ jobs:
         with:
           node-version: "24.x"
 
-      - name: Set up Python
+      - &setup_python
+        name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-          architecture: ${{ env.buildArch }}
+          architecture: x64
 
       - name: Install python dependencies
         run: python -m pip install flatbuffers
@@ -215,34 +216,52 @@ jobs:
           name: ${{ inputs.build_config }}_wasm
           path: ${{ github.workspace }}/artifacts/wasm
 
-      - name: Test (Node.js) (simd + threads)
-        # unit tests are currently only supported in Debug builds because they require exceptions, which are disabled in Release builds.
-        if: ${{ inputs.build_config == 'Debug' }}
+      # Both launchers use the same Emscripten binaries. Changing the browser
+      # option only changes the CTest commands and the post-build npm setup.
+      - name: Collect Debug Wasm tests and configure the browser launcher
+        if: inputs.build_config == 'Debug'
+        shell: bash
         run: |
+          build_dir="$GITHUB_WORKSPACE/build/wasm_inferencing"
+          inputs="$RUNNER_TEMP/wasm-tests"
+          mkdir -p "$inputs"
+          for target in onnxruntime_test_all onnxruntime_provider_test; do
+            cp "$build_dir/Debug/$target".{js,wasm,data} "$inputs/"
+            if [[ -f "$build_dir/Debug/$target.worker.js" ]]; then
+              cp "$build_dir/Debug/$target.worker.js" "$inputs/"
+            fi
+          done
+          cp "$build_dir/Debug/CTestTestfile.cmake" "$inputs/node.cmake"
+          # CMake uses bare node for relaxed SIMD or when EMSDK_NODE is unset.
+          # Package the selected runtime because the test runner's tool cache is read-only.
+          node_path=$(sed -nE 's#^add_test\(.* "((/[^"]*/)?node)" "onnxruntime_test_all\.js".*#\1#p' "$inputs/node.cmake")
+          if [[ -z "$node_path" ]] || ! grep -Fq "\"$node_path\" \"onnxruntime_provider_test.js\"" "$inputs/node.cmake"; then
+            echo "::error::Expected both Wasm tests to use the same Node executable"
+            exit 1
+          fi
+          if [[ "$node_path" == node ]]; then
+            node_path=$(command -v node)
+          fi
+          cp "$node_path" "$inputs/wasm-node"
+          node -p process.versions.node > "$inputs/browser.version"
           python ./tools/ci_build/build.py \
             ${{ env.common_build_args }} \
-            --build_dir ${{ github.workspace }}/build/wasm_inferencing \
-            --test
-        working-directory: ${{ github.workspace }}
-
-      - name: Test (browser) (simd + threads)
-        # unit tests are currently only supported in Debug builds because they require exceptions, which are disabled in Release builds.
-        if: ${{ inputs.build_config == 'Debug' }}
-        run: |
-          python ./tools/ci_build/build.py \
-            ${{ env.common_build_args }} \
-            --build_dir ${{ github.workspace }}/build/wasm_inferencing \
+            --build_dir "$build_dir" \
             --wasm_run_tests_in_browser \
             --targets onnxruntime_test_all onnxruntime_provider_test \
-            --update --build --test
-        working-directory: ${{ github.workspace }}
+            --update --skip_tests
+          cp "$build_dir/Debug/CTestTestfile.cmake" "$inputs/browser.cmake"
+          cp onnxruntime/test/wasm/{package.json,package-lock.json,karma.conf.js} "$inputs/"
 
-      - name: Publish test results
-        if: ${{ always() && inputs.build_config == 'Debug' }}
+      - name: Upload Debug Wasm test inputs
+        if: inputs.build_config == 'Debug'
+        id: upload-tests
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: test-results
-          path: ${{ github.workspace }}/build/**/*.results.xml
+          name: ${{ inputs.job_name }}-test-inputs
+          path: ${{ runner.temp }}/wasm-tests
+          if-no-files-found: error
+          compression-level: 1
 
       - name: Save CCache
         if: ${{ success() && github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true' }}
@@ -250,3 +269,89 @@ jobs:
         with:
           key: ${{ steps.ccache.outputs.cache-primary-key }}
           path: ~/.cache/ccache
+
+  test-wasm:
+    if: inputs.build_config == 'Debug'
+    needs: compile-wasm
+    runs-on: [ort-github-linux-32-amd-scus-ss]
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [node, browser]
+    steps:
+      - name: Checkout test tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - *setup_python
+      - uses: ./.github/actions/setup-build-tools
+
+      - name: Download Debug Wasm test inputs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.compile-wasm.outputs.test_inputs }}
+          name: ${{ needs.compile-wasm.outputs.test_inputs == '' && format('{0}-test-inputs', inputs.job_name) || '' }}
+          path: build/wasm_inferencing/Debug
+
+      - name: Set up Node.js for browser tests
+        if: matrix.runtime == 'browser'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: build/wasm_inferencing/Debug/browser.version
+
+      - name: Install browser test dependencies
+        if: matrix.runtime == 'browser'
+        working-directory: build/wasm_inferencing/Debug
+        run: npm ci
+
+      - name: Relocate and run prebuilt Wasm tests
+        working-directory: build/wasm_inferencing/Debug
+        shell: bash
+        run: |
+          for target in onnxruntime_test_all onnxruntime_provider_test; do
+            for ext in js wasm data; do
+              test -s "$target.$ext" || { echo "::error::Missing $target.$ext"; exit 1; }
+            done
+          done
+          # Use the staged runtime for both bare node and absolute SDK paths.
+          if [[ "${{ matrix.runtime }}" == node ]]; then
+            chmod +x wasm-node
+            sed -E 's#"([^"]*/)?node" #"./wasm-node" #g' node.cmake > CTestTestfile.cmake
+          else
+            sed 's#"[^"]*/npm" #"npm" #g' browser.cmake > CTestTestfile.cmake
+          fi
+          python "$GITHUB_WORKSPACE/tools/python/update_ctest_path.py" CTestTestfile.cmake "$PWD"
+          # A stale CMake configuration must not run the Node.js suite twice.
+          for target in onnxruntime_test_all onnxruntime_provider_test; do
+            if [[ "${{ matrix.runtime }}" == browser ]]; then
+              grep -Fq -- "\"--entry=$target\"" CTestTestfile.cmake
+            else
+              grep -Fq -- "\"./wasm-node\" \"$target.js\"" CTestTestfile.cmake
+            fi
+          done
+          ctest --build-config Debug --verbose --timeout 10800 --parallel 2 --output-on-failure --no-tests=error
+          for target in onnxruntime_test_all onnxruntime_provider_test; do
+            test -s "$target.js.Debug.results.xml"
+          done
+
+      - name: Publish test results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.runtime == 'browser' && 'test-results' || 'test-results-node' }}
+          path: build/wasm_inferencing/Debug/*.results.xml
+
+  # Keep the original required check for both build-only and tested configurations.
+  build-wasm:
+    needs: [compile-wasm, test-wasm]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check compilation and Debug tests
+        env:
+          BUILD_RESULT: ${{ needs.compile-wasm.result }}
+          TEST_RESULT: ${{ needs.test-wasm.result }}
+          EXPECTED_TEST_RESULT: ${{ inputs.build_config == 'Debug' && 'success' || 'skipped' }}
+        run: |
+          echo "Build $BUILD_RESULT, tests $TEST_RESULT"
+          test "$BUILD_RESULT" = success && test "$TEST_RESULT" = "$EXPECTED_TEST_RESULT"
