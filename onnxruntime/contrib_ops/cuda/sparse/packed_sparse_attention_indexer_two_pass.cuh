@@ -199,9 +199,11 @@ __global__ void __launch_bounds__(kTwoPassThreads, 4)
       for (int head = 0; head < kQwenNumHeads; ++head) query_norm += sqrtf(head_squares[head]);
       const float key_norm = *max_key_norm;
       const float bound = fabsf(params.scale) * query_norm * key_norm;
-      // An FP16 subnormal is off by up to 2^-25: sqrt(128) * 2^-25 < 4e-7 in the norm of a head of q, and in that of k.
+      // An FP16 subnormal is off by up to 2^-25, however small it is: e = 4e-7 > sqrt(128) * 2^-25 in the norm of a head of
+      // q, and in that of k. The second term is the sum of (|q_h| + e) * (|k| + e) - |q_h| * |k| over the heads, and the
+      // last one covers a subnormal score.
       const float width = 1.6f / 1024.0f * bound +
-                          4e-7f * fabsf(params.scale) * (query_norm + kQwenNumHeads * key_norm) + 1e-7f;
+                          4e-7f * fabsf(params.scale) * (query_norm + kQwenNumHeads * (key_norm + 4e-7f)) + 1e-7f;
       // Below 65504 no value overflows FP16. The negated form also catches NaN.
       bool usable =
           block_count <= kTwoPassMaxBlocks && query_norm < 65504.0f && key_norm < 65504.0f && bound < 65000.0f;
