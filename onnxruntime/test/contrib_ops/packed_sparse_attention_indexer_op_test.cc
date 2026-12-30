@@ -1869,23 +1869,24 @@ TEST(PackedSparseAttentionIndexerTest, QsaAlternateTopKModesInFreshProcess) {
         {"ORT_PACKED_SPARSE_INDEXER_COMPACT_TOPK", mode.compact},
         {"ORT_PACKED_SPARSE_INDEXER_WARP_HEADS", mode.warp_heads},
     }};
-    ASSERT_EQ(RunGTestFilterInFreshProcess(filter), 0);
+    ASSERT_TRUE(RunGTestFilterInFreshProcess(filter));
   }
 }
 
 // ORT_PACKED_SPARSE_INDEXER_TC_SCORE is also cached in a function-local static and defaults to off, so the opt-in BF16
 // tensor-core ragged-prefill scorer is exercised by re-running the BF16 ragged-prefill cases in a fresh process with it
-// set. The FP32-state cases of that test check that FP32 key state keeps the exact scorer even when opted in.
+// set. The FP32-state cases of that test check that FP32 key state keeps the exact scorer even when opted in. The process
+// logs verbosely from its start, so that the tests see the scorer in the log of a plugin EP, too.
 TEST(PackedSparseAttentionIndexerTest, QsaBFloat16TensorCoreScorerInFreshProcess) {
   if (DefaultCudaExecutionProvider() == nullptr) {
     GTEST_SKIP() << "CUDA EP not available.";
   }
   ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{{"ORT_PACKED_SPARSE_INDEXER_TC_SCORE", "1"},
                                                        {"ORT_UNIT_TEST_MAIN_LOG_LEVEL", "0"}}};
-  ASSERT_EQ(RunGTestFilterInFreshProcess("PackedSparseAttentionIndexerTest.QsaBFloat16RaggedPrefillScorer:"
-                                         "PackedSparseAttentionIndexerTest.QsaPrefillInGroups:"
-                                         "PackedSparseAttentionIndexerTest.QsaRaggedPrefill"),
-            0);
+  ASSERT_TRUE(RunGTestFilterInFreshProcess(
+      "PackedSparseAttentionIndexerTest.QsaBFloat16RaggedPrefillScorer:"
+      "PackedSparseAttentionIndexerTest.QsaPrefillInGroups:"
+      "PackedSparseAttentionIndexerTest.QsaRaggedPrefill"));
 }
 
 // Without the two-pass selection the FP32 scorers need the scores of the whole chunk.
@@ -1898,7 +1899,7 @@ TEST(PackedSparseAttentionIndexerTest, QsaFp32ScorersInFreshProcess) {
     ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{{"ORT_PACKED_SPARSE_INDEXER_TWO_PASS", "0"},
                                                          {"ORT_PACKED_SPARSE_INDEXER_WARP_HEADS", warp_heads},
                                                          {"ORT_UNIT_TEST_MAIN_LOG_LEVEL", "0"}}};
-    ASSERT_EQ(RunGTestFilterInFreshProcess("PackedSparseAttentionIndexerTest.QsaPrefillInGroups"), 0);
+    ASSERT_TRUE(RunGTestFilterInFreshProcess("PackedSparseAttentionIndexerTest.QsaPrefillInGroups"));
   }
 }
 #endif  // USE_CUDA
