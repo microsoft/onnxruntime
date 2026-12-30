@@ -1754,6 +1754,53 @@ class TestQMoEOffloadV4(unittest.TestCase):
                     del ref
                     gc.collect()
 
+    def test_v4_device_lookahead_job_with_skipped_experts_is_not_reused(self):
+        # The worker skips the experts of a device job that the layer's routing leaves unused, so the job serves that call
+        # only. A warm-up run posts no job of its own and must not take skipped experts from the previous one.
+        if not _cuda_vmm_supported(self._device_id(self._selected_plugin_device())):
+            self.skipTest("The device does not support CUDA virtual memory management")
+        num_layers, num_experts, hidden, inter, top_k, resident = 2, 64, 256, 512, 4, 8
+        slot_bytes = hidden * inter + hidden * inter // 16 + 2 * 4
+        ranked_experts = [(3 * rank) % num_experts for rank in range(num_experts)]
+        config = {
+            "session.moe.offload.mode": "required",
+            "session.moe.offload.placement": "static",
+            "session.moe.offload.popularity_file": "expert-profile.bin",
+            "session.moe.offload.device_expert_bytes": str(num_layers * (2 * num_experts * 4 + resident * slot_bytes)),
+        }
+        env = {
+            "ORT_QMOE_SHARED_RESIDENT_LOG": "1",
+            "ORT_QMOE_SHARED_PIN_EXPERTS": "0",
+            "ORT_QMOE_STREAM_LOOKAHEAD_DEVICE": "1",
+            "ORT_QMOE_STREAM_LOOKAHEAD_DEVICE_MIN_ROWS": "4096",
+        }
+        rng = np.random.default_rng(4747)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model_path = _build_relu2_mxfp4_qmoe_model(tmpdir, num_layers, num_experts, hidden, inter, top_k)
+            ref = self._make_session(model_path, {"session.moe.offload.mode": "disabled"})
+            with mock.patch.dict(os.environ, env), _capture_native_stderr() as captured:
+                sess = self._make_session(model_path, config)
+                try:
+                    # The job is sent most popular first: the first prefill uses its front, the warm-up run the rest.
+                    for in_warmup, experts in (("0", ranked_experts[8:24]), ("1", ranked_experts[24:])):
+                        x = _round_to_act_dtype(rng.standard_normal((4096, hidden), dtype=np.float32) * 0.5)
+                        r = np.full((4096, num_experts), -100.0, dtype=np.float32)
+                        r[:, experts] = rng.standard_normal((4096, len(experts)), dtype=np.float32)
+                        r = _round_to_act_dtype(r)
+                        options = ort.RunOptions()
+                        options.add_run_config_entry("ep.cuda.qmoe_in_warmup", in_warmup)
+                        self._assert_parity(
+                            self._run_bf16(ref, x, r),
+                            self._run_bf16(sess, x, r, run_options=options),
+                            f"prefill(in_warmup={in_warmup})",
+                        )
+                finally:
+                    del sess
+                    gc.collect()
+            del ref
+            gc.collect()
+        self.assertRegex(captured[0], _LOOKAHEAD_EXPERTS_RE)
+
     def test_v4_embedded_heap_weights_bounded_cache_eviction_safety(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             # Embedded initializers (heap-backed, 2 pages/expert for fc1_w) with bounded host cache (1 cold slot/layer).

@@ -1090,8 +1090,11 @@ class QMoEStreamLookahead final {
   // DRAM bandwidth the copies saturate. Never wait for the worker while paused.
   void SetPaused(bool paused) noexcept { paused_.store(paused, std::memory_order_release); }
 
-  // Consumer view, on the main thread while `owner` owns the current job.
-  bool IsOwner(const void* owner) const noexcept { return owner != nullptr && owner_ == owner; }
+  // Consumer view, on the main thread while `owner` owns the current job. A job filtered by SkipUnrouted serves only the
+  // call that filtered it: the slots of the skipped experts count as ready but hold other weights.
+  bool IsOwner(const void* owner) const noexcept {
+    return owner != nullptr && owner_ == owner && !needed_set_.load(std::memory_order_relaxed);
+  }
   int SlotOf(int expert) const noexcept {
     return expert >= 0 && static_cast<size_t>(expert) < slot_of_.size() ? slot_of_[static_cast<size_t>(expert)] : -1;
   }
