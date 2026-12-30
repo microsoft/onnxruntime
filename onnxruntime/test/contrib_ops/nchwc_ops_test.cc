@@ -95,7 +95,8 @@ TEST(NchwcOpsTest, ConvRejectsInvalidGroup) {
     GTEST_SKIP() << "NCHWc blocking is not enabled on this platform.";
   }
 
-  RunInvalidNchwcConvTest({0, 1, 1, 1}, {block_size, 1, 1, 1}, nullptr, 0, "group must be positive");
+  RunInvalidNchwcConvTest({0, 1, 1, 1}, {block_size, 1, 1, 1}, nullptr, 0,
+                          "NCHWc Conv group must be greater than 0.");
 }
 
 TEST(NchwcOpsTest, ConvRejectsInvalidInputRank) {

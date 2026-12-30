@@ -65,7 +65,6 @@ struct ConvAttributes {
     if (!status.IsOK()) {
       group = 1;
     }
-    ORT_ENFORCE(group > 0, "group must be positive, got: ", group);
 
 #if false
     // TODO: Re-enable when attributes values are guaranteed to be filled.
@@ -126,6 +125,10 @@ struct ConvAttributes {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                              "X num_dims must be >= 3. X: ", input_shape.ToString().c_str(),
                              " W: ", weight_shape.ToString().c_str());
+    }
+
+    if (group <= 0) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "group must be positive, got: ", group);
     }
 
     const int64_t M = weight_shape[0];
