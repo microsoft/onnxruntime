@@ -890,24 +890,34 @@ TEST(RoiAlignTest, SamplingGridTooLarge) {
   struct TestCase {
     int64_t sampling_ratio;
     std::vector<float> rois;
+    int64_t output_height;
+    int64_t output_width;
   };
+  // With sampling_ratio = 2^31 the bin grid (2^62) fits in int64_t, but scaling by a pooled
+  // dimension of 4 does not, covering both pooled-dimension multiplications.
+  constexpr int64_t kLargeSamplingRatio = int64_t{1} << 31;
   const std::vector<TestCase> cases{
-      {std::numeric_limits<int64_t>::max(), {3.f, 3.f, 4.f, 4.f}},
-      {0, {0.f, 0.f, 3e38f, 3e38f}},
+      {std::numeric_limits<int64_t>::max(), {3.f, 3.f, 4.f, 4.f}, 1, 1},
+      {0, {0.f, 0.f, 3e38f, 3e38f}, 1, 1},
+      {kLargeSamplingRatio, {0.f, 0.f, 1.f, 1.f}, 1, 4},
+      {kLargeSamplingRatio, {0.f, 0.f, 1.f, 1.f}, 4, 1},
   };
 
   for (const auto& test_case : cases) {
-    SCOPED_TRACE(test_case.sampling_ratio);
+    SCOPED_TRACE(::testing::Message() << "sampling_ratio=" << test_case.sampling_ratio
+                                      << " output=" << test_case.output_height << "x" << test_case.output_width);
     OpTester test("RoiAlign", 16);
-    test.AddAttribute<int64_t>("output_height", 1);
-    test.AddAttribute<int64_t>("output_width", 1);
+    test.AddAttribute<int64_t>("output_height", test_case.output_height);
+    test.AddAttribute<int64_t>("output_width", test_case.output_width);
     test.AddAttribute<int64_t>("sampling_ratio", test_case.sampling_ratio);
     test.AddAttribute<float>("spatial_scale", 1.0f);
 
+    const size_t output_size = static_cast<size_t>(test_case.output_height * test_case.output_width);
     test.AddInput<float>("X", {1, 1, 1, 1}, {1.f});
     test.AddInput<float>("rois", {1, 4}, test_case.rois);
     test.AddInput<int64_t>("batch_indices", {1}, {0});
-    test.AddOutput<float>("Y", {1, 1, 1, 1}, {0.f});
+    test.AddOutput<float>("Y", {1, 1, test_case.output_height, test_case.output_width},
+                          std::vector<float>(output_size, 0.f));
 
     std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
     execution_providers.push_back(DefaultCpuExecutionProvider());
