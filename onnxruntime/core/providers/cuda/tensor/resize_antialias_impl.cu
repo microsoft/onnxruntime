@@ -879,7 +879,7 @@ void ResizeTrilinearUpsample(
   int blocksPerDimsMappingGrid =
       static_cast<int>(ceil((output_depth + output_height + output_width) / 32.0));
 
-  int blocksPerGrid = static_cast<int>(CeilDiv(N, GridDim::maxThreadsPerBlock));
+  int blocksPerGrid = narrow<int>(CeilDiv(N, GridDim::maxThreadsPerBlock));
 
   constexpr float support_value = antialias_constants::kSupportSize;
   float z_scale, h_scale, w_scale;
@@ -946,8 +946,9 @@ void ResizeTrilinearUpsample(
 
   // clang-format on
   const fast_divmod div_w_image(narrow<int>(num_channels * input_depth * input_height * output_width));
+  const int blocksPerGridL1 = narrow<int>(CeilDiv(h_w_interpolate_temp_buf_size, GridDim::maxThreadsPerBlock));
   // clang-format off
-  _ComputeInterpolationAtLevel1<T><<<blocksPerGrid, GridDim::maxThreadsPerBlock, 0, stream>>>(
+  _ComputeInterpolationAtLevel1<T><<<blocksPerGridL1, GridDim::maxThreadsPerBlock, 0, stream>>>(
       num_channels * input_depth, input_height, input_width, input_height, output_width,
       div_output_width,
       div_w_image,
@@ -962,8 +963,9 @@ void ResizeTrilinearUpsample(
   // clang-format on
   const fast_divmod div_output_height{narrow<int>(output_height * output_width)};
   const fast_divmod div_h_w_image(narrow<int>(num_channels * input_depth * output_height * output_width));
+  const int blocksPerGridL2 = narrow<int>(CeilDiv(h_w_interpolate_result_buffer_size, GridDim::maxThreadsPerBlock));
   // clang-format off
-  _ComputeInterpolationAtLevel2<T><<<blocksPerGrid, GridDim::maxThreadsPerBlock, 0, stream>>>(
+  _ComputeInterpolationAtLevel2<T><<<blocksPerGridL2, GridDim::maxThreadsPerBlock, 0, stream>>>(
       num_channels * input_depth, input_height, output_width, output_height, output_width,
       div_output_height,
       div_output_width,
@@ -1004,7 +1006,7 @@ void ResizeBiLinearUpsample(cudaStream_t stream,
                             ResizeCoordinateTransformationMode coordinate_transform_mode,
                             gsl::span<const int64_t> /*input_shape*/,
                             gsl::span<const int64_t> /*output_shape*/,
-                            int64_t /*batch_size*/, int64_t num_channels,
+                            int64_t batch_size, int64_t num_channels,
                             std::tuple<int64_t, int64_t, int64_t> inferred_input_dims,
                             std::tuple<int64_t, int64_t, int64_t> inferred_output_dims,
                             std::tuple<float, float, float> inferred_dim_rscales,
@@ -1114,12 +1116,13 @@ void ResizeBiLinearUpsample(cudaStream_t stream,
     // Two-pass separable approach for integer types.
     // Level1: resize W dimension (input → temp buffer)
     // Level2: resize H dimension (temp buffer → output)
-    const auto temp_buf_size = num_channels * input_height * output_width;
+    const auto temp_buf_size = SafeInt<int64_t>(batch_size) * num_channels * input_height * output_width;
     auto image_temp_buffer = AllocateTyped<T>(allocate_temp_space, narrow<size_t>(temp_buf_size));
 
+    int blocksPerGridL1 = narrow<int>(CeilDiv(temp_buf_size, GridDim::maxThreadsPerBlock));
     const fast_divmod div_step_image{narrow<int>(num_channels * input_height * output_width)};
     // clang-format off
-    _ComputeInterpolationAtLevel1<T><<<blocksPerGrid, GridDim::maxThreadsPerBlock, 0, stream>>>(
+    _ComputeInterpolationAtLevel1<T><<<blocksPerGridL1, GridDim::maxThreadsPerBlock, 0, stream>>>(
         num_channels, input_height, input_width, input_height, output_width,
         div_output_width,
         div_step_image,
