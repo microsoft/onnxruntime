@@ -62,19 +62,6 @@ class MatMulComputeHelper {
       return Status::OK();
     }
 
-    // The same for a vector on the right side. A: [M1, M2, ... K], B: [K]
-    if (!transa && !trans_batch_a && !trans_batch_b && left_num_dims >= 2 && right_num_dims == 1) {
-      M_ = static_cast<ptrdiff_t>(orig_left_shape.SizeToDimension(left_num_dims - 1));
-      K_ = static_cast<ptrdiff_t>(orig_left_shape[left_num_dims - 1]);
-      N_ = 1;
-      output_shape_ = orig_left_shape.Slice(0, left_num_dims - 1);
-      output_offsets_ = {0};
-      left_offsets_ = {0};
-      right_offsets_ = {0};
-      ORT_RETURN_IF_NOT(K_ == orig_right_shape[0], "MatMul dimension mismatch");
-      return Status::OK();
-    }
-
     std::vector<int64_t> dims_left(left_num_dims);
     std::vector<int64_t> dims_right(right_num_dims);
     orig_left_shape.CopyDims(&dims_left[0], left_num_dims);
