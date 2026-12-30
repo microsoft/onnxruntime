@@ -351,6 +351,44 @@ TEST(SessionStateTest, DeviceStreamPoolWithoutDeviceSelectionThreadAffinity) {
   TestDeviceStreamPool(false, false);
 }
 
+// Finalizes the session state directly, without Graph::ConvertInitializersIntoOrtValues, so the string count
+// check in initializer deserialization is exercised on its own.
+TEST(SessionStateTest, StringInitializerWithoutDataRejectedBeforeAllocation) {
+  Model model("string_initializer_test", false, DefaultLoggingManager().DefaultLogger());
+  Graph& graph = model.MainGraph();
+
+  TensorProto initializer;
+  initializer.set_name("S");
+  initializer.set_data_type(TensorProto_DataType_STRING);
+  initializer.add_dims(1000);
+  graph.AddInitializedTensor(initializer);
+
+  TypeProto string_type;
+  string_type.mutable_tensor_type()->set_elem_type(TensorProto_DataType_STRING);
+  auto& input = graph.GetOrCreateNodeArg("S", &string_type);
+  auto& output = graph.GetOrCreateNodeArg("Y", &string_type);
+  graph.AddNode("identity", "Identity", "", {&input}, {&output}).SetExecutionProviderType(kCpuExecutionProvider);
+  ASSERT_STATUS_OK(graph.Resolve());
+
+  ExecutionProviders execution_providers;
+  ASSERT_STATUS_OK(execution_providers.Add(kCpuExecutionProvider,
+                                           std::make_unique<CPUExecutionProvider>(CPUExecutionProviderInfo(false))));
+  DataTransferManager data_transfer_manager;
+  ExternalDataLoaderManager external_data_loader_manager;
+  profiling::Profiler profiler;
+  SessionOptions session_options;
+  SessionState session_state(graph, execution_providers, nullptr, nullptr, data_transfer_manager,
+                             external_data_loader_manager, DefaultLoggingManager().DefaultLogger(),
+                             profiler, session_options);
+  KernelRegistryManager kernel_registry_manager;
+  ASSERT_STATUS_OK(kernel_registry_manager.RegisterKernels(execution_providers));
+
+  const auto status = session_state.FinalizeSessionState(ORT_TSTR(""), kernel_registry_manager);
+  ASSERT_FALSE(status.IsOK());
+  EXPECT_NE(status.ErrorMessage().find("does not match expected count from shape"), std::string::npos)
+      << status.ErrorMessage();
+}
+
 #if defined(USE_CUDA) && !defined(ORT_UNIT_TEST_HAS_CUDA_PLUGIN_EP)
 TEST(SessionStateTest, DeviceStreamPoolCudaAsyncCrossThreadReuse) {
   int device_count = 0;

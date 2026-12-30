@@ -184,8 +184,8 @@ static common::Status DeserializeTensorProto(const Env& env, const std::basic_st
                                        std::move(tensor), ort_value);
     }
   } else {
-    // Reject a declared shape that does not match the embedded data before allocating for it.
-    ORT_RETURN_IF_ERROR(utils::ValidateEmbeddedTensorProtoDataSizeAndShape(tensor_proto));
+    // Reject a string count that does not match the declared shape before allocating a string per element.
+    ORT_RETURN_IF_ERROR(utils::ValidateStringTensorProtoElementCount(tensor_proto));
 
     if (device == default_cpu_device) {
       // deserialize directly to CPU tensor

@@ -1940,6 +1940,21 @@ common::Status ValidateEmbeddedTensorProtoDataSizeAndShape(const ONNX_NAMESPACE:
   return ValidateEmbeddedTensorProtoDataSizeAndShape(tensor_proto, kMaxEmbeddedInitializerSizeInBytes);
 }
 
+common::Status ValidateStringTensorProtoElementCount(const ONNX_NAMESPACE::TensorProto& tensor_proto) {
+  if (!HasString(tensor_proto)) {
+    return Status::OK();
+  }
+
+  const int64_t num_elems = GetTensorShapeFromTensorProto(tensor_proto).Size();  // -1 if any dim is negative.
+  ORT_RETURN_IF(num_elems < 0, "Initializer '", tensor_proto.name(), "' has negative dimensions");
+  ORT_RETURN_IF(HasRawData(tensor_proto),
+                "Initializer '", tensor_proto.name(), "': string tensor can not have raw data");
+  ORT_RETURN_IF_NOT(tensor_proto.string_data_size() == num_elems,
+                    "Initializer '", tensor_proto.name(), "': string_data count (", tensor_proto.string_data_size(),
+                    ") does not match expected count from shape (", num_elems, ")");
+  return Status::OK();
+}
+
 TensorShape GetTensorShapeFromTensorShapeProto(const ONNX_NAMESPACE::TensorShapeProto& tensor_shape_proto) {
   const auto& dims = tensor_shape_proto.dim();
   TensorShapeVector tensor_shape_vec(static_cast<size_t>(dims.size()));
