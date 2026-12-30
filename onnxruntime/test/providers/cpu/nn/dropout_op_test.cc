@@ -86,7 +86,6 @@ TEST(Dropout, Opset22TrainingBFloat16Cuda) {
   test.AddInput<BFloat16>("ratio", {}, MakeBFloat16({kRatio}));
   test.AddInput<bool>("training_mode", {}, {true});
 
-
   auto mask_placeholder = std::make_unique<bool[]>(kSize);
   test.AddOutput<BFloat16>("output", dims, x);
   test.AddOutput<bool>("mask", dims, mask_placeholder.get(), kSize);
