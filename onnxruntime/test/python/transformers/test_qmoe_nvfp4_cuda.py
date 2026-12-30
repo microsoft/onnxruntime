@@ -2088,6 +2088,59 @@ def test_nvfp4_fused_prefill_with_partial_tiles(onnx_dtype, capfd, monkeypatch):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not has_fp4_qmoe, reason="CUDA NVFP4 QMoE required")
+@pytest.mark.parametrize("onnx_dtype", [TensorProto.FLOAT16, TensorProto.BFLOAT16])
+@pytest.mark.parametrize("row_tile_size", [0, 40])
+def test_nvfp4_prefill_cuda_graph(onnx_dtype, row_tile_size, capfd, monkeypatch):
+    """Replays a captured prompt with other inputs and routes. The expert tiles are planned on the device, so the replay
+    must compute those of its own routes."""
+    monkeypatch.setenv("ORT_ENABLE_QMOE_KERNEL_DEBUG_INFO", "1")
+    monkeypatch.setenv("ORT_ENABLE_NVFP4_FUSED_PREFILL", "1")
+    monkeypatch.delenv("ORT_FORCE_DETERMINISTIC_MOE", raising=False)
+    fused = _cuda_sm() in (120, 121)
+    route = "nvfp4_fused_prefill" if fused else "grouped_moe"
+    num_tokens, num_experts = 65, len(PARTIAL_TILE_ROUTES)
+    torch_dtype = torch.float16 if onnx_dtype == TensorProto.FLOAT16 else torch.bfloat16
+    generator = torch.Generator(device=device).manual_seed(5)
+    options = onnxruntime.SessionOptions()
+    options.add_session_config_entry("ep.cuda.qmoe_row_tile_size", str(row_tile_size))
+    provider = resolve_cuda_plugin_ep("CUDAExecutionProvider")
+    provider_name, provider_options = provider if isinstance(provider, tuple) else (provider, {})
+    session = onnxruntime.InferenceSession(
+        _create_fused_prefill_model(onnx_dtype, 0, num_experts, generator),
+        options,
+        providers=[(provider_name, {**provider_options, "enable_cuda_graph": "1"})],
+    )
+    inputs = torch.zeros(num_tokens, FUSED_HIDDEN_SIZE, device=device, dtype=torch_dtype)
+    logits = torch.zeros(num_tokens, num_experts, device=device, dtype=torch_dtype)
+    output = torch.zeros_like(inputs)
+    binding = session.io_binding()
+    for name, tensor in (("input", inputs), ("router_probs", logits)):
+        binding.bind_input(name, "cuda", 0, onnx_dtype, tensor.shape, tensor.data_ptr())
+    binding.bind_output("output", "cuda", 0, onnx_dtype, output.shape, output.data_ptr())
+    eager_options = onnxruntime.RunOptions()
+    eager_options.add_run_config_entry("gpu_graph_id", "-1")
+
+    def run(run_options=None):
+        output.fill_(float("nan"))
+        torch.cuda.synchronize()
+        session.run_with_iobinding(binding, run_options)
+        binding.synchronize_outputs()
+        return output.clone(), set(re.findall(r"Route=(\w+)", capfd.readouterr().out))
+
+    for call, routes in enumerate((PARTIAL_TILE_ROUTES, PARTIAL_TILE_ROUTES[::-1], [65] * 8 + [0] * 4)):
+        inputs.normal_(generator=generator)
+        logits.copy_(_logits_for_routes(routes, num_tokens, generator))
+        expected, eager_route = run(eager_options)
+        assert eager_route == {route}
+        actual, graph_route = run()
+        # The first run with the graph captures it. The next ones replay it and do not call the kernel.
+        assert graph_route == ({route} if call == 0 else set())
+        # On SM90, FC2 can add the experts of a token in the order in which they finish.
+        tolerance = 0 if fused else 0.02 * expected.abs().max().item()
+        torch.testing.assert_close(actual, expected, rtol=0, atol=tolerance)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not has_fp4_qmoe, reason="CUDA NVFP4 QMoE required")
 def test_nvfp4_compact_decode_scratch(capfd, monkeypatch):
     monkeypatch.setenv("ORT_ENABLE_QMOE_KERNEL_DEBUG_INFO", "1")
     logits = numpy.arange(512, dtype=numpy.float32).reshape(1, 512) / 128 - 2

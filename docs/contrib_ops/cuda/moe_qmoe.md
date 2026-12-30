@@ -1203,6 +1203,10 @@ The three fused kernels are launched as programmatic dependents: each may start 
 reads that kernel's results only after `griddepcontrol.wait`. This only saves launch latency. If the driver rejects the
 launch attribute, `LaunchWithPdl` launches the kernel without it, so that it starts after the kernel before it.
 
+They can be captured in a CUDA graph. The host only uses sizes that follow from the shapes: the grid of `ExpertTileKernel`
+is the largest number of tiles that the routes can need, and `PlanTilesKernel` fills in the tiles of the current routes on
+the device. A replay therefore follows the routes of its own inputs (`test_nvfp4_prefill_cuda_graph`).
+
 When the native path is unavailable (SM<120, disabled, or shape-unsupported), NVFP4 uses the
 dequant-to-A16 fallback ([§4.3](#43-dequant-to-a16-fallback)) for prefill / GEMV-unsupported shapes,
 and the **fused GEMV decode fast path** ([§4](#4-architecture-dispatch--kernel-paths)) for
