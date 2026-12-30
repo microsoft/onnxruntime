@@ -11,7 +11,12 @@ GatedDeltaNet's warp kernel, which sums the rows of a state column in another or
 match within rounding errors and everything else is bit-identical. A float64 NumPy reference checks the composition.
 """
 
+import ctypes
+import os
+import re
 import unittest
+from contextlib import contextmanager
+from unittest import mock
 
 import numpy as np
 from onnx import TensorProto, helper
@@ -23,6 +28,21 @@ _CUDA = "CUDAExecutionProvider"
 
 def _has_cuda() -> bool:
     return _CUDA in onnxruntime.get_available_providers()
+
+
+def _cuda_sm() -> int:
+    """Ten times the compute capability of device 0, for example 120, from the driver."""
+    try:
+        driver = ctypes.CDLL("nvcuda.dll" if os.name == "nt" else "libcuda.so.1")
+    except OSError:
+        return 0
+    device, major, minor = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+    if driver.cuInit(0) != 0 or driver.cuDeviceGet(ctypes.byref(device), 0) != 0:
+        return 0
+    for value, attribute in ((major, 75), (minor, 76)):  # CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, _MINOR
+        if driver.cuDeviceGetAttribute(ctypes.byref(value), attribute, device) != 0:
+            return 0
+    return 10 * major.value + minor.value
 
 
 def _round_bf16(x: np.ndarray) -> np.ndarray:
@@ -462,6 +482,26 @@ def _numpy_reference(geo, feeds, elem_type, transpose, activation, scale=None):
     return normed.reshape(batch, seq_len, geo.value_width), state
 
 
+@contextmanager
+def _logged_routes():
+    """Yields a list that receives the recurrence engine of each GatedDeltaNetMixer run in the context and whether that
+    engine read the "packed" convolution output or an "unpacked" copy. This is taken from the verbose log, because the
+    results of all routes match."""
+    if any(d.ep_name == _CUDA for d in onnxruntime.get_ep_devices()):
+        raise unittest.SkipTest("the CUDA plugin EP keeps the log severity from its registration")
+    routes = []
+
+    def record(_severity, _category, _logid, _location, message):
+        routes.extend(re.findall(r"GatedDeltaNetMixer: using the (\w+) engine on (\w+) query, key and value", message))
+
+    onnxruntime.set_default_logger_callback(record, severity=0)
+    try:
+        yield routes
+    finally:
+        onnxruntime.set_default_logger_severity(2)
+        onnxruntime.set_default_logger_callback(None)
+
+
 @unittest.skipUnless(_has_cuda(), "CUDA execution provider is not available")
 class TestGatedDeltaNetMixer(unittest.TestCase):
     def _sessions(self, *args):
@@ -566,6 +606,26 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
                 self._compare(
                     geo, 1, seq_len, elem_type, 7, transpose, activation, with_bias=False, capture_counts=[capture]
                 )
+
+    def test_split_engine_reads_packed_convolution_output(self):
+        # Automatic selection takes the split engine only on some devices, so ask for it. A copy of the packed convolution
+        # output would give the same results, so the log has to show what the engine read.
+        if _cuda_sm() < 80:
+            self.skipTest("the split engine needs an SM 8.0 device")
+        geo = _Geometry(2, 6)
+        for elem_type, bf16_precision in (
+            (TensorProto.BFLOAT16, "bf16"),
+            (TensorProto.BFLOAT16, "fp32"),
+            (TensorProto.FLOAT16, "fp32"),
+        ):
+            with self.subTest(elem_type=elem_type, bf16_precision=bf16_precision):
+                env = {"ORT_GDN_PLAN": "chunked_split", "ORT_GDN_BF16_PRECISION": bf16_precision}
+                with mock.patch.dict(os.environ, env), _logged_routes() as routes:
+                    feeds, got = self._compare(geo, 1, 1088, elem_type, 0, True, "sigmoid", with_bias=False)
+                self.assertEqual(routes, [("chunked_split", "packed")])
+                output, state = _numpy_reference(geo, feeds, elem_type, True, "sigmoid")
+                np.testing.assert_allclose(got["output_f32"], output, rtol=2e-2, atol=2e-2)
+                np.testing.assert_allclose(got["present_recurrent_state"], state, rtol=1e-2, atol=2e-3)
 
     def test_other_shapes_match_composition(self):
         with self.subTest(case="prefill"):
