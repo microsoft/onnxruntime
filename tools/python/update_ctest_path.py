@@ -13,6 +13,10 @@ import re
 import sys
 from collections.abc import Mapping
 from pathlib import Path
+from typing import NoReturn
+
+# Printed after errors that can happen once some files were already updated.
+_RESTORE_HINT = "Some CTestTestfile.cmake files may already be updated; restore the build tree before running again."
 
 
 def replace_ctest_paths(text: str, replacements: Mapping[str, str]) -> str:
@@ -29,13 +33,14 @@ def replace_ctest_paths(text: str, replacements: Mapping[str, str]) -> str:
     return pattern.sub(lambda match: variants[match[0]], text)
 
 
-def update_ctest_paths(file_path: Path, new_repo_dir: Path, new_build_dir: Path):
+def update_ctest_paths(file_path: Path, new_repo_dir: Path, new_build_dir: Path) -> None:
     """
     Finds and replaces hardcoded source and build directory paths in a
-    CTestTestfile.cmake file using its source/build directory headers.
+    top-level CTestTestfile.cmake file and in the CTestTestfile.cmake files of
+    its subdirectories, using the top-level file's source/build directory headers.
 
     Args:
-        file_path: The path to the CTestTestfile.cmake file.
+        file_path: The path to the top-level CTestTestfile.cmake file.
         new_repo_dir: The path to the new repository root directory.
         new_build_dir: The path to the new build directory.
     """
@@ -80,6 +85,25 @@ def update_ctest_paths(file_path: Path, new_repo_dir: Path, new_build_dir: Path)
 
     replacements = {old_src_dir: new_src_posix, old_build_dir: new_build_posix}
 
+    # Tests added in subdirectories (e.g., by add_subdirectory()) are listed in those subdirectories' files, which also
+    # contain the old paths.
+    for subdirectory_file_path in _find_subdirectory_files(file_path):
+        _replace_paths(subdirectory_file_path, replacements)
+    _replace_paths(file_path, replacements)
+
+
+def _find_subdirectory_files(file_path: Path) -> list[Path]:
+    def raise_error(error: OSError) -> NoReturn:
+        raise error
+
+    found: list[Path] = []
+    for directory, _, file_names in os.walk(file_path.parent, onerror=raise_error):
+        if file_path.name in file_names and Path(directory) != file_path.parent:
+            found.append(Path(directory) / file_path.name)
+    return sorted(found)
+
+
+def _replace_paths(file_path: Path, replacements: Mapping[str, str]) -> None:
     # --- Step 3: Replace paths and write to a temp file ---
     temp_file_path = file_path.with_suffix(f"{file_path.suffix}.tmp")
     try:
@@ -87,6 +111,7 @@ def update_ctest_paths(file_path: Path, new_repo_dir: Path, new_build_dir: Path)
             outfile.write(replace_ctest_paths(infile.read(), replacements))
     except OSError as e:
         print(f"Error during file processing: {e}", file=sys.stderr)
+        print(_RESTORE_HINT, file=sys.stderr)
         sys.exit(1)
 
     # --- Step 4: Atomically replace the original file with the temp file ---
@@ -94,6 +119,7 @@ def update_ctest_paths(file_path: Path, new_repo_dir: Path, new_build_dir: Path)
         os.replace(temp_file_path, file_path)
     except OSError as e:
         print(f"Error replacing file: {e}", file=sys.stderr)
+        print(_RESTORE_HINT, file=sys.stderr)
         # Clean up the temp file if replacement fails
         if temp_file_path.exists():
             os.remove(temp_file_path)
@@ -111,6 +137,8 @@ def main():
 
     parser = argparse.ArgumentParser(
         description="Update hardcoded paths in a CTestTestfile.cmake file for relocatable test execution.",
+        epilog="Run this script once on a build tree copied from the original build. Running it again can rewrite paths\n"
+        "that were already updated, so restore the build tree before rerunning, for example after a failed run.",
         formatter_class=argparse.RawTextHelpFormatter,
     )
     parser.add_argument("ctest_file", type=Path, help="Path to the CTestTestfile.cmake file to be updated.")
@@ -128,6 +156,7 @@ def main():
         update_ctest_paths(args.ctest_file, Path(REPO_DIR), args.new_build_dir)
     except Exception as e:
         print(f"An unexpected error occurred: {e}", file=sys.stderr)
+        print(_RESTORE_HINT, file=sys.stderr)
         sys.exit(1)
 
 
