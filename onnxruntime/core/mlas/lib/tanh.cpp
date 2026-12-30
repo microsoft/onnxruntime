@@ -42,6 +42,8 @@ MLAS_INTERNAL_DATA const MLAS_TANH_CONSTANTS MlasTanhConstants = {
     1.18534705686654e-04f,
     2.26843463243900e-03f,
     4.89352518554385e-03f,
+    -1.0f,
+    1.0f,
 };
 
 void
@@ -96,7 +98,11 @@ Return Value:
         q = MlasMultiplyAddFloat32x4(q, ValueSquared, MlasBroadcastFloat32x4(MlasTanhConstants.beta_2));
         q = MlasMultiplyAddFloat32x4(q, ValueSquared, MlasBroadcastFloat32x4(MlasTanhConstants.beta_0));
 
-        MlasStoreFloat32x4(Output, MlasDivideFloat32x4(p, q));
+        // Clamp output to [-1, 1] with constants as first operand to preserve NaN on x86 SSE2/AVX.
+        MLAS_FLOAT32X4 Result = MlasDivideFloat32x4(p, q);
+        Result = MlasMaximumFloat32x4(MlasBroadcastFloat32x4(MlasTanhConstants.NegativeOne), Result);
+        Result = MlasMinimumFloat32x4(MlasBroadcastFloat32x4(MlasTanhConstants.PositiveOne), Result);
+        MlasStoreFloat32x4(Output, Result);
 
         Input += 4;
         Output += 4;
@@ -131,7 +137,13 @@ Return Value:
         q = q * ValueSquared + MlasTanhConstants.beta_2;
         q = q * ValueSquared + MlasTanhConstants.beta_0;
 
-        *Output++ = (p / q);
+        float Result = p / q;
+        if (Result > MlasTanhConstants.PositiveOne) {
+            Result = MlasTanhConstants.PositiveOne;
+        } else if (Result < MlasTanhConstants.NegativeOne) {
+            Result = MlasTanhConstants.NegativeOne;
+        }
+        *Output++ = Result;
 
         N -= 1;
     }
