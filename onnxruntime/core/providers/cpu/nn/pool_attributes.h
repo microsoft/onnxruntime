@@ -223,7 +223,12 @@ struct PoolAttributes {
     int64_t out_size = static_cast<int64_t>(SafeInt<int64_t>(numerator / stride) + 1);
 
     if (ceil_mode == 1) {
-      int64_t ceil_div = static_cast<int64_t>(std::ceil(static_cast<float>(numerator) / stride));
+      // Use integer ceil division; a float quotient loses precision for large sizes and can produce an output
+      // size that disagrees with the integer window counts used by the pooling kernels.
+      int64_t ceil_div = numerator / stride;
+      if (numerator > 0 && numerator % stride != 0) {
+        ++ceil_div;
+      }
       out_size = static_cast<int64_t>(SafeInt<int64_t>(ceil_div) + 1);
       // Ensure that the last pooling starts inside the image (at least 1 pixel)
       // Reference: https://github.com/onnx/onnx/pull/5741
