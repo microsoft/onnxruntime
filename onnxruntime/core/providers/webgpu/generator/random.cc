@@ -86,13 +86,47 @@ float StepUpFloat16(MLFloat16 value) noexcept {
 constexpr int kSmallSpanShift = 64;
 constexpr int kSampleBits = 24;
 
+struct NormalParams {
+  float scale;
+  float bias;
+  RandomScaleMode scale_mode;
+};
+
+NormalParams ComputeNormalParams(float mean, float scale, int32_t dtype) noexcept {
+  const float normalized_mean = (mean == 0.0f) ? 0.0f : mean;
+  const float normalized_scale = (scale == 0.0f) ? 0.0f : scale;
+  NormalParams params{
+      /*scale=*/normalized_scale,
+      /*bias=*/normalized_mean,
+      /*scale_mode=*/RandomScaleMode::kDirect,
+  };
+  if (dtype != ONNX_NAMESPACE::TensorProto_DataType_FLOAT) {
+    return params;
+  }
+
+  constexpr float kFltMin = std::numeric_limits<float>::min();      // 2^-126
+  const float min_direct_scale = std::ldexp(kFltMin, kSampleBits);  // 2^-102
+  const float max_scaled_mean =
+      std::ldexp(std::numeric_limits<float>::max(), -(kSmallSpanShift + 1));  // ~2^63
+  const bool is_subnormal_mean = (normalized_mean != 0.0f) && (std::fabs(normalized_mean) < kFltMin);
+  const bool needs_pow2_scale =
+      (normalized_scale == 0.0f && is_subnormal_mean) ||
+      (normalized_scale > 0.0f && normalized_scale < min_direct_scale);
+  if (needs_pow2_scale && std::fabs(normalized_mean) <= max_scaled_mean) {
+    params.scale_mode = RandomScaleMode::kScaledPow2;
+    params.scale = static_cast<float>(std::ldexp(static_cast<double>(normalized_scale), kSmallSpanShift));
+    params.bias = static_cast<float>(std::ldexp(static_cast<double>(normalized_mean), kSmallSpanShift));
+  }
+  return params;
+}
+
 struct UniformParams {
   float scale;
   float bias;
   float min_val;
   float max_val;
   float zero_replacement;
-  UniformScaleMode scale_mode;
+  RandomScaleMode scale_mode;
   bool has_valid_fp16_range;
 };
 
@@ -103,7 +137,7 @@ UniformParams ComputeUniformParams(float low, float high, int32_t dtype) noexcep
       /*min_val=*/-std::numeric_limits<float>::infinity(),
       /*max_val=*/std::numeric_limits<float>::infinity(),
       /*zero_replacement=*/0.0f,
-      /*scale_mode=*/UniformScaleMode::kDirect,
+      /*scale_mode=*/RandomScaleMode::kDirect,
       /*has_valid_fp16_range=*/true,
   };
   if (!std::isfinite(low) || !std::isfinite(high) || !(low <= high)) {
@@ -114,13 +148,22 @@ UniformParams ComputeUniformParams(float low, float high, int32_t dtype) noexcep
   if (low == high) {
     constexpr float kMaxF16 = 65504.0f;
     constexpr float kMinF16 = -65504.0f;
+    constexpr float kFltMin = std::numeric_limits<float>::min();
     const float const_val = (low == 0.0f) ? 0.0f : low;
-    params.scale_mode = UniformScaleMode::kDirect;
     params.scale = 0.0f;
-    params.bias = const_val;
-    params.min_val = const_val;
-    params.max_val = const_val;
     params.zero_replacement = 0.0f;
+    if (dtype == ONNX_NAMESPACE::TensorProto_DataType_FLOAT && const_val != 0.0f && std::fabs(const_val) < kFltMin) {
+      const float scaled_const = static_cast<float>(std::ldexp(static_cast<double>(const_val), kSmallSpanShift));
+      params.scale_mode = RandomScaleMode::kScaledPow2;
+      params.bias = scaled_const;
+      params.min_val = scaled_const;
+      params.max_val = scaled_const;
+    } else {
+      params.scale_mode = RandomScaleMode::kDirect;
+      params.bias = const_val;
+      params.min_val = const_val;
+      params.max_val = const_val;
+    }
     if (dtype == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16) {
       params.has_valid_fp16_range = (const_val >= kMinF16 && const_val <= kMaxF16);
     }
@@ -138,7 +181,7 @@ UniformParams ComputeUniformParams(float low, float high, int32_t dtype) noexcep
     // that allow driver compilers to reassociate `(1 - u) * low + u * high` into `low + u * (high - low)`,
     // overflowing `high - low` to +Inf. Center the 24-bit sample in integer arithmetic instead so the
     // float path is a single FMA `sample * step + mid` with no reassociable terms.
-    params.scale_mode = UniformScaleMode::kCenteredInt;
+    params.scale_mode = RandomScaleMode::kCenteredInt;
     const float mid = static_cast<float>(0.5 * (low_d + high_d));
     float step = static_cast<float>(std::ldexp(span_d, -24));
     while (step > 0.0f &&
@@ -153,13 +196,13 @@ UniformParams ComputeUniformParams(float low, float high, int32_t dtype) noexcep
     // so there is no reassociable two-multiply product and all `f32` `min`/`max` operands stay normal
     // (`>= 2^-85`) before `unscale_pow2_64`. Computing `span_d` in double also avoids flushing
     // normal-bound differences on host CPUs with FTZ set.
-    params.scale_mode = UniformScaleMode::kScaledPow2;
+    params.scale_mode = RandomScaleMode::kScaledPow2;
     params.scale = static_cast<float>(std::ldexp(span_d, kSmallSpanShift - kSampleBits));
     params.bias = static_cast<float>(std::ldexp(low_d, kSmallSpanShift));
   } else {
     // Pre-scale by `2^-24` on the host so the shader performs a single FMA `sample * scale + bias`,
     // preventing fast-math reassociation into `(f32(r >> 8u) * span) * 2^-24` (overflows when `span > 2^104`).
-    params.scale_mode = UniformScaleMode::kDirect;
+    params.scale_mode = RandomScaleMode::kDirect;
     params.scale = std::ldexp(span, -kSampleBits);
     params.bias = low;
   }
@@ -193,7 +236,7 @@ UniformParams ComputeUniformParams(float low, float high, int32_t dtype) noexcep
     params.max_val = std::nextafter(high, low);
   }
 
-  if (params.scale_mode == UniformScaleMode::kScaledPow2) {
+  if (params.scale_mode == RandomScaleMode::kScaledPow2) {
     // Clamp in the 2^64-scaled domain where every non-zero float32 endpoint is normal (>= 2^-85),
     // avoiding FTZ/DAZ flushing in min/max/== before `unscale_pow2_64` produces the final IEEE-754 bits.
     params.min_val = static_cast<float>(std::ldexp(static_cast<double>(params.min_val), kSmallSpanShift));
@@ -203,7 +246,7 @@ UniformParams ComputeUniformParams(float low, float high, int32_t dtype) noexcep
     // clamped outputs can actually reach the subnormal band (-min_normal, +min_normal),
     // and a normal representable replacement exists within [low, high).
     float max_upper_clamped = params.max_val;
-    if (params.scale_mode == UniformScaleMode::kDirect) {
+    if (params.scale_mode == RandomScaleMode::kDirect) {
       constexpr float kMaxIntSample = static_cast<float>((1u << kSampleBits) - 1u);
       const float upper_raw = std::fmax(kMaxIntSample * params.scale + params.bias,
                                         std::fma(kMaxIntSample, params.scale, params.bias));
@@ -337,7 +380,10 @@ fn philox4x32_10(counter: vec4<u32>, key_in: vec2<u32>) -> vec4<u32> {
 }
 )WGSL";
 
-  if (distribution_ == RandomDistribution::Uniform && scale_mode_ == UniformScaleMode::kScaledPow2) {
+  ORT_RETURN_IF(distribution_ == RandomDistribution::Normal && scale_mode_ == RandomScaleMode::kCenteredInt,
+                "kCenteredInt is only supported for RandomUniform.");
+
+  if (scale_mode_ == RandomScaleMode::kScaledPow2) {
     static_assert(kSmallSpanShift == 64, "unscale_pow2_64 assumes kSmallSpanShift == 64.");
     sh.AdditionalImplementation() << R"WGSL(
 // Unscale by 2^-64 via integer IEEE-754 bit manipulation so fast-math compilers cannot
@@ -381,14 +427,18 @@ fn unscale_pow2_64(scaled: vec4<f32>) -> vec4<f32> {
          << "  let z = vec4<f32>(radius1 * cos(theta1),\n"
          << "                    radius1 * sin(theta1),\n"
          << "                    radius2 * cos(theta2),\n"
-         << "                    radius2 * sin(theta2));\n"
-         << "  let out_values = vec4<output_element_t>(z * uniforms.scale + uniforms.bias);\n";
+         << "                    radius2 * sin(theta2));\n";
+    if (scale_mode_ == RandomScaleMode::kScaledPow2) {
+      body << "  let out_values = vec4<output_element_t>(unscale_pow2_64(z * uniforms.scale + uniforms.bias));\n";
+    } else {
+      body << "  let out_values = vec4<output_element_t>(z * uniforms.scale + uniforms.bias);\n";
+    }
   } else {
-    if (scale_mode_ == UniformScaleMode::kCenteredInt) {
+    if (scale_mode_ == RandomScaleMode::kCenteredInt) {
       body << "  let sample = vec4<f32>(vec4<i32>(r >> vec4<u32>(8u)) - vec4<i32>(8388608i));\n"
            << "  let raw = sample * uniforms.scale + uniforms.bias;\n"
            << "  let clamped = min(max(raw, vec4<f32>(uniforms.min_val)), vec4<f32>(uniforms.max_val));\n";
-    } else if (scale_mode_ == UniformScaleMode::kScaledPow2) {
+    } else if (scale_mode_ == RandomScaleMode::kScaledPow2) {
       body << "  let sample = vec4<f32>(r >> vec4<u32>(8u));\n"
            << "  let scaled_raw = sample * uniforms.scale + uniforms.bias;\n"
            << "  let scaled_clamped = min(max(scaled_raw, vec4<f32>(uniforms.min_val)), vec4<f32>(uniforms.max_val));\n"
@@ -452,7 +502,7 @@ Status RandomBase::ComputeRandom(ComputeContext& context,
                                  float min_val,
                                  float max_val,
                                  float zero_replacement,
-                                 UniformScaleMode scale_mode) const {
+                                 RandomScaleMode scale_mode) const {
   ORT_RETURN_IF_NOT(dtype == ONNX_NAMESPACE::TensorProto_DataType_FLOAT ||
                         dtype == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16,
                     "WebGPU Random operators only support FLOAT and FLOAT16 output types, got: ", dtype);
@@ -485,6 +535,8 @@ Status RandomBase::ComputeRandom(ComputeContext& context,
   RandomProgram program{distribution, scale_mode, has_zero_replacement};
   if (distribution == RandomDistribution::Uniform) {
     program.CacheHint(static_cast<uint32_t>(scale_mode), has_zero_replacement ? 1 : 0);
+  } else {
+    program.CacheHint(static_cast<uint32_t>(scale_mode));
   }
   if (output_size % 4u == 0u) {
     program.AddOutput({output_tensor,
@@ -522,8 +574,10 @@ Status RandomBase::ComputeNormal(ComputeContext& context,
                            "WebGPU RandomNormal requires finite mean and finite scale >= 0, got mean=",
                            mean, ", scale=", scale, ".");
   }
-  const float normalized_scale = (scale == 0.0f) ? 0.0f : scale;
-  return ComputeRandom(context, shape, dtype, RandomDistribution::Normal, normalized_scale, mean);
+  const NormalParams params = ComputeNormalParams(mean, scale, dtype);
+  return ComputeRandom(context, shape, dtype, RandomDistribution::Normal, params.scale, params.bias,
+                       -std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity(), 0.0f,
+                       params.scale_mode);
 }
 
 Status RandomBase::ComputeUniform(ComputeContext& context,

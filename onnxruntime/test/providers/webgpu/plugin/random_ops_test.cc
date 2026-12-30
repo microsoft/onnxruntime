@@ -4,6 +4,7 @@
 #ifdef USE_WEBGPU
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -236,8 +237,16 @@ void RunNormalCases(gsl::span<const NormalCase> cases) {
       }
 
       if (expected_scale == 0.0f) {
+        const float clean_mean = (expected_mean == 0.0f) ? 0.0f : expected_mean;
+        const float expected_const = (tc.expected_dtype == TensorProto::FLOAT16)
+                                         ? MLFloat16(clean_mean).ToFloat()
+                                         : clean_mean;
         for (float v : values) {
-          EXPECT_FLOAT_EQ(v, expected_mean);
+          if (tc.expected_dtype == TensorProto::FLOAT) {
+            EXPECT_EQ(std::bit_cast<uint32_t>(v), std::bit_cast<uint32_t>(expected_const));
+          } else {
+            EXPECT_EQ(v, expected_const);
+          }
         }
         return;
       }
@@ -264,6 +273,46 @@ void RunNormalCases(gsl::span<const NormalCase> cases) {
                                (tc.expected_dtype == TensorProto::FLOAT16 ? 0.03 : 0.0);
         EXPECT_NEAR(sample_mean, static_cast<double>(expected_mean), mean_tol);
         EXPECT_NEAR(sample_std, static_cast<double>(expected_scale), std_tol);
+
+        const double mean_abs = std::abs(static_cast<double>(expected_mean));
+        const double approx_ulp =
+            (tc.expected_dtype == TensorProto::FLOAT16)
+                ? std::max(std::ldexp(1.0, -24), std::ldexp(mean_abs, -10))
+                : std::max(static_cast<double>(std::numeric_limits<float>::denorm_min()), std::ldexp(mean_abs, -23));
+        if (static_cast<double>(expected_scale) >= 16.0 * approx_ulp) {
+          std::vector<float> sorted = values;
+          std::sort(sorted.begin(), sorted.end());
+          const size_t distinct_count = static_cast<size_t>(std::unique(sorted.begin(), sorted.end()) - sorted.begin());
+          EXPECT_GT(distinct_count, std::min<size_t>(expected_size / 2u, 64u));
+
+          if (tc.expected_dtype == TensorProto::FLOAT && expected_mean == 0.0f &&
+              expected_scale >= 0.5f * std::numeric_limits<float>::min()) {
+            size_t nonzero_count = 0;
+            size_t neg_count = 0;
+            size_t pos_count = 0;
+            size_t subnormal_count = 0;
+            const float flt_min = std::numeric_limits<float>::min();
+            for (float v : values) {
+              if (v != 0.0f) {
+                ++nonzero_count;
+                if (std::abs(v) < flt_min) {
+                  ++subnormal_count;
+                }
+                if (v < 0.0f) {
+                  ++neg_count;
+                } else {
+                  ++pos_count;
+                }
+              }
+            }
+            EXPECT_GE(nonzero_count, expected_size - expected_size / 100u);
+            EXPECT_GT(neg_count, 0u);
+            EXPECT_GT(pos_count, 0u);
+            if (expected_scale <= flt_min) {
+              EXPECT_GT(subnormal_count, 0u);
+            }
+          }
+        }
       }
     });
 
@@ -337,7 +386,11 @@ void RunUniformCases(gsl::span<const UniformCase> cases, bool fp16_subnormals_pr
                                          : clean_low;
         for (float v : values) {
           ASSERT_TRUE(std::isfinite(v));
-          EXPECT_FLOAT_EQ(v, expected_const);
+          if (tc.expected_dtype == TensorProto::FLOAT) {
+            EXPECT_EQ(std::bit_cast<uint32_t>(v), std::bit_cast<uint32_t>(expected_const));
+          } else {
+            EXPECT_EQ(v, expected_const);
+          }
         }
         return;
       }
@@ -430,6 +483,7 @@ void RunUniformCases(gsl::span<const UniformCase> cases, bool fp16_subnormals_pr
 }
 
 TEST(WebGpuRandomTest, RandomNormalAndLike) {
+  const float flt_min = std::numeric_limits<float>::min();
   const std::vector<NormalCase> cases = {
       {"Normal_FP32_Vectorized_Opset7", 7, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {256, 256}, 1.0f, 10.0f, 123.0f},
       {"Normal_FP32_Vectorized_Opset22", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {256, 256}, -2.5f, 4.0f, 456.0f},
@@ -449,6 +503,18 @@ TEST(WebGpuRandomTest, RandomNormalAndLike) {
       {"NormalLike_Int64ToFP32_Int64Disabled", 22, LikeInputType::kInt64, TensorProto::FLOAT, TensorProto::FLOAT, {128, 128}, -1.5f, 2.5f, 101.0f},
       {"NormalLike_BoolToFP32", 22, LikeInputType::kBool, TensorProto::FLOAT, TensorProto::FLOAT, {33, 31}, 0.0f, 1.0f, 103.0f},
       {"NormalLike_Empty", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {3, 0, 2}, 0.0f, 1.0f, 104.0f},
+      // Tiny-scale and subnormal-mean regressions guarding against FP32 FTZ/DAZ flushing.
+      {"Normal_FP32_TinyScale_FltMin", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {4096}, 0.0f, flt_min, 107.0f},
+      {"NormalLike_FP32_TinyScale_FltMin", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {4096}, 0.0f, flt_min, 107.0f},
+      {"Normal_FP32_TinyScale_HalfFltMin", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {4096}, 0.0f, 0.5f * flt_min, 107.0f},
+      {"NormalLike_FP32_TinyScale_HalfFltMin", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {4096}, 0.0f, 0.5f * flt_min, 107.0f},
+      {"NormalLike_FP32_TinyScale_Unaligned", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {4095}, 0.5f * flt_min, 0.5f * flt_min, 107.0f},
+      {"Normal_FP32_ZeroScale_PosSubnormalMean", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {4}, 0.5f * flt_min, 0.0f, 107.0f},
+      {"Normal_FP32_ZeroScale_NegSubnormalMean", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {4}, -0.5f * flt_min, 0.0f, 107.0f},
+      {"NormalLike_FP32_ZeroScale_PosSubnormalMean", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {15}, 0.5f * flt_min, 0.0f, 107.0f},
+      {"NormalLike_FP32_ZeroScale_NegSubnormalMean", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {15}, -0.5f * flt_min, 0.0f, 107.0f},
+      // Large mean + tiny scale must safely stay on kDirect without overflowing mean * 2^64.
+      {"Normal_FP32_LargeMean_TinyScale", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {16}, 1e30f, 0.5f * flt_min, 107.0f},
   };
   RunNormalCases(cases);
 }
@@ -522,32 +588,52 @@ TEST(WebGpuRandomTest, RandomUniformAndLike) {
       {"UniformLike_FP32_EqualBounds_Unaligned", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {15}, -3.5f, -3.5f, 107.0f},
       {"UniformLike_FP32_EqualBounds_Empty", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {0}, 1.0f, 1.0f, 107.0f},
       {"Uniform_FP32_EqualBounds_NegZero", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {4}, -0.0f, 0.0f, 107.0f},
+      {"Uniform_FP32_EqualBounds_PosSubnormal", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {4}, 0.5f * flt_min, 0.5f * flt_min, 107.0f},
+      {"Uniform_FP32_EqualBounds_NegSubnormal", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {4}, -0.5f * flt_min, -0.5f * flt_min, 107.0f},
+      {"UniformLike_FP32_EqualBounds_PosSubnormal", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {15}, 0.5f * flt_min, 0.5f * flt_min, 107.0f},
+      {"UniformLike_FP32_EqualBounds_NegSubnormal", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {15}, -0.5f * flt_min, -0.5f * flt_min, 107.0f},
+      {"Uniform_FP32_EqualBounds_MinSubnormal", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {4}, std::numeric_limits<float>::denorm_min(), std::numeric_limits<float>::denorm_min(), 107.0f},
+      {"UniformLike_FP32_EqualBounds_NegMinSubnormal", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {4}, -std::numeric_limits<float>::denorm_min(), -std::numeric_limits<float>::denorm_min(), 107.0f},
   };
   RunUniformCases(cases);
 
-  // Also verify finite equal bounds with default SessionOptions (CPU fallback allowed) for both operators.
+  // Also verify finite equal bounds (including FP32 subnormals) with default SessionOptions (CPU fallback allowed).
   for (const bool is_like : {false, true}) {
-    for (const std::vector<int64_t>& dims : {std::vector<int64_t>{4}, std::vector<int64_t>{0}}) {
-      SCOPED_TRACE(testing::Message() << (is_like ? "RandomUniformLike" : "RandomUniform")
-                                      << " fallback_allowed size=" << TensorShape(dims).Size());
-      auto provider = CreateWebGpuProvider(/*enable_int64=*/false);
-      if (!provider) {
-        GTEST_SKIP() << "WebGPU execution provider is not available.";
+    for (const float bound : {1.0f, 0.5f * flt_min, -0.5f * flt_min}) {
+      for (const std::vector<int64_t>& dims : {std::vector<int64_t>{4}, std::vector<int64_t>{0}}) {
+        SCOPED_TRACE(testing::Message() << (is_like ? "RandomUniformLike" : "RandomUniform")
+                                        << " fallback_allowed bound=" << bound
+                                        << " size=" << TensorShape(dims).Size());
+        auto provider = CreateWebGpuProvider(/*enable_int64=*/false);
+        if (!provider) {
+          GTEST_SKIP() << "WebGPU execution provider is not available.";
+        }
+        OpTester test(is_like ? "RandomUniformLike" : "RandomUniform", 22);
+        test.AddAttribute("low", bound);
+        test.AddAttribute("high", bound);
+        if (is_like) {
+          AddLikeInput(test, LikeInputType::kFloat, dims);
+        } else {
+          test.AddAttribute<int64_t>("dtype", static_cast<int64_t>(TensorProto::FLOAT));
+          test.AddAttribute("shape", dims);
+        }
+        const size_t expected_size = static_cast<size_t>(TensorShape(dims).Size());
+        AddDummyOutput(test, TensorProto::FLOAT, dims);
+        test.SetCustomOutputVerifier([dims, expected_size, bound](const std::vector<OrtValue>& fetches,
+                                                                  const std::string& /*provider_type*/) {
+          ASSERT_EQ(fetches.size(), 1u);
+          const auto& output_tensor = fetches[0].Get<Tensor>();
+          ASSERT_EQ(output_tensor.Shape(), TensorShape(dims));
+          const auto span = output_tensor.DataAsSpan<float>();
+          ASSERT_EQ(span.size(), expected_size);
+          for (float v : span) {
+            EXPECT_EQ(std::bit_cast<uint32_t>(v), std::bit_cast<uint32_t>(bound));
+          }
+        });
+        SessionOptions session_options;
+        session_options.graph_optimization_level = TransformerLevel::Default;
+        test.Config(session_options).ConfigEp(std::move(provider)).RunWithConfig();
       }
-      OpTester test(is_like ? "RandomUniformLike" : "RandomUniform", 22);
-      test.AddAttribute("low", 1.0f);
-      test.AddAttribute("high", 1.0f);
-      if (is_like) {
-        AddLikeInput(test, LikeInputType::kFloat, dims);
-      } else {
-        test.AddAttribute<int64_t>("dtype", static_cast<int64_t>(TensorProto::FLOAT));
-        test.AddAttribute("shape", dims);
-      }
-      const std::vector<float> expected(static_cast<size_t>(TensorShape(dims).Size()), 1.0f);
-      test.AddOutput<float>("Y", dims, expected);
-      SessionOptions session_options;
-      session_options.graph_optimization_level = TransformerLevel::Default;
-      test.Config(session_options).ConfigEp(std::move(provider)).RunWithConfig();
     }
   }
 }

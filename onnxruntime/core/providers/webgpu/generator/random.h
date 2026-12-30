@@ -19,16 +19,16 @@ enum class RandomDistribution {
   Uniform,
 };
 
-enum class UniformScaleMode : uint32_t {
-  kDirect = 0,       // Finite normal-step span: (r >> 8) * (span * 2^-24) + low
-  kCenteredInt = 1,  // Overflowing span (high - low == +Inf): ((r >> 8) - 2^23) * step + mid
-  kScaledPow2 = 2,   // Tiny span (< 2^-102): bitcast-unscale(clamp((r >> 8) * (span * 2^40) + low * 2^64), -64)
+enum class RandomScaleMode : uint32_t {
+  kDirect = 0,       // Standard affine transform: sample * scale + bias
+  kCenteredInt = 1,  // Uniform overflowing span (high - low == +Inf): ((r >> 8) - 2^23) * step + mid
+  kScaledPow2 = 2,   // Tiny FP32 transform scaled by 2^64 before integer bitcast unscaling by 2^-64
 };
 
 class RandomProgram final : public Program<RandomProgram> {
  public:
   explicit RandomProgram(RandomDistribution distribution,
-                         UniformScaleMode scale_mode = UniformScaleMode::kDirect,
+                         RandomScaleMode scale_mode = RandomScaleMode::kDirect,
                          bool has_zero_replacement = false)
       : Program{distribution == RandomDistribution::Normal ? "RandomNormal" : "RandomUniform"},
         distribution_{distribution},
@@ -53,7 +53,7 @@ class RandomProgram final : public Program<RandomProgram> {
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(RandomProgram);
 
   RandomDistribution distribution_;
-  UniformScaleMode scale_mode_ = UniformScaleMode::kDirect;
+  RandomScaleMode scale_mode_ = RandomScaleMode::kDirect;
   bool has_zero_replacement_ = false;
 };
 
@@ -85,7 +85,7 @@ class RandomBase {
                        float min_val = -std::numeric_limits<float>::infinity(),
                        float max_val = std::numeric_limits<float>::infinity(),
                        float zero_replacement = 0.0f,
-                       UniformScaleMode scale_mode = UniformScaleMode::kDirect) const;
+                       RandomScaleMode scale_mode = RandomScaleMode::kDirect) const;
 
   Status ComputeNormal(ComputeContext& context,
                        const TensorShape& shape,
