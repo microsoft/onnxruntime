@@ -89,7 +89,7 @@ class StaticCodeGenerator:
         if len(arg.code) == 1:
             seg = arg.code[0]
             if arg.type == "string" and seg.type == "expression":
-                if seg.content.startswith("__loop_"):
+                if seg.content.startswith(("__loop_", "__array_")):
                     return f'absl::StrCat("(", {seg.content}, ")")'
                 return f"wgsl_detail::pass_as_string({seg.content})"
             if arg.type != "expression" and seg.type == "code":
@@ -102,7 +102,7 @@ class StaticCodeGenerator:
             for seg in arg.code:
                 if seg.type == "code":
                     rendered.append(self._render_string(seg.content))
-                elif seg.type == "expression" and seg.content.startswith("__loop_"):
+                elif seg.type == "expression" and seg.content.startswith(("__loop_", "__array_")):
                     rendered.append(f'"(", {seg.content}, ")"')
                 else:
                     rendered.append(seg.content)
@@ -128,6 +128,18 @@ class StaticCodeGenerator:
 
     def param(self, name: str) -> str:
         return f"__param_{name}"
+
+    def array_read(self, name: str, index: str, result: str) -> str:
+        span = self.param(name)
+        return (
+            f"const int {result}_index = {index};\n"
+            f"ORT_RETURN_IF_NOT({result}_index >= 0 && static_cast<size_t>({result}_index) < {span}.size(), "
+            f'"Template array {name} index out of bounds: ", {result}_index, ", size: ", {span}.size());\n'
+            f"const int64_t {result}_value = {span}[static_cast<size_t>({result}_index)];\n"
+            f"ORT_RETURN_IF_NOT({result}_value >= INT32_MIN && {result}_value <= INT32_MAX, "
+            f'"Template array {name} value exceeds int32 range at index ", {result}_index);\n'
+            f"const int {result} = static_cast<int>({result}_value);\n"
+        )
 
     def variable(self, name: str) -> str:
         return f"(*__var_{name})"
@@ -213,8 +225,9 @@ class StaticCodeGenerator:
             out.append("template <>")
             out.append(f"struct TemplateParameter<{quoted}> {{")
             out.append("  using type = struct {")
-            for param_name in template.generate_result.params:
-                out.append(f"    int param_{param_name};")
+            for param_name, param_type in template.generate_result.params.items():
+                cpp_type = "std::span<const int64_t>" if param_type == "int[]" else "int"
+                out.append(f"    {cpp_type} param_{param_name};")
             for var_name in template.generate_result.variables:
                 out.append(f"    const ShaderVariableHelper* var_{var_name};")
             out.append("  };")

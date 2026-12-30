@@ -4,6 +4,8 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
+#include <span>
 #include <string_view>
 
 #include "core/common/common.h"
@@ -26,6 +28,9 @@ namespace wgsl_gen {
 
 #define WGSL_TEMPLATE_PARAMETER(name, value) \
   .param_##name = static_cast<int>(value)
+
+#define WGSL_TEMPLATE_INT_ARRAY(name, value) \
+  .param_##name = std::span<const int64_t>(value)
 
 #define WGSL_TEMPLATE_VARIABLE(name, value) \
   .var_##name = &(value)

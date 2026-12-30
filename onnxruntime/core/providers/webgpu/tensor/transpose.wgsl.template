@@ -1,0 +1,21 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+#param axes[]
+#use loop .rank .offsetToIndices .getByIndices .setByOffset
+#use guardAgainstOutOfBoundsWorkgroupSizes
+
+fn perm(i: output_indices_t) -> a_indices_t {
+  var a: a_indices_t;
+  loop(k, 0, output.rank) {
+    a[axes[k]] = i[k];
+  }
+  return a;
+}
+
+$MAIN {
+  guardAgainstOutOfBoundsWorkgroupSizes(uniforms.output_size);
+  let indices = output.offsetToIndices(global_idx);
+  let x_indices = perm(indices);
+  output.setByOffset(global_idx, input.getByIndices(x_indices));
+}
