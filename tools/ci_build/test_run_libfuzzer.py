@@ -2,6 +2,7 @@
 # Licensed under the MIT License.
 
 import argparse
+import hashlib
 import os
 import pathlib
 import subprocess
@@ -196,6 +197,13 @@ class CrashSignatureTest(unittest.TestCase):
         self.assertEqual(
             run_libfuzzer.crash_signature("Reproduction timed out after 120 seconds."), "did not reproduce"
         )
+        self.assertEqual(run_libfuzzer.crash_signature("", exit_code=0), "did not reproduce")
+
+    def test_crash_without_a_report(self):
+        self.assertEqual(
+            run_libfuzzer.crash_signature("", exit_code=0xC0000409),
+            "crashed without an error report (exit code 0xc0000409)",
+        )
 
 
 class DirectoryTest(unittest.TestCase):
@@ -219,8 +227,17 @@ class DirectoryTest(unittest.TestCase):
             (corpus / name).write_bytes(name.encode())
         work_dir = root / "work"
         work_dir.mkdir()
+        artifacts = root / "findings"
+        artifacts.mkdir()
         args = argparse.Namespace(
-            fuzzer=root / "fuzzer.exe", corpus=corpus, timeout=1, rss_limit_mb=1, merge_timeout=1, libfuzzer_args=[]
+            fuzzer=root / "fuzzer.exe",
+            corpus=corpus,
+            seed_corpus=[],
+            artifacts=artifacts,
+            timeout=1,
+            rss_limit_mb=1,
+            merge_timeout=1,
+            libfuzzer_args=[],
         )
         return corpus, work_dir, args
 
@@ -252,9 +269,70 @@ class DirectoryTest(unittest.TestCase):
                 mock.patch.object(run_libfuzzer, "run_with_timeout", side_effect=self._merge),
                 mock.patch("sys.stdout"),
             ):
-                self.assertIsNone(run_libfuzzer.minimize_corpus(args, work_dir))
+                self.assertEqual(run_libfuzzer.minimize_corpus(args, work_dir), [])
             self.assertEqual(sorted(path.name for path in corpus.iterdir()), ["a"])
-            self.assertEqual(sorted(path.name for path in root.iterdir()), ["corpus", "work"])
+            self.assertEqual(sorted(path.name for path in root.iterdir()), ["corpus", "findings", "work"])
+
+    def test_minimization_runs_the_seed_corpora_as_the_initial_corpus(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = pathlib.Path(temp_dir)
+            corpus, work_dir, args = self._corpus_with_files(root)
+            seeds = root / "seeds"
+            seeds.mkdir()
+            (seeds / "s").write_bytes(b"s")
+            args.seed_corpus = [seeds]
+
+            def merge(command, cwd, timeout):
+                output = pathlib.Path(command[-2])
+                # The merge reads the output directory recursively, as the initial corpus.
+                self.assertEqual(
+                    sorted(p.relative_to(output).as_posix() for p in output.rglob("*")), ["seeds_0", "seeds_0/s"]
+                )
+                (output / "a").write_bytes(b"a")
+                return 0, ""
+
+            with mock.patch.object(run_libfuzzer, "run_with_timeout", side_effect=merge), mock.patch("sys.stdout"):
+                self.assertEqual(run_libfuzzer.minimize_corpus(args, work_dir), [])
+            self.assertEqual(sorted(path.name for path in corpus.iterdir()), ["a"])
+            self.assertEqual(sorted(path.name for path in seeds.iterdir()), ["s"])
+
+    def test_minimization_saves_inputs_that_crash_without_a_report(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = pathlib.Path(temp_dir)
+            corpus, work_dir, args = self._corpus_with_files(root)
+            (corpus / "c").write_bytes(b"c")
+            # c failed with a report, so libFuzzer saved it; b failed without one.
+            reported = args.artifacts / f"crash-{hashlib.sha1(b'c').hexdigest()}"
+            reported.write_bytes(b"c")
+
+            def merge(command, cwd, timeout):
+                control_file = next(arg.split("=", 1)[1] for arg in command if arg.startswith("-merge_control_file="))
+                files = [corpus / name for name in ("a", "b", "c")]
+                records = ["STARTED 0 1", "FT 0 1", "STARTED 1 1", "STARTED 2 1"]
+                pathlib.Path(control_file).write_text("\n".join(["3", "0", *map(str, files), *records]) + "\n")
+                (pathlib.Path(command[-2]) / "a").write_bytes(b"a")
+                return 0, ""
+
+            with mock.patch.object(run_libfuzzer, "run_with_timeout", side_effect=merge), mock.patch("sys.stdout"):
+                errors = run_libfuzzer.minimize_corpus(args, work_dir)
+            self.assertEqual(
+                errors,
+                ["Inputs that crashed corpus minimization without an error report: 1. They are saved as crash inputs."],
+            )
+            unreported = args.artifacts / f"crash-{hashlib.sha1(b'b').hexdigest()}"
+            self.assertEqual(sorted(args.artifacts.iterdir()), sorted([reported, unreported]))
+            self.assertEqual(unreported.read_bytes(), b"b")
+
+    def test_merge_failures(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            control_file = pathlib.Path(temp_dir) / "merge.txt"
+            records = ["STARTED 0 5", "FT 0 1 2", "COV 0 3", "STARTED 1 5", "STARTED 2 5", "FT 2 4", "STARTED 3 5"]
+            control_file.write_text("\n".join(["4", "1", "w", "x", "y", "z", *records]) + "\n")
+            failed = run_libfuzzer.merge_failures(control_file, stopped=False)
+            self.assertEqual(failed, [pathlib.Path("x"), pathlib.Path("z")])
+            # A stopped merge was still running its last input.
+            self.assertEqual(run_libfuzzer.merge_failures(control_file, stopped=True), [pathlib.Path("x")])
+            self.assertEqual(run_libfuzzer.merge_failures(pathlib.Path(temp_dir) / "missing", stopped=False), [])
 
     def _minimize_with_failing_renames(self, failing_sources: set[str]):
         rename = pathlib.Path.rename
@@ -273,20 +351,21 @@ class DirectoryTest(unittest.TestCase):
             mock.patch.object(pathlib.Path, "rename", autospec=True, side_effect=failing_rename),
             mock.patch("sys.stdout"),
         ):
-            error = run_libfuzzer.minimize_corpus(args, work_dir)
-        return root, corpus, error
+            errors = run_libfuzzer.minimize_corpus(args, work_dir)
+        return root, corpus, errors
 
     def test_failed_replacement_restores_the_corpus(self):
-        root, corpus, error = self._minimize_with_failing_renames({"minimized"})
-        self.assertIsNone(error)
+        root, corpus, errors = self._minimize_with_failing_renames({"minimized"})
+        self.assertEqual(errors, [])
         self.assertEqual(sorted(path.name for path in corpus.iterdir()), ["a", "b"])
-        self.assertEqual(sorted(path.name for path in root.iterdir()), ["corpus", "work"])
+        self.assertEqual(sorted(path.name for path in root.iterdir()), ["corpus", "findings", "work"])
 
     def test_failed_restoration_keeps_the_only_copy_of_the_corpus(self):
-        root, corpus, error = self._minimize_with_failing_renames({"minimized", "previous"})
+        root, corpus, errors = self._minimize_with_failing_renames({"minimized", "previous"})
         self.assertFalse(corpus.exists())
-        [staging] = [path for path in root.iterdir() if path.name not in ("corpus", "work")]
+        [staging] = [path for path in root.iterdir() if path.name not in ("corpus", "findings", "work")]
         self.assertEqual(sorted(path.name for path in (staging / "previous").iterdir()), ["a", "b"])
+        [error] = errors
         self.assertIn(str(staging / "previous"), error)
 
 

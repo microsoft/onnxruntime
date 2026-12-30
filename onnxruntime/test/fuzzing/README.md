@@ -56,9 +56,10 @@ python onnxruntime\test\fuzzing\run_libfuzzer.py --fuzzer build\fuzz\RelWithDebI
 ```
 
 The script fuzzes in libFuzzer fork mode, minimizes the corpus, then reproduces each crash and writes `summary.md`
-with the crashes grouped by sanitizer report and stack frame. `--artifacts` must be a new or empty directory, so use a
-new one for each run. The first pass over the seed corpus can take about 10 minutes, so give `--max_total_time` well
-over that. To reproduce one crash, pass its input file to the fuzzer:
+with the crashes grouped by sanitizer report and stack frame. Minimization runs the seed corpora too, and the corpus
+keeps only the inputs that add coverage beyond them, so pass the same seed corpora to every run. `--artifacts` must be a
+new or empty directory, so use a new one for each run. The first pass over the seed corpus can take about 10 minutes,
+so give `--max_total_time` well over that. To reproduce one crash, pass its input file to the fuzzer:
 
 ```
 onnxruntime_libfuzzer_fuzz.exe crash-<sha1>

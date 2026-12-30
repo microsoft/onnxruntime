@@ -6,12 +6,13 @@
 
 1. Fuzzes in libFuzzer fork mode for --max_total_time seconds. New coverage-increasing inputs are added to --corpus,
    and fuzzing continues after crashes, out-of-memory errors and timeouts.
-2. Minimizes --corpus with a libFuzzer merge so that it does not grow without bound across runs.
+2. Minimizes --corpus with a libFuzzer merge so that it does not grow without bound across runs. The merge runs the
+   seed corpora too, and the corpus keeps only the inputs that add coverage beyond them.
 3. Reproduces each crash input, groups the inputs by the sanitizer report, and writes summary.md plus one log per
    group to --artifacts, which must be a new or empty directory.
 
-Exits with 1 if fuzzing found a crash, including fuzzing processes that crashed without saving their input, or did not
-complete. Memory exhaustion and timeouts are reported but do not fail the run.
+Exits with 1 if fuzzing or minimization found a crash, including inputs that crashed without an error report, or if
+fuzzing did not complete. Memory exhaustion and timeouts are reported but do not fail the run.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from __future__ import annotations
 import argparse
 import collections
 import dataclasses
+import hashlib
 import os
 import pathlib
 import re
@@ -204,32 +206,100 @@ def coverage_options(libfuzzer_args: list[str]) -> list[str]:
     return [arg for arg in libfuzzer_args if (match := _OPTION_RE.match(arg)) and match[1] in _COVERAGE_OPTIONS]
 
 
-def minimize_corpus(args: argparse.Namespace, work_dir: pathlib.Path) -> str | None:
-    """Replaces --corpus with a minimized copy of it, if minimizing works.
+def merge_failures(control_file: pathlib.Path, stopped: bool) -> list[pathlib.Path]:
+    """Returns the inputs that a libFuzzer merge started but did not finish, because the process running them ended.
 
-    Returns an error if the corpus could be neither replaced nor restored.
+    The merge control file lists the inputs, then records "STARTED <index> <size>" before an input runs and
+    "FT <index> <features>" after it. If the merge was stopped, the last input that started was still running.
+    """
+    try:
+        lines = control_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        files = lines[2 : 2 + int(lines[0])]
+    except (OSError, ValueError, IndexError):
+        return []
+    started: list[int] = []
+    finished: set[int] = set()
+    for line in lines[2 + len(files) :]:
+        record = line.split()
+        if len(record) >= 2 and record[1].isdigit():
+            if record[0] == "STARTED":
+                started.append(int(record[1]))
+            elif record[0] in ("FT", "DONE"):
+                finished.add(int(record[1]))
+    failed = [index for index in started if index not in finished and index < len(files)]
+    if stopped and failed and failed[-1] == started[-1]:
+        failed.pop()
+    return [pathlib.Path(files[index]) for index in failed]
+
+
+def save_unreported_failures(args: argparse.Namespace, failures: list[pathlib.Path]) -> int:
+    """Saves the inputs that failed without a finding of their own in --artifacts as crash inputs.
+
+    libFuzzer saves an input that crashes, times out or exhausts memory as a finding named by its SHA-1, of the input
+    truncated to -max_len, when it or a sanitizer reports the error. Returns how many inputs had no finding.
+    """
+    max_len = next((int(m[1]) for arg in args.libfuzzer_args if (m := re.match(r"^-max_len=(\d+)$", arg))), 0)
+    saved = 0
+    for path in failures:
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        name = hashlib.sha1(data).hexdigest()
+        names = {name, hashlib.sha1(data[:max_len]).hexdigest()} if max_len else {name}
+        if any((args.artifacts / f"{kind}-{n}").exists() for kind in ("crash", *_NON_CRASH_FINDINGS) for n in names):
+            continue
+        (args.artifacts / f"crash-{name}").write_bytes(data)
+        saved += 1
+    return saved
+
+
+def minimize_corpus(args: argparse.Namespace, work_dir: pathlib.Path) -> list[str]:
+    """Replaces --corpus with a minimized copy of it, if minimizing works, and returns errors.
+
+    The merge also runs the seed corpora, as its initial corpus, so the corpus keeps only the inputs that add coverage
+    beyond them. Findings of the merge go to --artifacts, and inputs that made it fail without a finding are saved
+    there as crash inputs, so that a corpus input that crashes without an error report is reported instead of only
+    being left out of the minimized corpus.
     """
     minimized = work_dir / "minimized_corpus"
     minimized.mkdir()
+    seed_copies = []
+    for index, seed_dir in enumerate(args.seed_corpus):
+        if seed_dir.is_dir():
+            seed_copies.append(minimized / f"seeds_{index}")
+            shutil.copytree(seed_dir, seed_copies[-1])
+    control_file = work_dir / "merge_control.txt"
     command = [
         str(args.fuzzer),
         "-merge=1",
+        f"-merge_control_file={control_file}",
         f"-timeout={args.timeout}",
         f"-rss_limit_mb={args.rss_limit_mb}",
-        f"-artifact_prefix={work_dir}{os.sep}",
+        f"-artifact_prefix={args.artifacts}{os.sep}",
         *coverage_options(args.libfuzzer_args),
         str(minimized),
         str(args.corpus),
     ]
     print(" ".join(command), flush=True)
+    exit_code = None
     try:
         exit_code, _ = run_with_timeout(command, work_dir, args.merge_timeout)
     except subprocess.TimeoutExpired:
         print(f"Corpus minimization timed out after {args.merge_timeout} seconds; keeping the corpus as is.")
-        return None
+    errors = []
+    if unreported := save_unreported_failures(args, merge_failures(control_file, stopped=exit_code is None)):
+        errors.append(
+            f"Inputs that crashed corpus minimization without an error report: {unreported}. They are saved as crash "
+            "inputs."
+        )
+    if exit_code is None:
+        return errors
     if exit_code != 0:
         print(f"Corpus minimization failed with exit code {exit_code}; keeping the corpus as is.")
-        return None
+        return errors
+    for seed_copy in seed_copies:
+        shutil.rmtree(seed_copy)
 
     before = sum(1 for _ in args.corpus.iterdir())
     # Copy the minimized corpus next to the corpus before replacing it, so that a failure leaves the corpus intact.
@@ -241,7 +311,7 @@ def minimize_corpus(args: argparse.Namespace, work_dir: pathlib.Path) -> str | N
     except OSError as e:
         shutil.rmtree(staging, ignore_errors=True)
         print(f"Replacing the corpus with the minimized one failed ({e}); keeping the corpus as is.")
-        return None
+        return errors
     try:
         (staging / "minimized").rename(args.corpus)
     except OSError as e:
@@ -249,25 +319,30 @@ def minimize_corpus(args: argparse.Namespace, work_dir: pathlib.Path) -> str | N
             previous.rename(args.corpus)
         except OSError as restore_error:
             # The staging directory has the only copy of the corpus, so it is kept.
-            return (
+            errors.append(
                 f"Replacing the corpus with the minimized one failed ({e}), and so did restoring it ({restore_error}). "
                 f"The corpus is in {previous}."
             )
+            return errors
         print(f"Replacing the corpus with the minimized one failed ({e}); keeping the corpus as is.")
     else:
         print(f"Minimized the corpus from {before} to {sum(1 for _ in args.corpus.iterdir())} inputs.")
     shutil.rmtree(staging, ignore_errors=True)
-    return None
+    return errors
 
 
 def _is_runtime_frame(frame: str) -> bool:
     return bool(_RUNTIME_FRAME_RE.match(frame) or _NO_SOURCE_FRAME_RE.search(frame))
 
 
-def crash_signature(output: str) -> str:
+def crash_signature(output: str, exit_code: int | None = None) -> str:
     """Returns the type of a crash and the first stack frame in the code under test, without paths."""
     summaries = _SUMMARY_RE.findall(output)
     if not summaries:
+        if exit_code:
+            # For example, __fastfail ends the process without a report.
+            code = f"{exit_code:#010x}" if exit_code > 0xFF else str(exit_code)
+            return f"crashed without an error report (exit code {code})"
         return "did not reproduce"
     summary = summaries[-1].strip()
     # Sanitizer summaries name the top stack frame, which is often in the C++ library, Eigen or a sanitizer
@@ -302,10 +377,10 @@ def triage_crashes(
             str(crash),
         ]
         try:
-            _, output = run_with_timeout(command, work_dir, args.timeout * 4, capture_output=True)
+            exit_code, output = run_with_timeout(command, work_dir, args.timeout * 4, capture_output=True)
         except subprocess.TimeoutExpired as e:
-            output = f"Reproduction timed out after {e.timeout} seconds."
-        signature = crash_signature(output)
+            exit_code, output = None, f"Reproduction timed out after {e.timeout} seconds."
+        signature = crash_signature(output, exit_code)
         if signature not in groups:
             crash.with_name(crash.name + ".log").write_text(output, encoding="utf-8")
         groups[signature].append(crash)
@@ -454,15 +529,14 @@ def main() -> int:
                 f"Only {fuzzing.finished_jobs} fuzzing jobs finished. --max_total_time may be too short for the "
                 "first pass over the corpus."
             )
+        minimize_errors = [] if args.no_minimize else minimize_corpus(args, work_dir)
+
+        # After minimization, which can find crashes too.
         crash_inputs = sorted(path for path in args.artifacts.glob("crash-*") if path.suffix != ".log")
-
-        minimize_error = None if args.no_minimize else minimize_corpus(args, work_dir)
-
         groups, untriaged = triage_crashes(args, work_dir, crash_inputs)
         crashes, exhaustion = split_memory_exhaustion(groups)
         errors = fuzzing_errors(fuzzing, args.jobs, sum(len(i) for i in crashes.values()) + len(untriaged))
-        if minimize_error:
-            errors.append(minimize_error)
+        errors += minimize_errors
         write_summary(args, fuzzing, errors, crashes, exhaustion, untriaged)
 
     return 0 if not errors and not crashes and not untriaged else 1
