@@ -533,6 +533,8 @@ def is_divisible(val1, val2):
 
 
 class HQQWeightOnlyQuantizer:
+    _supports_allowzero = False
+
     def __init__(
         self,
         config: HQQWeightOnlyQuantConfig,
@@ -799,6 +801,7 @@ class HQQWeightOnlyQuantizer:
                     name_prefix=(node.name + "_Q" + str(bits)) if node.name else (b_pb.name + "_Q" + str(bits)),
                     pre_reshape_output=matmul_q_output,
                     final_output=node.output[0],
+                    supports_allowzero=self._supports_allowzero,
                 )
             )
 
@@ -842,6 +845,7 @@ def _build_nbits_output_reshape(
     name_prefix: str,
     pre_reshape_output: str,
     final_output: str,
+    supports_allowzero: bool,
 ) -> list[NodeProto]:
     """Build the reshape chain that restores the ONNX MatMul-broadcast output shape.
 
@@ -855,17 +859,17 @@ def _build_nbits_output_reshape(
     This is built dynamically via Shape/Gather/Max/Sub/Max/ConstantOfShape/Slice/Concat
     so it works regardless of A's static rank (handles rank(A) == 1, rank(A) == 2
     — the common transformer case — as well as rank(A) >= rank(B_orig) where no
-    leading-1 prepending is needed). All ops used are valid from opset 11 onward.
+    leading-1 prepending is needed). The final step uses Reshape with literal
+    zeros from opset 14 onward and Expand on earlier opsets.
 
     Args:
         a_input_name: name of the activation input edge (A) feeding MatMulNBits.
         b_original_shape: the original (pre-squeeze) shape of B, e.g. ``(1, K, N)``.
         target_graph: graph proto to append helper initializers into.
         name_prefix: unique prefix for generated node/initializer names.
-        pre_reshape_output: name of the MatMulNBits output edge (the input of the
-            generated Reshape).
-        final_output: name of the final edge produced by the generated Reshape
-            (must match the original MatMul output edge).
+        pre_reshape_output: output edge before restoring the leading dimensions.
+        final_output: original MatMul output edge.
+        supports_allowzero: whether the model uses ONNX opset 14 or later.
 
     Returns:
         List of nodes to append to the consumer's ``output_nodes`` after the
@@ -955,11 +959,15 @@ def _build_nbits_output_reshape(
             name=p + "_concat_target",
             axis=0,
         ),
+        # Zero dimensions come from Shape(A). After prepending batch axes,
+        # copying the corresponding input dimension would read the wrong axis.
+        # Before opset 14, Expand can prepend ones without repeating any values.
         onnx.helper.make_node(
-            "Reshape",
+            "Reshape" if supports_allowzero else "Expand",
             [pre_reshape_output, target_shape],
             [final_output],
             name=p + "_reshape_out",
+            allowzero=1 if supports_allowzero else None,
         ),
     ]
     return nodes
@@ -986,6 +994,8 @@ def transpose_packed_int4_matrix(packed, rows, cols):
 
 
 class DefaultWeightOnlyQuantizer:
+    _supports_allowzero = False
+
     def __init__(self, config: DefaultWeightOnlyQuantConfig):
         self.config = config
 
@@ -1158,6 +1168,7 @@ class DefaultWeightOnlyQuantizer:
                         name_prefix=(node.name + f"_Q{bits}") if node.name else (b_tensor.name + f"_Q{bits}"),
                         pre_reshape_output=qop_output,
                         final_output=node.output[0],
+                        supports_allowzero=self._supports_allowzero,
                     )
                 )
         else:
@@ -1219,6 +1230,7 @@ class DefaultWeightOnlyQuantizer:
                         name_prefix=(node.name + f"_DQ_Q{bits}") if node.name else (b_tensor.name + f"_DQ_Q{bits}"),
                         pre_reshape_output=qdq_matmul_out,
                         final_output=node.output[0],
+                        supports_allowzero=self._supports_allowzero,
                     )
                 )
 
@@ -1672,6 +1684,9 @@ class MatMulNBitsQuantizer:
                     )
                     self.model.model.ir_version = 10
 
+            self.node_quantizer._supports_allowzero = any(
+                opset.domain in ("", "ai.onnx") and opset.version >= 14 for opset in self.model.opset_import()
+            )
             self._process_subgraph(graph_stack)
             self.model.clean_initializers()
         elif self.algo_config.algorithm == "nvidia_awq":

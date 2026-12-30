@@ -459,6 +459,41 @@ class TestOpMatMul4Bits(unittest.TestCase):
         data_reader = self.input_feeds(1, {"input": (100, 52)})
         self.quant_test(model_fp32_path, data_reader, 32, True, extra_quant_nodes=self._RESHAPE_HELPER_OP_COUNTS)
 
+    def test_quantize_matmul_preserves_empty_broadcast_dimensions(self):
+        from onnxruntime import InferenceSession  # noqa: PLC0415
+        from onnxruntime.quantization.matmul_nbits_quantizer import MatMulNBitsQuantizer  # noqa: PLC0415
+
+        # Squeezing the constant weight drops a leading 1, shifting the empty
+        # sequence axis in the output from index 2 to index 1.
+        weight = onnx.numpy_helper.from_array(np.ones((1, 1, 32, 16), dtype=np.float32), name="W")
+        graph = helper.make_graph(
+            [helper.make_node("MatMul", ["X", "W"], ["Y"], name="proj")],
+            "broadcast_matmul",
+            [helper.make_tensor_value_info("X", TensorProto.FLOAT, ["batch", "seq", 32])],
+            [helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, "batch", "seq", 16])],
+            [weight],
+        )
+        for opset, fmt in (
+            (13, quant_utils.QuantFormat.QOperator),
+            (14, quant_utils.QuantFormat.QOperator),
+            (21, quant_utils.QuantFormat.QDQ),
+        ):
+            with self.subTest(opset=opset, quant_format=fmt):
+                model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)], ir_version=10)
+                quantizer = MatMulNBitsQuantizer(model, block_size=32, is_symmetric=True, quant_format=fmt)
+                quantizer.process()
+                quantized = quantizer.model.model
+                onnx.checker.check_model(quantized)
+                self.assertEqual(next(op.version for op in quantized.opset_import if op.domain == ""), opset)
+                expected_op = "MatMulNBits" if fmt == quant_utils.QuantFormat.QOperator else "DequantizeLinear"
+                self.assertIn(expected_op, [node.op_type for node in quantized.graph.node])
+                session = InferenceSession(quantized.SerializeToString(), providers=["CPUExecutionProvider"])
+                for seq in (0, 3):
+                    x = np.ones((2, seq, 32), dtype=np.float32)
+                    (y,) = session.run(None, {"X": x})
+                    self.assertEqual(y.shape, (1, 2, seq, 16))
+                    np.testing.assert_allclose(y, x @ onnx.numpy_helper.to_array(weight))
+
     def test_quantize_matmul_int4_3d_weight_default_qdq(self):
         """Test QDQ format with unit leading dim 3D weight."""
         np.random.seed(42)
