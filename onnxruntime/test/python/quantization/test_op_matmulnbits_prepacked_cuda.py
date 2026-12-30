@@ -12,6 +12,7 @@ import subprocess
 import sys
 import unittest
 from contextlib import contextmanager
+from importlib.util import find_spec
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -217,6 +218,7 @@ class TestMatMulNBitsCompactContract(unittest.TestCase):
 
 
 @unittest.skipUnless(hasattr(_pybind, "quantize_matmul_4bits"), "MatMulNBits quantizers are unavailable")
+@unittest.skipUnless(find_spec("torch"), "CudaQuantizer needs torch")
 class TestPrepackMatMulNBitsWeight(unittest.TestCase):
     def test_existing_codes_get_the_layout_of_the_prepacking_quantizer(self):
         import torch  # noqa: PLC0415

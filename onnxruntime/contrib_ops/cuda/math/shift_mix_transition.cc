@@ -41,10 +41,9 @@ ShiftMixTransition<T>::ShiftMixTransition(const OpKernelInfo& info) : CudaKernel
   ORT_ENFORCE(block_length_ > 0, "ShiftMixTransition requires a positive block_length");
   epsilon_ = info.GetAttrOrDefault<float>("epsilon", 1e-6f);
   // The kernels read their weights before the producer of the rows has finished, which is only valid for constants.
-  const Tensor* constant_input = nullptr;
-  weights_are_constant_ = info.TryGetConstantInput(3, &constant_input) &&
-                          (info.GetInputCount() <= 4 || (info.TryGetConstantInput(4, &constant_input) &&
-                                                         info.TryGetConstantInput(5, &constant_input)));
+  const Tensor* value = nullptr;
+  norm_is_constant_ = info.TryGetConstantInput(3, &value);
+  mix_is_constant_ = info.GetInputCount() > 5 && info.TryGetConstantInput(4, &value) && info.TryGetConstantInput(5, &value);
 }
 
 namespace {
@@ -62,7 +61,7 @@ Status ShiftMixTransition<T>::PrePack(const Tensor& tensor, int input_idx, Alloc
   is_packed = false;
   // ORT_SHIFT_MIX_FUSED=0 keeps the three separate kernels, to compare the two on another GPU.
   static const bool fused = ParseEnvironmentVariableWithDefault<int>("ORT_SHIFT_MIX_FUSED", 1) != 0;
-  if (input_idx != kMixWeightInput || !weights_are_constant_ || !fused) return Status::OK();
+  if (input_idx != kMixWeightInput || !norm_is_constant_ || !mix_is_constant_ || !fused) return Status::OK();
   const TensorShape& shape = tensor.Shape();
   if (shape.NumDimensions() != 2 || shape[1] <= 0 || shape[1] % 4 != 0 ||
       !shift_mix::SupportsFused(shape[0], shape[1] / 4)) {
@@ -99,6 +98,7 @@ Status ShiftMixTransition<T>::ComputeInternal(OpKernelContext* context) const {
   const bool has_mix = packed_mix_ != nullptr || mix_weight != nullptr;
   const Tensor* base_mix = context->InputCount() > 5 ? context->Input<Tensor>(5) : nullptr;
   const Tensor* rows_per_block = context->InputCount() > 6 ? context->Input<Tensor>(6) : nullptr;
+  const bool constant_weights = norm_is_constant_ && (!has_mix || mix_is_constant_);
   int64_t block_length = block_length_;
   if (rows_per_block != nullptr) {
     ORT_RETURN_IF_NOT(rows_per_block->Shape().Size() == 1, "rows_per_block must have one value");
@@ -156,7 +156,7 @@ Status ShiftMixTransition<T>::ComputeInternal(OpKernelContext* context) const {
     return shift_mix::LaunchFused<CudaT>(stream, data(block_output), data(finish_mix), data(residual), data(norm_weight),
                                          reinterpret_cast<const CudaT*>(packed_mix_.get()), data(base_mix),
                                          mutable_data(output), running, mutable_data(finish_mix_out), inverse_rms.get(), m, h,
-                                         narrow<int>(groups), block, epsilon_, weights_are_constant_);
+                                         narrow<int>(groups), block, epsilon_, constant_weights);
   }
 
   IAllocatorUniquePtr<T> scratch;
@@ -169,11 +169,11 @@ Status ShiftMixTransition<T>::ComputeInternal(OpKernelContext* context) const {
   }
   ORT_RETURN_IF_ERROR(shift_mix::LaunchFinishNorm<CudaT>(stream, data(block_output), data(finish_mix), data(residual),
                                                          data(norm_weight), normed, mutable_data(residual_out), m, h,
-                                                         block, epsilon_, weights_are_constant_));
+                                                         block, epsilon_, constant_weights));
   if (mix_weight == nullptr) return Status::OK();
 
   const int columns = narrow<int>(4 * groups);
-  const int cluster = weights_are_constant_
+  const int cluster = constant_weights
                           ? SmallMClusterGemvClusterSize(rows, columns, hidden, normed, data(mix_weight), projection)
                           : 0;
   if (cluster > 0) {
@@ -188,7 +188,7 @@ Status ShiftMixTransition<T>::ComputeInternal(OpKernelContext* context) const {
   }
   return shift_mix::LaunchPrepare<CudaT>(stream, normed, projection, data(base_mix), mutable_data(output),
                                          mutable_data(finish_mix_out), m, h, narrow<int>(groups), block,
-                                         weights_are_constant_);
+                                         constant_weights);
 }
 
 }  // namespace cuda
