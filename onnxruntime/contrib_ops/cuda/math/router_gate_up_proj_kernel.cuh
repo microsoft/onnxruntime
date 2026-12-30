@@ -81,6 +81,10 @@ inline bool SupportsSm80(int rows, int k, int router, int inter) {
          router >= 16 && (router % 16) == 0 && inter >= 8 && (inter % 8) == 0;
 }
 
+// Clusters of the half-tile kernel that a device holds at once. An SM has room for at least two of its CTAs. Where more
+// fit, some of the clusters that are taken for waiting ones already run, and requesting their lines does no harm.
+constexpr int ResidentHalfTileUnits(int sm_count) { return 2 * sm_count / kKSplit; }
+
 template <bool kBf16>
 __device__ __forceinline__ float RoundToT(float v) {
   if constexpr (kBf16) {

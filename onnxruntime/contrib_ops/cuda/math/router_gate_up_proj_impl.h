@@ -23,9 +23,10 @@ Status UnpackRouterGateUpShexpQ8(cudaStream_t stream, bool is_bf16, const void* 
                                  const int8_t* w_shexp_q8_src, const void* s_shexp_f16_src,
                                  int64_t k, int64_t n, int64_t router, void* w_full_dst);
 
-// Fused path: requires RouterGateUpProjUsesFusedKernel. Pointers are bfloat16 or float16 data (`is_bf16`).
-Status LaunchRouterGateUpProjFused(cudaStream_t stream, bool use_pdl, bool is_bf16, const void* x, const void* w,
-                                   void* router_out, void* act_out, int64_t rows, int64_t k, int64_t n,
+// Fused path: requires RouterGateUpProjUsesFusedKernel. Pointers are bfloat16 or float16 data (`is_bf16`). `sm_count`
+// is the number of SMs of the device.
+Status LaunchRouterGateUpProjFused(cudaStream_t stream, int sm_count, bool use_pdl, bool is_bf16, const void* x,
+                                   const void* w, void* router_out, void* act_out, int64_t rows, int64_t k, int64_t n,
                                    int64_t router, int64_t inter, float limit, float alpha, float beta,
                                    const int8_t* w_shexp_q8 = nullptr, const void* s_shexp_f16 = nullptr,
                                    float* sm80_partials = nullptr, unsigned int* sm80_counters = nullptr);
