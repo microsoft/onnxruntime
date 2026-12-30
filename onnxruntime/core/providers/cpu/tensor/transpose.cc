@@ -480,6 +480,21 @@ Status TransposeBase::DoTranspose(const gsl::span<const size_t>& permutations, c
     return DoTransposeSubByte<UInt2x4>(permutations, input, output, input_shape_override, tp);
   }
 
+#if !defined(DISABLE_FLOAT4_TYPES)
+  // Float4E2M1x2 uses the same packed 4-bit layout as UInt4x2, so transposing the raw nibbles is exact.
+  if (input.IsDataType<Float4E2M1x2>()) {
+    static_assert(sizeof(Float4E2M1x2) == sizeof(UInt4x2));
+    const Tensor input_view(DataTypeImpl::GetType<UInt4x2>(), input.Shape(), const_cast<void*>(input.DataRaw()),
+                            input.Location());
+    Tensor output_view(DataTypeImpl::GetType<UInt4x2>(), output.Shape(), output.MutableDataRaw(), output.Location());
+    return DoTransposeSubByte<UInt4x2>(permutations, input_view, output_view, input_shape_override, tp);
+  }
+#endif
+
+  // Any other packed type would be transposed per byte while its storage is sized per packed element.
+  ORT_RETURN_IF(input.NumStorageElements() != input.Shape().Size(),
+                "Transpose does not support packed element type ", input_type);
+
   return TransposeImpl(permutations, input, output, input_shape_override, tp);
 }
 

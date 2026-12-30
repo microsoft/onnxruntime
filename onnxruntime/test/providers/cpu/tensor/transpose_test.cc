@@ -1,6 +1,9 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <array>
+#include <cstring>
+
 #include "gtest/gtest.h"
 #include "test/common/dnnl_op_test_utils.h"
 #include "test/providers/provider_test_utils.h"
@@ -1273,6 +1276,29 @@ TEST(TransposeOpTest, TransposeBigMLFloat16) {  // Exercises CanUse_cublasTransp
   TestTransposeMLFloat16(perm, X_dims, Y_dims);
 }
 #endif  // defined(USE_CUDA)
+
+#if !defined(DISABLE_FLOAT4_TYPES)
+TEST(TransposeOpTest, DoTransposeFloat4E2M1) {
+  AllocatorPtr allocator = CPUAllocator::DefaultInstance();
+  // Logical [4, 2] input holding nibbles 0..7 in row-major order.
+  Tensor input(DataTypeImpl::GetType<Float4E2M1x2>(), TensorShape{4, 2}, allocator);
+  Tensor output(DataTypeImpl::GetType<Float4E2M1x2>(), TensorShape{2, 4}, allocator);
+  ASSERT_EQ(input.SizeInBytes(), 4u);
+  ASSERT_EQ(output.SizeInBytes(), 4u);
+  const std::array<uint8_t, 4> input_bytes{0x10, 0x32, 0x54, 0x76};
+  std::memcpy(input.MutableDataRaw(), input_bytes.data(), input_bytes.size());
+
+  const std::array<size_t, 2> perm{1, 0};
+  ASSERT_STATUS_OK(TransposeBase::DoTranspose(perm, input, output));
+
+  // Transposed logical order is 0,2,4,6,1,3,5,7.
+  const std::array<uint8_t, 4> expected_bytes{0x20, 0x64, 0x31, 0x75};
+  const auto* output_bytes = static_cast<const uint8_t*>(output.DataRaw());
+  for (size_t i = 0; i < expected_bytes.size(); ++i) {
+    EXPECT_EQ(output_bytes[i], expected_bytes[i]) << "byte " << i;
+  }
+}
+#endif  // !defined(DISABLE_FLOAT4_TYPES)
 
 }  // namespace test
 }  // namespace onnxruntime
