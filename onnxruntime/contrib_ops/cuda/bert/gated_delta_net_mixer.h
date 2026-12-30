@@ -63,6 +63,7 @@ class GatedDeltaNetMixer final : public onnxruntime::cuda::CudaKernel {
   gated_delta_net::Bf16Precision bf16_precision_;
   bool has_session_bf16_precision_;
   bool fp16_state_guard_;
+  bool reg16_split_enabled_;
 };
 
 }  // namespace cuda

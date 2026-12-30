@@ -96,6 +96,7 @@ GatedDeltaNetMixer<T>::GatedDeltaNetMixer(const OpKernelInfo& info) : CudaKernel
 
   // The unfused path runs GatedDeltaNet, so it honors the same engine and precision settings.
   forced_engine_ = gdn::EngineFromName(ParseEnvironmentVariableWithDefault<std::string>("ORT_GDN_PLAN", ""));
+  reg16_split_enabled_ = ParseEnvironmentVariableWithDefault<int>("ORT_GDN_REG16_PREFILL", 1) != 0;
   bf16_precision_ = gdn::Bf16Precision::kFp32;
   has_session_bf16_precision_ = false;
   const auto from_config = info.GetConfigOptions().GetConfigEntry(gdn::kGatedDeltaNetBf16PrecisionConfig);
@@ -412,6 +413,8 @@ Status GatedDeltaNetMixer<T>::ComputeUnfused(OpKernelContext* context, const Lay
   const cudaDeviceProp& prop = GetDeviceProp();
   desc.sm_major = prop.major;
   desc.sm_minor = prop.minor;
+  // The recurrence reads and writes scratch buffers, so there are no addresses to check.
+  desc.reg16_split_available = reg16_split_enabled_ && gdn::Reg16SplitAvailable(desc);
 
   gdn::Plan plan = gdn::SelectPlan(desc, prop.sharedMemPerBlockOptin);
   if (forced_engine_ == gdn::Engine::kChunked || forced_engine_ == gdn::Engine::kChunkedSplit) {

@@ -28,6 +28,7 @@
 #include "contrib_ops/cuda/bert/gated_delta_net_plan.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/unittest_util/framework_test_utils.h"
+#include "test/unittest_util/test_dynamic_plugin_ep.h"
 #include "test/util/include/default_providers.h"
 #include "test/util/include/scoped_env_vars.h"
 #include "test/util/include/test_environment.h"
@@ -3687,6 +3688,62 @@ TEST(GatedDeltaNetTest, ChunkedMisalignedBFloat16IoBuffers) {
   }
 }
 
+// On Hopper automatic selection takes the split engine for its register-resident BF16 kernels only. A call that they
+// implement but cannot be launched for must stay on the fused engine instead of running the slower generic split kernels.
+// Every route gives matching results, so the log has to show which one ran.
+TEST(GatedDeltaNetTest, LongBFloat16PrefillFallsBackWithoutReg16Kernels) {
+  if (NeedSkipGatedDeltaNetTest()) {
+    GTEST_SKIP() << "The chunked engines need an SM 8.0 device";
+  }
+  if (dynamic_plugin_ep_infra::GetEpName().has_value()) {
+    GTEST_SKIP() << "A plugin EP keeps the log severity from its registration, so the engine is not in the log";
+  }
+  // Discrete Blackwell and Ada split with the generic kernels, too, and other devices do not split this call at all.
+  const int arch = GetCudaArchitecture();
+  const bool always_splits = arch == 1200 || arch == 890;
+  const std::string reg16_route = always_splits || arch / 100 == 9
+                                      ? "chunked_split engine with the register-resident kernels"
+                                      : "chunked engine";
+  const std::string fallback_route = always_splits ? "chunked_split engine" : "chunked engine";
+
+  struct Case {
+    const char* name;
+    const char* reg16_prefill;
+    size_t input_element_offset;
+    size_t output_element_offset;
+    const std::string& route;
+  };
+  const Case cases[] = {
+      {"default", "1", 0, 0, reg16_route},
+      {"values aligned to 16 bytes, outputs to 4", "1", 8, 2, reg16_route},
+      {"kernels switched off", "0", 0, 0, fallback_route},
+      {"values aligned to 2 bytes", "1", 1, 0, fallback_route},
+      {"outputs aligned to 2 bytes", "1", 0, 1, fallback_route},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{{"ORT_GDN_PLAN", ""},
+                                                         {"ORT_GDN_BF16_PRECISION", "bf16"},
+                                                         {"ORT_GDN_REG16_PREFILL", c.reg16_prefill}}};
+    const auto severity = logging::LoggingManager::DefaultLogger().GetSeverity();
+    logging::LoggingManager::SetDefaultLoggerSeverity(logging::Severity::kVERBOSE);
+    testing::internal::CaptureStderr();
+    RunAliasedStateIoBindingCase<BFloat16>(/*total_tokens=*/1024, DefaultCudaExecutionProvider(),
+                                           kCudaExecutionProvider, Options{}, c.input_element_offset,
+                                           c.output_element_offset);
+    const std::string log = testing::internal::GetCapturedStderr();
+    logging::LoggingManager::SetDefaultLoggerSeverity(severity);
+
+    std::vector<std::string> routes;
+    const std::string receipt = "GatedDeltaNet: using the ";
+    for (size_t pos = log.find(receipt); pos != std::string::npos; pos = log.find(receipt, pos)) {
+      pos += receipt.size();
+      routes.push_back(log.substr(pos, log.find_first_of("\r\n", pos) - pos));
+    }
+    EXPECT_EQ(routes, std::vector<std::string>(2, c.route));  // the case runs the session twice
+  }
+}
+
 TEST(GatedDeltaNetWebGpuTest, AliasedStateIoBinding) {
   WebGpuExecutionProviderTestOptions test_options{};
   test_options.max_storage_buffer_binding_size = 64 * 1024;
@@ -4167,7 +4224,7 @@ TEST(GatedDeltaNetPlanTest, AutomaticSelectionKeepsTheFusedEngine) {
 }
 
 // On Hopper only the BF16 Reg16 split kernels beat the fused engine at every head count, so automatic selection must
-// pick the split exactly where they serve the call.
+// pick the split exactly where they serve the call and can be launched.
 TEST(GatedDeltaNetPlanTest, HopperAutoSelectsTheSplitEngineOnlyForReg16Kernels) {
   namespace gdn = onnxruntime::contrib::cuda::gated_delta_net;
   gdn::Descriptor base{};
@@ -4180,6 +4237,7 @@ TEST(GatedDeltaNetPlanTest, HopperAutoSelectsTheSplitEngineOnlyForReg16Kernels) 
   base.head_size_v = 128;
   base.io_type = gdn::IoType::kBFloat16;
   base.bf16_precision = gdn::Bf16Precision::kBf16;
+  base.reg16_split_available = true;
   base.sm_major = 9;
 
   auto engine_with = [&base](auto&& change) {
@@ -4207,8 +4265,86 @@ TEST(GatedDeltaNetPlanTest, HopperAutoSelectsTheSplitEngineOnlyForReg16Kernels) 
   EXPECT_EQ(engine_with([](gdn::Descriptor& d) { d.update_rule = gdn::UpdateRule::kDelta; }), gdn::Engine::kChunked);
   EXPECT_EQ(engine_with([](gdn::Descriptor& d) { d.num_heads_q = d.num_heads_k = 8; }), gdn::Engine::kChunked);
 
+  // So would a call that they implement but cannot be launched for.
+  EXPECT_EQ(engine_with([](gdn::Descriptor& d) { d.reg16_split_available = false; }), gdn::Engine::kChunked);
+
   // Data-center Ampere keeps the fused engine for the same call.
   EXPECT_EQ(engine_with([](gdn::Descriptor& d) { d.sm_major = 8; }), gdn::Engine::kChunked);
+}
+
+// The launcher runs the kernels that the plan names, so the plan must name the Reg16 kernels exactly when they implement
+// the call, can be launched and get enough workspace.
+TEST(GatedDeltaNetPlanTest, SplitPlanNamesItsKernels) {
+  namespace gdn = onnxruntime::contrib::cuda::gated_delta_net;
+  gdn::Descriptor base{};
+  base.total_tokens = 1024;
+  base.batch = 1;
+  base.num_heads_q = 16;
+  base.num_heads_k = 16;
+  base.num_heads_v = 32;
+  base.head_size_qk = 128;
+  base.head_size_v = 128;
+  base.io_type = gdn::IoType::kBFloat16;
+  base.bf16_precision = gdn::Bf16Precision::kBf16;
+  base.reg16_split_available = true;
+
+  // Discrete Blackwell and Ada split with either set of kernels.
+  for (const auto& [major, minor] : {std::pair{12, 0}, std::pair{8, 9}}) {
+    SCOPED_TRACE("SM " + std::to_string(major) + "." + std::to_string(minor));
+    gdn::Descriptor d = base;
+    d.sm_major = major;
+    d.sm_minor = minor;
+    const gdn::Plan reg16 = gdn::SelectPlan(d, 101376);
+    EXPECT_EQ(reg16.engine, gdn::Engine::kChunkedSplit);
+    EXPECT_TRUE(reg16.reg16_split);
+    d.reg16_split_available = false;
+    const gdn::Plan generic = gdn::SelectPlan(d, 101376);
+    EXPECT_EQ(generic.engine, gdn::Engine::kChunkedSplit);
+    EXPECT_FALSE(generic.reg16_split);
+    EXPECT_EQ(generic.workspace_bytes, reg16.workspace_bytes);
+  }
+
+  // An explicit request splits on Hopper as well.
+  gdn::Descriptor forced = base;
+  forced.sm_major = 9;
+  forced.preferred_engine = gdn::Engine::kChunkedSplit;
+  EXPECT_TRUE(gdn::SelectPlan(forced, 232448).reg16_split);
+  forced.bf16_precision = gdn::Bf16Precision::kFp32;
+  EXPECT_FALSE(gdn::SelectPlan(forced, 232448).reg16_split);
+  forced.bf16_precision = gdn::Bf16Precision::kBf16;
+  forced.reg16_split_available = false;
+  EXPECT_EQ(gdn::SelectPlan(forced, 232448).engine, gdn::Engine::kChunkedSplit);
+  EXPECT_FALSE(gdn::SelectPlan(forced, 232448).reg16_split);
+
+  // Automatic selection on Hopper never ends at the generic split kernels.
+  for (int batch : {1, 2, 4}) {
+    for (int num_heads_k : {1, 8, 16}) {
+      for (int ratio : {1, 2, 3, 4}) {
+        for (int64_t tokens_per_row : {1024, 1040, 4096, 65535}) {
+          gdn::Descriptor d = base;
+          d.sm_major = 9;
+          d.batch = batch;
+          d.num_heads_q = d.num_heads_k = num_heads_k;
+          d.num_heads_v = num_heads_k * ratio;
+          d.total_tokens = tokens_per_row * batch;
+          const gdn::Plan plan = gdn::SelectPlan(d, 232448);
+          EXPECT_EQ(plan.engine == gdn::Engine::kChunkedSplit, batch * d.num_heads_v <= 64);
+          EXPECT_EQ(plan.reg16_split, plan.engine == gdn::Engine::kChunkedSplit)
+              << "batch " << batch << ", heads " << num_heads_k << " and " << d.num_heads_v << ", tokens per row "
+              << tokens_per_row;
+        }
+      }
+    }
+  }
+
+  // One 32-token chunk per row brings less workspace than the Reg16 kernels need.
+  gdn::Descriptor tiny = base;
+  tiny.sm_major = 12;
+  tiny.preferred_engine = gdn::Engine::kChunkedSplit;
+  tiny.total_tokens = 32;
+  EXPECT_FALSE(gdn::SelectPlan(tiny, 101376).reg16_split);
+  tiny.total_tokens = 33;
+  EXPECT_TRUE(gdn::SelectPlan(tiny, 101376).reg16_split);
 }
 
 // The split engine's whole point is that its scan can be narrow: the state-independent work

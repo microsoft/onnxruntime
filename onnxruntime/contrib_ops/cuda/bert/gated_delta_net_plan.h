@@ -91,6 +91,9 @@ struct Descriptor {
   // float16 KDA prefill: protect oversized FP32 state and query factors narrowed to zero with a representable output
   // contribution. false rounds the state/factors to float16 for every tensor-core product.
   bool fp16_state_guard = true;
+  // The register-resident BF16 split kernels can be launched for this call: they are switched on, the loaded kernel
+  // image has them, and the tensors have the alignment they need (see Reg16SplitAvailable in gated_delta_net_impl.h).
+  bool reg16_split_available = false;
   int sm_major = 0;
   int sm_minor = 0;
 };
@@ -102,6 +105,8 @@ struct Plan {
   // Split engine only: chunks whose prepare output is live in the workspace at once. The
   // sequence is walked in passes of this many chunks so the workspace stays bounded.
   int chunks_per_pass = 0;
+  // Split engine only: launch the register-resident BF16 kernels instead of the generic split kernels.
+  bool reg16_split = false;
   // Recurrent engine only: one warp per v-column with lanes spanning K, instead of one CTA
   // per v-head with the state in shared memory.
   bool warp_specialized = false;
@@ -118,8 +123,8 @@ struct Plan {
   const char* reject_reason = nullptr;
 };
 
-// Whether the register-resident BF16 split kernels (gated_delta_net_reg16_impl.cuh) implement this descriptor. The
-// launcher additionally needs an aligned workspace and an SM80+ kernel image, and otherwise runs the generic split.
+// Whether the register-resident BF16 split kernels (gated_delta_net_reg16_impl.cuh) implement this descriptor. Whether
+// they can also be launched is in Descriptor::reg16_split_available.
 inline bool Reg16SplitSupports(const Descriptor& desc) {
   return desc.io_type == IoType::kBFloat16 && desc.bf16_precision == Bf16Precision::kBf16 &&
          desc.update_rule == UpdateRule::kGatedDelta && !desc.decay_per_key_dim &&
@@ -127,6 +132,20 @@ inline bool Reg16SplitSupports(const Descriptor& desc) {
          desc.num_heads_q == desc.num_heads_k && desc.num_heads_k > 0 && desc.num_heads_v > 0 &&
          desc.num_heads_v % desc.num_heads_k == 0 && desc.num_heads_v / desc.num_heads_k <= 4 &&
          desc.sm_major >= 8;
+}
+
+inline constexpr size_t kReg16QkChunkBytes = 8192;
+inline constexpr size_t kReg16ControlBytes = 2304;
+
+// The smallest workspace the register-resident BF16 split kernels accept: one 16-token chunk of each row (a Q/K tile per
+// key head and a control block per value head), the state carried between passes, and room to align these buffers.
+inline size_t Reg16SplitMinWorkspaceBytes(const Descriptor& desc) {
+  const size_t chunk_bytes = static_cast<size_t>(desc.batch) *
+                             (static_cast<size_t>(desc.num_heads_k) * kReg16QkChunkBytes +
+                              static_cast<size_t>(desc.num_heads_v) * kReg16ControlBytes);
+  const size_t carry_bytes = sizeof(float) * static_cast<size_t>(desc.batch) *
+                             desc.num_heads_v * desc.head_size_v * desc.head_size_qk;
+  return chunk_bytes + carry_bytes + 512;
 }
 
 // The analog of cudnn's heuristic mode A. Pure arithmetic on the descriptor and the
@@ -301,11 +320,13 @@ inline Plan SelectPlan(const Descriptor& desc, size_t smem_per_block_optin) {
     // Keep SM121 (integrated LPDDR5X) on the fused SMEM chunked path to avoid workspace traffic.
     // Ada (SM 8.9, 99 KB opt-in smem, 128 SMs) fits the same tiles and gains the same prepare parallelism.
     // Hopper (SM 9.x, 227 KB opt-in smem) fits the fused BT=64 tiles, which the generic split does not beat once its
-    // scan puts two CTAs on an SM (batch x heads > 32). Only the BF16 Reg16 split kernels win over the whole range.
+    // scan puts two CTAs on an SM (batch x heads > 32). Only the BF16 Reg16 split kernels win over the whole range, so
+    // it stays on the fused engine when they cannot be launched.
+    const bool reg16_split = desc.reg16_split_available && Reg16SplitSupports(desc);
     const int64_t longest_seq = (desc.total_tokens + batch - 1) / batch;
     const bool is_sm120_discrete =
         (desc.sm_major == 12 && desc.sm_minor == 0) || (desc.sm_major == 8 && desc.sm_minor == 9);
-    const bool split_is_faster = is_sm120_discrete || (desc.sm_major == 9 && Reg16SplitSupports(desc));
+    const bool split_is_faster = is_sm120_discrete || (desc.sm_major == 9 && reg16_split);
     const bool auto_split = desc.preferred_engine == Engine::kAuto &&
                             split_is_faster &&
                             longest_seq >= 1024 &&
@@ -353,6 +374,8 @@ inline Plan SelectPlan(const Descriptor& desc, size_t smem_per_block_optin) {
           if (per_pass < total_chunks) {
             plan.workspace_bytes += carry_bytes;
           }
+          // Only rows of at most 32 tokens bring less than the register-resident kernels need.
+          plan.reg16_split = reg16_split && plan.workspace_bytes >= Reg16SplitMinWorkspaceBytes(desc);
           plan.supported = true;
           return plan;
         }
