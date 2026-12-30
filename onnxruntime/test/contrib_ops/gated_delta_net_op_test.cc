@@ -3692,8 +3692,13 @@ TEST(GatedDeltaNetTest, ChunkedMisalignedBFloat16IoBuffers) {
 // implement but cannot be launched for must stay on the fused engine instead of running the slower generic split kernels.
 // Every route gives matching results, so the log has to show which one ran.
 TEST(GatedDeltaNetTest, LongBFloat16PrefillFallsBackWithoutReg16Kernels) {
-  if (NeedSkipGatedDeltaNetTest()) {
-    GTEST_SKIP() << "The chunked engines need an SM 8.0 device";
+#ifdef HAS_SM80_OR_LATER
+  const bool build_has_chunked_engines = true;
+#else
+  const bool build_has_chunked_engines = false;
+#endif
+  if (!build_has_chunked_engines || NeedSkipGatedDeltaNetTest()) {
+    GTEST_SKIP() << "The chunked engines need an SM 8.0 device and SM 8.0 code in the build";
   }
   if (dynamic_plugin_ep_infra::GetEpName().has_value()) {
     GTEST_SKIP() << "A plugin EP keeps the log severity from its registration, so the engine is not in the log";
