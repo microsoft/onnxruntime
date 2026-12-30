@@ -54,21 +54,22 @@ namespace cuda {
 using namespace onnxruntime::cuda;
 
 #if USE_FPA_INTB_GEMM
-bool HasFusedW8A8Kernel([[maybe_unused]] int device_sm) {
+bool HasFusedW8A8Kernel([[maybe_unused]] int device_id, [[maybe_unused]] int device_sm) {
 #if defined(ORT_ENABLE_SM120_KERNELS)
-  return device_sm / 10 == 12 && onnxruntime::llm::kernels::w8a8_prefill::IsAvailable();
+  return device_sm / 10 == 12 && onnxruntime::llm::kernels::w8a8_prefill::IsAvailable(device_id);
 #else
   return false;
 #endif
 }
 
-bool UseFusedW8A8([[maybe_unused]] int device_sm, [[maybe_unused]] int64_t n, [[maybe_unused]] int64_t k,
-                  [[maybe_unused]] int64_t block_size) {
+bool UseFusedW8A8([[maybe_unused]] int device_id, [[maybe_unused]] int device_sm, [[maybe_unused]] int64_t n,
+                  [[maybe_unused]] int64_t k, [[maybe_unused]] int64_t block_size) {
 #if defined(ORT_ENABLE_SM120_KERNELS)
   return n <= std::numeric_limits<int>::max() && k <= std::numeric_limits<int>::max() &&
          onnxruntime::llm::kernels::w8a8_prefill::IsSupported(static_cast<int>(n), static_cast<int>(k),
                                                               static_cast<int>(block_size)) &&
-         ParseEnvironmentVariableWithDefault<int>(kW8A8FusedEnvVar, 1) != 0 && HasFusedW8A8Kernel(device_sm);
+         ParseEnvironmentVariableWithDefault<int>(kW8A8FusedEnvVar, 1) != 0 &&
+         HasFusedW8A8Kernel(device_id, device_sm);
 #else
   return false;
 #endif
@@ -585,7 +586,7 @@ static std::optional<int64_t> StaticLeadingDimProduct(const NodeArg* input_a) {
 }
 
 static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
-    const Node& node, const cudaDeviceProp& device_prop, std::optional<int64_t> m,
+    const Node& node, [[maybe_unused]] int device_id, const cudaDeviceProp& device_prop, std::optional<int64_t> m,
     MatMulNBitsMemoryEstimateOptions options) {
   auto get_attr = [&node](const std::string& name, int64_t default_value) -> int64_t {
     // Iterate rather than use attrs.find(): in the provider-bridge (shared library) build,
@@ -920,7 +921,7 @@ static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
       if (!IsValidW8A8PrefillOption(w8a8_prefill)) {
         return std::nullopt;
       }
-      const bool w8a8_fused = UseFusedW8A8(device_sm, N, K, block_size);
+      const bool w8a8_fused = UseFusedW8A8(device_id, device_sm, N, K, block_size);
       const int w8a8_min_m = ComputeMatMulNBitsW8A8MinM(
           ParseEnvironmentVariableWithDefault<int>(kW8A8MinMEnvVar, -1), device_sm, sm, N, K, nbits,
           get_attr("accuracy_level", 0), w8a8_prefill, w8a8_fused, has_zero_points, has_bias, swiglu);
@@ -958,34 +959,34 @@ static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
 }
 
 std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemory(
-    const Node& node, const cudaDeviceProp& device_prop,
+    const Node& node, int device_id, const cudaDeviceProp& device_prop,
     MatMulNBitsMemoryEstimateOptions options) {
   const auto& input_defs = node.InputDefs();
   const NodeArg* input_a = input_defs.empty() ? nullptr : input_defs[0];
   return EstimateMatMulNBitsMemoryImpl(
-      node, device_prop, StaticLeadingDimProduct(input_a), options);
+      node, device_id, device_prop, StaticLeadingDimProduct(input_a), options);
 }
 
 std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemory(
-    const Node& node, gsl::span<const int64_t> input_a_shape, const cudaDeviceProp& device_prop,
+    const Node& node, gsl::span<const int64_t> input_a_shape, int device_id, const cudaDeviceProp& device_prop,
     MatMulNBitsMemoryEstimateOptions options) {
   const auto& input_defs = node.InputDefs();
   const NodeArg* input_a = input_defs.empty() ? nullptr : input_defs[0];
   options.input_shape_is_upper_bound =
       options.input_shape_is_upper_bound && !StaticLeadingDimProduct(input_a).has_value();
   return EstimateMatMulNBitsMemoryImpl(
-      node, device_prop, ComputeMatMulNBitsLeadingDimProduct(input_a_shape), options);
+      node, device_id, device_prop, ComputeMatMulNBitsLeadingDimProduct(input_a_shape), options);
 }
 
 std::optional<size_t> EstimateMatMulNBitsWorkspace(
-    const Node& node, const cudaDeviceProp& device_prop) {
-  const auto estimate = EstimateMatMulNBitsMemory(node, device_prop);
+    const Node& node, int device_id, const cudaDeviceProp& device_prop) {
+  const auto estimate = EstimateMatMulNBitsMemory(node, device_id, device_prop);
   return estimate.has_value() ? estimate->runtime_workspace_bytes : std::nullopt;
 }
 
 std::optional<size_t> EstimateMatMulNBitsWorkspace(
-    const Node& node, gsl::span<const int64_t> input_a_shape, const cudaDeviceProp& device_prop) {
-  const auto estimate = EstimateMatMulNBitsMemory(node, input_a_shape, device_prop);
+    const Node& node, gsl::span<const int64_t> input_a_shape, int device_id, const cudaDeviceProp& device_prop) {
+  const auto estimate = EstimateMatMulNBitsMemory(node, input_a_shape, device_id, device_prop);
   return estimate.has_value() ? estimate->runtime_workspace_bytes : std::nullopt;
 }
 
@@ -1905,7 +1906,9 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
             if (fpA_intB_debug) {
               std::cout << "[fpA_intB_debug] M=" << m << " N=" << n << " K=" << k << " nbits=" << nbits_
                         << " block_size=" << block_size_ << " kernel=w8a8_int8_tc"
-                        << (sm_ / 10 == 12 && !HasFusedW8A8Kernel(sm_) ? " (no fused kernel in this build)" : "")
+                        << (sm_ / 10 == 12 && !HasFusedW8A8Kernel(this->GetDeviceId(), sm_)
+                                ? " (no fused kernel in this build)"
+                                : "")
                         << std::endl;
             }
             const int32_t i1 = 1;

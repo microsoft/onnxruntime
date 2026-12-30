@@ -32,8 +32,9 @@ constexpr size_t kAlignment = 32;  // of the input and the output
 
 bool IsSupported(int n, int k, int block_size);
 
-// Whether this build has code of the kernel for the current device. Native code for sm_120a does not run on SM 12.1.
-bool IsAvailable();
+// Whether this build has code of the kernel for a CUDA device, which need not be the current one of the calling thread.
+// Native code for sm_120a does not run on SM 12.1.
+bool IsAvailable(int device);
 
 // num_sms and integrated are those of cudaDeviceProp. The size stops growing when the INT8 copy of the rows reaches
 // 32 MiB (8 MiB on integrated GPUs); more rows run in several launches.

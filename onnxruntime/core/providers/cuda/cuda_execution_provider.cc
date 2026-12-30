@@ -4107,9 +4107,9 @@ CUDAExecutionProvider::GetCapability(const onnxruntime::GraphViewer& graph,
         level1_memory_estimate =
             input_a_shape != nullptr
                 ? contrib::cuda::EstimateMatMulNBitsMemory(
-                      *node, input_a_shape->GetDims(), GetDeviceProp(), estimate_options)
+                      *node, input_a_shape->GetDims(), GetDeviceId(), GetDeviceProp(), estimate_options)
                 : contrib::cuda::EstimateMatMulNBitsMemory(
-                      *node, GetDeviceProp(), estimate_options);
+                      *node, GetDeviceId(), GetDeviceProp(), estimate_options);
         if (level1_memory_estimate.has_value() &&
             level1_memory_estimate->runtime_workspace_bytes.has_value()) {
           LOGS(logger, VERBOSE) << "Level-1 memory estimate for " << node->Name()

@@ -1655,7 +1655,7 @@ TEST(MatMulNBitsWorkspace, W8A8ScratchAgreementAcrossLevels) {
 
 // On SM 12.x the W8A8 route runs in one kernel whose scratch is the INT8 copies and 128 KiB of partial sums per SM.
 TEST(MatMulNBitsWorkspace, FusedW8A8ScratchAgreementAcrossLevels) {
-  if (!HasFusedW8A8Kernel(CudaDeviceComputeCapabilityOrNegative())) {
+  if (!HasFusedW8A8Kernel(/*device_id=*/0, CudaDeviceComputeCapabilityOrNegative())) {
     GTEST_SKIP() << "Requires an SM 12.x device and a build with the fused W8A8 prefill kernel for it";
   }
 
@@ -1743,6 +1743,56 @@ TEST(MatMulNBitsWorkspace, Level1W8A8DefaultMinimumRows) {
   EXPECT_EQ(workspace(511, 12), kCutlass512);
   EXPECT_GT(workspace(512, 12), static_cast<size_t>(kE2eN * kE2eK));  // at least the INT8 weights
   EXPECT_EQ(workspace(512, 9), kCutlass512);
+}
+
+// The W8A8 estimates depend on the kernel images of a device. GetCapability can run on a thread that has another device
+// selected than the provider's: they have to be those of the provider's device, and the thread has to keep its own.
+TEST(MatMulNBitsWorkspace, W8A8EstimateIsForTheProviderDevice) {
+  int device_count = 0;
+  if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count < 2) {
+    GTEST_SKIP() << "Requires two CUDA devices";
+  }
+  int initial_device = 0;
+  ASSERT_EQ(cudaGetDevice(&initial_device), cudaSuccess);
+  auto restore_device = gsl::finally([initial_device]() { static_cast<void>(cudaSetDevice(initial_device)); });
+  ScopedEnvironmentVariables scoped_env(EnvVarMap{{"ORT_FPA_INTB_W8A8_MIN_M", optional<std::string>{"512"}},
+                                                  {"ORT_FPA_INTB_W8A8_FUSED", std::nullopt}});
+  // 4-bit weights take the route with the fused kernel only, which needs much more scratch than CUTLASS.
+  const std::string model_bytes = BuildMatMulNBitsModelBytes(
+      "seq", 0, /*m_dim_value=*/0, kE2eN, kE2eK, 0x99, /*include_bias=*/false, /*bits=*/4);
+  InferenceSessionWrapper session(SessionOptions{}, GetEnvironment());
+  ASSERT_STATUS_OK(session.Load(model_bytes.data(), static_cast<int>(model_bytes.size())));
+  const Node* mm_node = FindNodeByOpType(session.GetGraph(), "MatMulNBits");
+  ASSERT_NE(mm_node, nullptr);
+  const std::array<int64_t, 2> a_shape{512, kE2eK};
+  contrib::cuda::MatMulNBitsMemoryEstimateOptions options{};
+  options.fpa_intb_gemm = std::string_view{"1"};
+  options.w8a8_prefill = std::string_view{"2"};
+
+  for (const int provider_device : {0, 1}) {
+    cudaDeviceProp device_prop{};
+    ASSERT_EQ(cudaGetDeviceProperties(&device_prop, provider_device), cudaSuccess);
+    // As SM 12.0 the estimator looks for the fused kernel on every device if the build has it.
+    for (const bool as_sm120 : {false, true}) {
+      if (as_sm120) {
+        device_prop.major = 12;
+        device_prop.minor = 0;
+      }
+      SCOPED_TRACE("provider device " + std::to_string(provider_device) + (as_sm120 ? " as SM 12.0" : ""));
+      std::array<std::optional<size_t>, 2> estimates;
+      for (const int current_device : {1 - provider_device, provider_device}) {
+        ASSERT_EQ(cudaSetDevice(current_device), cudaSuccess);
+        const auto estimate =
+            EstimateMatMulNBitsMemoryForTest(mm_node, a_shape, device_prop, options, provider_device);
+        ASSERT_TRUE(estimate.has_value());
+        estimates[current_device == provider_device] = estimate->runtime_workspace_bytes;
+        int device = -1;
+        ASSERT_EQ(cudaGetDevice(&device), cudaSuccess);
+        EXPECT_EQ(device, current_device);
+      }
+      EXPECT_EQ(estimates[0], estimates[1]);
+    }
+  }
 }
 
 // SM 9.0 FP8 prefill route (ep.cuda.matmul_nbits_fp8_prefill): from the dequantize + cuBLAS threshold on, Level 1 and

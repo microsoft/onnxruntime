@@ -8,6 +8,7 @@
 #include <math_constants.h>
 
 #include <algorithm>
+#include <gsl/util>
 
 #include "contrib_ops/cuda/llm/common/global_access_sm120.cuh"
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/int8_dequant.cuh"
@@ -874,7 +875,19 @@ bool IsSupported(int n, int k, int block_size) {
          k % block_size == 0;
 }
 
-bool IsAvailable() {
+bool IsAvailable(int device) {
+  // CUDA reports the attributes of a kernel for the image on the current device.
+  int previous_device = -1;
+  if (cudaGetDevice(&previous_device) != cudaSuccess ||
+      (previous_device != device && cudaSetDevice(device) != cudaSuccess)) {
+    static_cast<void>(cudaGetLastError());
+    return false;
+  }
+  const auto restore_device = gsl::finally([previous_device, device]() {
+    if (previous_device != device) {
+      ORT_IGNORE_RETURN_VALUE(CUDA_CALL(cudaSetDevice(previous_device)));
+    }
+  });
   static onnxruntime::cuda::CudaPerDeviceFlag available;
   return available.Get(
       [](int /*device*/) { return onnxruntime::cuda::KernelImagesAtLeast(120, MultiplyKernel<__nv_bfloat16, 8>); });

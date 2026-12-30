@@ -159,9 +159,10 @@ inline bool IsValidW8A8PrefillOption(const std::string& option) {
 // with the result bits of the cuBLAS INT8 GEMM that "0" restores. 4-bit weights have no other W8A8 route.
 constexpr const char* kW8A8FusedEnvVar = "ORT_FPA_INTB_W8A8_FUSED";
 // Not inline: the kernel only exists in builds with ORT_ENABLE_SM120_KERNELS, which not every target that includes this
-// header defines.
-bool HasFusedW8A8Kernel(int device_sm);  // of the current device
-bool UseFusedW8A8(int device_sm, int64_t n, int64_t k, int64_t block_size);
+// header defines. Both answer for the CUDA device device_id with the compute capability device_sm, whatever device is
+// current on the calling thread.
+bool HasFusedW8A8Kernel(int device_id, int device_sm);
+bool UseFusedW8A8(int device_id, int device_sm, int64_t n, int64_t k, int64_t block_size);
 
 // Returns the minimum M of the W8A8 route for nodes whose attributes and device can take it, else 0. Shared by
 // ComputeInternal and both workspace estimates so they agree on reachability.
@@ -436,7 +437,7 @@ class MatMulNBits final : public CudaKernel {
         ResolveFpAIntBConfigOrEnv(info, kOrtSessionOptionsCudaMatMulNBitsW8A8Prefill, kW8A8PrefillEnvVar);
     ORT_ENFORCE(IsValidW8A8PrefillOption(w8a8_prefill_opt),
                 "Invalid MatMulNBits W8A8 prefill option '", w8a8_prefill_opt, "': expected 0, 1 or 2.");
-    w8a8_fused_ = UseFusedW8A8(sm_, N_, K_, block_size_);
+    w8a8_fused_ = UseFusedW8A8(this->GetDeviceId(), sm_, N_, K_, block_size_);
     w8a8_min_m_ = ComputeMatMulNBitsW8A8MinM(
         ParseEnvironmentVariableWithDefault<int>(kW8A8MinMEnvVar, -1), sm_, FpAIntBPackingSmForKernel(), N_, K_,
         nbits_, accuracy_level_, w8a8_prefill_opt, w8a8_fused_, has_zero_points_, has_bias_, swiglu_);
