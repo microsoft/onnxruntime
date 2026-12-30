@@ -833,6 +833,16 @@ MOE_PACKED_AVX512_INLINE __m512 RoundBf16NearestEven512(__m512 v) noexcept {
   return _mm512_mask_mov_ps(_mm512_castsi512_ps(rounded), nan_mask, v);
 }
 
+// Rounds to the activation type (kAct 1: BF16, 2: FP16), as the GPU path rounds scaled weights.
+template <int kAct>
+MOE_PACKED_AVX512_INLINE __m512 RoundActivation512(__m512 v) noexcept {
+  if constexpr (kAct == 1) {
+    return RoundBf16NearestEven512(v);
+  } else {
+    return _mm512_cvtph_ps(_mm512_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT));
+  }
+}
+
 MOE_PACKED_AVX512_INLINE __m512 FastExp512(__m512 x) noexcept {
   x = _mm512_max_ps(_mm512_min_ps(x, _mm512_set1_ps(88.0f)), _mm512_set1_ps(-88.0f));
   const __m512 log2e = _mm512_set1_ps(1.44269504088896341f);
@@ -971,8 +981,8 @@ MOE_PACKED_AVX512_INLINE void DecodeNPacked64(const uint8_t* p, __m512 lut, __m5
 }
 
 // V * 16 columns of R rows over all of K. `sc` holds the tile's E8M0 bytes ([V * 16, k_blocks], padded so a 4-byte
-// gather at the last byte stays inside). Each 32-row block adds up unscaled, then its per-column scale applies once.
-// kAct: 0 stores the FP32 sums; 1 and 2 round them to BF16 / FP16 and store relu(c * tanh(x / c))^2 rounded the same.
+// gather at the last byte stays inside). kAct 0 adds each 32-row block up unscaled and applies its per-column scale
+// once. kAct 1 and 2 scale and round each weight to BF16 / FP16 first, then store relu(c * tanh(x / c))^2 rounded the same.
 template <int V, int R, int kAct>
 MOE_PACKED_AVX512_INLINE void NPackedMxfp4Tile(const uint8_t* w, size_t row_bytes, const uint8_t* sc, int k_blocks,
                                                float global_scale, const float* const* x, float* const* out,
@@ -986,6 +996,20 @@ MOE_PACKED_AVX512_INLINE void NPackedMxfp4Tile(const uint8_t* w, size_t row_byte
     for (int v = 0; v < V; ++v) acc[r][v] = _mm512_setzero_ps();
   }
   for (int kb = 0; kb < k_blocks; ++kb) {
+    // The block's per-column scale 2^(code - 127) * g, with code 0 -> 2^-127 and 255 -> NaN as in the scalar LUT.
+    // For relu2 (kAct != 0) the scale and each scaled weight round to the activation type before accumulating.
+    __m512 scale[V];
+    for (int v = 0; v < V; ++v) {
+      const __m512i idx = _mm512_add_epi32(lane_offsets, _mm512_set1_epi32(16 * v * k_blocks + kb));
+      const __m512i code = _mm512_and_si512(_mm512_i32gather_epi32(idx, sc, 1), _mm512_set1_epi32(0xff));
+      __m512i bits = _mm512_slli_epi32(code, 23);
+      bits = _mm512_mask_mov_epi32(bits, _mm512_cmpeq_epi32_mask(code, _mm512_setzero_si512()),
+                                   _mm512_set1_epi32(0x00400000));
+      bits = _mm512_mask_mov_epi32(bits, _mm512_cmpeq_epi32_mask(code, _mm512_set1_epi32(255)),
+                                   _mm512_set1_epi32(0x7fc00000));
+      scale[v] = _mm512_mul_ps(_mm512_castsi512_ps(bits), g);
+      if constexpr (kAct != 0) scale[v] = RoundActivation512<kAct>(scale[v]);
+    }
     __m512 part[R][V];
     for (int r = 0; r < R; ++r) {
       for (int v = 0; v < V; ++v) part[r][v] = _mm512_setzero_ps();
@@ -999,17 +1023,19 @@ MOE_PACKED_AVX512_INLINE void NPackedMxfp4Tile(const uint8_t* w, size_t row_byte
       for (int h = 0; h < V / 4; ++h) {
         __m512 wv[4];
         DecodeNPacked64(wk + 32 * h, lut, wv);
+        if constexpr (kAct != 0) {
+          for (int v = 0; v < 4; ++v) wv[v] = RoundActivation512<kAct>(_mm512_mul_ps(wv[v], scale[4 * h + v]));
+        }
         for (int r = 0; r < R; ++r) {
           for (int v = 0; v < 4; ++v) part[r][4 * h + v] = _mm512_fmadd_ps(wv[v], xb[r], part[r][4 * h + v]);
         }
       }
     }
     for (int v = 0; v < V; ++v) {
-      const __m512i idx = _mm512_add_epi32(lane_offsets, _mm512_set1_epi32(16 * v * k_blocks + kb));
-      const __m512i code = _mm512_and_si512(_mm512_i32gather_epi32(idx, sc, 1), _mm512_set1_epi32(0xff));
-      // 2^(code - 127) as float bits; code 0 (2^-127) reads as zero.
-      const __m512 s = _mm512_mul_ps(_mm512_castsi512_ps(_mm512_slli_epi32(code, 23)), g);
-      for (int r = 0; r < R; ++r) acc[r][v] = _mm512_fmadd_ps(part[r][v], s, acc[r][v]);
+      for (int r = 0; r < R; ++r) {
+        acc[r][v] = kAct != 0 ? _mm512_add_ps(acc[r][v], part[r][v])
+                              : _mm512_fmadd_ps(part[r][v], scale[v], acc[r][v]);
+      }
     }
   }
   const float inv_softcap = softcap > 0.0f ? 1.0f / softcap : 0.0f;

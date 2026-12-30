@@ -317,20 +317,24 @@ __global__ void __launch_bounds__(kTcWarps * 32)
         }
         if (g % H == 0) {
           const int j = k0 + nt * 8 + 2 * tq;
+          // float2 stores need 8-byte alignment: j is even, so the row stride must be even too.
+          const bool vec_stores = (stride & 1) == 0;
           if (write_lo && j < vis_lo) {
             float* dst = scores + static_cast<int64_t>(cta_q0 + lq_lo) * stride + j;
-            if (j + 1 < vis_lo) {
+            if (j + 1 < vis_lo && vec_stores) {
               *reinterpret_cast<float2*>(dst) = make_float2(v0 * scale, v1 * scale);
             } else {
               dst[0] = v0 * scale;
+              if (j + 1 < vis_lo) dst[1] = v1 * scale;
             }
           }
           if (write_hi && j < vis_hi) {
             float* dst = scores + static_cast<int64_t>(cta_q0 + lq_hi) * stride + j;
-            if (j + 1 < vis_hi) {
+            if (j + 1 < vis_hi && vec_stores) {
               *reinterpret_cast<float2*>(dst) = make_float2(v2 * scale, v3 * scale);
             } else {
               dst[0] = v2 * scale;
+              if (j + 1 < vis_hi) dst[1] = v3 * scale;
             }
           }
         }
@@ -441,7 +445,7 @@ void LaunchScore(cudaStream_t stream, const PackedDsaIndexerParams& p, const T* 
   // Passes of at least 16 queries (prefill, wide verify windows) score on the tensor cores; decode keeps one thread per
   // key, which is bound by reading the keys either way. ORT_DSA_INDEXER_TC=0 keeps every pass on the scalar kernel.
   static const bool use_tc = ParseEnvironmentVariableWithDefault<int>("ORT_DSA_INDEXER_TC", 1) != 0;
-  if (use_tc && nq >= 16) {
+  if (use_tc && p.sm_major >= 8 && nq >= 16) {
     constexpr int kQueriesPerCta = kTcWarps * 16 / kHeads;
     const dim3 grid((nq + kQueriesPerCta - 1) / kQueriesPerCta, (p.score_stride + kTcKeysPerCta - 1) / kTcKeysPerCta);
     DsaScoreTcKernel<T, kHeads><<<grid, kTcWarps * 32, 0, stream>>>(

@@ -1583,7 +1583,13 @@ class TestQMoEOffloadV4(unittest.TestCase):
                             with (
                                 mock.patch.dict(
                                     os.environ,
-                                    {"ORT_QMOE_SHARED_RESIDENT_LOG": "1", "ORT_QMOE_SHARED_CPU_TIMING": "1"},
+                                    {
+                                        "ORT_QMOE_SHARED_RESIDENT_LOG": "1",
+                                        "ORT_QMOE_SHARED_CPU_TIMING": "1",
+                                        # Registered banks skip prestaging, so the lookahead assertion below needs
+                                        # unregistered banks.
+                                        "ORT_QMOE_SHARED_PIN_EXPERTS": "0",
+                                    },
                                 ),
                                 _capture_native_stderr() as captured,
                             ):

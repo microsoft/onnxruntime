@@ -18,6 +18,15 @@ def _has_cuda() -> bool:
     return "CUDAExecutionProvider" in ort.get_available_providers()
 
 
+def _legacy_cuda_alloc_available() -> bool:
+    # Plugin-only CUDA builds have no in-tree provider, so legacy "cuda" OrtValue allocation fails there.
+    try:
+        ort.OrtValue.ortvalue_from_shape_and_type([1], np.float32, "cuda", 0)
+    except Exception:
+        return False
+    return True
+
+
 def _providers():
     providers = [["CPUExecutionProvider"]]
     if _has_cuda():
@@ -117,6 +126,8 @@ class _Gdn:
 
 class TestDeferredStateUpdate(unittest.TestCase):
     def _gdn_case(self, providers, geo, lengths1, lengths2, kept, capture2, active2=1, alias_state=False):
+        if alias_state and "CUDAExecutionProvider" in providers and not _legacy_cuda_alloc_available():
+            raise unittest.SkipTest("legacy 'cuda' OrtValue allocation unavailable (CUDA plugin-only build)")
         rng = np.random.default_rng(7)
         batch = len(lengths1)
         plain = _session(geo.model(False), providers)

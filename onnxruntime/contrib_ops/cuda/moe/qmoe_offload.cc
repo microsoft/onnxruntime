@@ -205,13 +205,17 @@ void Mxfp4NPackedCpuRange(const uint8_t* w, const uint8_t* s, float g, int k, in
     for (int c = n_begin; c < n_end; ++c) {
       float acc = 0.0f;
       for (int kb = 0; kb < k_blocks; ++kb) {
+        // relu2 rounds the block scale and each scaled weight to the activation type, as the GPU path does.
+        const float scale = qmoe_shared::DecodeFloat8E8M0(s[static_cast<size_t>(c) * k_blocks + kb]) * g;
+        const float block_scale = relu2 ? round_act(scale) : scale;
         float part = 0.0f;
         for (int kk = 0; kk < 32; ++kk) {
           const int kr = kb * 32 + kk;
           const uint8_t byte = w[static_cast<size_t>(kr) * row_bytes + c / 2];
-          part += qmoe_shared::DecodeFp4E2M1((c & 1) ? (byte >> 4) : (byte & 0x0f)) * xr[kr];
+          const float fp4 = qmoe_shared::DecodeFp4E2M1((c & 1) ? (byte >> 4) : (byte & 0x0f));
+          part += (relu2 ? round_act(fp4 * block_scale) : fp4) * xr[kr];
         }
-        acc += part * (qmoe_shared::DecodeFloat8E8M0(s[static_cast<size_t>(c) * k_blocks + kb]) * g);
+        acc += relu2 ? part : part * scale;
       }
       if (relu2) {
         float t = round_act(acc);
@@ -850,8 +854,10 @@ class QMoEStreamLookahead final {
     if (base_ != nullptr) {
       auto ledger = GetCudaHostPinnedMemoryBudget();
       if (ledger) ledger->BeginFreeAllocated(buffer_bytes_);
+      if (session_budget_) session_budget_->BeginFree(buffer_bytes_);
       const bool ok = cudaFreeHost(base_) == cudaSuccess;
       if (ledger) ledger->FinishFreeAllocated(buffer_bytes_, ok);
+      if (session_budget_) session_budget_->FinishFree(buffer_bytes_, ok);
     }
     static_cast<void>(cudaGetLastError());
     if (restore_dev) static_cast<void>(cudaSetDevice(prev_dev));
@@ -925,13 +931,17 @@ class QMoEStreamLookahead final {
   // buffer then reliably succeeds, while a failed cudaHostAlloc can leave the driver unable to map this process's later
   // pinned allocations (seen on Windows, where it then fails them with "resource already mapped"), so no allocation is
   // attempted while a prefill runs. A failure leaves prestaging off, and the waves keep their per-wave staging.
-  void Allocate(size_t bytes, int device_id) {
+  // The buffer is charged to both the session pinned budget (the explicit pinned_bytes limit) and the process ledger;
+  // when either lacks headroom, prestaging stays off.
+  void Allocate(size_t bytes, int device_id, std::shared_ptr<CudaDeviceMemoryBudget> session_budget) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (base_ != nullptr || failed_ || bytes == 0) return;
     device_id_ = device_id;
     auto ledger = GetCudaHostPinnedMemoryBudget();
+    CudaDeviceMemoryBudget::Reservation session_reservation;
     CudaDeviceMemoryBudget::Reservation reservation;
     try {
+      if (session_budget) session_reservation = session_budget->Reserve(bytes);
       if (ledger) reservation = ledger->ReserveAllocated(bytes);
     } catch (const std::exception& ex) {
       std::fprintf(stderr, "QMoEOffload stream lookahead off: pinned budget: %s\n", ex.what());
@@ -947,9 +957,11 @@ class QMoEStreamLookahead final {
       failed_ = true;
       return;
     }
+    if (session_reservation.Active()) session_reservation.Commit();
     if (reservation.Active()) reservation.Commit();
     base_ = buffer;
     buffer_bytes_ = bytes;
+    session_budget_ = std::move(session_budget);
   }
   // The worker holds between batches while paused: the main thread's routing is on the critical path and shares the
   // DRAM bandwidth the copies saturate. Never wait for the worker while paused.
@@ -1062,6 +1074,7 @@ class QMoEStreamLookahead final {
   std::array<size_t, kBanks> bank_bytes_{};
   uint8_t* base_ = nullptr;
   size_t buffer_bytes_ = 0;
+  std::shared_ptr<CudaDeviceMemoryBudget> session_budget_;  // holds the session charge; released with base_
   int device_id_ = -1;
   cudaEvent_t posted_ = nullptr;     // the worker writes after it
   cudaEvent_t last_read_ = nullptr;  // the destructor frees after it
@@ -3802,10 +3815,12 @@ std::map<std::pair<const void*, int64_t>, const QMoEOffload*> g_stream_lookahead
 }  // namespace
 
 bool QMoEOffload::StreamLookaheadEligible() const noexcept {
+  // Banks already registered as host ranges DMA straight from their source tensors, so prestaging would only add a
+  // redundant pinned copy.
   return nvfp4_mode_ && !int4_bank_mode_ && !int3_bank_mode_ && !int2_bank_mode_ && !expert_blocks_ &&
          nvfp4_fc1_b_ == nullptr && nvfp4_fc1_w_ != nullptr && nvfp4_fc2_w_ != nullptr && nvfp4_fc1_s_ != nullptr &&
          nvfp4_fc2_s_ != nullptr && stream_rows_ > 0 && resident_slots_ > 0 && !shared_primary_cache_ &&
-         peer_devices_.empty() && !EffectiveHasBoundedHostCache() &&
+         peer_devices_.empty() && !EffectiveHasBoundedHostCache() && !all_expert_banks_registered_ &&
          expert_slot_.size() == static_cast<size_t>(num_experts_);
 }
 
@@ -5940,7 +5955,8 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
     peer_devices_.clear();
     peer_device_id_ = -1;
     peer_resident_slots_ = 0;
-    if (v4_planned_mode_) {
+    // Relu2 has no peer decode/prefill kernel, so its experts stay on the local device or host.
+    if (v4_planned_mode_ && !relu2_mode_) {
       std::vector<onnxruntime::moe_offload::MoeNodeExecutionPlan::PeerDevicePlan> eff_peers = v4_plan_.peers;
       if (eff_peers.size() > onnxruntime::moe_offload::kMaxPeerMoeDevices) {
         eff_peers.resize(onnxruntime::moe_offload::kMaxPeerMoeDevices);
@@ -6241,7 +6257,8 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
   }
   // The prestaging buffer is page-locked at load, by the first eligible layer (see QMoEStreamLookahead::Allocate).
   if (stream_lookahead_ && StreamLookaheadEligible()) {
-    stream_lookahead_->Allocate(StreamLookaheadBufferBytes(), device_id_);
+    stream_lookahead_->Allocate(StreamLookaheadBufferBytes(), device_id_,
+                                session_controller_ ? session_controller_->PinnedBudget() : nullptr);
   }
 }
 

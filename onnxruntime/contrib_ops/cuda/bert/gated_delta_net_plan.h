@@ -144,8 +144,9 @@ inline constexpr int64_t kWindowedMinRows = 64;
 
 inline bool WindowedRecurrentShapeOk(const Descriptor& desc) {
   const int64_t batch = desc.batch > 1 ? desc.batch : 1;
-  return desc.head_size_qk == 128 && desc.head_size_v % 16 == 0 && !desc.tree_verify && !desc.decay_per_key_dim &&
-         desc.total_tokens / batch >= kWindowedMinRows;
+  // The scan stages rows with cp.async and mbarrier, which need sm_80+.
+  return desc.sm_major >= 8 && desc.head_size_qk == 128 && desc.head_size_v % 16 == 0 && !desc.tree_verify &&
+         !desc.decay_per_key_dim && desc.total_tokens / batch >= kWindowedMinRows;
 }
 
 // Windows start every kWindowedRows rows of a sequence; record (b, w) of a window starting at row r is

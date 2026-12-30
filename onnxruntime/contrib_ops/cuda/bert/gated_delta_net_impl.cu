@@ -1086,6 +1086,8 @@ constexpr int kWindowedColumnsPerWarp = 4;
 constexpr int kWindowedWarps = 4;
 constexpr int kWindowedStages = 8;
 constexpr int kWindowPrepWarps = 8;
+// Ragged batches launch at most this many window blocks along x; each block strides over the windows of its sequence.
+constexpr unsigned kWindowPrepMaxBlocksX = 1024;
 
 __host__ __device__ constexpr int WinKkIndex(int i, int j) { return i * (2 * kWinW - i - 1) / 2 + (j - i - 1); }
 __host__ __device__ constexpr int WinKqIndex(int i, int j) { return i * (2 * kWinW - i + 1) / 2 + (j - i); }
@@ -1130,16 +1132,10 @@ __device__ __forceinline__ void WinMbarWait(uint64_t* bar, uint32_t parity) {
 
 // One warp per (window, v-head); lane l holds elements 4l .. 4l + 3 of each row's key and query.
 template <typename T, bool InputTypeGates, bool PackedQkv>
-__global__ __launch_bounds__(32 * kWindowPrepWarps) void GatedDeltaNetWindowPrepKernel(VariantPack<T> pack,
-                                                                                       KernelParams p, int d_v) {
+__device__ __forceinline__ void GatedDeltaNetWindowPrepWindow(VariantPack<T> pack, KernelParams p, int d_v, int hv,
+                                                              int b, int w, int64_t tok_base, int64_t seq_len) {
   constexpr int DK = 128;
   const int lane = threadIdx.x;
-  const int hv = blockIdx.z * kWindowPrepWarps + threadIdx.y;
-  const int b = blockIdx.y;
-  const int w = blockIdx.x;
-  if (hv >= p.num_heads_v) return;
-  int64_t tok_base, seq_len;
-  SequenceRange(pack.cu_seqlens, b, p.total_tokens, p.uniform_len, &tok_base, &seq_len);
   const int64_t row0 = static_cast<int64_t>(w) * kWinW;
   if (row0 >= seq_len) return;
   const int nw = static_cast<int>(min(static_cast<int64_t>(kWinW), seq_len - row0));
@@ -1183,18 +1179,20 @@ __global__ __launch_bounds__(32 * kWindowPrepWarps) void GatedDeltaNetWindowPrep
   }
 #pragma unroll
   for (int i = 0; i < kWinW; ++i) {
+    // Normalize operands before the dot products so raw q/k magnitudes cannot overflow the accumulation.
+    const float rk_i = rec[kRecRk + i];
 #pragma unroll
     for (int j = i; j < kWinW; ++j) {
       if (j > i) {
         float d = 0.0f;
 #pragma unroll
-        for (int e = 0; e < 4; ++e) d += k[i][e] * k[j][e];
-        rec[kRecKk + WinKkIndex(i, j)] = WarpReduceK<DK>(d) * rec[kRecRk + i] * rec[kRecRk + j];
+        for (int e = 0; e < 4; ++e) d += (k[i][e] * rk_i) * (k[j][e] * rec[kRecRk + j]);
+        rec[kRecKk + WinKkIndex(i, j)] = WarpReduceK<DK>(d);
       }
       float d = 0.0f;
 #pragma unroll
-      for (int e = 0; e < 4; ++e) d += k[i][e] * q[j][e];
-      rec[kRecKq + WinKqIndex(i, j)] = WarpReduceK<DK>(d) * rec[kRecRk + i] * rec[kRecRq + j];
+      for (int e = 0; e < 4; ++e) d += (k[i][e] * rk_i) * (q[j][e] * rec[kRecRq + j]);
+      rec[kRecKq + WinKqIndex(i, j)] = WarpReduceK<DK>(d);
     }
   }
 #pragma unroll
@@ -1218,10 +1216,30 @@ __global__ __launch_bounds__(32 * kWindowPrepWarps) void GatedDeltaNetWindowPrep
   }
 }
 
+template <typename T, bool InputTypeGates, bool PackedQkv>
+__global__ __launch_bounds__(32 * kWindowPrepWarps) void GatedDeltaNetWindowPrepKernel(VariantPack<T> pack,
+                                                                                       KernelParams p, int d_v) {
+  const int hv = blockIdx.z * kWindowPrepWarps + threadIdx.y;
+  const int b = blockIdx.y;
+  if (hv >= p.num_heads_v) return;
+  int64_t tok_base, seq_len;
+  SequenceRange(pack.cu_seqlens, b, p.total_tokens, p.uniform_len, &tok_base, &seq_len);
+  const int64_t num_windows = (seq_len + kWinW - 1) / kWinW;
+  for (int64_t w = blockIdx.x; w < num_windows; w += gridDim.x) {
+    GatedDeltaNetWindowPrepWindow<T, InputTypeGates, PackedQkv>(pack, p, d_v, hv, b, static_cast<int>(w), tok_base,
+                                                                seq_len);
+  }
+}
+
 // kWarps consumer warps own kWindowedColumnsPerWarp value columns each; one more warp stages the windows' rows and
 // records into a ring of kStages slots with cp.async. A slot's `full` barrier completes when the producer's copies
 // into it have landed, its `empty` barrier when every consumer warp is done with it, so the consumers never wait on
 // each other and the producer runs up to kStages windows ahead.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+// The host launches this kernel only for sm_80+ (WindowedRecurrentShapeOk), so this stub is never run.
+template <typename T, int kWarps, int kStages, bool PackedQkv>
+__global__ void GatedDeltaNetWindowScanKernel(VariantPack<T>, KernelParams, int) {}
+#else
 template <typename T, int kWarps, int kStages, bool PackedQkv>
 __global__ __launch_bounds__(32 * (kWarps + 1)) void GatedDeltaNetWindowScanKernel(VariantPack<T> pack,
                                                                                    KernelParams p, int d_v) {
@@ -1453,6 +1471,7 @@ __global__ __launch_bounds__(32 * (kWarps + 1)) void GatedDeltaNetWindowScanKern
 
   if (pack.final_state != nullptr && !deferred_row) store_state();
 }
+#endif  // __CUDA_ARCH__ < 800
 
 // ---------------------------------------------------------------------------
 // Staged decode engine for the Qwen3.8 verify window: the QwenS2 geometry of the warp kernel above, at most
@@ -2403,9 +2422,13 @@ Status LaunchDecodeWarpSized(const Descriptor& desc, const VariantPack<T>& pack,
       p.decay_per_key_dim_flag == 0 && !p.state_update_tail_pass && !p.short_row_tail_pass &&
       aligned(pack.initial_state) && aligned(pack.final_state) && aligned(pack.query) && aligned(pack.key) &&
       aligned(pack.value) && aligned(pack.workspace)) {
+    // Ragged batches only bound the longest sequence by total_tokens; the kernel strides over each sequence's windows.
     const int64_t longest = pack.cu_seqlens != nullptr ? desc.total_tokens : p.uniform_len;
-    const dim3 prep_grid(static_cast<unsigned>((longest + kWinW - 1) / kWinW), desc.batch,
-                         (desc.num_heads_v + kWindowPrepWarps - 1) / kWindowPrepWarps);
+    const int64_t windows = (longest + kWinW - 1) / kWinW;
+    const unsigned prep_x = pack.cu_seqlens != nullptr
+                                ? static_cast<unsigned>(std::min<int64_t>(windows, kWindowPrepMaxBlocksX))
+                                : static_cast<unsigned>(windows);
+    const dim3 prep_grid(prep_x, desc.batch, (desc.num_heads_v + kWindowPrepWarps - 1) / kWindowPrepWarps);
     if (prep_grid.x > 0) {
       GatedDeltaNetWindowPrepKernel<T, InputTypeGates, PackedQkv>
           <<<prep_grid, dim3(32, kWindowPrepWarps, 1), 0, stream>>>(pack, p, desc.head_size_v);
