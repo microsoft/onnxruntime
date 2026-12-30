@@ -527,7 +527,7 @@ TEST(WebGpuRandomTest, RandomUniformAndLike) {
 
   // Also verify finite equal bounds with default SessionOptions (CPU fallback allowed) for both operators.
   for (const bool is_like : {false, true}) {
-    for (const std::vector<int64_t> dims : {std::vector<int64_t>{4}, std::vector<int64_t>{0}}) {
+    for (const std::vector<int64_t>& dims : {std::vector<int64_t>{4}, std::vector<int64_t>{0}}) {
       SCOPED_TRACE(testing::Message() << (is_like ? "RandomUniformLike" : "RandomUniform")
                                       << " fallback_allowed size=" << TensorShape(dims).Size());
       auto provider = CreateWebGpuProvider(/*enable_int64=*/false);
