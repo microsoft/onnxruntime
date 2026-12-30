@@ -3062,6 +3062,18 @@ inline UnownedValue KernelContext::GetPreallocatedOutput(size_t index) const {
   return UnownedValue(out);
 }
 
+inline const void* KernelContext::GetOpaqueInput(size_t index, const OrtDataType* type) const {
+  const void* out = nullptr;
+  Ort::ThrowOnError(GetEpApi().KernelContext_GetOpaqueInput(ctx_, index, type, &out));
+  return out;
+}
+
+inline void* KernelContext::GetOpaqueOutput(size_t index, const OrtDataType* type) const {
+  void* out = nullptr;
+  Ort::ThrowOnError(GetEpApi().KernelContext_GetOpaqueOutput(ctx_, index, type, &out));
+  return out;
+}
+
 inline void* KernelContext::GetGPUComputeStream() const {
   void* out = nullptr;
   Ort::ThrowOnError(GetApi().KernelContext_GetGPUComputeStream(ctx_, &out));
