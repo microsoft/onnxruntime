@@ -526,6 +526,11 @@ template <typename T>
 bool LaunchInt4TcGemvWide(const Params& p, KernelType type, cudaStream_t stream) {
   if (!SupportedInt4TcGemv(p, type) || p.device_sm != 90 || p.m <= 16 || p.m > 32 || p.n % 64 || p.k < 2048) return false;
   const bool three_tiles = p.m <= 24;
+  // The feature projection of a drafter, 53248 to 2048, in four parts: 54.7 / 61.3, unsplit 84.5 / 103.5.
+  if (p.k >= 32768 && p.n <= 4096 &&
+      (three_tiles ? LaunchTcGemvSplit<T, 4, 3, 4, 1, 1, 4>(p, stream) : LaunchTcGemvSplit<T, 4, 4, 4, 1, 1, 4>(p, stream))) {
+    return true;
+  }
   // Gate/up, N = 39936: 65.9 / 78.7.
   if (p.n >= 32768) {
     return three_tiles ? LaunchTcGemv<T, 4, 3, 4, 1, 3>(p, stream) : LaunchTcGemv<T, 8, 4, 4, 1, 1>(p, stream);
