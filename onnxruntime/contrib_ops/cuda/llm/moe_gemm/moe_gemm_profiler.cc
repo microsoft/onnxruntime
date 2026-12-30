@@ -113,8 +113,10 @@ void MoeGemmProfiler::initBackend(CutlassMoeFCRunnerInterface* runner, const Moe
                              ? GemmProfilerBackend::GemmToProfile::GEMM_1
                              : GemmProfilerBackend::GemmToProfile::GEMM_2;
 
-  // Infer output type - same as dtype for non-FP8/FP4
-  nvinfer::DataType otype = gemmId.dtype;
+  // Infer output type - same as dtype, except that FP4 activations give an FP16 or BF16 product. The backend only
+  // needs its size.
+  nvinfer::DataType otype =
+      gemmId.dtype == nvinfer::DataType::kFP4 ? nvinfer::DataType::kBF16 : gemmId.dtype;
 
   backend_.init(*runner, gemm_to_profile, gemmId.dtype, gemmId.wtype, otype,
                 num_experts_, k_, hidden_size_, inter_size_, group_size_,
