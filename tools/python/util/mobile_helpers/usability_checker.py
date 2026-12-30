@@ -114,13 +114,16 @@ class PartitioningInfo:
         self.num_subgraphs += 1
         self.num_nodes_in_subgraphs += other.num_nodes
 
+    def _supported_percentage(self):
+        return self.num_supported_nodes / self.num_nodes * 100 if self.num_nodes else 0.0
+
     def suitability(self):
         # semi-arbitrary choices that err on the side of MAYBE.
         # having 1 partition is always preferred, but if that is small it may not be useful.
         # having 2 partitions may be okay if they cover most nodes
         # more than 2 partitions and the device copy cost is almost guaranteed to outweigh the benefit of using the NPU
         # NOTE: This assumes the EP is not CPU based and there is device copy overhead to consider
-        pct_supported = self.num_supported_nodes / self.num_nodes * 100
+        pct_supported = self._supported_percentage()
         if self.num_partitions == 1:
             if pct_supported > 75:
                 return PartitioningInfo.TryWithEP.YES
@@ -196,7 +199,7 @@ class PartitioningInfo:
                 "Check EP as to whether subgraphs are supported."
             )
 
-        pct_nodes_using_ep = self.num_supported_nodes / self.num_nodes * 100
+        pct_nodes_using_ep = self._supported_percentage()
         if self.num_partitions == 0:
             logger.info(f"{ep_name} cannot run any nodes in this model.")
         elif self.num_partitions == 1:

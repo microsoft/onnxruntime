@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import logging
 import pathlib
+import tempfile
 import unittest
 
+from onnx import TensorProto, helper
 from testfixtures import LogCapture
 
 from ..usability_checker import analyze_model
@@ -83,6 +85,20 @@ class TestAnalyzer(unittest.TestCase):
                 ),
                 ("default", "INFO", "Model should perform well with CoreML MLProgram as is: NO"),
             )
+
+    def test_initializer_only_graph(self):
+        graph = helper.make_graph(
+            [],
+            "constant_output",
+            [],
+            [helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1])],
+            [helper.make_tensor("Y", TensorProto.FLOAT, [1], [1.0])],
+        )
+        with tempfile.TemporaryDirectory() as directory, LogCapture() as logs:
+            path = pathlib.Path(directory) / "model.onnx"
+            path.write_bytes(helper.make_model(graph).SerializeToString())
+            analyze_model(path, skip_optimize=True, logger=_create_logger())
+            logs.check_present(("default", "INFO", "NNAPI cannot run any nodes in this model."))
 
     def test_dynamic_shape(self):
         """
