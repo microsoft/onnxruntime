@@ -1514,7 +1514,8 @@ for idx, case in enumerate(json.loads(sys.argv[2])):
         # with those of plain launches. The first case loads the kernels, which keeps them apart; in the next ones they
         # overlap. The inputs change from case to case, so a kernel that reads too early finds other values in the
         # scratch buffers.
-        self._skip_if_no_fp4()
+        if _cuda_sm() < 90:
+            self.skipTest("programmatic dependent launch requires SM90+")
         shape = dict(inter_size=512, top_k=8, use_swiglu=True, use_bias=False)
         cases = [
             dict(shape, hidden_size=2048, num_experts=16, num_tokens=num_tokens, input_scale=input_scale)
@@ -1533,6 +1534,8 @@ for idx, case in enumerate(json.loads(sys.argv[2])):
                     "ORT_FP4_GEMV_FUSED_ROUTE": "1",
                     "ORT_FP4_GEMV_PDL": pdl,
                     "ORT_FP4_GEMV_FC1_PDL": pdl,
+                    # A kernel that expands the inputs between routing and FC1 would keep FC1 from starting early.
+                    "ORT_DISABLE_FP4_GEMV_SKIP_EXPAND": "0",
                 },
             )
             for pdl in ("1", "0")
@@ -1551,6 +1554,12 @@ for idx, case in enumerate(json.loads(sys.argv[2])):
                         pattern = "MoeGemvTcNvfp4PersistentKernel" + fused_swiglu
                         self.assertTrue(any(re.search(pattern, name) for name in kernels), kernels)
                 self.assertEqual(output, serial_output)
+                if (
+                    cupti_available
+                    and case["num_experts"] == 256
+                    and not any("FusedSoftmaxTopKMaps256Kernel" in name for name in kernels)
+                ):
+                    self.skipTest("the build has no fused routing kernel for this device, so FC1 could not start early")
         if not cupti_available:
             self.skipTest("CUPTI is unavailable, so the test cannot verify that the persistent kernel ran")
 
