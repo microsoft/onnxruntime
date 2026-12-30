@@ -16,7 +16,7 @@ process, and development workflow. ONNX Runtime (ORT) should consume versioned W
 than remain the implementation repository.
 
 The WebGPU EP remains optional for native ORT consumers. Core ORT packages should support plugin loading but must not
-bundle or depend on the WebGPU plugin package. `onnxruntime-web` is the exception because it must statically link the
+bundle or depend on the WebGPU plugin EP package. `onnxruntime-web` is the exception because it must statically link the
 provider into its WebAssembly module.
 
 ## Approach
@@ -26,8 +26,8 @@ EP API adapter as a plugin EP. The extraction has three stages:
 
 1. **Move every consumer to the plugin EP.** `onnxruntime-web` switches to static plugin registration, since it cannot
    load a dynamic library. Every other package that ships the built-in EP moves to a separate plugin package, or drops
-   WebGPU by explicit decision. Once no package uses the built-in EP, its build configuration, internal registration,
-   and CI lanes are removed.
+   the WebGPU EP by explicit decision. Once no package uses the built-in EP, its build configuration, internal
+   registration, and CI lanes are removed.
 2. **Code isolation.** Replace the provider's dependencies on ORT internals, including the kernel-authoring types it
    is written against, so that it builds standalone against the public plugin EP API in `plugin-ep-webgpu/`. Those
    types are what the built-in EP is built on, so the built-in EP must already be gone; this is why stage 1 must finish
@@ -46,7 +46,7 @@ Tests, the repository scaffold, and other preparation proceed alongside these st
 - Keep the WebGPU EP independently buildable, testable, versioned, and releasable.
 - A normal kernel change should be developed, tested, reviewed, and released in the WebGPU EP repository alone.
 - Do not create an undocumented cross-repository C++ interface to private ORT implementation code.
-- Treat copied ORT helpers as WebGPU-owned forks. Preserve provenance and license, but do not keep the copies
+- Treat copied ORT helpers as forks owned by the WebGPU EP. Preserve provenance and license, but do not keep the copies
   synchronized with ORT. A plugin EP is responsible for the correctness of its own implementation, whether or not
   that implementation started from ORT-provided utility code.
 - Keep cross-repository integration reproducible through pinned versions, compatibility checks, and CI.
@@ -59,13 +59,13 @@ Tests, the repository scaffold, and other preparation proceed alongside these st
 | Plugin EP API | The public ORT API used to implement a plugin EP: `OrtApi`, `OrtEpApi`, `OrtEpFactory`, and `OrtEp` |
 | Built-in EP | The WebGPU EP compiled into the ORT binary as an internal execution provider |
 | Plugin EP | The WebGPU EP built on the plugin EP API, either as a shared library loaded at runtime or statically linked into the host |
-| EP API adapter | Headers under `include/onnxruntime/ep/adapter/` that let kernels written against ORT's internal kernel-authoring types build as a plugin EP. Code isolation removes WebGPU's dependence on it |
+| EP API adapter | Headers under `include/onnxruntime/ep/adapter/` that let kernels written against ORT's internal kernel-authoring types build as a plugin EP. Code isolation removes the WebGPU EP's dependence on it |
 | Staging root | `plugin-ep-webgpu/`, the in-tree directory the provider is consolidated into before the source transfer |
 | WebGPU EP repository | The separate repository the WebGPU EP moves to |
 | Code isolation | Replacing the provider's dependencies on ORT internals so that it builds standalone against the public plugin EP API. It requires that no package still uses the built-in EP |
-| Source transfer | Copying the staging root, with its history, to the WebGPU EP repository, and switching ORT to a pinned WebGPU revision |
+| Source transfer | Copying the staging root, with its history, to the WebGPU EP repository, and switching ORT to a pinned WebGPU EP revision |
 
-The WebGPU build modes are:
+The WebGPU EP build modes are:
 
 | Build option | Result | Used today by |
 | --- | --- | --- |
@@ -80,9 +80,9 @@ The effort is divided into four workstreams:
 | Identifier | Workstream | Primary outcome |
 | --- | --- | --- |
 | `plugin-boundary` | [Plugin boundary and Web/Wasm integration](plugin_boundary_and_web_integration/plugin_boundary_and_web_integration_workstream.md) | Static and dynamic builds use the same public plugin EP boundary, including the ORT Web browser bridge |
-| `provider-isolation` | [Provider isolation and repository migration](provider_isolation_and_repository_migration/provider_isolation_and_repository_migration_workstream.md) | WebGPU-owned code, dependencies, tests, and plugin packaging are consolidated under `plugin-ep-webgpu/` and then move to an independent repository; every provider-specific test has an owner and keeps its coverage |
+| `provider-isolation` | [Provider isolation and repository migration](provider_isolation_and_repository_migration/provider_isolation_and_repository_migration_workstream.md) | The WebGPU EP's code, dependencies, tests, and plugin packaging are consolidated under `plugin-ep-webgpu/` and then move to an independent repository; every provider-specific test has an owner and keeps its coverage |
 | `test-conformance` | [Test ownership and operator conformance](test_ownership_and_conformance/test_ownership_and_conformance_workstream.md) | Generic operator tests move to a portable EP op conformance suite that protects the external provider, without losing existing coverage |
-| `builtin-ep-consumer-migration` | [Built-in EP consumer migration](builtin_ep_consumer_migration/builtin_ep_consumer_migration_workstream.md) | Every package other than `onnxruntime-web` that ships the built-in EP moves to a separate plugin package or drops WebGPU by explicit decision, without regressing current users |
+| `builtin-ep-consumer-migration` | [Built-in EP consumer migration](builtin_ep_consumer_migration/builtin_ep_consumer_migration_workstream.md) | Every package other than `onnxruntime-web` that ships the built-in EP moves to a separate plugin package or drops the WebGPU EP by explicit decision, without regressing current users |
 
 ## Related work
 
@@ -92,17 +92,17 @@ migration determines which `onnxruntime-web` bundles use the provider being extr
 
 ## Consumer dispositions
 
-Every consumer that receives WebGPU today needs a recorded disposition before the built-in EP is removed from ORT.
-Hosts that can load a dynamic library get WebGPU from a separate plugin package, and core ORT packages do not bundle
-or depend on it. `onnxruntime-web` is the only host that statically links the plugin.
+Every consumer that receives the WebGPU EP today needs a recorded disposition before the built-in EP is removed from
+ORT. Hosts that can load a dynamic library get the WebGPU EP from a separate plugin package, and core ORT packages do
+not bundle or depend on it. `onnxruntime-web` is the only host that statically links the plugin.
 
 | Consumer or package | Disposition |
 | --- | --- |
-| `onnxruntime-web` | Consume a pinned external WebGPU source revision through static plugin registration |
+| `onnxruntime-web` | Consume a pinned external WebGPU EP source revision through static plugin registration |
 | Python plugin package (`onnxruntime-ep-webgpu`) | Move the existing plugin package and packaging pipeline |
 | NuGet plugin package (`Microsoft.ML.OnnxRuntime.EP.WebGpu`) | Move the existing plugin package and packaging pipeline |
 | Foundry Local plugin zips | Move with the plugin packaging pipeline |
-| Other packages that ship the built-in EP | Move to a separate plugin package, or drop WebGPU by explicit decision. Inventoried in [Built-in EP consumer migration](builtin_ep_consumer_migration/builtin_ep_consumer_migration_workstream.md) |
+| Other packages that ship the built-in EP | Move to a separate plugin package, or drop the WebGPU EP by explicit decision. Inventoried in [Built-in EP consumer migration](builtin_ep_consumer_migration/builtin_ep_consumer_migration_workstream.md) |
 
 Dropping a consumer requires an explicit compatibility decision rather than silently removing support.
 
@@ -128,7 +128,7 @@ The stages are described in [Approach](#approach). Other convergence points betw
   public plugin EP API, which must ship in an ORT release before the provider can build against it.
 - Source transfer waits on two test gates: the `test-conformance` WebGPU parity gate for generic operator tests, and
   the `provider-isolation` gate for provider-specific tests.
-- Built-in EP consumer migration consumes generic plugin loading from ORT and native WebGPU artifacts from the
+- Built-in EP consumer migration consumes generic plugin loading from ORT and native WebGPU EP artifacts from the
   provider, and adds the plugin packages its consumers need. Those packages live under `plugin-ep-webgpu/` and go to
   the WebGPU EP repository with the rest of the staging root.
 
@@ -151,11 +151,11 @@ These are the outcomes that show the whole effort is complete:
   plugin passes the EP op conformance suite, and `onnxruntime-web` browser tests exercise the static form.
 - The ORT repository retains provider integration shims only, and no longer contains WebGPU EP implementation, build,
   or packaging inputs.
-- The external repository owns WebGPU code, dependencies, tests, packages, and releases.
-- ORT updates its pinned WebGPU revision through a routine dependency update.
+- The WebGPU EP repository owns the EP's code, dependencies, tests, packages, and releases.
+- ORT updates its pinned WebGPU EP revision through a routine dependency update.
 - Supported consumers keep their functionality, and inference performance on the plugin path stays within an accepted
   tolerance of the current built-in EP. `onnxruntime-web` additionally stays within its WebAssembly size budget.
-- Native ORT packages remain usable without installing WebGPU.
+- Native ORT packages remain usable without installing the WebGPU EP.
 - Users of every package that shipped the built-in EP have a documented and tested migration path, or an explicit
-  decision to drop WebGPU from that package.
+  decision to drop the WebGPU EP from that package.
 - Compatibility failures produce clear build-time or registration-time diagnostics.

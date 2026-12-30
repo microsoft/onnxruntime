@@ -17,16 +17,16 @@ performed at the same time as the transfer.
 The WebGPU EP repository owns:
 
 - `OrtEpFactory` and `OrtEp` provider implementation.
-- WebGPU kernels, contrib kernels, runtime, and device infrastructure.
-- WebGPU-owned support code copied from ORT.
+- Kernels, contrib kernels, runtime, and device infrastructure.
+- Support code copied from ORT.
 - Dawn selection, patches, and build configuration.
 - WGSL templates, generators, and generated-source policy.
-- WebGPU-specific unit, integration, package, and regression tests, and browser tests of provider behavior.
+- Provider-specific unit, integration, package, and regression tests, and browser tests of provider behavior.
 - Shared and static provider build targets.
 - Plugin packaging, CI, and release pipelines.
 - Version metadata, compatibility policy, and release artifacts.
 - User-facing provider documentation, which onnxruntime.ai references rather than duplicates.
-- WebGPU issues and pull requests.
+- Issues and pull requests for the WebGPU EP.
 
 ORT should consume versioned artifacts or source and should not remain an implementation or packaging repository for
 the provider.
@@ -78,7 +78,7 @@ During isolation:
 - Make generated files and downloaded dependencies explicit build outputs or inputs. WGSL generation remains a
   build-time step; the Python requirement it places on consuming builds is acceptable because ORT already requires
   Python.
-- Add an ORT build option, the adjacent-checkout override, that takes the provider source from a WebGPU checkout
+- Add an ORT build option, the adjacent-checkout override, that takes the provider source from a WebGPU EP checkout
   outside the ORT tree. ORT uses it to build against provider changes before and after the source transfer.
 
 ## Private dependency removal
@@ -96,8 +96,8 @@ different dispositions:
 - **Framework surface** — ORT's internal kernel-authoring types the provider is written against, such as `OpKernel`,
   `OpKernelInfo`, `KernelDef`, and `KernelRegistry`. In the plugin build, the EP API adapter under
   `include/onnxruntime/ep/adapter/` provides these types on top of the plugin EP API. Code isolation replaces them with
-  WebGPU-owned equivalents, which also removes the provider's dependence on the adapter. The adapter itself stays in
-  ORT while other plugin EPs, such as the CUDA plugin EP, use it.
+  equivalents owned by the WebGPU EP, which also removes the provider's dependence on the adapter. The adapter itself
+  stays in ORT while other plugin EPs, such as the CUDA plugin EP, use it.
 - **Operator helpers** — parameter parsing, shape math, and similar utilities shared with the CPU and CUDA EPs today
   only because everything lives in one repository. Copying these is the intended outcome, and the provider owns the
   correctness of its copies afterwards.
@@ -110,7 +110,7 @@ Create a machine-reviewable inventory of:
 
 - Private ORT headers included by provider sources.
 - Private ORT libraries in provider link interfaces.
-- Source files compiled into WebGPU targets from outside the staging root.
+- Source files compiled into WebGPU EP targets from outside the staging root.
 - Test-only dependencies on ORT internals.
 
 Classify each dependency:
@@ -119,8 +119,8 @@ Classify each dependency:
 | --- | --- |
 | Existing public API | The plugin EP API already expresses the required runtime interaction |
 | New public plugin API | The operation is a stable, generally useful runtime boundary |
-| WebGPU-owned copy | The code is implementation support and can evolve independently |
-| WebGPU-specific replacement | Existing ORT code is unsuitable as a cross-repository dependency |
+| Provider-owned copy | The code is implementation support and can evolve independently |
+| Provider-specific replacement | Existing ORT code is unsuitable as a cross-repository dependency |
 | ORT integration shim | The behavior adapts an ORT host or build to the external provider but is not part of provider behavior |
 
 Examples of ORT integration shims include registering a statically linked factory during ORT Web startup, translating
@@ -128,8 +128,8 @@ an ORT reduced-operator configuration into provider build input, selecting a pin
 adapting JavaScript-owned browser objects to the public bridge. These remain in ORT because they describe how an ORT
 host consumes the provider.
 
-Copied code must preserve license and provenance. Once copied, it becomes WebGPU-owned code and is not synchronized
-with the ORT implementation.
+Copied code must preserve license and provenance. Once copied, it becomes code owned by the WebGPU EP and is not
+synchronized with the ORT implementation.
 
 ## Standalone build contract
 
@@ -157,39 +157,39 @@ The build should support:
 
 Browser-hosted provider tests are an exception to the no-source-checkout rule, because static linkage requires
 building ORT Web with the provider. WebGPU EP repository CI checks out a pinned ORT source revision and builds ORT Web
-with the adjacent-checkout override pointing at the WebGPU checkout under test. That revision is selected by the
-[cross-repository version policy](#cross-repository-version-policy). ORT separately validates its pinned WebGPU
+with the adjacent-checkout override pointing at the WebGPU EP checkout under test. That revision is selected by the
+[cross-repository version policy](#cross-repository-version-policy). ORT separately validates its pinned WebGPU EP
 revision as part of ORT Web release gating.
 
 ## Pipeline and packaging migration
 
-All WebGPU plugin packaging moves with the provider, together with the CI and release pipelines that produce it. That
+All WebGPU plugin EP packaging moves with the provider, together with the CI and release pipelines that produce it. That
 includes packages the
 [Built-in EP consumer migration](../builtin_ep_consumer_migration/builtin_ep_consumer_migration_workstream.md)
-workstream adds under `plugin-ep-webgpu/`. ORT keeps no WebGPU packaging inputs, other than what `onnxruntime-web`
-needs to statically link the pinned WebGPU source.
+workstream adds under `plugin-ep-webgpu/`. ORT keeps no WebGPU EP packaging inputs, other than what `onnxruntime-web`
+needs to statically link the pinned WebGPU EP source.
 
 Released packages must remain producible throughout. Until code isolation, plugin packages are built from the
 in-tree `--use_webgpu shared_lib` build. Packaging switches to the standalone build when that build replaces the
 in-tree one, with no period in which packages cannot be built.
 
-WebGPU CI lanes in ORT do not share a single disposition:
+WebGPU EP CI lanes in ORT do not share a single disposition:
 
 - Lanes that build the built-in EP validate a configuration that stops existing, so they are retired.
 - `onnxruntime-web` keeps static linkage against the pinned external source, so its WebAssembly build and browser-test
   lanes stay in ORT.
-- Provider-owned validation, such as external-Dawn, WGSL shader-key, and plugin library builds, moves to the WebGPU
+- Provider-owned validation, such as external-Dawn, WGSL shader-key, and plugin library builds, moves to the WebGPU EP
   repository.
 
-WebGPU release branches use the `plugin-ep-webgpu/rel-*` prefix only because they share the ORT repository. After the
+WebGPU EP release branches use the `plugin-ep-webgpu/rel-*` prefix only because they share the ORT repository. After the
 source transfer, the WebGPU EP repository uses ordinary release branches.
 
 The packaging model is:
 
-- Core ORT packages other than `onnxruntime-web` do not depend on or bundle WebGPU.
-- Users install the WebGPU plugin package separately.
+- Core ORT packages other than `onnxruntime-web` do not depend on or bundle the WebGPU EP.
+- Users install the WebGPU plugin EP package separately.
 - Plugin packages declare compatible ORT versions and fail clearly on incompatibility.
-- Deprecated packages with built-in WebGPU are retired instead of being converted into plugin-dependent packages.
+- Deprecated packages with the built-in WebGPU EP are retired instead of being converted into plugin-dependent packages.
 - `onnxruntime-web` consumes an immutable source archive or commit for static linkage.
 
 Which ORT packages stop including the built-in EP, and which plugin packages replace it, is owned by the
@@ -240,7 +240,7 @@ with the skeleton keeps them off the critical path.
 Create a history-migration manifest that lists every current and historical path whose changes should be retained.
 The implementation has moved across multiple ORT directories, and path filtering does not automatically follow every
 rename. Filtering only the final `plugin-ep-webgpu/` directory would therefore omit earlier provider history. The
-current WebGPU path list in `plugin-ep-webgpu/paths.txt`, used for release notes, is a starting point.
+current WebGPU EP path list in `plugin-ep-webgpu/paths.txt`, used for release notes, is a starting point.
 
 Use `git filter-repo` or equivalent tooling to:
 
@@ -253,7 +253,7 @@ The filtered import rewrites commit IDs. Pull requests, reviews, issues, and oth
 and do not transfer with repository history. Record the source ORT repository, extraction commit, filtering command or
 script, and path manifest in the WebGPU EP repository so commits can be traced back to their original context.
 
-After the source transfer, WebGPU issues and pull requests belong in the WebGPU EP repository. Items open in
+After the source transfer, issues and pull requests for the provider belong in the WebGPU EP repository. Items open in
 `microsoft/onnxruntime` at transfer time need a disposition: those describing provider behavior move or are refiled,
 while those describing ORT-side integration stay where they are.
 
@@ -267,7 +267,7 @@ versions instead of coupling release numbers.
 
 Package signing, provenance, and release controls should meet the same requirements as comparable ORT core packages.
 
-ORT should consume WebGPU source using the standard mechanism used for comparable third-party source dependencies.
+ORT should consume WebGPU EP source using the standard mechanism used for comparable third-party source dependencies.
 Staging-root design chooses that mechanism from the ones ORT already uses.
 
 ## Cross-repository version policy
@@ -277,15 +277,15 @@ one lane, the integration lane, builds against an unreleased ORT, and it never b
 
 | Lane | Built or run against | Blocking |
 | --- | --- | --- |
-| WebGPU build | A released ORT version providing every EP API feature the provider references | Yes |
-| WebGPU minimum-version validation | The declared `MIN_ONNXRUNTIME_VERSION` runtime | Yes |
-| WebGPU browser tests | ORT Web built from the same released ORT revision as the build lane, consumed as source rather than as a package | Yes |
-| WebGPU integration | ORT main | No |
-| ORT | Its pinned WebGPU revision | Yes |
+| WebGPU EP build | A released ORT version providing every EP API feature the provider references | Yes |
+| WebGPU EP minimum-version validation | The declared `MIN_ONNXRUNTIME_VERSION` runtime | Yes |
+| WebGPU EP browser tests | ORT Web built from the same released ORT revision as the build lane, consumed as source rather than as a package | Yes |
+| WebGPU EP integration | ORT main | No |
+| ORT | Its pinned WebGPU EP revision | Yes |
 
-The blocking WebGPU lanes all target immutable released ORT artifacts — a package for the build and minimum-version
+The blocking WebGPU EP lanes all target immutable released ORT artifacts — a package for the build and minimum-version
 lanes, a source revision for browser tests — so none of them can wait on an ORT revision that does not yet exist. ORT
-advances its WebGPU pin on its own schedule and declines the update when it fails.
+advances its WebGPU EP pin on its own schedule and declines the update when it fails.
 
 Two ORT versions matter here, and they are not the same number:
 
@@ -298,11 +298,11 @@ They coincide only while nothing is gated above the floor. A build against newer
 call, so the floor has to be exercised by running against it. That is what the minimum-version validation lane does.
 
 The non-blocking integration lane against ORT main exists to catch ORT changes that break the provider while the fix
-is still cheap. None of the blocking WebGPU lanes can do this: they all target released ORT versions, so a regression
+is still cheap. None of the blocking WebGPU EP lanes can do this: they all target released ORT versions, so a regression
 introduced on main stays invisible until it ships.
 
 A failure in the integration lane is an ORT compatibility regression and is fixed in ORT, because the boundary is the
-public plugin EP API. The exception is a provider dependency on unspecified behavior, which is fixed in the WebGPU
+public plugin EP API. The exception is a provider dependency on unspecified behavior, which is fixed in the WebGPU EP
 repository. Without a stated owner the lane goes permanently red and stops being read.
 
 Adopting a newly added EP API therefore requires an ORT release carrying it before the provider can build against it.
@@ -317,9 +317,9 @@ shorten it; whether to allow that is an open question.
 3. **Staging-root move:** relocate provider sources, Dawn patches, the WGSL templates and generator, and remaining
    plugin packaging inputs into the staging root without changing behavior.
 4. **Built-in EP removal:** once no package uses the built-in EP, remove its build configuration, internal
-   registration, and CI lanes, with the plugin lanes carrying the WebGPU test coverage those lanes provided.
-5. **Code isolation and standalone build:** replace the framework surface with WebGPU-owned equivalents, copy or
-   replace the remaining implementation helpers, take over the Dawn dependency pin and fetch, produce static and
+   registration, and CI lanes, with the plugin lanes carrying the WebGPU EP test coverage those lanes provided.
+5. **Code isolation and standalone build:** replace the framework surface with equivalents owned by the WebGPU EP, copy
+   or replace the remaining implementation helpers, take over the Dawn dependency pin and fetch, produce static and
    shared artifacts outside the ORT build graph, and switch plugin packaging onto that build.
 6. **Minimum-version validation:** run the provider against its declared `MIN_ONNXRUNTIME_VERSION` runtime so the
    floor is verified rather than claimed.
@@ -331,13 +331,13 @@ shorten it; whether to allow that is an open question.
 9. **Source transfer:** copy the proven staging root, import filtered history, and switch ORT to pinned consumption.
 
 The staging-root move is deliberately separate and mechanical. It is one behavior-preserving relocation that
-conflicts with in-flight WebGPU changes exactly once, and it lets later contributions land in the destination rather
+conflicts with in-flight WebGPU EP changes exactly once, and it lets later contributions land in the destination rather
 than adding to the isolation work.
 
 Code isolation and the standalone build are one package because the provider is not independently buildable until the
 framework surface is replaced, and that replacement is most of the work. Plugin packaging switches to the standalone
 build in the same package so that packages can be produced throughout. Until the separate build exists, isolation
-progress is visible in the WebGPU target's include and link lists in `cmake/onnxruntime_providers_webgpu.cmake`;
+progress is visible in the WebGPU EP target's include and link lists in `cmake/onnxruntime_providers_webgpu.cmake`;
 those lists are expected to shrink monotonically.
 
 Sequencing:
@@ -394,15 +394,15 @@ inputs, not exceptions to the milestone.
 The provider lives in the WebGPU EP repository:
 
 - The WebGPU EP repository CI builds, tests, and packages a clean checkout.
-- ORT can consume a pinned WebGPU source artifact and can override it with an adjacent checkout.
+- ORT can consume a pinned WebGPU EP source artifact and can override it with an adjacent checkout.
 - ORT retains provider integration shims only, not provider implementation, build, or packaging inputs.
-- Native ORT packages remain WebGPU-independent.
+- Native ORT packages remain independent of the WebGPU EP.
 
 ## Open questions
 
 - Which copied ORT helpers need independent namespaces or API cleanup before transfer?
 - How should reduced-operator configuration be represented as an external provider input?
 - Which platforms and architectures are required for the first independent release?
-- Which ORT-standard dependency mechanism should consume the external WebGPU source for WebAssembly builds?
+- Which ORT-standard dependency mechanism should consume the WebGPU EP source for WebAssembly builds?
 - What compatibility window should the WebGPU EP promise across ORT releases?
-- May the WebGPU build-against ORT version reference a pre-release, to shorten the wait for a newly added EP API?
+- May the WebGPU EP's build-against ORT version reference a pre-release, to shorten the wait for a newly added EP API?

@@ -6,7 +6,7 @@ Status: Working plan
 
 ## Objective
 
-For every package that ships the built-in WebGPU EP, other than `onnxruntime-web`, provide WebGPU through a separately
+For every package that ships the built-in WebGPU EP, other than `onnxruntime-web`, provide it through a separately
 installed plugin package instead, or drop it by explicit decision, so that the built-in EP build can be removed.
 
 `onnxruntime-web` also stops using the built-in EP, but it is out of scope here. It cannot load a dynamic library, so
@@ -20,22 +20,23 @@ built-in EP.
 
 ## Principles
 
-- A host that can load a dynamic library gets WebGPU from a separate plugin package. Core ORT packages do not bundle
-  or depend on WebGPU.
+- A host that can load a dynamic library gets the WebGPU EP from a separate plugin package. Core ORT packages do not
+  bundle or depend on the WebGPU EP.
 - Static linking of the plugin is used only for `onnxruntime-web`.
-- Removing WebGPU from a consumer, rather than replacing it, requires an explicit compatibility decision.
-- Deprecated packages with built-in WebGPU are retired rather than converted into plugin-dependent packages.
+- Removing the WebGPU EP from a consumer, rather than replacing it, requires an explicit compatibility decision.
+- Deprecated packages with the built-in WebGPU EP are retired rather than converted into plugin-dependent packages.
 
 ## When a consumer is migrated
 
 A consumer whose built-in EP is replaced is migrated when:
 
 1. Its language binding can register a plugin EP library and select the plugin's devices through a generic API,
-   without WebGPU-specific code.
-2. A WebGPU plugin package for its ecosystem is released and passes installation and execution tests on the agreed
+   without code specific to the WebGPU EP.
+2. A WebGPU plugin EP package for its ecosystem is released and passes installation and execution tests on the agreed
    platforms.
 3. Its packaging no longer builds the built-in EP.
-4. WebGPU-specific public API in its binding is deprecated, removed, or reimplemented over plugin registration.
+4. Public API specific to the WebGPU EP in its binding is deprecated, removed, or reimplemented over plugin
+   registration.
 5. Existing users have migration documentation and a supported transition period.
 
 The transition period is to be decided per consumer. It may overlap with the built-in EP, shipping both the plugin
@@ -50,17 +51,17 @@ existing ones, so they go to the WebGPU EP repository with the rest of the stagi
 
 ## Consumer inventory
 
-| Consumer | Built-in WebGPU today | Plugin registration in the binding | Disposition |
+| Consumer | Built-in WebGPU EP today | Plugin registration in the binding | Disposition |
 | --- | --- | --- | --- |
 | `onnxruntime-node` | Windows x64 and arm64, Linux x64, macOS arm64 | Not available | Replace with an npm plugin package; see [Node](#node) |
 | Java | macOS arm64 native library in the JAR | `OrtEnvironment.registerExecutionProviderLibrary` | Not yet decided; see [Java and Android](#java-and-android) |
 | Android full AAR | Included by the default full AAR build | Java API | Not yet decided; see [Java and Android](#java-and-android) |
 | macOS native package | `onnxruntime-osx-arm64` archive | C API | Not yet decided; see [macOS native package](#macos-native-package) |
-| macOS native NuGet binaries | No | C# API | Done; WebGPU comes from the NuGet plugin package |
+| macOS native NuGet binaries | No | C# API | Done; the WebGPU EP comes from the NuGet plugin package |
 | Python `onnxruntime-webgpu` | Publication has stopped | — | Retired; do not resurrect it or convert it into a plugin-dependent package |
 
-Hosts that do not ship WebGPU today, such as the Apple `.framework` build, are outside this inventory. Adding one is a
-separate decision and is not an extraction prerequisite.
+Hosts that do not ship the WebGPU EP today, such as the Apple `.framework` build, are outside this inventory. Adding one
+is a separate decision and is not an extraction prerequisite.
 
 Keep the inventory current as packages change.
 
@@ -70,9 +71,9 @@ Keep the inventory current as packages change.
 
 `onnxruntime-node` currently:
 
-- Includes WebGPU in its Windows x64 and arm64, Linux x64, and macOS arm64 binaries.
+- Includes the WebGPU EP in its Windows x64 and arm64, Linux x64, and macOS arm64 binaries.
 - Recognizes the `"webgpu"` execution provider through compile-time provider-specific code.
-- Accepts WebGPU-specific provider options.
+- Accepts WebGPU EP provider options.
 - Supports WebGPU buffer interoperability.
 - Uses a singleton native `Ort::Env`; JavaScript callers do not create independent ORT environment instances.
 
@@ -81,10 +82,10 @@ explicit compatibility and package transition.
 
 ### Desired end state
 
-- The Node ORT host does not compile, bundle, or depend on the WebGPU implementation.
+- The Node ORT host does not compile, bundle, or depend on the WebGPU EP implementation.
 - Node can register optional plugin EP libraries through a generic API.
-- A separately installable WebGPU package supplies supported platform-specific plugin artifacts.
-- Existing WebGPU provider options and buffer interoperability continue to work.
+- A separately installable WebGPU plugin EP package supplies supported platform-specific plugin artifacts.
+- Existing WebGPU EP provider options and buffer interoperability continue to work.
 - Loading errors identify missing packages, incompatible versions, unsupported platforms, and late registration.
 - The mechanism supports other plugin EPs without adding provider-specific Node binding code.
 - Existing users have a documented package and code migration path.
@@ -106,13 +107,13 @@ The API should define:
 - How provider names and options become visible to session creation.
 - How a package safely resolves its platform-specific native library.
 
-### WebGPU npm package
+### WebGPU EP npm package
 
 Add an npm package that:
 
-- Contains or installs the appropriate native WebGPU plugin artifact for each supported platform and architecture.
+- Contains or installs the appropriate native WebGPU plugin EP artifact for each supported platform and architecture.
 - Exposes a small helper that resolves and registers the artifact through the generic Node API.
-- Does not require WebGPU-specific code in the Node ORT binding.
+- Does not require code specific to the WebGPU EP in the Node ORT binding.
 - Declares compatibility independently from the ORT package version.
 - Produces clear unsupported-platform and compatibility errors.
 - Follows the same signing, provenance, and release requirements as comparable ORT packages.
@@ -125,12 +126,12 @@ Two primary package strategies remain under consideration:
 
 | Strategy | Advantages | Costs and risks |
 | --- | --- | --- |
-| Keep `onnxruntime-node` as the core host and remove bundled WebGPU in a major-version transition | Preserves the established package name and avoids maintaining two core packages | Existing WebGPU users must install and register a second package; capability removal requires prominent migration guidance |
+| Keep `onnxruntime-node` as the core host and remove the bundled WebGPU EP in a major-version transition | Preserves the established package name and avoids maintaining two core packages | Existing WebGPU EP users must install and register a second package; capability removal requires prominent migration guidance |
 | Introduce a core-only package such as `onnxruntime-node-core` | Allows the existing `onnxruntime-node` contract to remain stable during migration and makes the optional boundary explicit | Creates a new ecosystem package, duplicates support or requires a later consolidation, and may confuse which package applications should choose |
 
-An extended compatibility period may accompany either strategy, but indefinitely bundling WebGPU is not the target
-state. The decision should account for the experimental status of current WebGPU support, semantic-versioning policy,
-download size, other built-in EPs, and maintenance cost.
+An extended compatibility period may accompany either strategy, but indefinitely bundling the WebGPU EP is not the
+target state. The decision should account for the experimental status of current WebGPU EP support, semantic-versioning
+policy, download size, other built-in EPs, and maintenance cost.
 
 ### Compatibility requirements
 
@@ -147,10 +148,10 @@ The migration must preserve:
 
 Required coverage includes:
 
-- Installation of the core Node package without WebGPU.
-- Installation and registration of the WebGPU plugin package.
+- Installation of the core Node package without the WebGPU EP.
+- Installation and registration of the WebGPU plugin EP package.
 - Session creation and inference with CPU fallback disabled.
-- Existing WebGPU provider options.
+- Existing WebGPU EP provider options.
 - GPU-buffer interoperability.
 - Missing-plugin, unsupported-platform, duplicate-registration, and version-mismatch failures.
 - Node worker initialization and cleanup.
@@ -183,7 +184,7 @@ package.
 1. **Inventory and decisions:** confirm the consumer inventory and record a disposition for each consumer.
 2. **Binding registration:** add generic plugin registration to bindings that lack it, starting with Node.
 3. **Plugin packages:** create, release, and test a plugin package for each consumer being replaced.
-4. **Public API transition:** deprecate, remove, or reimplement WebGPU-specific binding API.
+4. **Public API transition:** deprecate, remove, or reimplement binding API specific to the WebGPU EP.
 5. **Compatibility validation:** preserve options, buffer interoperability, worker behavior, and diagnostics.
 6. **Release migration:** publish packages and migration documentation, then remove the built-in EP from each
    consumer's packaging.
@@ -207,10 +208,10 @@ parallel.
 ## Completion criteria
 
 - Every consumer in the inventory has an approved disposition.
-- Each replaced consumer's binding registers plugin EPs without WebGPU-specific compile-time code.
+- Each replaced consumer's binding registers plugin EPs without compile-time code specific to the WebGPU EP.
 - Each replacement plugin package is released for the agreed platforms, and its installation, execution, and
   failure-mode tests are blocking.
-- Existing WebGPU provider options, and GPU-buffer interoperability where supported, pass against the plugin.
+- Existing WebGPU EP provider options, and GPU-buffer interoperability where supported, pass against the plugin.
 - Existing users have migration documentation and a supported transition window.
 - No consumer in the inventory ships the built-in EP.
 
@@ -218,11 +219,11 @@ parallel.
 
 - Node:
   - Should the core host remain `onnxruntime-node` or move to a name such as `onnxruntime-node-core`?
-  - What should the WebGPU npm package be named?
+  - What should the WebGPU EP npm package be named?
   - Should plugin registration be an explicit application call, a package helper side effect, or both?
   - How should plugin loading behave across Node worker environments?
-- Java and Android: should WebGPU be replaced with plugin packages or dropped, and what happens to `addWebGPU()`?
-- macOS native package: should WebGPU be replaced with a native plugin archive or dropped?
+- Java and Android: should the WebGPU EP be replaced with plugin packages or dropped, and what happens to `addWebGPU()`?
+- macOS native package: should the WebGPU EP be replaced with a native plugin archive or dropped?
 - Which platforms and architectures are required for each replacement package at first release?
 - For each consumer, does the transition period overlap with the built-in EP, and for how many releases? Any overlap
   delays code isolation.

@@ -10,10 +10,10 @@ entry points in a shared library, while `EpLibraryInternal` wraps an in-tree `IE
 linked factory entry points.
 
 This design adds that missing discovery path. Static and dynamic plugins then share the same factory lifecycle and
-public API boundary. WebGPU is the first consumer because Emscripten cannot use its shared-module build.
+public API boundary. The WebGPU EP is the first consumer because Emscripten cannot use its shared-module build.
 
 This design does not add a public static-registration API, support minimal builds, remove the EP API adapters, or
-remove WebGPU's existing `EpLibraryInternal` path. Those changes remain follow-up work.
+remove the WebGPU EP's existing `EpLibraryInternal` path. Those changes remain follow-up work.
 
 ## Decision summary
 
@@ -90,7 +90,7 @@ Factory teardown remains in `ReleaseEpFactory`. Host-owned process-global teardo
 `google::protobuf::ShutdownProtobufLibrary()`, is compiled out when `ORT_PLUGIN_EP_STATICALLY_LINKED` is defined. A
 shared module owns the state it initializes; a static plugin shares that state with the host, which owns its lifetime.
 
-The existing WebGPU cleanup in `ort_env.cc` remains for the built-in EP build. It already compiles out for the static
+The existing WebGPU EP cleanup in `ort_env.cc` remains for the built-in EP build. It already compiles out for the static
 plugin configuration because that configuration defines `ORT_USE_EP_API_ADAPTERS`.
 
 Static linking has no library unload, so process-global state survives unregistration. Environment recreation and
@@ -101,9 +101,9 @@ unregistration are unsupported for static plugins; see [Limitations and follow-u
 `onnxruntime_WEBGPU_STATIC_PLUGIN` selects linked-in plugin mode, and `build.py` exposes it as
 `--use_webgpu static_plugin`. The derived `onnxruntime_WEBGPU_LINKED_INTO_HOST` controls linkage sites.
 
-The option requires WebGPU and the EP API adapters. It rejects minimal builds because they exclude the plugin EP
-registration code while still linking the provider, which would otherwise create a binary in which WebGPU is present
-but never registered. Emscripten and build-cache restrictions continue to apply only to the shared-module mode.
+The option requires the WebGPU EP and the EP API adapters. It rejects minimal builds because they exclude the plugin EP
+registration code while still linking the provider, which would otherwise create a binary in which the WebGPU EP is
+present but never registered. Emscripten and build-cache restrictions continue to apply only to the shared-module mode.
 
 `onnxruntime_USE_EP_API_ADAPTERS` remains transitional. Provider sources and the CUDA plugin configuration are
 unchanged.
@@ -185,7 +185,7 @@ For a static plugin, `ORT_PLUGIN_EP_STATICALLY_LINKED` leaves `onnxruntime_cxx_a
 `Ort::InitApi`. `OrtGetApiBase()` resolves in the same binary and returns the same-version API. The EP-specific
 `ApiPtrs` are still populated from the `OrtApiBase*` passed to `CreateEpFactories`.
 
-The macro is generic rather than WebGPU-specific because `ep/api.h` is shared with the CUDA plugin EP.
+The macro is generic rather than specific to the WebGPU EP because `ep/api.h` is shared with the CUDA plugin EP.
 
 ## Limitations and follow-ups
 
@@ -196,8 +196,8 @@ even where native static-plugin test builds can reach them.
 | --- | --- |
 | Environment recreation | Unsupported; `onnxruntime-web` never releases its environment. A recreated environment registers the static plugin again automatically, but this is untested. |
 | Unregistering a static plugin EP | Unsupported; `onnxruntime-web` does not expose EP library registration. `UnregisterExecutionProviderLibrary` accepts the static registration name and releases the factory, and the provider cannot be registered again through the API, because registration takes a library path. |
-| Multiple static plugin EPs | Unsupported. WebGPU is the only registry entry, so prefix uniqueness and registration ordering are untested. Plugins built on the EP API adapter would also share header-defined globals such as the adapter's default logger, so releasing one factory would affect the other. |
-| WebGPU context ownership in `onnxruntime-web` | Unsettled. `ReleaseEpFactory` releases the WebGPU contexts, but `OrtGetWebGpuDevice` in `onnxruntime/wasm/api.cc` reads them through the provider-internal `onnxruntime::webgpu::GetDevice()`. This is safe only because `onnxruntime-web` never releases the factory, and the private call is to be replaced by the browser bridge. |
+| Multiple static plugin EPs | Unsupported. The WebGPU EP is the only registry entry, so prefix uniqueness and registration ordering are untested. Plugins built on the EP API adapter would also share header-defined globals such as the adapter's default logger, so releasing one factory would affect the other. |
+| WebGPU EP context ownership in `onnxruntime-web` | Unsettled. `ReleaseEpFactory` releases the EP's contexts, but `OrtGetWebGpuDevice` in `onnxruntime/wasm/api.cc` reads them through the provider-internal `onnxruntime::webgpu::GetDevice()`. This is safe only because `onnxruntime-web` never releases the factory, and the private call is to be replaced by the browser bridge. |
 | Minimal builds | Unsupported and rejected at configure time because they exclude plugin EP infrastructure. |
 | ORT Web production migration | Deferred. The shipping Wasm configuration still uses the built-in EP. |
 | Dawn shared-library mode | Remains incompatible with the EP API adapter configuration. |
@@ -211,10 +211,10 @@ even where native static-plugin test builds can reach them.
 | Windows static plugin, real GPU | Build and tests pass | The static-plugin and built-in EP builds have matching results for their common provider tests. |
 | Windows shared plugin | Build and tests pass | The DLL continues to export the unprefixed entry points required by `EpLibraryPlugin`. |
 | Linux static plugin, GCC | Build passes | Build-only CI covers GCC and Python wheel linkage; GPU execution is not exercised. |
-| Emscripten static plugin | Build passes | Build-only CI and symbol inspection verify linked entry points. A local prototype passed the browser WebGPU suite, but shipping artifacts and browser tests in CI still use the built-in EP. |
+| Emscripten static plugin | Build passes | Build-only CI and symbol inspection verify linked entry points. A local prototype passed the browser WebGPU EP test suite, but shipping artifacts and browser tests in CI still use the built-in EP. |
 | Minimal build | Rejected at configure time | Prevents a provider from being linked into a binary that omits its registration infrastructure. |
 
-The adapter configuration excludes operator cases that depend on internal WebGPU test infrastructure, in addition
+The adapter configuration excludes operator cases that depend on internal WebGPU EP test infrastructure, in addition
 to white-box and disabled tests.
 
 ## Appendix: implementation map
