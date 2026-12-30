@@ -60,6 +60,7 @@ _CACHE_KEY_COLUMNS = (
     "tensor_core_gemv",
     "swiglu",
     "short_scales",
+    "overlapped_gemv",
 )
 _CACHE_CONFIG_COLUMNS = (
     "valid_config",

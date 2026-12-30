@@ -1207,6 +1207,7 @@ void MatMulNBits<T>::RunGemmProfile(bool hasWeightOnlyCudaKernel, int min_m, int
   gemmId_.tensor_core = tensor_core_gemv_;
   gemmId_.swiglu = swiglu_;
   gemmId_.short_scales = short_scales_;
+  gemmId_.overlapped = programmatic_launch_;
   gemmProfiler_->setShortScales(short_scales_);
   gemmProfiler_->profileTactics(weightOnlyGemmRunner_, gemmId_.dtype, dims, gemmId_, hasWeightOnlyCudaKernel);
 }

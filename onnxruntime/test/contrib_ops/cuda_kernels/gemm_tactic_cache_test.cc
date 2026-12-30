@@ -313,6 +313,9 @@ TEST(GemmTacticCacheTest, TensorCoreSettingsHaveSeparateProfiles) {
   auto short_scales = tc;
   short_scales.short_scales = true;
   EXPECT_FALSE(tc == short_scales);
+  auto overlapped = tc;
+  overlapped.overlapped = true;
+  EXPECT_FALSE(tc == overlapped);
 
   const std::string file = UniqueTempPrefix("tensor_core") + ".matmulnbits_fpa_intb.tsv";
   auto scalar_key = MakeKey();
@@ -604,6 +607,8 @@ TEST(GemmTacticCacheTest, GemvOptionsArePartOfPersistentKey) {
   swiglu.swiglu = true;
   auto short_scales = base;
   short_scales.short_scales = true;
+  auto overlapped = base;
+  overlapped.overlapped_gemv = true;
   CutlassGemmConfig paired_config;
   paired_config.enableCudaKernel = true;
   paired_config.cudaKernelVariant = 1;
@@ -616,18 +621,33 @@ TEST(GemmTacticCacheTest, GemvOptionsArePartOfPersistentKey) {
     EXPECT_FALSE(cache.Get(swiglu, 8).has_value());
     cache.Put(swiglu, 8, MakeSm90Config());
     cache.Put(short_scales, 8, MakeSm90Config());
+    EXPECT_FALSE(cache.Get(overlapped, 8).has_value());
+    cache.Put(overlapped, 8, MakeSm90Config());
     ASSERT_TRUE(cache.Flush().IsOK());
   }
   gc::MatMulNBitsTacticCache reloaded(file, sig);
   ASSERT_TRUE(reloaded.Load().IsOK());
-  for (const auto& key : {base, paired, forced, wave_aware, swiglu, short_scales}) {
+  for (const auto& key : {base, paired, forced, wave_aware, swiglu, short_scales, overlapped}) {
     auto config = reloaded.Get(key, 8);
     ASSERT_TRUE(config.has_value() && config->has_value());
-    ExpectConfigEqual(key.paired_gemv_mode != 0                               ? paired_config
-                      : key.wave_aware_gemv || key.swiglu || key.short_scales ? MakeSm90Config()
-                                                                              : MakeSm80Config(),
+    const bool sm90_config = key.wave_aware_gemv || key.swiglu || key.short_scales || key.overlapped_gemv;
+    ExpectConfigEqual(key.paired_gemv_mode != 0 ? paired_config
+                      : sm90_config             ? MakeSm90Config()
+                                                : MakeSm80Config(),
                       **config);
   }
+
+  // Rows from before the last key column do not say how their GEMV was launched.
+  std::ifstream in(file);
+  std::string contents((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  const std::string column = "\toverlapped_gemv\t";
+  ASSERT_NE(contents.find(column), std::string::npos);
+  contents.replace(contents.find(column), column.size(), "\tanother_column\t");
+  std::istringstream old(contents);
+  gc::MatMulNBitsTacticCache reader(file, sig);
+  ASSERT_TRUE(reader.Load(old).IsOK());
+  EXPECT_TRUE(reader.GetAll(base).empty());
+  EXPECT_TRUE(reader.GetAll(overlapped).empty());
   CleanUp(file);
 }
 

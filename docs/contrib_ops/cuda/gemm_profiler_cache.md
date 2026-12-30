@@ -108,9 +108,9 @@ punctuation) that make CSV quoting fragile.
 # ort_version	1.23.0
 # ort_git_commit	<git-sha-or-unknown>
 # ort_build_config	Release
-n_16b	k	activation_dtype	weight_type	bits	block_size	has_zero_points	zero_point_dtype	gemv_enabled	has_bias	packing_sm	paired_gemv_mode	wave_aware_gemv	tensor_core_gemv	swiglu	short_scales	m_bucket	valid_config	sm_version	tile80	tile90	tile100	tile120	split_k_style	split_k	stages	cluster	mainloop	epilogue	tma	enable_cuda_kernel	cuda_kernel_variant
-12288	4096	half	uint4b_t	4	64	1	uint4b_t	1	0	80	0	0	1	0	0	1	1	80	23	0	0	0	1	1	3	0	0	0	0	1	0
-12288	4096	half	uint4b_t	4	64	1	uint4b_t	1	0	80	0	0	1	0	0	64	1	80	17	0	0	0	0	-1	4	0	0	0	0	0	0
+n_16b	k	activation_dtype	weight_type	bits	block_size	has_zero_points	zero_point_dtype	gemv_enabled	has_bias	packing_sm	paired_gemv_mode	wave_aware_gemv	tensor_core_gemv	swiglu	short_scales	overlapped_gemv	m_bucket	valid_config	sm_version	tile80	tile90	tile100	tile120	split_k_style	split_k	stages	cluster	mainloop	epilogue	tma	enable_cuda_kernel	cuda_kernel_variant
+12288	4096	half	uint4b_t	4	64	1	uint4b_t	1	0	80	0	0	1	0	0	0	1	1	80	23	0	0	0	1	1	3	0	0	0	0	1	0
+12288	4096	half	uint4b_t	4	64	1	uint4b_t	1	0	80	0	0	1	0	0	0	64	1	80	17	0	0	0	0	-1	4	0	0	0	0	0	0
 ...
 ```
 
@@ -180,7 +180,8 @@ Use op-specific keys rather than a single sparse superset.
 matmulnbits_key = {
   n_16b, k, activation_dtype, weight_type, bits, block_size,
   has_zero_points, zero_point_dtype, gemv_enabled, has_bias, packing_sm,
-  paired_gemv_mode, wave_aware_gemv, tensor_core_gemv, swiglu, short_scales
+  paired_gemv_mode, wave_aware_gemv, tensor_core_gemv, swiglu, short_scales,
+  overlapped_gemv
 }
 
 qmoe_key = {
@@ -209,6 +210,11 @@ separates nodes whose INT4 scales allow the tensor-core GEMV's one-FMA dequantiz
 these columns are ignored).
 Loaded decode variants must still pass the current layout, dtype, quantization, M-bucket, and
 grid-limit checks before they are validated on the device.
+
+`overlapped_gemv` tells whether the GEMV launches overlapped each other when they were timed (programmatic
+dependent launch). Nodes on SM 9.0 and newer launch the GEMV that way, unless the driver does not support
+it or `ORT_MATMUL_NBITS_PDL` or `ORT_DENSE_PDL` is `0`, and the fastest tactic is not the same with and
+without the overlap. Rows without this column do not say how they were timed and are ignored.
 
 ## 7. Implemented architecture
 

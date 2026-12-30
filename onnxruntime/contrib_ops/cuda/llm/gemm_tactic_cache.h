@@ -153,6 +153,8 @@ struct MatMulNBitsKey {
   bool tensor_core_gemv = false;
   bool swiglu = false;        // MatMulNBits activation="swiglu"
   bool short_scales = false;  // fpA_intB_gemv::Params::short_scales
+  // Whether the GEMV launches overlapped each other when they were timed.
+  bool overlapped_gemv = false;
 
   bool operator==(const MatMulNBitsKey& o) const;
 };

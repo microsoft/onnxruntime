@@ -384,6 +384,7 @@ onnxruntime::llm::gemm_cache::MatMulNBitsKey WeightOnlyGroupwiseQuantGemmPluginP
   key.tensor_core_gemv = gemmId.tensor_core;
   key.swiglu = gemmId.swiglu;
   key.short_scales = gemmId.short_scales;
+  key.overlapped_gemv = gemmId.overlapped;
   return key;
 }
 
