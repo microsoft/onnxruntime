@@ -2089,10 +2089,11 @@ TEST(MoETest, QMoETest_Mixtral_Int4) {
 
 #if USE_FPA_INTB_GEMM && defined(ENABLE_BF16)
 // QMoE with INT2 experts and a shared expert, whose constant inputs have the given shapes. The input is 0, so the routed
-// experts return 0 and the gate is 0.5.
+// experts return 0 and the gate is 0.5. With a weight_offset, the caller supplies the weight as a CUDA buffer that starts
+// that many bytes behind an aligned address.
 static void RunCudaSharedExpertTest(int64_t rows, bool disable_prepacking, const std::vector<int64_t>& weight_dims,
                                     const std::vector<int64_t>& scales_dims, const std::vector<int64_t>& gate_dims,
-                                    const std::string& expected_failure = {}) {
+                                    const std::string& expected_failure = {}, size_t weight_offset = 0) {
   constexpr int64_t kHidden = 64;
   constexpr int64_t kInter = 64;
   constexpr int64_t kExperts = 2;
@@ -2135,7 +2136,10 @@ static void RunCudaSharedExpertTest(int64_t rows, bool disable_prepacking, const
   test.AddInput<BFloat16>("fc2_scales", fc2_scales_dims, filled(fc2_scales_dims, BFloat16(1.0f)), true);
   for (int index = 7; index < 21; ++index) test.AddOptionalInputEdge<BFloat16>();
   test.AddInput<BFloat16>("shared_expert_activation", {rows, kInter}, activation);
-  test.AddInput<uint8_t>("shared_expert_weight", weight_dims, filled(weight_dims, uint8_t{129}), true);
+  // Other weights in the model show that the supplied ones are used.
+  const auto weight = filled(weight_dims, uint8_t{129});
+  test.AddInput<uint8_t>("shared_expert_weight", weight_dims,
+                         weight_offset == 0 ? weight : filled(weight_dims, uint8_t{0}), true);
   test.AddInput<BFloat16>("shared_expert_scales", scales_dims, scales, true);
   test.AddInput<BFloat16>("shared_expert_gate_weight", gate_dims, filled(gate_dims, BFloat16(1.0f)), true);
   test.AddOutput<BFloat16>("output", {rows, kHidden}, expected);
@@ -2144,6 +2148,30 @@ static void RunCudaSharedExpertTest(int64_t rows, bool disable_prepacking, const
   SessionOptions options;
   ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsConfigDisablePrepacking,
                                                          disable_prepacking ? "1" : "0"));
+  std::unique_ptr<IExecutionProvider> buffer_provider;
+  IAllocatorUniquePtr<uint8_t> buffer;
+  OrtValue supplied_weight;
+  if (weight_offset != 0) {
+    buffer_provider = DefaultCudaExecutionProvider();
+    AllocatorPtr allocator;
+    for (const auto& candidate : buffer_provider->CreatePreferredAllocators()) {
+      const OrtMemoryInfo& info = candidate->Info();
+      if (info.device.Type() == OrtDevice::GPU && info.mem_type == OrtMemTypeDefault) allocator = candidate;
+    }
+    ASSERT_NE(allocator, nullptr);
+    std::vector<uint8_t> bytes(weight_offset + weight.size());
+    std::copy(weight.begin(), weight.end(), bytes.begin() + static_cast<ptrdiff_t>(weight_offset));
+    buffer = IAllocator::MakeUniquePtr<uint8_t>(allocator, bytes.size());
+    ASSERT_EQ(reinterpret_cast<uintptr_t>(buffer.get()) % 16, 0u);
+    const auto uint8 = DataTypeImpl::GetType<uint8_t>();
+    const TensorShape buffer_shape({static_cast<int64_t>(bytes.size())});
+    Tensor device_bytes(uint8, buffer_shape, buffer.get(), allocator->Info());
+    ASSERT_STATUS_OK(buffer_provider->GetDataTransfer()->CopyTensor(
+        Tensor(uint8, buffer_shape, bytes.data(), OrtMemoryInfo()), device_bytes));
+    Tensor::InitOrtValue(uint8, TensorShape(weight_dims), buffer.get(), allocator->Info(), supplied_weight,
+                         static_cast<ptrdiff_t>(weight_offset));
+    ASSERT_STATUS_OK(options.AddInitializer("shared_expert_weight", &supplied_weight));
+  }
   std::vector<std::unique_ptr<IExecutionProvider>> providers;
   providers.push_back(DefaultCudaExecutionProvider());
   test.Run(options,
@@ -2159,6 +2187,18 @@ TEST(MoETest, QMoETest_CUDA_SharedExpert) {
     for (int64_t rows : {1, 20, 40}) {
       SCOPED_TRACE(testing::Message() << "disable_prepacking=" << disable_prepacking << " rows=" << rows);
       RunCudaSharedExpertTest(rows, disable_prepacking, {64, 2, 32}, {64, 2}, {64, 1});
+    }
+  }
+}
+
+TEST(MoETest, QMoETest_CUDA_SharedExpertMisalignedWeight) {
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "CUDA device with compute capability 8.0 or newer is required.";
+  }
+  for (size_t weight_offset : {size_t{1}, size_t{8}}) {
+    for (int64_t rows : {1, 20, 40}) {
+      SCOPED_TRACE(testing::Message() << "weight_offset=" << weight_offset << " rows=" << rows);
+      RunCudaSharedExpertTest(rows, false, {64, 2, 32}, {64, 2}, {64, 1}, {}, weight_offset);
     }
   }
 }

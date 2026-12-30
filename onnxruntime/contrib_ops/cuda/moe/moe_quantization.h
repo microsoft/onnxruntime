@@ -46,9 +46,12 @@ class QMoE final : public CudaKernel, public MoEBase, public onnxruntime::moe_of
   Status ComputeExperts(OpKernelContext* ctx, bool* shared_expert_done) const;
   // Adds the gated shared expert to the routed output.
   Status AddSharedExpert(OpKernelContext* ctx) const;
-  // Fills shared_expert_scales_ from the initializer [hidden, blocks]. The constructor does this, not PrePack, which a
-  // session can disable. Then Run only reads the scales, also when it is captured or shared by several threads.
-  void PackSharedExpertScales(const Tensor& scales, int hidden, int blocks);
+  // Fills shared_expert_scales_ from the initializer [hidden, blocks], and shared_expert_weight_ if needed. The
+  // constructor does this, not PrePack, which a session can disable. Then Run only reads them, also when it is captured
+  // or shared by several threads.
+  void PackSharedExpert(const Tensor& weight, const Tensor& scales, int hidden, int blocks);
+  // shared_expert_weight at an address that is a multiple of 16.
+  const void* SharedExpertWeight(OpKernelContext* ctx) const;
   Status ComputeInt3(OpKernelContext* ctx) const;
   Status PrePack(const Tensor& tensor, int input_idx, AllocatorPtr alloc,
                  bool& is_packed, PrePackedWeights* prepacked_weights) override;
@@ -346,6 +349,8 @@ class QMoE final : public CudaKernel, public MoEBase, public onnxruntime::moe_of
   mutable std::mutex mGemmProfilerMutex;
   bool has_shared_expert_ = false;
   IAllocatorUniquePtr<void> shared_expert_scales_;  // [shared_inter_size / 32, hidden_size]
+  // Copy of a weight that does not start at a multiple of 16 bytes, which a caller can supply as a CUDA buffer. Else null.
+  IAllocatorUniquePtr<void> shared_expert_weight_;
 
   struct Fp4GemvTuneKey {
     bool is_fp16 = false;

@@ -438,7 +438,7 @@ QMoE::QMoE(const OpKernelInfo& op_kernel_info) : CudaKernel(op_kernel_info), MoE
     ORT_ENFORCE(gate_weight->Shape() == TensorShape({hidden, 1}),
                 "QMoE: shared_expert_gate_weight must have the shape [hidden_size, 1] for shared_expert_weight ",
                 weight_shape, ", but has ", gate_weight->Shape());
-    PackSharedExpertScales(*scales, narrow<int>(hidden), narrow<int>(blocks));
+    PackSharedExpert(*weight, *scales, narrow<int>(hidden), narrow<int>(blocks));
 #else
     ORT_THROW("QMoE: the shared expert inputs require an ONNX Runtime build with onnxruntime_USE_FPA_INTB_GEMM=ON");
 #endif
@@ -1694,19 +1694,28 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
   return Status::OK();
 }
 
-void QMoE::PackSharedExpertScales([[maybe_unused]] const Tensor& scales, [[maybe_unused]] int hidden,
-                                  [[maybe_unused]] int blocks) {
+void QMoE::PackSharedExpert([[maybe_unused]] const Tensor& weight, [[maybe_unused]] const Tensor& scales,
+                            [[maybe_unused]] int hidden, [[maybe_unused]] int blocks) {
 #if USE_FPA_INTB_GEMM
   const ScopedCudaDevice device_scope(GetDeviceId());
   cudaStream_t stream = nullptr;
-  shared_expert_scales_ =
-      IAllocator::MakeUniquePtr<void>(Info().GetAllocator(OrtMemTypeDefault), scales.SizeInBytes(), true);
+  const AllocatorPtr allocator = Info().GetAllocator(OrtMemTypeDefault);
+  shared_expert_scales_ = IAllocator::MakeUniquePtr<void>(allocator, scales.SizeInBytes(), true);
   onnxruntime::llm::kernels::fpA_intB_gemv::launch_transpose_scale_kernel<__nv_bfloat16>(
       stream, static_cast<const __nv_bfloat16*>(scales.DataRaw()),
       static_cast<__nv_bfloat16*>(shared_expert_scales_.get()), hidden, blocks);
   CUDA_CALL_THROW(cudaGetLastError());
+  if (reinterpret_cast<uintptr_t>(weight.DataRaw()) % 16 != 0) {
+    shared_expert_weight_ = IAllocator::MakeUniquePtr<void>(allocator, weight.SizeInBytes(), true);
+    CUDA_CALL_THROW(cudaMemcpyAsync(shared_expert_weight_.get(), weight.DataRaw(), weight.SizeInBytes(),
+                                    cudaMemcpyDeviceToDevice, stream));
+  }
   CUDA_CALL_THROW(cudaStreamSynchronize(stream));
 #endif
+}
+
+const void* QMoE::SharedExpertWeight(OpKernelContext* context) const {
+  return shared_expert_weight_ ? shared_expert_weight_.get() : context->Input<Tensor>(22)->DataRaw();
 }
 
 Status QMoE::AddSharedExpert([[maybe_unused]] OpKernelContext* context) const {
@@ -1728,26 +1737,25 @@ Status QMoE::AddSharedExpert([[maybe_unused]] OpKernelContext* context) const {
                   "QMoE: launching the deferred merge of the routed experts failed.");
   }
   namespace gemv = onnxruntime::llm::kernels::fpA_intB_gemv;
-  const void* weight = context->Input<Tensor>(22)->DataRaw();
+  const void* weight = SharedExpertWeight(context);
   auto shared = GetScratchBuffer<BFloat16>(static_cast<size_t>(rows * hidden), GetComputeStream(context));
   // From SM 8.9, up to 32 rows read the INT8 weights with the tensor core kernels of MatMulNBits, which sum in 32 bits
-  // like cuBLAS. Other rows and devices multiply a dequantized copy in scratch memory.
+  // like cuBLAS. Other rows and devices, and activations that are not aligned, multiply a dequantized copy in scratch
+  // memory.
   gemv::Params params(activation->DataRaw(), nullptr, weight, shared_expert_scales_.get(), nullptr, nullptr,
                       shared.get(), 1.f, static_cast<int>(rows), static_cast<int>(hidden), static_cast<int>(inter), 32,
                       gemv::KernelType::BF16Int8Groupwise);
   params.tensor_core = true;
   params.device_sm = sm_;
   params.device_sm_count = GetDeviceProp().multiProcessorCount;
-  const bool aligned = reinterpret_cast<uintptr_t>(activation->DataRaw()) % 16 == 0 &&
-                       reinterpret_cast<uintptr_t>(weight) % 16 == 0;
-  if (sm_ >= 89 && aligned && rows <= 8) {
+  if (sm_ >= 89 && rows <= 8 && reinterpret_cast<uintptr_t>(activation->DataRaw()) % 16 == 0) {
     gemv::kernel_launcher(80, params, stream);
   } else if (!gemv::LaunchBf16Int8ShortGemm(params, stream)) {
     auto dense_weight = GetScratchBuffer<BFloat16>(static_cast<size_t>(hidden * inter), GetComputeStream(context));
     ORT_RETURN_IF_NOT(gemv::dequantize_int8_interleaved(gemv::KernelType::BF16Int8Groupwise, weight,
                                                         shared_expert_scales_.get(), dense_weight.get(),
                                                         static_cast<int>(hidden), static_cast<int>(inter), 32, stream),
-                      "QMoE: unsupported shape or alignment of shared_expert_weight");
+                      "QMoE: unsupported shape of shared_expert_weight");
     const BFloat16 one = BFloat16(1.0f);
     const BFloat16 zero = BFloat16(0.0f);
     CUBLAS_RETURN_IF_ERROR(cublasGemmHelper(
@@ -3760,7 +3768,7 @@ Status QMoE::ComputeExperts(OpKernelContext* context, bool* shared_expert_done) 
         if (has_shared_expert_ && fused_route_launched && fc2_finalize_pdl && fc2_used_decode) {
           SharedExpertTailParams tail;
           tail.activation = static_cast<const uint16_t*>(context->Input<Tensor>(21)->DataRaw());
-          tail.weight = static_cast<const uint8_t*>(context->Input<Tensor>(22)->DataRaw());
+          tail.weight = static_cast<const uint8_t*>(SharedExpertWeight(context));
           tail.input = static_cast<const uint16_t*>(input->DataRaw());
           tail.scales = static_cast<const uint16_t*>(shared_expert_scales_.get());
           tail.gate_weight = static_cast<const uint16_t*>(context->Input<Tensor>(24)->DataRaw());

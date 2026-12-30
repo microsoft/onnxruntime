@@ -70,6 +70,25 @@ def _expected_routes(lines, row_counts):
     return ["fused" if available and fewest <= rows <= 8 else "separate" for rows in row_counts]
 
 
+def _reproducible_row_counts():
+    """Row counts for which two sessions give the same bits, because the routed experts run the decode kernels. Others,
+    which need not round the same way, take over from 11 rows before SM 8.9 and from 64 rows on SM 12.x."""
+    return (1, 5, 8, 20, 40) if _cuda_compute_capability() >= (8, 9) else (1, 5, 8, 10)
+
+
+def _run_bf16(session, feeds, output_offset):
+    """The bits of the BF16 output of a run that writes it `output_offset` bytes behind an aligned address."""
+    shape = feeds["x_f32"].shape
+    padded = np.zeros(feeds["x_f32"].size + output_offset // 2, np.uint16)
+    buffer = _cuda_value(padded)
+    binding = session.io_binding()
+    for name, value in feeds.items():
+        binding.bind_cpu_input(name, value)
+    binding.bind_output("y", "cuda", 0, _BF16, shape, buffer.data_ptr() + output_offset)
+    session.run_with_iobinding(binding)
+    return _cuda_value_to_numpy(buffer, padded)[output_offset // 2 :].reshape(shape)
+
+
 class _Projection:
     """Random NVFP4 weights [E, N, K] with power-of-two block scales, which E4M3 holds exactly. The global scales are small,
     as in checkpoints: SM 8.9 and 9.0 have a decode kernel that needs this and lets the next kernel overlap it."""
@@ -109,9 +128,11 @@ class _Model:
         empty_slots=False,
         prepacking=True,
         cuda_graph=False,
+        supplied_weight=None,
     ):
         """shared: None, "fused" (the QMoE inputs) or "separate" (the nodes they replace). leading: the dimensions of x in
-        front of the hidden size. empty_slots: name the inputs of the shared expert, but leave them out.
+        front of the hidden size. empty_slots: name the inputs of the shared expert, but leave them out. supplied_weight: an
+        OrtValue that replaces the weight of the shared expert, which is 0 in the model then.
 
         The models with a shared expert have prepacked weights, which the decode kernel that adds it needs."""
         inputs = ["x", "router", "fc1", "fc1_scales", "", "fc2", "fc2_scales", *[""] * 8, "fc1_global", "fc2_global"]
@@ -167,10 +188,9 @@ class _Model:
                 helper.make_tensor_value_info("shared_f32", TensorProto.FLOAT, [*shared_leading, self.inter])
             )
             nodes.insert(0, helper.make_node("Cast", ["shared_f32"], ["shared"], to=_BF16))
+            weight = self.shared_weight if supplied_weight is None else np.zeros_like(self.shared_weight)
             initializers += [
-                helper.make_tensor(
-                    "shared_weight", TensorProto.UINT8, self.shared_weight.shape, self.shared_weight.tobytes(), raw=True
-                ),
+                helper.make_tensor("shared_weight", TensorProto.UINT8, weight.shape, weight.tobytes(), raw=True),
                 _bf16_tensor("shared_scales", self.shared_scales.reshape(-1) if flat_scales else self.shared_scales),
                 _bf16_tensor("gate_weight", self.gate_weight),
             ]
@@ -207,8 +227,17 @@ class _Model:
         model.ir_version = 10
         options = onnxruntime.SessionOptions()
         options.add_session_config_entry("session.disable_prepacking", "0" if prepacking else "1")
+        if supplied_weight is not None:
+            options.add_initializer("shared_weight", supplied_weight)
         provider = ("CUDAExecutionProvider", {"enable_cuda_graph": "1" if cuda_graph else "0"})
         return onnxruntime.InferenceSession(model.SerializeToString(), options, providers=[provider])
+
+    def unaligned_weight(self, session, offset):
+        """The weight of the shared expert, `offset` bytes behind an aligned CUDA address, and the buffer that owns it."""
+        buffer = _cuda_value(np.concatenate([np.zeros(offset, np.uint8), self.shared_weight.reshape(-1)]))
+        binding = session.io_binding()  # only to wrap the pointer in an OrtValue
+        binding.bind_output("y", "cuda", 0, TensorProto.UINT8, self.shared_weight.shape, buffer.data_ptr() + offset)
+        return binding.get_outputs()[0], buffer
 
     def feeds(self, rows, shared=False):
         rng = np.random.default_rng(rows)
@@ -292,24 +321,32 @@ class TestQMoENvfp4Prefill(unittest.TestCase):
             for rows, feeds in prompts.items():
                 with self.subTest(rows=rows):
                     want = wants[rows]
-                    padded = np.zeros(want.size + 4, np.uint16)
-                    buffer = _cuda_value(padded)
-                    binding = session.io_binding()
-                    for name, value in feeds.items():
-                        binding.bind_cpu_input(name, value)
-                    binding.bind_output("y", "cuda", 0, _BF16, want.shape, buffer.data_ptr() + 8)
-                    session.run_with_iobinding(binding)
-                    bits = _cuda_value_to_numpy(buffer, padded)[4:].reshape(want.shape)
-                    got = (bits.astype(np.uint32) << 16).view(np.float32)
+                    got = (_run_bf16(session, feeds, 8).astype(np.uint32) << 16).view(np.float32)
                     np.testing.assert_allclose(got, want, rtol=0, atol=2.0**-7 * np.abs(want).max())
         self.assertEqual(_shared_expert_routes(lines), ["separate"] * len(prompts), lines)
 
     @_needs_shared_expert
+    def test_shared_expert_with_unaligned_weight(self):
+        # The caller can supply the weight as a CUDA buffer, which starts at any byte. It must run the same kernels and give
+        # the same bits as an aligned one, also if the output is not aligned either.
+        prompts = {rows: self.shared_model.feeds(rows, shared=True) for rows in _reproducible_row_counts()}
+        aligned = self.shared_model.session("fused", bf16_output=True)
+        wants = {offset: {rows: _run_bf16(aligned, prompts[rows], offset) for rows in prompts} for offset in (0, 8)}
+        for weight_offset in (1, 8):
+            weight, _buffer = self.shared_model.unaligned_weight(aligned, weight_offset)
+            for output_offset, want in wants.items():
+                with self.subTest(weight_offset=weight_offset, output_offset=output_offset):
+                    with _qmoe_debug_output() as lines:
+                        session = self.shared_model.session("fused", bf16_output=True, supplied_weight=weight)
+                        got = {rows: _run_bf16(session, prompts[rows], output_offset) for rows in prompts}
+                    for rows in prompts:
+                        np.testing.assert_array_equal(got[rows], want[rows], err_msg=f"{rows} rows")
+                    routes = _expected_routes(lines, prompts) if output_offset == 0 else ["separate"] * len(prompts)
+                    self.assertEqual(_shared_expert_routes(lines), routes, lines)
+
+    @_needs_shared_expert
     def test_shared_expert_without_prepacking(self):
-        # The bits are comparable if the routed experts run the decode kernels. Others, which need not round the same way in
-        # both sessions, take over from 11 rows before SM 8.9 and from 64 rows on SM 12.x.
-        row_counts = (1, 5, 8, 20, 40) if _cuda_compute_capability() >= (8, 9) else (1, 5, 8, 10)
-        prompts = {rows: self.shared_model.feeds(rows, shared=True) for rows in row_counts}
+        prompts = {rows: self.shared_model.feeds(rows, shared=True) for rows in _reproducible_row_counts()}
         session = self.shared_model.session("fused")
         wants = {rows: session.run(None, feeds)[0] for rows, feeds in prompts.items()}
         del session

@@ -182,13 +182,17 @@ FP4 e2m1 (both MXFP4 and NVFP4) are symmetric formats with no zero-point.
 
 With these inputs the CUDA kernel adds a gated shared expert to the routed output. It supports BF16
 with INT8 weights of block size 32 and `shared_expert_weight_prepacked=1`. The constructor checks the
-shapes of the constant inputs and transposes the scales, so the node does not need `PrePack` and also
-runs with `session.disable_prepacking=1`. There are two ways to compute the shared expert:
+shapes of the constant inputs, transposes the scales, and copies a weight that does not start at a multiple
+of 16 bytes (possible if the caller supplies it as a CUDA buffer). So the node does not need `PrePack` and
+also runs with `session.disable_prepacking=1`. There are two ways to compute the shared expert:
 
 | Way | When |
 |-----|------|
-| Fused: in the kernel that merges the routed experts ([qmoe_shared_expert.cu](onnxruntime/contrib_ops/cuda/moe/qmoe_shared_expert.cu)) | 1 to 8 rows on SM90+ with a kernel image for SM90+. The routed experts must be `nvfp4` with `weights_prepacked=1`, take the fused decode routing (`ORT_FP4_GEMV_FUSED_ROUTE`, `ORT_FP4_GEMV_PDL`) and run FC2 in a decode kernel. For fewer than 16 expanded rows, such as one row with `k = 8`, that is `MoeGemvFp4DecodeKernel`, which by default needs SM90 and small global scales ([§9b.2](#9b2-fused-gemv-decode-group-16)). Also needs `k <= 8`, `hidden % 32 == 0`, `shared_inter % 64 == 0`, `shared_inter <= 512`, and tensors aligned to 16 bytes. |
-| Separate: after the routed experts | Everything else. On SM89+ up to 32 rows use the INT8 tensor core kernels of `MatMulNBits`. More rows and older devices dequantize the weights to scratch memory and call cuBLAS. |
+| Fused: in the kernel that merges the routed experts ([qmoe_shared_expert.cu](onnxruntime/contrib_ops/cuda/moe/qmoe_shared_expert.cu)) | 1 to 8 rows on SM90+ with a kernel image for SM90+. The routed experts must be `nvfp4` with `weights_prepacked=1`, take the fused decode routing (`ORT_FP4_GEMV_FUSED_ROUTE`, `ORT_FP4_GEMV_PDL`) and run FC2 in a decode kernel. For fewer than 16 expanded rows, such as one row with `k = 8`, that is `MoeGemvFp4DecodeKernel`, which by default needs SM90 and small global scales ([§9b.2](#9b2-fused-gemv-decode-group-16)). Also needs `k <= 8`, `hidden % 32 == 0`, `shared_inter % 64 == 0`, `shared_inter <= 512`, and an input, activation, gate weight and output that start at a multiple of 16 bytes. |
+| Separate: after the routed experts | Everything else. On SM89+ up to 32 rows use the INT8 tensor core kernels of `MatMulNBits`. More rows, older devices, and an activation that does not start at a multiple of 16 bytes dequantize the weights to scratch memory and call cuBLAS. |
+
+The kernels of the routed experts have requirements of their own, with or without a shared expert. For example,
+the NVFP4 decode kernels need an `input` that starts at a multiple of 16 bytes and an `output` at a multiple of 4.
 
 `ORT_ENABLE_QMOE_KERNEL_DEBUG_INFO=1` prints `QMoE SharedExpert=fused` or `QMoE SharedExpert=separate` for
 each run.
