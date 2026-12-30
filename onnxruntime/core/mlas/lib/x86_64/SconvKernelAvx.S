@@ -267,6 +267,7 @@ MlasConvPostProcessFloatAvxFilter\FilterCount\()Output\OutputCount\():
         .hidden MlasConvPostProcessFloatFma3Filter\FilterCount\()Output\OutputCount\()
 #endif
 MlasConvPostProcessFloatFma3Filter\FilterCount\()Output\OutputCount\():
+        CFI_STARTPROC
 
 .if \FilterCount\() > 2
         lea     rbx,[r8+rax*2]              # compute output plus 2 rows
@@ -366,6 +367,7 @@ MlasConvPostProcessFloatFma3Filter\FilterCount\()Output\OutputCount\():
         EmitIfCount2GE \FilterCount\(), 4, \OutputCount\(), 3, "vmovups YMMWORD PTR [rbx+rax+64],ymm11"
         add_immed r8,\OutputCount\()*8*4    # advance output by N nchw8c blocks
         ret
+        CFI_ENDPROC
 
         .endm
 

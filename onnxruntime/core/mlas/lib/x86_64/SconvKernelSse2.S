@@ -253,6 +253,7 @@ Arguments:
         .hidden MlasConvPostProcessFloatSseFilter\FilterCount\()Output\OutputCount\()
 #endif
 MlasConvPostProcessFloatSseFilter\FilterCount\()Output\OutputCount\():
+        CFI_STARTPROC
 
 .if \FilterCount\() > 2
         lea     rbx,[r8+rax*2]              # compute output plus 2 rows
@@ -341,6 +342,7 @@ MlasConvPostProcessFloatSseFilter\FilterCount\()Output\OutputCount\():
         EmitIfCount2GE \FilterCount\(), 4, \OutputCount\(), 1, "movups XMMWORD PTR [rbx+rax+16],xmm7"
         add_immed r8,\OutputCount\()*8*4    # advance output by N nchw8c blocks
         ret
+        CFI_ENDPROC
 
         .endm
 

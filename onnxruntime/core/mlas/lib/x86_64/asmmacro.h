@@ -170,3 +170,50 @@ Arguments:
         .endr
 
         .endm
+
+/*++
+
+Macro Description:
+
+    These macros emit GAS Call Frame Information (CFI) directives on ELF
+    targets so that .eh_frame-based stack unwinders can unwind through MLAS
+    assembly routines. On non-ELF targets they expand to nothing.
+
+--*/
+
+#if defined(__ELF__)
+        .macro CFI_STARTPROC
+        .cfi_startproc
+        .endm
+
+        .macro CFI_ENDPROC
+        .cfi_endproc
+        .endm
+
+        .macro CFI_DEF_CFA_OFFSET Offset
+        .cfi_def_cfa_offset \Offset\()
+        .endm
+
+        .macro CFI_OFFSET Register, Offset
+        .cfi_offset \Register\(), \Offset\()
+        .endm
+
+        .macro CFI_RESTORE Register
+        .cfi_restore \Register\()
+        .endm
+#else
+        .macro CFI_STARTPROC
+        .endm
+
+        .macro CFI_ENDPROC
+        .endm
+
+        .macro CFI_DEF_CFA_OFFSET Offset
+        .endm
+
+        .macro CFI_OFFSET Register, Offset
+        .endm
+
+        .macro CFI_RESTORE Register
+        .endm
+#endif
