@@ -1,12 +1,11 @@
 ---
 name: orchestrated-code-review
 description: |
-  Coordinate high-coverage reviews of large or cross-cutting ONNX Runtime changes using bounded domain specialist
-  subagents, an adversarial integration review, and independent verification of every finding. Requires an agent
-  environment that can launch independent subagents. Use for large PRs, architectural changes, public API plus
-  implementation changes, changes spanning multiple providers, build configurations, or platforms, or when the user
-  requests a lead-plus-specialists, deep, or orchestrated review. Do not use for a small diff whose correctness follows
-  one continuous call path unless the user requests it.
+  Coordinate high-coverage reviews of large ONNX Runtime changes that make substantial changes in several areas, using
+  bounded domain specialist subagents, an adversarial integration review, and independent verification of every
+  finding. Requires an agent environment that can launch independent subagents. Use when the user requests a
+  lead-plus-specialists, deep, or orchestrated review, or agrees to one recommended by the `code-review` skill. Do not
+  use for a change confined to one area, however large, unless the user requests it.
 ---
 
 # Orchestrated ONNX Runtime Code Review
