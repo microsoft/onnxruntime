@@ -2776,6 +2776,48 @@ TEST(TensorProtoDataSizeShapeValidationTest, UnpackInitializerDataRejectsInlineR
   EXPECT_THAT(status.ErrorMessage(), ::testing::HasSubstr("raw_data size"));
 }
 
+TEST(TensorProtoDataSizeShapeValidationTest, UnpackInitializerDataRejectsTypedDataShapeMismatch) {
+  TensorProto tensor_proto;
+  tensor_proto.set_name("typed_data_mismatch");
+  tensor_proto.set_data_type(TensorProto_DataType_INT64);
+  tensor_proto.add_dims(1024);
+  tensor_proto.add_int64_data(1);
+
+  std::vector<uint8_t> unpacked_tensor;
+  auto status = utils::UnpackInitializerData(tensor_proto, std::filesystem::path{}, unpacked_tensor);
+  ASSERT_FALSE(status.IsOK());
+  EXPECT_THAT(status.ErrorMessage(), ::testing::HasSubstr("data field count (1)"));
+}
+
+TEST(TensorProtoDataSizeShapeValidationTest, UnpackInitializerDataRejectsNegativeDimSubByteTensor) {
+  TensorProto tensor_proto;
+  tensor_proto.set_name("int4_negative_dim");
+  tensor_proto.set_data_type(TensorProto_DataType_INT4);
+  tensor_proto.add_dims(-1);
+  tensor_proto.add_int32_data(0);
+
+  std::vector<uint8_t> unpacked_tensor;
+  auto status = utils::UnpackInitializerData(tensor_proto, std::filesystem::path{}, unpacked_tensor);
+  ASSERT_FALSE(status.IsOK());
+  EXPECT_THAT(status.ErrorMessage(), ::testing::HasSubstr("negative dimensions"));
+}
+
+TEST(TensorProtoDataSizeShapeValidationTest, UnpackInitializerDataAcceptsMatchingTypedData) {
+  TensorProto tensor_proto;
+  tensor_proto.set_name("typed_data_match");
+  tensor_proto.set_data_type(TensorProto_DataType_INT64);
+  tensor_proto.add_dims(2);
+  tensor_proto.add_int64_data(3);
+  tensor_proto.add_int64_data(4);
+
+  std::vector<uint8_t> unpacked_tensor;
+  ASSERT_STATUS_OK(utils::UnpackInitializerData(tensor_proto, std::filesystem::path{}, unpacked_tensor));
+  ASSERT_EQ(unpacked_tensor.size(), 2 * sizeof(int64_t));
+  const auto* values = reinterpret_cast<const int64_t*>(unpacked_tensor.data());
+  EXPECT_EQ(values[0], 3);
+  EXPECT_EQ(values[1], 4);
+}
+
 #if defined(ENABLE_D3D12_FILE_LOADING) && !defined(ORT_MINIMAL_BUILD)
 TEST(TensorProtoDataSizeShapeValidationTest, RegisterExternalDataLoadCandidateCachesValidatedPath) {
   class RecordingExternalDataLoader final : public IExternalDataLoader {

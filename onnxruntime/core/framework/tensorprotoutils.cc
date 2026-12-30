@@ -3533,7 +3533,7 @@ Status UnpackComplexInitializerData(const ONNX_NAMESPACE::TensorProto& initializ
       element_count = tensor_byte_size / sizeof(ELEMENT_TYPE);                                                       \
     } else {                                                                                                         \
       element_count = initializer.DATA_SIZE();                                                                       \
-      tensor_byte_size = element_count * sizeof(ELEMENT_TYPE);                                                       \
+      tensor_byte_size = SafeInt<size_t>(element_count) * sizeof(ELEMENT_TYPE);                                      \
     }                                                                                                                \
     unpacked_tensor.resize(tensor_byte_size);                                                                        \
     return onnxruntime::utils::UnpackTensor(initializer,                                                             \
@@ -3579,9 +3579,9 @@ Status UnpackInitializerData(const onnx::TensorProto& initializer,
     return Status::OK();
   }
 
-  if (HasRawData(initializer)) {
-    ORT_RETURN_IF_ERROR(ValidateEmbeddedTensorProtoDataSizeAndShape(initializer));
-  }
+  // Check the declared shape against the embedded data (raw or typed fields) so callers can rely on the
+  // unpacked buffer holding every element described by initializer.dims().
+  ORT_RETURN_IF_ERROR(ValidateEmbeddedTensorProtoDataSizeAndShape(initializer));
 
   switch (initializer.data_type()) {
     CASE_UNPACK(FLOAT, float, float_data_size);

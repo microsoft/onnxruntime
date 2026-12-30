@@ -99,7 +99,8 @@ bool ReshapeOpBuilder::IsOpSupportedImpl(const GraphViewer& graph_viewer,
   NodeAttrHelper helper(node);
   const bool allow_zero = helper.Get("allowzero", 0) == 1;
   if (allow_zero && !perm_dims.empty()) {
-    for (int64_t i = 0; i < perm_dims[0]; i++) {
+    const size_t new_shape_size = unpacked_tensor.size() / sizeof(int64_t);
+    for (size_t i = 0; i < new_shape_size; i++) {
       if (raw_new_shape[i] == 0) {
         LOGS_DEFAULT(VERBOSE) << "Reshape doesn't support 0 reshape dimension when allowzero is enabled";
         return false;
