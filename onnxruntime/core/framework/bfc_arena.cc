@@ -95,7 +95,7 @@ BFCArena::Chunk* BFCArena::ChunkFromHandle(ChunkHandle h) {
   return &(chunks_[h]);
 }
 
-Status BFCArena::Extend(size_t rounded_bytes) {
+Status BFCArena::Extend(size_t rounded_bytes, ArenaExtendStrategy arena_extend_strategy) {
   size_t available_bytes = memory_limit_ - static_cast<size_t>(stats_.total_allocated_bytes);
   // Rounds available_bytes down to the nearest multiple of kMinAllocationSize.
   available_bytes = (available_bytes / kMinAllocationSize) * kMinAllocationSize;
@@ -129,9 +129,9 @@ Status BFCArena::Extend(size_t rounded_bytes) {
     return new_mem;
   };
 
-  auto get_extend_bytes = [this, available_bytes](const size_t bytes) -> size_t {
+  auto get_extend_bytes = [this, available_bytes, arena_extend_strategy](const size_t bytes) -> size_t {
     size_t extend_bytes = 0;
-    if (arena_extend_strategy_ == ArenaExtendStrategy::kNextPowerOfTwo) {
+    if (arena_extend_strategy == ArenaExtendStrategy::kNextPowerOfTwo) {
       // If curr_region_allocation_bytes_ is not enough to satisfy the
       // allocation, keep multiplying by a power of two until that is
       // sufficient.
@@ -146,20 +146,20 @@ Status BFCArena::Extend(size_t rounded_bytes) {
       // we allocated the same number of bytes as the current region
       // the 2x is to double the minimum size of the next amount we'll allocate
       if (!increased_allocation) {
-        if (arena_extend_strategy_ == ArenaExtendStrategy::kNextPowerOfTwo &&
+        if (arena_extend_strategy == ArenaExtendStrategy::kNextPowerOfTwo &&
             curr_region_allocation_bytes_ * 2 < max_power_of_two_extend_bytes_) {
           curr_region_allocation_bytes_ *= 2;
         } else {
           curr_region_allocation_bytes_ = max_power_of_two_extend_bytes_;
         }
       }
-    } else if (arena_extend_strategy_ == ArenaExtendStrategy::kSameAsRequested) {
+    } else if (arena_extend_strategy == ArenaExtendStrategy::kSameAsRequested) {
       // BFC Arena could cause internal and external fragmentation. But, running training with
       // big batch size will be very sensitive to fragmentation. So, to avoid fragmentation,
       // just extend arena with actual requested size.
       extend_bytes = bytes;
     } else {
-      ORT_THROW("Incorrect arena extend strategy.", static_cast<int32_t>(arena_extend_strategy_));
+      ORT_THROW("Incorrect arena extend strategy.", static_cast<int32_t>(arena_extend_strategy));
     }
 
     return extend_bytes;
@@ -269,7 +269,7 @@ size_t BFCArena::RoundedBytes(size_t bytes) {
 }
 
 void* BFCArena::Alloc(size_t size) {
-  return AllocateRawInternal(size, false, nullptr);
+  return AllocateRawInternal(size, false, nullptr, false);
 }
 
 void* BFCArena::Reserve(size_t size) {
@@ -311,7 +311,7 @@ size_t BFCArena::AllocatedSize(const void* ptr) {
 
 void* BFCArena::AllocateRawInternal(size_t num_bytes,
                                     bool dump_log_on_failure,
-                                    Stream* stream) {
+                                    Stream* stream, bool shrink_before_extend) {
   if (num_bytes == 0) {
     return nullptr;
   }
@@ -336,7 +336,16 @@ void* BFCArena::AllocateRawInternal(size_t num_bytes,
                      << ". bin_num:" << bin_num << " (requested) num_bytes: " << num_bytes << " (actual) rounded_bytes:" << rounded_bytes;
 
   // Try to extend
-  auto status = Extend(rounded_bytes);
+  const bool do_shrink_and_exact_extend =
+      shrink_before_extend && auto_shrink_enabled_.load(std::memory_order_acquire);
+  if (do_shrink_and_exact_extend) {
+    auto shrink_status = ShrinkNoLock();
+    if (!shrink_status.IsOK()) {
+      ORT_THROW(shrink_status.ErrorMessage());
+    }
+  }
+  auto status =
+      Extend(rounded_bytes, do_shrink_and_exact_extend ? ArenaExtendStrategy::kSameAsRequested : arena_extend_strategy_);
   if (status.IsOK()) {
     chunk = FindChunkPtr(bin_num, rounded_bytes, num_bytes, stream);
     if (chunk != nullptr) {
@@ -489,8 +498,7 @@ void BFCArena::Free(void* p) {
   }
 }
 
-Status BFCArena::Shrink() {
-  std::lock_guard<std::mutex> lock(lock_);
+Status BFCArena::ShrinkNoLock() {
   auto num_regions = region_manager_.regions().size();
   std::vector<void*> region_ptrs;
   std::vector<size_t> region_sizes;
@@ -505,14 +513,15 @@ Status BFCArena::Shrink() {
   }
 
   size_t i = 0;
+  bool some_region_shrunk = false;
   for (void* region_ptr : region_ptrs) {
     bool deallocate_region = true;
     ChunkHandle region_begin_chunk = region_manager_.get_handle(region_ptr);
     ChunkHandle h = region_begin_chunk;
     while (h != kInvalidChunkHandle) {
       const Chunk* c = ChunkFromHandle(h);
-      if (c->in_use()) {
-        // at-least one used chunk found in the allocation region -
+      if (c->in_use() || (c->stream != nullptr)) {
+        // at-least one used stream associated chunk found in the allocation region -
         // so we cannot deallocate it
         deallocate_region = false;
         break;
@@ -521,6 +530,7 @@ Status BFCArena::Shrink() {
     }
 
     if (deallocate_region) {
+      some_region_shrunk = true;
       auto shrink_size = region_sizes[i];
       stats_.num_arena_shrinkages += 1;
       stats_.total_allocated_bytes -= shrink_size;
@@ -549,9 +559,18 @@ Status BFCArena::Shrink() {
 
   // Will affect how the arena grows if the arena extend strategy is kNextPowerOfTwo
   // In case the extend strategy is kSameAsRequested, the arena growth is exactly the size of the memory request itself
-  curr_region_allocation_bytes_ = initial_growth_chunk_size_bytes_;
+  if (some_region_shrunk) {
+    curr_region_allocation_bytes_ = initial_growth_chunk_size_bytes_;
+  }
 
   return Status::OK();
+}
+
+Status BFCArena::Shrink() {
+  std::lock_guard<std::mutex> lock(lock_);
+  auto status = ShrinkNoLock();
+  curr_region_allocation_bytes_ = initial_growth_chunk_size_bytes_;
+  return status;
 }
 
 void BFCArena::DeallocateRawInternal(void* ptr) {
@@ -848,7 +867,7 @@ StreamAwareBFCArena::StreamAwareBFCArena(std::unique_ptr<IAllocator> resource_al
 }
 
 void* StreamAwareBFCArena::AllocOnStream(size_t size, Stream* current_stream) {
-  return AllocateRawInternal(size, false, current_stream);
+  return AllocateRawInternal(size, false, current_stream, false);
 }
 
 void StreamAwareBFCArena::ReleaseStreamBuffers(Stream* stream) {

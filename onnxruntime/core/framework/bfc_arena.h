@@ -16,6 +16,7 @@ limitations under the License.
 
 #pragma once
 #include <array>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -95,10 +96,18 @@ class BFCArena : public IArena {
   // and the allocation request.
   Status Shrink() override;
 
+  void* AllocShrinkBeforeExtend(size_t size, Stream* /*stream*/) override {
+    return AllocateRawInternal(size, false, nullptr, true);
+  }
+
+  void DisableAutoShrink() override {
+    auto_shrink_enabled_.store(false, std::memory_order_release);
+  }
+
  protected:
   void* AllocateRawInternal(size_t num_bytes,
                             bool dump_log_on_failure,
-                            Stream* stream);
+                            Stream* stream, bool shrink_before_extend);
 
 #ifdef ORT_ENABLE_STREAM
   // for any chunk that associated with target stream, reset it to default (nullptr in stream, sync id 0)
@@ -107,6 +116,7 @@ class BFCArena : public IArena {
 #endif
 
  private:
+  Status ShrinkNoLock();
   void DeallocateRawInternal(void* ptr);
 
   // A ChunkHandle is an index into the chunks_ vector in BFCAllocator
@@ -353,7 +363,7 @@ class BFCArena : public IArena {
 
   // Try to add a new memory region that can satisfy an allocation of
   // 'rounded_bytes' bytes.
-  Status Extend(size_t rounded_bytes);
+  Status Extend(size_t rounded_bytes, ArenaExtendStrategy arena_extend_strategy);
 
   // Returns an underlying allocated chunk of size
   // 'rounded_bytes'.
@@ -498,6 +508,10 @@ class BFCArena : public IArena {
   // is to be considered for shrinkage or not.
   bool consider_first_allocation_region_for_shrinkage_;
 
+  // Set to false when this arena is used by any graph-capture-enabled session so automatic
+  // shrinking cannot free regions still referenced by captured device graphs.
+  std::atomic<bool> auto_shrink_enabled_{true};
+
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(BFCArena);
 };
 
@@ -518,6 +532,10 @@ class StreamAwareBFCArena : public BFCArena {
   void* AllocOnStream(size_t size, Stream* current_stream_id) override;
 
   void ReleaseStreamBuffers(Stream* stream) override;
+
+  void* AllocShrinkBeforeExtend(size_t size, Stream* stream) override {
+    return AllocateRawInternal(size, false, stream, true);
+  }
 };
 #endif
 #ifdef __GNUC__

@@ -2586,6 +2586,21 @@ Status SessionState::FinalizeSessionStateImpl(const std::basic_string<PATH_CHAR_
   }
 #endif
 
+  // Captured graphs (e.g., CUDA/DML/WebGPU graphs) bake raw pointers into arena regions
+  // across runs. Disable automatic shrinking on any arena used by a graph-capture-enabled
+  // session (including shared environment allocators) so regions referenced by captured
+  // graphs cannot be reclaimed before graph destruction.
+  for (const auto& ep : GetExecutionProviders()) {
+    if (ep->IsGraphCaptureEnabled()) {
+      for (const auto& entry : *allocators_) {
+        if (auto* arena = entry.second->AsArena()) {
+          arena->DisableAutoShrink();
+        }
+      }
+      break;
+    }
+  }
+
   SubgraphsKernelCreateInfoMaps subgraphs_kernel_create_info_maps;
   AccumulateAllNestedSubgraphsInfo(*this, "", 0, subgraphs_kernel_create_info_maps);
 
