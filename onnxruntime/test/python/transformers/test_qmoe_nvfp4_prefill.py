@@ -5,14 +5,18 @@
 """NVFP4 QMoE on CUDA with a Qwen4 expert geometry: decode windows and prompts against a NumPy reference, and the shared
 expert inputs against the MatMulNBits and GatedAdd they replace. Needs no PyTorch."""
 
+import contextlib
 import functools
 import os
+import sys
+import tempfile
 import unittest
 import unittest.mock
 
 import numpy as np
 from onnx import TensorProto, helper
 from test_gated_delta_net_mixer import _cuda_value, _cuda_value_to_numpy, _has_cuda, _round_bf16
+from test_gguf_packed_ops import _cuda_compute_capability
 
 import onnxruntime
 
@@ -30,17 +34,53 @@ def _bf16_tensor(name, value):
     return helper.make_tensor(name, _BF16, value.shape, bits.tobytes(), raw=True)
 
 
+@contextlib.contextmanager
+def _qmoe_debug_output():
+    """Sessions created in this context report the kernels they run. Yields a list that gets the printed lines at the end."""
+    lines = []
+    sys.stdout.flush()
+    stdout = os.dup(1)
+    debug = unittest.mock.patch.dict(os.environ, {"ORT_ENABLE_QMOE_KERNEL_DEBUG_INFO": "1"})
+    with debug, tempfile.TemporaryFile() as file:
+        os.dup2(file.fileno(), 1)
+        try:
+            yield lines
+        finally:
+            sys.stdout.flush()
+            os.dup2(stdout, 1)
+            os.close(stdout)
+        file.seek(0)
+        lines += file.read().decode(errors="replace").splitlines()
+
+
+def _shared_expert_routes(lines):
+    """How the reported runs computed the shared expert: "fused" with the routed experts, or "separate"."""
+    return [line.partition("=")[2] for line in lines if line.startswith("QMoE SharedExpert=")]
+
+
+def _expected_routes(lines, row_counts):
+    """The routes that the device and the build must take. The fused kernel needs SM 9.0 and a build with code for it, and
+    takes up to 8 rows. It follows a decode kernel for FC2, which only SM 9.0 uses for a single row by default."""
+    images = {line.split()[2] for line in lines if line.startswith("QMoE NVFP4 DecodeImageAvailable=")}
+    assert len(images) == 1, lines
+    capability = _cuda_compute_capability()
+    available = images == {"DecodeImageAvailable=1"} and capability >= (9, 0)
+    fewest = 1 if capability == (9, 0) else 2
+    return ["fused" if available and fewest <= rows <= 8 else "separate" for rows in row_counts]
+
+
 class _Projection:
-    """Random NVFP4 weights [E, N, K] with power-of-two block scales, which E4M3 holds exactly."""
+    """Random NVFP4 weights [E, N, K] with power-of-two block scales, which E4M3 holds exactly. The global scales are small,
+    as in checkpoints: SM 8.9 and 9.0 have a decode kernel that needs this and lets the next kernel overlap it."""
 
     def __init__(self, rng, experts, n, k):
         codes = rng.integers(0, 16, (experts, n, k), dtype=np.uint8)
-        exponents = rng.integers(5, 8, (experts, n, k // 16), dtype=np.uint8)
+        exponents = rng.integers(11, 14, (experts, n, k // 16), dtype=np.uint8)
         columns = codes.transpose(0, 2, 1)
         self.packed = (columns[..., 1::2] << 4) | columns[..., 0::2]
         self.prepacked = ((codes[..., 1::2] << 4) | codes[..., 0::2]).reshape(self.packed.shape)
         self.block_scales = exponents << 3
-        self.global_scale = rng.uniform(0.5, 2.0, experts).astype(np.float32) / np.float32(4 * np.sqrt(k))
+        self.global_scale = rng.uniform(0.5, 2.0, experts).astype(np.float32) / np.float32(256 * np.sqrt(k))
         self.codes = codes
         self.scales = np.exp2(exponents.astype(np.float32) - 7) * self.global_scale[:, None, None]
 
@@ -216,7 +256,10 @@ class TestQMoENvfp4Prefill(unittest.TestCase):
             names = [value.name for value in session.get_inputs()]
             return {rows: session.run(None, {k: feeds[k] for k in names})[0] for rows, feeds in prompts.items()}
 
-        fused, separate, experts_only = outputs("fused"), outputs("separate"), outputs(None)
+        with _qmoe_debug_output() as lines:
+            fused = outputs("fused")
+        self.assertEqual(_shared_expert_routes(lines), _expected_routes(lines, prompts), lines)
+        separate, experts_only = outputs("separate"), outputs(None)
         for rows, want in separate.items():
             with self.subTest(rows=rows):
                 self.assertGreater(np.linalg.norm(want - experts_only[rows]), 0.05 * np.linalg.norm(want))
@@ -231,20 +274,22 @@ class TestQMoENvfp4Prefill(unittest.TestCase):
         separate = self.shared_model.session("separate")
         wants = {rows: separate.run(None, feeds)[0] for rows, feeds in prompts.items()}
         del separate
-        session = self.shared_model.session("fused", bf16_output=True)
-        for rows, feeds in prompts.items():
-            with self.subTest(rows=rows):
-                want = wants[rows]
-                padded = np.zeros(want.size + 4, np.uint16)
-                buffer = _cuda_value(padded)
-                binding = session.io_binding()
-                for name, value in feeds.items():
-                    binding.bind_cpu_input(name, value)
-                binding.bind_output("y", "cuda", 0, _BF16, want.shape, buffer.data_ptr() + 8)
-                session.run_with_iobinding(binding)
-                bits = _cuda_value_to_numpy(buffer, padded)[4:].reshape(want.shape)
-                got = (bits.astype(np.uint32) << 16).view(np.float32)
-                np.testing.assert_allclose(got, want, rtol=0, atol=2.0**-7 * np.abs(want).max())
+        with _qmoe_debug_output() as lines:
+            session = self.shared_model.session("fused", bf16_output=True)
+            for rows, feeds in prompts.items():
+                with self.subTest(rows=rows):
+                    want = wants[rows]
+                    padded = np.zeros(want.size + 4, np.uint16)
+                    buffer = _cuda_value(padded)
+                    binding = session.io_binding()
+                    for name, value in feeds.items():
+                        binding.bind_cpu_input(name, value)
+                    binding.bind_output("y", "cuda", 0, _BF16, want.shape, buffer.data_ptr() + 8)
+                    session.run_with_iobinding(binding)
+                    bits = _cuda_value_to_numpy(buffer, padded)[4:].reshape(want.shape)
+                    got = (bits.astype(np.uint32) << 16).view(np.float32)
+                    np.testing.assert_allclose(got, want, rtol=0, atol=2.0**-7 * np.abs(want).max())
+        self.assertEqual(_shared_expert_routes(lines), ["separate"] * len(prompts), lines)
 
     @_needs_shared_expert
     def test_shared_expert_with_flat_scales(self):

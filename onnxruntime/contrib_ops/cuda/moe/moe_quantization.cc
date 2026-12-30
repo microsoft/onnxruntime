@@ -1648,7 +1648,12 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
   }
   bool shared_expert_done = false;
   ORT_RETURN_IF_ERROR(ComputeExperts(context, &shared_expert_done));
-  return has_shared_expert_ && !shared_expert_done ? AddSharedExpert(context) : Status::OK();
+  if (!has_shared_expert_) return Status::OK();
+  if (!shared_expert_done) ORT_RETURN_IF_ERROR(AddSharedExpert(context));
+  if (enable_kernel_debug_info_) {
+    std::cout << "QMoE SharedExpert=" << (shared_expert_done ? "fused" : "separate") << std::endl;
+  }
+  return Status::OK();
 }
 
 Status QMoE::AddSharedExpert([[maybe_unused]] OpKernelContext* context) const {
