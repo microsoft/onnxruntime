@@ -11,7 +11,14 @@ GatedDeltaNet's warp kernel, which sums the rows of a state column in another or
 match within rounding errors and everything else is bit-identical. A float64 NumPy reference checks the composition.
 """
 
+import ctypes
+import os
+import re
+import sys
+import tempfile
 import unittest
+from contextlib import contextmanager
+from unittest import mock
 
 import numpy as np
 from onnx import TensorProto, helper
@@ -23,6 +30,21 @@ _CUDA = "CUDAExecutionProvider"
 
 def _has_cuda() -> bool:
     return _CUDA in onnxruntime.get_available_providers()
+
+
+def _cuda_sm() -> int:
+    """Ten times the compute capability of device 0, for example 120, from the driver."""
+    try:
+        driver = ctypes.CDLL("nvcuda.dll" if os.name == "nt" else "libcuda.so.1")
+    except OSError:
+        return 0
+    device, major, minor = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+    if driver.cuInit(0) != 0 or driver.cuDeviceGet(ctypes.byref(device), 0) != 0:
+        return 0
+    for value, attribute in ((major, 75), (minor, 76)):  # CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, _MINOR
+        if driver.cuDeviceGetAttribute(ctypes.byref(value), attribute, device) != 0:
+            return 0
+    return 10 * major.value + minor.value
 
 
 def _round_bf16(x: np.ndarray) -> np.ndarray:
@@ -462,6 +484,30 @@ def _numpy_reference(geo, feeds, elem_type, transpose, activation, scale=None):
     return normed.reshape(batch, seq_len, geo.value_width), state
 
 
+@contextmanager
+def _logged_routes():
+    """Yields a list that receives, when the context ends, the recurrence engine of each GatedDeltaNetMixer run in it and
+    whether that engine read the "packed" convolution output or an "unpacked" copy. This is taken from the verbose log,
+    because the results of all routes match."""
+    if any(d.ep_name == _CUDA for d in onnxruntime.get_ep_devices()):
+        raise unittest.SkipTest("the CUDA plugin EP keeps the log severity from its registration")
+    routes = []
+    sys.stderr.flush()
+    stderr = os.dup(2)
+    with tempfile.TemporaryFile() as log:
+        os.dup2(log.fileno(), 2)  # the native logger does not write to sys.stderr
+        onnxruntime.set_default_logger_severity(0)
+        try:
+            yield routes
+        finally:
+            onnxruntime.set_default_logger_severity(2)
+            os.dup2(stderr, 2)
+            os.close(stderr)
+            log.seek(0)
+            text = log.read().decode(errors="replace")
+            routes += re.findall(r"GatedDeltaNetMixer: using the (\w+) engine on (\w+) query, key and value", text)
+
+
 @unittest.skipUnless(_has_cuda(), "CUDA execution provider is not available")
 class TestGatedDeltaNetMixer(unittest.TestCase):
     def _sessions(self, *args):
@@ -592,6 +638,24 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
             self._compare(_Geometry(2, 4), 1, 6, TensorProto.FLOAT, 7, False, "sigmoid", with_bias=False)
         with self.subTest(case="state length 3"):
             self._compare(_Geometry(2, 4, state_length=3), 1, 2, TensorProto.BFLOAT16, 7, True, "sigmoid", False)
+
+    def test_long_bf16_prompt_selects_the_engine(self):
+        # SM 9.x takes the split engine only for its register-resident kernels, and must stay on the fused engine when
+        # they cannot run. SM 8.9 and 12.0 split with the generic kernels, too. No route may copy query, key and value.
+        sm = _cuda_sm()
+        if sm < 80:
+            self.skipTest("the chunked engines need an SM 8.0 device")
+        always_splits = sm in (89, 120)
+        geo = _Geometry(2, 6)
+        for reg16_prefill, splits in (("1", always_splits or sm // 10 == 9), ("0", always_splits)):
+            with self.subTest(reg16_prefill=reg16_prefill):
+                env = {"ORT_GDN_PLAN": "", "ORT_GDN_BF16_PRECISION": "bf16", "ORT_GDN_REG16_PREFILL": reg16_prefill}
+                with mock.patch.dict(os.environ, env), _logged_routes() as routes:
+                    feeds, got = self._compare(geo, 1, 1024, TensorProto.BFLOAT16, 0, True, "sigmoid", with_bias=False)
+                self.assertEqual(routes, [("chunked_split" if splits else "chunked", "packed")])
+                output, state = _numpy_reference(geo, feeds, TensorProto.BFLOAT16, True, "sigmoid")
+                np.testing.assert_allclose(got["output_f32"], output, rtol=2e-2, atol=2e-2)
+                np.testing.assert_allclose(got["present_recurrent_state"], state, rtol=0, atol=2e-3)
 
     def test_conv_state_bound_to_one_buffer(self):
         # A caller may bind one buffer to past_conv_state and present_conv_state, as GenAI does for its states.
