@@ -534,6 +534,14 @@ TEST(GemmTacticCacheTest, SelectionVersionMismatchRejected) {
   ASSERT_TRUE(reloaded.Load().IsOK());
   EXPECT_FALSE(reloaded.Get(key, 1).has_value());
 
+  // Saving new tactics replaces the rejected file and keeps none of its rows.
+  reloaded.Put(key, 64, MakeSm90Config());
+  ASSERT_TRUE(reloaded.Flush().IsOK());
+  gc::MatMulNBitsTacticCache replaced(file, sig);
+  ASSERT_TRUE(replaced.Load().IsOK());
+  EXPECT_TRUE(replaced.Get(key, 64).has_value());
+  EXPECT_FALSE(replaced.Get(key, 1).has_value());
+
   CleanUp(file);
 }
 
