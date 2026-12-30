@@ -1331,6 +1331,42 @@ TEST(AttentionTest, Attention4DAttnIsCausalBasic) {
   );
 }
 
+// The scores of a causal attention are computed in blocks of rows.
+TEST(AttentionTest, Attention4DAttnIsCausalLongSequence) {
+  constexpr int q_num_heads = 2, length = 130, past_length = 3, head_size = 3;
+  RandomValueGenerator random{1};
+  const auto q = random.Uniform<float>(std::vector<int64_t>{q_num_heads, length, head_size}, -1.0f, 1.0f);
+  const auto k = random.Uniform<float>(std::vector<int64_t>{past_length + length, head_size}, -1.0f, 1.0f);
+  const auto v = random.Uniform<float>(std::vector<int64_t>{past_length + length, head_size}, -1.0f, 1.0f);
+  std::vector<float> y(q.size());
+  for (int row = 0; row < q_num_heads * length; ++row) {
+    std::vector<double> sum(head_size);
+    double weight_sum = 0;
+    for (int key = 0; key <= past_length + row % length; ++key) {
+      double score = 0;
+      for (int h = 0; h < head_size; ++h) {
+        score += q[row * head_size + h] * k[key * head_size + h];
+      }
+      const double weight = std::exp(score / std::sqrt(head_size));
+      weight_sum += weight;
+      for (int h = 0; h < head_size; ++h) {
+        sum[h] += weight * v[key * head_size + h];
+      }
+    }
+    for (int h = 0; h < head_size; ++h) {
+      y[row * head_size + h] = static_cast<float>(sum[h] / weight_sum);
+    }
+  }
+
+  constexpr int past_size = past_length * head_size;
+  RunTest4D(1, q_num_heads, length, head_size, length, 1, head_size, past_length,
+            q, {k.begin() + past_size, k.end()}, {v.begin() + past_size, v.end()}, {}, {},
+            {k.begin(), k.begin() + past_size}, {v.begin(), v.begin() + past_size},
+            1, -1, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::quiet_NaN(), -1, TensorType::kFloat,
+            y, k, v, {},
+            false, true, true);
+}
+
 TEST(AttentionTest, Attention4DAttnIsCausalBasicFloat16) {
   int batch_size = 2;            // Q.shape[0]
   int q_num_heads = 1;           // Q.shape[1]

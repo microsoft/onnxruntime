@@ -61,6 +61,7 @@ class AttentionBase : public OpKernel {
                                const T* past_value,        // past value only (if not using past state)
                                T* present_value,           // present value only (if not using present state)
                                bool transpose_output,      // whether to transpose the output from BxNxSxH to BxSxNxH
+                               bool causal_blocks,         // whether only the visible keys have a score
                                concurrency::ThreadPool* tp) const;
 
   void ComputeAttentionProbs(T* attention_probs,                                       // output buffer with size BxNxSxT

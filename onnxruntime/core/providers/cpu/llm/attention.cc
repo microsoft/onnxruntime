@@ -294,6 +294,18 @@ Status Attention<T>::Compute(OpKernelContext* context) const {
   );
 }
 
+// Rows of a causal attention score that are computed at once.
+constexpr int kCausalBlockRows = 64;
+
+// Without a mask or an output of the scores, the keys after the last visible key of each block of rows are not needed.
+template <typename T>
+static bool UseCausalBlocks(const attention_helper::AttentionParameters& parameters,
+                            bool has_mask, bool has_output_qk) {
+  return std::is_same_v<T, float> && parameters.is_causal && parameters.q_sequence_length > 1 &&
+         parameters.kv_sequence_length >= parameters.q_sequence_length && !has_mask && !has_output_qk &&
+         !parameters.has_nonpad_kv_seqlen && parameters.softcap <= 0.0f;
+}
+
 template <typename T>
 void AttentionBase<T>::ComputeAttentionProbs(T* attention_probs,                     // output buffer with size BxNxSxT
                                              const T* Q,                             // Q data. Its size is BxNxSxH
@@ -360,7 +372,8 @@ void AttentionBase<T>::ComputeAttentionProbs(T* attention_probs,                
   // (bottom-right) and per-batch, so it cannot be baked into the batch-shared mask
   // buffer here; it is applied per-batch in the main loop below. Skip the top-left
   // overlay in that case (see ONNX opset-24 / onnx#8068).
-  const bool shared_causal_overlay = causal && !parameters.has_nonpad_kv_seqlen;
+  const bool causal_blocks = UseCausalBlocks<T>(parameters, mask_index != nullptr, output_qk != nullptr);
+  const bool shared_causal_overlay = causal && !parameters.has_nonpad_kv_seqlen && !causal_blocks;
   if (mask_index == nullptr) {
     // No external mask: allocate only if a batch-shared causal overlay is needed.
     if (shared_causal_overlay) {
@@ -504,6 +517,23 @@ void AttentionBase<T>::ComputeAttentionProbs(T* attention_probs,                
       int k_ldb = transposed_k
                       ? parameters.head_size * parameters.kv_num_heads
                       : parameters.head_size;
+
+      if (causal_blocks) {
+        for (int row = 0; row < parameters.q_sequence_length; row += kCausalBlockRows) {
+          const int rows = std::min(kCausalBlockRows, parameters.q_sequence_length - row);
+          const int keys = parameters.past_sequence_length + row + rows;
+          T* block = output + static_cast<ptrdiff_t>(row) * parameters.total_sequence_length;
+          AttentionGemm(CblasNoTrans, CblasTrans, rows, keys, parameters.head_size,
+                        alpha, q_ptr + static_cast<ptrdiff_t>(row) * q_lda, q_lda, k_ptr, k_ldb,
+                        0.0f, block, parameters.total_sequence_length, &mlas_backend_kernel_selector_config_);
+          for (int s = 0; s < rows; ++s, block += parameters.total_sequence_length) {
+            const int visible_keys = parameters.past_sequence_length + row + s + 1;
+            ComputeAttentionSoftmaxInplace(block, 1, visible_keys, nullptr, allocator);
+            std::fill(block + visible_keys, block + keys, T{});
+          }
+        }
+        continue;
+      }
 
       AttentionGemm(CblasNoTrans, CblasTrans,
                     parameters.q_sequence_length, parameters.total_sequence_length, parameters.head_size,
@@ -712,6 +742,7 @@ void AttentionBase<T>::ComputeVxAttentionScore(T* output,                  // bu
                                                const T* past_value,        // past value only (if not using past state)
                                                T* present_value,           // present value only (if not using present state)
                                                bool transpose_output,      // whether to transpose the output (0, 2, 1, 3)
+                                               bool causal_blocks,         // whether only the visible keys have a score
                                                ThreadPool* tp) const {
   ORT_ENFORCE(!((past_value != nullptr) && (present_value == nullptr)),
               "The implementation does not support past_value provided and present_value being null.");
@@ -792,11 +823,17 @@ void AttentionBase<T>::ComputeVxAttentionScore(T* output,                  // bu
             gemm_ldc = v_head_size;
           }
 
-          AttentionGemm(CblasNoTrans, CblasNoTrans,
-                        sequence_length, v_head_size, total_sequence_length,
-                        1.0f, attention_probs + attention_probs_offset, total_sequence_length,
-                        gemm_B, gemm_ldb, 0.0f, gemm_C, gemm_ldc,
-                        &mlas_backend_kernel_selector_config_);
+          const T* probs = attention_probs + attention_probs_offset;
+          const int block_rows = causal_blocks ? kCausalBlockRows : sequence_length;
+          for (int row = 0; row < sequence_length; row += block_rows) {
+            const int rows = std::min(block_rows, sequence_length - row);
+            const int keys = causal_blocks ? past_sequence_length + row + rows : total_sequence_length;
+            AttentionGemm(CblasNoTrans, CblasNoTrans,
+                          rows, v_head_size, keys,
+                          1.0f, probs + static_cast<ptrdiff_t>(row) * total_sequence_length, total_sequence_length,
+                          gemm_B, gemm_ldb, 0.0f, gemm_C + static_cast<ptrdiff_t>(row) * gemm_ldc, gemm_ldc,
+                          &mlas_backend_kernel_selector_config_);
+          }
         }
       });
 }
@@ -856,6 +893,7 @@ Status AttentionBase<T>::ApplyAttention(OpKernelContext* context,
                                 past_value_data,
                                 present_value_data,
                                 parameters.transpose_output,
+                                UseCausalBlocks<T>(parameters, mask_index != nullptr, output_qk != nullptr),
                                 tp);
 
   return Status::OK();
