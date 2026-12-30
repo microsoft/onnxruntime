@@ -3,6 +3,7 @@
 
 #include "gtest/gtest.h"
 #include "test/providers/provider_test_utils.h"
+#include "test/util/include/default_providers.h"
 #include <numeric>
 
 namespace onnxruntime {
@@ -311,6 +312,45 @@ TEST(SequenceOpsTest, SequenceEraseInvalidNegativeIdx) {
   input.AddTensor({2, 2}, {2, 4, 6, 8});
   test.AddSeqOutput("S2", output);
   test.Run(OpTester::ExpectResult::kExpectFailure, "Invalid sequence index");
+}
+
+TEST(SequenceOpsTest, SequenceIndexRejectsEmptyTensor) {
+  SeqTensors<int64_t> input;
+  input.AddTensor({3, 2}, {1, 2, 3, 4, 5, 6});
+  input.AddTensor({3, 3}, {1, 2, 3, 4, 5, 6, 7, 8, 9});
+
+  for (const char* op_type : {"SequenceAt", "SequenceErase", "SequenceInsert"}) {
+    for (bool use_int32_index : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << op_type << (use_int32_index ? " int32" : " int64"));
+      std::vector<std::unique_ptr<IExecutionProvider>> provider_list;
+      provider_list.push_back(DefaultCpuExecutionProvider());
+      if (auto cuda_ep = DefaultCudaExecutionProvider()) {
+        provider_list.push_back(std::move(cuda_ep));
+      }
+      for (auto& provider : provider_list) {
+        OpTester test(op_type, 11);
+        test.AddSeqInput("S", input);
+        const std::string op(op_type);
+        if (op == "SequenceInsert") {
+          test.AddInput<int64_t>("T", {3, 2}, {10, 20, 30, 40, 50, 60});
+        }
+        if (use_int32_index) {
+          test.AddInput<int32_t>("I", {0}, std::vector<int32_t>{});
+        } else {
+          test.AddInput<int64_t>("I", {0}, std::vector<int64_t>{});
+        }
+        if (op == "SequenceAt") {
+          test.AddOutput<int64_t>("T", {3, 2}, {1, 2, 3, 4, 5, 6});
+        } else {
+          test.AddSeqOutput("S2", input);
+        }
+        std::vector<std::unique_ptr<IExecutionProvider>> providers;
+        providers.push_back(std::move(provider));
+        test.Run(OpTester::ExpectResult::kExpectFailure, "Sequence index tensor must contain exactly one element",
+                 {}, nullptr, &providers);
+      }
+    }
+  }
 }
 
 // SequenceConstruct

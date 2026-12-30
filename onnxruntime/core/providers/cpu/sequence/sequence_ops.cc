@@ -52,8 +52,12 @@ ONNX_CPU_OPERATOR_KERNEL(
                                  DataTypeImpl::GetTensorType<int64_t>()}),
     SequenceAt);
 
-static int64_t GetSeqIdx(const Tensor& idx_tensor) {
-  int64_t seq_idx = INT_MAX;
+static Status GetSeqIdx(const Tensor& idx_tensor, int64_t& seq_idx) {
+  if (idx_tensor.Shape().Size() != 1) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                           "Sequence index tensor must contain exactly one element, got shape ",
+                           idx_tensor.Shape());
+  }
   auto idx_tensor_dtype = idx_tensor.GetElementType();
   switch (idx_tensor_dtype) {
     case ONNX_NAMESPACE::TensorProto_DataType_INT32: {
@@ -67,9 +71,9 @@ static int64_t GetSeqIdx(const Tensor& idx_tensor) {
       break;
     }
     default:
-      ORT_THROW("Unsupported data type: ", idx_tensor_dtype);
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "Unsupported data type: ", idx_tensor_dtype);
   }
-  return seq_idx;
+  return Status::OK();
 }
 
 constexpr bool ValidateSeqIdx(int64_t input_seq_idx, int64_t seq_size) {
@@ -87,7 +91,8 @@ Status SequenceAt::Compute(OpKernelContext* context) const {
 
   const auto* I = context->Input<Tensor>(1);
 
-  int64_t input_seq_idx = GetSeqIdx(*I);
+  int64_t input_seq_idx = 0;
+  ORT_RETURN_IF_ERROR(GetSeqIdx(*I, input_seq_idx));
   if (!ValidateSeqIdx(input_seq_idx, static_cast<int64_t>(X->Size()))) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                            "Invalid sequence index (", input_seq_idx, ") specified for sequence of size (", X->Size(), ")");
@@ -223,7 +228,7 @@ Status SequenceInsert::Compute(OpKernelContext* context) const {
   int64_t num_tensors_input_seq = static_cast<int64_t>(S->Size());
   int64_t input_seq_idx = num_tensors_input_seq;  // default is append
   if (I) {                                        // position is optional
-    input_seq_idx = GetSeqIdx(*I);
+    ORT_RETURN_IF_ERROR(GetSeqIdx(*I, input_seq_idx));
     if (!ValidateSeqIdx(input_seq_idx, num_tensors_input_seq) && input_seq_idx != num_tensors_input_seq) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                              "Invalid sequence index (", input_seq_idx, ") specified for sequence of size (", num_tensors_input_seq, ")");
@@ -273,7 +278,7 @@ Status SequenceErase::Compute(OpKernelContext* context) const {
   int64_t num_tensors_input_seq = static_cast<int64_t>(S->Size());
   int64_t input_seq_idx = num_tensors_input_seq - 1;  // default is erase last one
   if (I) {                                            // position is optional
-    input_seq_idx = GetSeqIdx(*I);
+    ORT_RETURN_IF_ERROR(GetSeqIdx(*I, input_seq_idx));
     if (!ValidateSeqIdx(input_seq_idx, static_cast<int64_t>(num_tensors_input_seq))) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                              "Invalid sequence index (", input_seq_idx, ") specified for sequence of size (", num_tensors_input_seq, ")");

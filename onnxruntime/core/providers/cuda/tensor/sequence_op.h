@@ -10,6 +10,20 @@
 namespace onnxruntime {
 namespace cuda {
 
+inline Status GetSequenceIndex(const Tensor& index_tensor, int64_t& index) {
+  if (index_tensor.Shape().Size() != 1) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                           "Sequence index tensor must contain exactly one element, got shape ",
+                           index_tensor.Shape());
+  }
+  if (index_tensor.IsDataType<int32_t>()) {
+    index = static_cast<int64_t>(index_tensor.Data<int32_t>()[0]);
+  } else {
+    index = index_tensor.Data<int64_t>()[0];
+  }
+  return Status::OK();
+}
+
 class SequenceAt final : public CudaKernel {
  public:
   SequenceAt(const OpKernelInfo& info) : CudaKernel(info) {}
@@ -18,11 +32,7 @@ class SequenceAt final : public CudaKernel {
     const Tensor* I = context->Input<Tensor>(1);
 
     int64_t idx = -1;
-    if (I->IsDataType<int32_t>()) {
-      idx = static_cast<int64_t>(I->Data<int32_t>()[0]);
-    } else {
-      idx = I->Data<int64_t>()[0];
-    }
+    ORT_RETURN_IF_ERROR(GetSequenceIndex(*I, idx));
 
     int64_t sequence_size = static_cast<int64_t>(X->Size());
     if (idx < 0) {
@@ -169,11 +179,7 @@ class SequenceErase final : public CudaKernel {
     int64_t idx = X_size - 1;
     const Tensor* I = context->Input<Tensor>(1);
     if (I != nullptr) {
-      if (I->IsDataType<int32_t>()) {
-        idx = static_cast<int64_t>(I->Data<int32_t>()[0]);
-      } else {
-        idx = I->Data<int64_t>()[0];
-      }
+      ORT_RETURN_IF_ERROR(GetSequenceIndex(*I, idx));
 
       if (idx < 0) {
         idx = X_size + idx;
@@ -218,11 +224,7 @@ class SequenceInsert final : public CudaKernel {
     int64_t idx = S_size;
     const Tensor* I = context->Input<Tensor>(2);
     if (I != nullptr) {
-      if (I->IsDataType<int32_t>()) {
-        idx = static_cast<int64_t>(I->Data<int32_t>()[0]);
-      } else {
-        idx = I->Data<int64_t>()[0];
-      }
+      ORT_RETURN_IF_ERROR(GetSequenceIndex(*I, idx));
 
       if (idx < 0) {
         idx = S_size + idx;
