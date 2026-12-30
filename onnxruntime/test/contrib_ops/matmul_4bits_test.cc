@@ -685,6 +685,32 @@ TEST(MatMulNBits, WasmSimd_4b_Accuracy0_HugeK) {
   EXPECT_EQ(packed_size(size_t{1} << 25), size_t{0});
 }
 
+// The int8 kernel divides A by a scale that is so small here that its reciprocal is infinite.
+TEST(MatMulNBits, WasmSimd_4b_Accuracy4_TinyValues) {
+  constexpr int64_t K = 16, N = 17;
+  std::vector<float> a(K, 1.26e-38f);
+  a[0] = 1e-37f;
+  // With the zero point of 8, the first weight of every column is 0 and the others are 1.
+  std::vector<uint8_t> b(N * K / 2, 0x99);
+  for (int64_t n = 0; n < N; ++n) {
+    b[n * K / 2] = 0x98;
+  }
+
+  OpTester test("MatMulNBits", 1, kMSDomain);
+  test.AddAttribute<int64_t>("K", K);
+  test.AddAttribute<int64_t>("N", N);
+  test.AddAttribute<int64_t>("block_size", K);
+  test.AddAttribute<int64_t>("bits", QBits);
+  test.AddAttribute<int64_t>("accuracy_level", 4);
+  test.AddInput<float>("A", {1, K}, a);
+  test.AddInput<uint8_t>("B", {N, 1, K / 2}, b, true);
+  test.AddInput<float>("scales", {N, 1}, std::vector<float>(N, 1e35f), true);
+  test.AddOutput<float>("Y", {1, N}, std::vector<float>(N, 15 * 0.00126f));
+  test.SetOutputRelErr("Y", 0.01f);
+  test.ConfigEp(DefaultCpuExecutionProvider());
+  test.RunWithConfig();
+}
+
 #if defined(__EMSCRIPTEN_PTHREADS__)
 // One group of columns is split by rows, and the rows of several batches are split too. The results must not change.
 TEST(MatMulNBits, WasmSimd_4b_NarrowLayer) {
