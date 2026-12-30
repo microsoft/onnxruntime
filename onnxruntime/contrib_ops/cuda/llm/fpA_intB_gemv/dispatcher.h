@@ -18,8 +18,8 @@
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/details.h"
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/fp8_prefill.cuh"
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/int8_tc_gemv.cuh"
+#include "contrib_ops/cuda/llm/fpA_intB_gemv/overlap_launch.cuh"
 #include "contrib_ops/cuda/math/swiglu_activation.cuh"
-#include "core/providers/cuda/cu_inc/pdl.cuh"
 #include "core/providers/cuda/cuda_per_device_flag.h"
 #include "core/common/common.h"
 #include "core/providers/cuda/shared_inc/cuda_utils.h"
@@ -693,15 +693,19 @@ inline bool CanUseInt8TensorCore(const Params& params, int group_size) {
 }
 
 template <int GroupSize>
-bool exec_kernel_tc(Params& params, cudaStream_t s) {
+bool exec_kernel_tc(Params& params, cudaStream_t s, dense_tc::Overlap overlap) {
   const dense_tc::LaunchConfig config = dense_tc::LaunchInt8TcGemvAuto<GroupSize>(
       reinterpret_cast<const __nv_bfloat16*>(params.act), reinterpret_cast<const uint8_t*>(params.weight),
       reinterpret_cast<const __nv_bfloat16*>(params.scales), reinterpret_cast<__nv_bfloat16*>(params.out), params.m,
-      params.n, params.k, params.device_sm_count, s, params.CanLoadWeightsEarly(), params.prefetch_steps);
+      params.n, params.k, params.device_sm_count, s, overlap, params.prefetch_steps);
   if (config.k_warps == 0) return false;
+  params.overlapped = config.overlap;
   if (params.debug) {
-    std::printf("[fpA_intB_debug] GEMV launch: tensor_core=1 M=%d KWarps=%d Depth=%d BlocksPerSm=%d\n", params.m,
-                config.k_warps, config.depth, config.blocks_per_sm);
+    std::printf(
+        "[fpA_intB_debug] GEMV launch: tensor_core=1 M=%d KWarps=%d Depth=%d BlocksPerSm=%d overlap=%d "
+        "prefetch_steps=%d\n",
+        params.m, config.k_warps, config.depth, config.blocks_per_sm, params.overlapped,
+        params.overlapped ? params.prefetch_steps : 0);
     std::fflush(stdout);
   }
   return true;
@@ -720,11 +724,13 @@ void exec_kernel(Params& params, cudaStream_t s) {
   }
   dim3 grid(params.m / CtaM, params.n / (CtaN * Details::kInterleave));
   dim3 block(Threads);
-  static onnxruntime::cuda::CudaPerDeviceFlag image_flag;
-  const cudaError_t launch_status = (onnxruntime::cuda::LaunchKernelPdlIf(
-      params.programmatic_launch, image_flag,
+  params.overlapped = params.programmatic_launch &&
+                      CanOverlap<kernel<Details, CtaM, CtaN, Threads, GroupSize, EnableActScale, EnableZero, EnableBias,
+                                        ApplyAlphaInAdvance>>();
+  const cudaError_t launch_status = (LaunchGemvKernel(
+      params.overlapped,
       kernel<Details, CtaM, CtaN, Threads, GroupSize, EnableActScale, EnableZero, EnableBias, ApplyAlphaInAdvance>,
-      grid, block, 0, s,
+      grid, block, s,
       reinterpret_cast<T*>(params.act),
       reinterpret_cast<T*>(params.act_scale),
       reinterpret_cast<uint8_t*>(params.weight),
@@ -738,7 +744,8 @@ void exec_kernel(Params& params, cudaStream_t s) {
     ORT_THROW("fpA_intB GEMV launch failed: ", cudaGetErrorString(launch_status));
   }
   if (params.debug) {
-    std::printf("[fpA_intB_debug] GEMV launch: paired_k=0 M=%d CtaN=%d\n", params.m, CtaN);
+    std::printf("[fpA_intB_debug] GEMV launch: paired_k=0 M=%d CtaN=%d overlap=%d\n", params.m, CtaN,
+                params.overlapped);
     std::fflush(stdout);
   }
 }
@@ -799,7 +806,9 @@ void dispatcher(Params& params, cudaStream_t s) {
                 Details::kStepK == 16 && Details::kUseInterleavedConverter &&
                 Details::LayoutDetails::kTileSize == 64 && !EnableZero && !EnableBias && !EnableActScale &&
                 !ApplyAlphaInAdvance) {
-    if (!params.swiglu && CanUseInt8TensorCore(params, GroupSize) && exec_kernel_tc<GroupSize>(params, s)) {
+    const auto overlap =
+        params.CanLoadWeightsEarly() ? dense_tc::Overlap::kIfAvailable : dense_tc::Overlap::kNever;
+    if (!params.swiglu && CanUseInt8TensorCore(params, GroupSize) && exec_kernel_tc<GroupSize>(params, s, overlap)) {
       return;
     }
   }
@@ -817,7 +826,8 @@ void dispatcher(Params& params, cudaStream_t s) {
     if (params.tensor_core && params.m >= 2 && params.device_sm >= 90 && params.device_sm < 100 &&
         (kBf16 ? LaunchBf16Int4TcGemv(params, s) : LaunchFp16Int4TcGemv(params, s))) {
       if (params.debug) {
-        std::printf("[fpA_intB_debug] GEMV launch: int4 tensor_core=1 M=%d\n", params.m);
+        std::printf("[fpA_intB_debug] GEMV launch: int4 tensor_core=1 M=%d overlap=%d\n", params.m,
+                    params.overlapped);
         std::fflush(stdout);
       }
       return;

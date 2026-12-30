@@ -388,7 +388,8 @@ class MatMulNBits final : public CudaKernel {
     const Tensor* constant_b = nullptr;
     b_is_constant_ = info.TryGetConstantInput(1, &constant_b);
     // The decode kernels may start, and load constant weights, while the preceding kernel still runs.
-    programmatic_launch_ = sm_ >= 90 && ParseEnvironmentVariableWithDefault<int>("ORT_MATMUL_NBITS_PDL", 1) != 0;
+    programmatic_launch_ = sm_ >= 90 && ParseEnvironmentVariableWithDefault<int>("ORT_MATMUL_NBITS_PDL", 1) != 0 &&
+                           onnxruntime::llm::kernels::fpA_intB_gemv::OverlapAvailable();
     // The prefetch hides the latency of the slow memory of an integrated GPU. With the memory of a discrete one it only
     // takes bandwidth from the kernels that still run.
     prefetch_steps_ = ParseEnvironmentVariableWithDefault<int>("ORT_MATMUL_NBITS_L2_PREFETCH",

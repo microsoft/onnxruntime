@@ -170,6 +170,7 @@ class Int4TensorCoreGemvTest : public ::testing::Test {
     params.tensor_core = tensor_core;
     params.swiglu = swiglu;
     params.short_scales = p.short_scales;
+    params.programmatic_launch = overlap_;
     params.debug = log != nullptr;
     // Start from a NaN pattern so that an output that is never written cannot match by accident.
     CheckCuda(cudaMemsetAsync(p.d_out.data(), 0xFF, p.d_out.bytes(), stream_));
@@ -185,6 +186,7 @@ class Int4TensorCoreGemvTest : public ::testing::Test {
       } else {
         wo::kernel_launcher(kPackingArch, params, stream_);
       }
+      EXPECT_EQ(params.overlapped, overlap_ && MustOverlap());
       CheckCuda(cudaGetLastError());
       CheckCuda(cudaStreamSynchronize(stream_));
     } catch (...) {
@@ -202,6 +204,15 @@ class Int4TensorCoreGemvTest : public ::testing::Test {
   }
 
   static bool UsedTensorCore(const std::string& log) { return log.find("int4 tensor_core=1") != std::string::npos; }
+
+  // Whether the launches that ask for it must overlap the previous kernel here.
+  bool MustOverlap() const {
+#ifdef HAS_SM90_OR_LATER
+    return prop_.major >= 9;
+#else
+    return false;
+#endif
+  }
 
   // The scalar kernel's output for rows [0, rows), launched eight rows at a time (it serves at most 15 rows).
   template <typename T>
@@ -304,6 +315,7 @@ class Int4TensorCoreGemvTest : public ::testing::Test {
     if (!wo::LaunchBf16Int4ShortGemm(params, stream_, /*max_m=*/32)) {
       throw std::runtime_error("the short GEMM did not launch");
     }
+    EXPECT_EQ(params.overlapped, overlap && MustOverlap());
   }
 
   std::vector<bf16> Download(const DeviceBuffer& buffer, size_t count) {
@@ -315,6 +327,7 @@ class Int4TensorCoreGemvTest : public ::testing::Test {
 
   cudaDeviceProp prop_{};
   cudaStream_t stream_ = nullptr;
+  bool overlap_ = true;  // whether Run() asks for launches that overlap the previous kernel
 };
 
 }  // namespace
@@ -481,6 +494,25 @@ TEST_F(Int4TensorCoreGemvTest, WideRowCountsMatchReference) {
   }
   Problem p(32, 512, 4096, 15);
   EXPECT_THROW(Run(p, 32, 0, true), std::runtime_error);  // K is not above 4096: left to CUTLASS
+}
+
+// Every route overlaps the previous kernel on request, with the same output: the scalar kernel, one and two row tiles,
+// the K split over clusters and the wide row counts. Run() checks how each launch was made.
+TEST_F(Int4TensorCoreGemvTest, EveryRouteOverlapsOnRequest) {
+  struct Route {
+    int rows, n, k;
+    bool tensor_core;
+  };
+  for (const Route& r : {Route{1, 512, 2048, false}, Route{8, 512, 2048, true}, Route{16, 512, 2048, true},
+                         Route{8, 512, 16384, true}, Route{24, 512, 4224, true}}) {
+    SCOPED_TRACE(testing::Message() << "rows=" << r.rows << " k=" << r.k);
+    Problem p(r.rows, r.n, r.k, 18);
+    overlap_ = false;
+    const std::vector<bf16> plain = Run(p, r.rows, 0, r.tensor_core);
+    overlap_ = true;
+    const std::vector<bf16> overlapping = Run(p, r.rows, 0, r.tensor_core);
+    EXPECT_EQ(std::memcmp(overlapping.data(), plain.data(), plain.size() * sizeof(bf16)), 0);
+  }
 }
 
 // The short GEMM shares the MMA steps of the tensor-core GEMV and keeps two K steps of weights in flight: one, two and

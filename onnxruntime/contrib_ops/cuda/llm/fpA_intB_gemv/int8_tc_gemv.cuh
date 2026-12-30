@@ -34,7 +34,7 @@
 
 #include <cstdint>
 
-#include "core/providers/cuda/cu_inc/pdl.cuh"
+#include "contrib_ops/cuda/llm/fpA_intB_gemv/overlap_launch.cuh"
 #include "core/providers/cuda/cu_inc/programmatic_launch.cuh"
 
 namespace onnxruntime::llm::kernels::fpA_intB_gemv {
@@ -300,34 +300,48 @@ __global__ void __launch_bounds__(KWarps * 32, MinBlocks)
 #endif
 }
 
-// `overlap` lets the kernel start while the previous one still runs. It loads weights and scales before it waits for that
-// one, so these must be constants (Params::CanLoadWeightsEarly).
-template <int KWarps, int ColTiles, int GroupSize, int Depth, int MinBlocks = 1>
-inline bool LaunchInt8TcGemv(const __nv_bfloat16* act, const uint8_t* weight, const __nv_bfloat16* scales,
-                             __nv_bfloat16* out, int m, int n, int k, cudaStream_t stream, bool overlap,
-                             int prefetch) {
-  cudaFuncAttributes attributes{};
-  if (cudaFuncGetAttributes(&attributes, Int8TcGemvKernel<KWarps, ColTiles, GroupSize, Depth, MinBlocks>) !=
-          cudaSuccess ||
-      attributes.ptxVersion < 80) {
-    return false;
-  }
-  auto* const kernel = &Int8TcGemvKernel<KWarps, ColTiles, GroupSize, Depth, MinBlocks>;
-  static onnxruntime::cuda::CudaPerDeviceFlag image_flag;
-  if (overlap &&
-      image_flag.Get([kernel](int device) { return onnxruntime::cuda::DeviceRunsSm90Kernels(device, kernel); })) {
-    onnxruntime::cuda::PreferSharedMemory<Int8TcGemvKernel<KWarps, ColTiles, GroupSize, Depth, MinBlocks>>();
-  }
-  return onnxruntime::cuda::LaunchKernelPdlIf(overlap, image_flag, kernel, dim3(n / (ColTiles * kMmaColumns)),
-                                              dim3(KWarps * 32), 0, stream, act, weight, scales, out, m, n, k,
-                                              overlap ? prefetch : 0) == cudaSuccess;
-}
-
 struct LaunchConfig {
-  int k_warps;
+  int k_warps;  // 0 if nothing was launched
   int depth;
   int blocks_per_sm;  // blocks per SM that the launch bound guarantees
+  bool overlap;       // whether the kernel may overlap the previous one
 };
+
+// How a launch may overlap the previous kernel of the stream. The kernel loads weights and scales before it waits for that
+// one, so these must be constants (Params::CanLoadWeightsEarly).
+enum class Overlap {
+  kNever,
+  kIfAvailable,
+  kRequired,  // nothing is launched if the kernel cannot overlap the previous one
+};
+
+template <int KWarps, int ColTiles, int GroupSize, int Depth, int MinBlocks = 1>
+inline LaunchConfig LaunchInt8TcGemv(const __nv_bfloat16* act, const uint8_t* weight, const __nv_bfloat16* scales,
+                                     __nv_bfloat16* out, int m, int n, int k, cudaStream_t stream, Overlap overlap,
+                                     int prefetch) {
+  auto* const kernel = &Int8TcGemvKernel<KWarps, ColTiles, GroupSize, Depth, MinBlocks>;
+  if (!onnxruntime::cuda::KernelImagesAtLeast(80, kernel)) {
+    return {};
+  }
+  const dim3 grid(n / (ColTiles * kMmaColumns));
+  const dim3 block(KWarps * 32);
+  bool overlaps =
+      overlap != Overlap::kNever && CanOverlap<Int8TcGemvKernel<KWarps, ColTiles, GroupSize, Depth, MinBlocks>>();
+  if (overlaps) {
+    onnxruntime::cuda::PreferSharedMemory<Int8TcGemvKernel<KWarps, ColTiles, GroupSize, Depth, MinBlocks>>();
+    overlaps = TryLaunchOverlapping(kernel, grid, block, stream, act, weight, scales, out, m, n, k, prefetch);
+  }
+  if (!overlaps) {
+    if (overlap == Overlap::kRequired) {
+      return {};
+    }
+    kernel<<<grid, block, 0, stream>>>(act, weight, scales, out, m, n, k, /*prefetch=*/0);
+    if (cudaGetLastError() != cudaSuccess) {
+      return {};
+    }
+  }
+  return {KWarps, Depth, MinBlocks, overlaps};
+}
 
 // Picks the launch configuration from the grid size (n / 16 blocks). The kernel is DRAM-latency bound at decode batch
 // sizes: a second, partly filled wave costs a full block latency, and too few warps per SM leave the memory system
@@ -344,36 +358,24 @@ struct LaunchConfig {
 template <int GroupSize>
 inline LaunchConfig LaunchInt8TcGemvAuto(const __nv_bfloat16* act, const uint8_t* weight, const __nv_bfloat16* scales,
                                          __nv_bfloat16* out, int m, int n, int k, int sm_count, cudaStream_t stream,
-                                         bool overlap, int prefetch) {
+                                         Overlap overlap, int prefetch) {
   const int64_t blocks = n / kMmaColumns;
   if (blocks <= 2 * sm_count) {
-    if (!LaunchInt8TcGemv<8, 1, GroupSize, 4, 2>(act, weight, scales, out, m, n, k, stream, overlap, prefetch))
-      return {0, 0, 0};
-    return {8, 4, 2};
+    return LaunchInt8TcGemv<8, 1, GroupSize, 4, 2>(act, weight, scales, out, m, n, k, stream, overlap, prefetch);
   }
   if (blocks <= 3 * sm_count) {
-    if (!LaunchInt8TcGemv<8, 1, GroupSize, 2, 3>(act, weight, scales, out, m, n, k, stream, overlap, prefetch))
-      return {0, 0, 0};
-    return {8, 2, 3};
+    return LaunchInt8TcGemv<8, 1, GroupSize, 2, 3>(act, weight, scales, out, m, n, k, stream, overlap, prefetch);
   }
   if (blocks <= 4 * sm_count) {
-    if (!LaunchInt8TcGemv<8, 1, GroupSize, 2, 4>(act, weight, scales, out, m, n, k, stream, overlap, prefetch))
-      return {0, 0, 0};
-    return {8, 2, 4};
+    return LaunchInt8TcGemv<8, 1, GroupSize, 2, 4>(act, weight, scales, out, m, n, k, stream, overlap, prefetch);
   }
   if (blocks <= 7 * sm_count) {
-    if (!LaunchInt8TcGemv<4, 1, GroupSize, 2, 7>(act, weight, scales, out, m, n, k, stream, overlap, prefetch))
-      return {0, 0, 0};
-    return {4, 2, 7};
+    return LaunchInt8TcGemv<4, 1, GroupSize, 2, 7>(act, weight, scales, out, m, n, k, stream, overlap, prefetch);
   }
   if ((n % (2 * kMmaColumns)) == 0 && blocks >= 32 * sm_count) {
-    if (!LaunchInt8TcGemv<4, 2, GroupSize, 2, 5>(act, weight, scales, out, m, n, k, stream, overlap, prefetch))
-      return {0, 0, 0};
-    return {4, 2, 5};
+    return LaunchInt8TcGemv<4, 2, GroupSize, 2, 5>(act, weight, scales, out, m, n, k, stream, overlap, prefetch);
   }
-  if (!LaunchInt8TcGemv<4, 1, GroupSize, 2, 8>(act, weight, scales, out, m, n, k, stream, overlap, prefetch))
-    return {0, 0, 0};
-  return {4, 2, 8};
+  return LaunchInt8TcGemv<4, 1, GroupSize, 2, 8>(act, weight, scales, out, m, n, k, stream, overlap, prefetch);
 }
 
 #endif  // defined(__CUDACC__)

@@ -16,9 +16,9 @@
 
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/fpA_intB_gemv.h"
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/int8_tc_gemv.cuh"
+#include "contrib_ops/cuda/llm/fpA_intB_gemv/overlap_launch.cuh"
 #include "contrib_ops/cuda/llm/moe_gemm/moe_gemv_tc.cuh"
 #include "contrib_ops/cuda/math/swiglu_activation.cuh"
-#include "core/providers/cuda/cu_inc/pdl.cuh"
 #include "core/providers/cuda/cuda_per_device_flag.h"
 
 namespace onnxruntime::llm::kernels::fpA_intB_gemv::int4_tc {
@@ -389,7 +389,7 @@ __global__ void __launch_bounds__(KWarps * 32, MinBlocks) Int4TcGemvKernel(
 }
 
 template <typename T, int KWarps, int RowTiles, int ColTiles, int Depth, int MinBlocks, bool OneFma = false>
-bool LaunchTcGemv(const Params& p, cudaStream_t stream) {
+bool LaunchTcGemv(Params& p, cudaStream_t stream) {
   if constexpr (!OneFma) {
     if (p.short_scales) return LaunchTcGemv<T, KWarps, RowTiles, ColTiles, Depth, MinBlocks, true>(p, stream);
   }
@@ -407,9 +407,10 @@ bool LaunchTcGemv(const Params& p, cudaStream_t stream) {
   const auto* w = static_cast<const uint8_t*>(p.weight);
   const auto* scales = static_cast<const T*>(p.scales);
   auto* out = static_cast<T*>(p.out);
-  static onnxruntime::cuda::CudaPerDeviceFlag image_flag;
-  return onnxruntime::cuda::LaunchKernelPdlIf(p.CanLoadWeightsEarly(), image_flag, kernel, grid, block, 0, stream, a, w,
-                                              scales, out, p.m, p.n, p.k, p.swiglu) == cudaSuccess;
+  p.overlapped = p.CanLoadWeightsEarly() &&
+                 CanOverlap<Int4TcGemvKernel<T, KWarps, RowTiles, ColTiles, Depth, MinBlocks, 1, OneFma>>();
+  return LaunchGemvKernel(p.overlapped, kernel, grid, block, stream, a, w, scales, out, p.m, p.n, p.k, p.swiglu) ==
+         cudaSuccess;
 }
 
 // Split-K over clusters of Splits blocks along grid y (SM90): block rank r covers K steps
@@ -417,7 +418,7 @@ bool LaunchTcGemv(const Params& p, cudaStream_t stream) {
 // distributed shared memory in rank order (deterministic). False without launching when the device or the kernel
 // image cannot run it.
 template <typename T, int KWarps, int RowTiles, int ColTiles, int Depth, int MinBlocks, int Splits, bool OneFma = false>
-bool LaunchTcGemvSplit(const Params& p, cudaStream_t stream) {
+bool LaunchTcGemvSplit(Params& p, cudaStream_t stream) {
   static_assert(Splits > 1);
   if constexpr (!OneFma) {
     if (p.short_scales) {
@@ -442,7 +443,9 @@ bool LaunchTcGemvSplit(const Params& p, cudaStream_t stream) {
   attr[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
   attr[1].val.programmaticStreamSerializationAllowed = 1;
   config.attrs = attr;
-  config.numAttrs = onnxruntime::cuda::DensePdlEnabled() && p.CanLoadWeightsEarly() ? 2 : 1;
+  // The image was checked above.
+  p.overlapped = p.CanLoadWeightsEarly() && OverlapAvailable();
+  config.numAttrs = p.overlapped ? 2 : 1;
   if (cudaLaunchKernelEx(&config, kernel, static_cast<const T*>(p.act), static_cast<const uint8_t*>(p.weight),
                          static_cast<const T*>(p.scales), static_cast<T*>(p.out), p.m, p.n, p.k,
                          p.swiglu) != cudaSuccess) {
@@ -456,7 +459,7 @@ bool LaunchTcGemvSplit(const Params& p, cudaStream_t stream) {
 // dequantization; us per Muse Glimmer projection at 8 / 16 rows). ColTiles = 4 shares every activation load among 64
 // columns, which matters most at 16 rows, where a step reads as many activation as weight bytes.
 template <typename T, int RowTiles>
-bool LaunchTcGemvRows(const Params& p, cudaStream_t stream) {
+bool LaunchTcGemvRows(Params& p, cudaStream_t stream) {
   const bool wide_tiles = (p.n % 64) == 0;
   // Two-way split-K over clusters of two blocks (SM90). A deep K (down, K = 19968) fills one block slot per SM better in
   // halves (23.6 / 28.5 us, against 24.4 / 30.4 us unsplit); q/k/v/gate (N = 8704) would leave four of 136 blocks to a
@@ -498,7 +501,7 @@ inline bool SupportedInt4TcGemv(const Params& p, KernelType type) {
 
 // 1..16 rows; false without launching when the shape or the parameters are unsupported.
 template <typename T>
-bool LaunchInt4TcGemv(const Params& p, KernelType type, cudaStream_t stream) {
+bool LaunchInt4TcGemv(Params& p, KernelType type, cudaStream_t stream) {
   if (!SupportedInt4TcGemv(p, type) || p.m > 16) return false;
   return p.m <= 8 ? LaunchTcGemvRows<T, 1>(p, stream) : LaunchTcGemvRows<T, 2>(p, stream);
 }
@@ -508,7 +511,7 @@ bool LaunchInt4TcGemv(const Params& p, KernelType type, cudaStream_t stream) {
 // CUTLASS tactic; wider projections are not faster than CUTLASS above 16 rows. False without launching when the shape or
 // the parameters are unsupported.
 template <typename T>
-bool LaunchInt4TcGemvWide(const Params& p, KernelType type, cudaStream_t stream) {
+bool LaunchInt4TcGemvWide(Params& p, KernelType type, cudaStream_t stream) {
   if (!SupportedInt4TcGemv(p, type) || p.device_sm != 90 || p.m <= 16 || p.m > 32 || p.n > 8192 || p.n % 64 ||
       p.k <= 4096 || p.k >= 16384 || p.swiglu) {
     return false;

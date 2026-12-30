@@ -16,6 +16,7 @@
 #if USE_FPA_INTB_GEMM
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/dispatcher.h"
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/int4_tc_gemv.cuh"
+#include "contrib_ops/cuda/llm/fpA_intB_gemv/overlap_launch.cuh"
 #include "contrib_ops/cuda/llm/moe_gemm/moe_gemv_tc.cuh"
 #include "core/providers/cuda/cu_inc/pdl.cuh"
 #include "core/providers/cuda/cu_inc/programmatic_launch.cuh"
@@ -130,20 +131,19 @@ __global__ __launch_bounds__(KWarps * 32) void Bf16Int4ShortGemmKernel(
 }
 
 template <int KWarps, int RowTiles>
-bool LaunchShortGemm(const Params& p, cudaStream_t stream) {
+bool LaunchShortGemm(Params& p, cudaStream_t stream) {
   static onnxruntime::cuda::CudaPerDeviceFlag sm80_image;
   if (!sm80_image.Get([](int /*device*/) {
         return onnxruntime::cuda::KernelImagesAtLeast(80, Bf16Int4ShortGemmKernel<KWarps, RowTiles>);
       })) {
     return false;
   }
-  static onnxruntime::cuda::CudaPerDeviceFlag image_flag;
-  const bool overlap = p.CanLoadWeightsEarly();
-  ORT_ENFORCE(onnxruntime::cuda::LaunchKernelPdlIf(
-                  overlap, image_flag, Bf16Int4ShortGemmKernel<KWarps, RowTiles>, dim3(p.n / 16), dim3(KWarps * 32), 0,
-                  stream, static_cast<const __nv_bfloat16*>(p.act), static_cast<const uint8_t*>(p.weight),
-                  static_cast<const __nv_bfloat16*>(p.scales), static_cast<__nv_bfloat16*>(p.out), p.m, p.n, p.k,
-                  overlap ? p.prefetch_steps : 0) == cudaSuccess,
+  p.overlapped = p.CanLoadWeightsEarly() && CanOverlap<Bf16Int4ShortGemmKernel<KWarps, RowTiles>>();
+  ORT_ENFORCE(LaunchGemvKernel(p.overlapped, Bf16Int4ShortGemmKernel<KWarps, RowTiles>, dim3(p.n / 16),
+                               dim3(KWarps * 32), stream, static_cast<const __nv_bfloat16*>(p.act),
+                               static_cast<const uint8_t*>(p.weight), static_cast<const __nv_bfloat16*>(p.scales),
+                               static_cast<__nv_bfloat16*>(p.out), p.m, p.n, p.k,
+                               p.overlapped ? p.prefetch_steps : 0) == cudaSuccess,
               "BF16 x INT4 short GEMM launch failed");
   return true;
 }
@@ -182,15 +182,15 @@ cudaError_t Int4ScalesAreShort(const void* scales, KernelType type, int64_t coun
   return err;
 }
 
-bool LaunchBf16Int4TcGemv(const Params& p, cudaStream_t stream) {
+bool LaunchBf16Int4TcGemv(Params& p, cudaStream_t stream) {
   return int4_tc::LaunchInt4TcGemv<__nv_bfloat16>(p, KernelType::BF16Int4Groupwise, stream);
 }
 
-bool LaunchBf16Int4TcGemvWide(const Params& p, cudaStream_t stream) {
+bool LaunchBf16Int4TcGemvWide(Params& p, cudaStream_t stream) {
   return int4_tc::LaunchInt4TcGemvWide<__nv_bfloat16>(p, KernelType::BF16Int4Groupwise, stream);
 }
 
-bool LaunchBf16Int4ShortGemm(const Params& p, cudaStream_t stream, int max_m) {
+bool LaunchBf16Int4ShortGemm(Params& p, cudaStream_t stream, int max_m) {
   if (p.type != KernelType::BF16Int4Groupwise || p.device_sm < 80 || p.m < 1 || p.m > max_m || p.m > 32 ||
       p.n < 16 || p.n % 16 || p.k < 128 || p.k % 128 || p.groupsize != 32 || p.zeros || p.bias ||
       p.act_scale || p.apply_alpha_in_advance || p.alpha != 1.f ||

@@ -885,6 +885,15 @@ accumulation) and the 1-8 activation rows the B operand, so all activation rows 
 - **Launch configuration.** `LaunchInt8TcGemvAuto` picks the K split (4 or 8
   warps), the prefetch depth and the blocks per SM from the block count
   `N / 16` relative to the SM count, so that the grid fits in one wave.
+- **Overlap with the previous kernel.** On SM 9.0+ a node with constant weights
+  and scales may start while the previous kernel still runs (programmatic
+  dependent launch). It loads its first weights right away and its activations
+  after `griddepcontrol.wait`. The tactic profiler times a kernel alone and
+  cannot see this, so nodes with `M <= 8` and `K >= 2048` run this GEMV instead
+  of a tuned tactic (§6.3), but only where the launch really overlaps: the driver
+  accepts the launch attribute, the loaded kernel has SM 9.0 code, and neither
+  `ORT_MATMUL_NBITS_PDL` nor `ORT_DENSE_PDL` is `0`. Everywhere else, and with
+  deterministic compute, the choice is the same as for the other nodes.
 - **Early dependent-launch trigger.** The tensor-core kernel and the scalar GEMV
   kernel (`kernel` in `dispatcher.h`) issue `griddepcontrol.launch_dependents`
   first thing on SM 9.0+. A successor launched with programmatic dependent
@@ -1233,6 +1242,7 @@ present. `ComputeInternal` then:
 | `ORT_MATMULNBITS_M_CHUNK_SIZE` | int, `0` | Max rows of `A` per fpA_intB launch (§6.2). `0` disables M chunking. Overridden by the `ep.cuda.matmul_nbits_m_chunk_size` session config entry. Also applies to the CUDA plugin EP. |
 | `ORT_FPA_INTB_DEQUANT_GEMM_MIN_M` | int in `[0, INT_MAX]`, `512` on SM 9.0 and `0` elsewhere | Minimum `M` for the dequantize-once + cuBLAS route of eligible symmetric INT8 nodes (§6.6). `0` disables it. Session option `ep.cuda.fpa_intb_dequant_gemm_min_m` takes precedence. Read once during kernel construction; an invalid value fails session initialization. |
 | `ORT_DISABLE_FPA_INTB_GEMV_TC` | `1` disables, unset | Use the scalar fpA_intB GEMV kernel instead of the SM 9.0 tensor-core INT8 GEMV (§6.5). Accepts `0` or `1` (default `0`); session option `ep.cuda.disable_fpa_intb_gemv_tc` takes precedence. Read once during kernel construction. |
+| `ORT_MATMUL_NBITS_PDL` | `0` or `1`, `1` | `0` starts the GEMV and short GEMM kernels only after the previous kernel has finished, also in the tactic profiler (§6.5). Read once during kernel construction. `ORT_DENSE_PDL=0` turns the overlap off for all kernels of the process that use it. |
 | `ORT_MATMUL_NBITS_FP8_PREFILL` | `0` or `1`, `0` | Run the large-`M` products of eligible INT4 nodes on SM 9.0 as FP8 E4M3 GEMMs (§6.9). Session option `ep.cuda.matmul_nbits_fp8_prefill` takes precedence. Read once during kernel construction; any other value fails session initialization. |
 
 > Environment variables are read with ORT's cross-platform

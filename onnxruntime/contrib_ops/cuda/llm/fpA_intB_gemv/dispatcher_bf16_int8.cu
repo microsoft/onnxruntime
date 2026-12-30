@@ -214,6 +214,20 @@ bool LaunchBf16Int8ShortGemm(const Params& p, cudaStream_t stream) {
   return LaunchInt8ShortGemmGroup<32>(p, stream);
 }
 
+bool LaunchBf16Int8TcGemvOverlapping(Params& p, cudaStream_t stream) {
+  if (p.type != KernelType::BF16Int8Groupwise || p.zeros != nullptr || p.bias != nullptr || p.act_scale != nullptr ||
+      p.apply_alpha_in_advance || p.swiglu || !p.CanLoadWeightsEarly() ||
+      (p.groupsize != 32 && p.groupsize != 64 && p.groupsize != 128) || !CanUseInt8TensorCore(p, p.groupsize)) {
+    return false;
+  }
+  if (p.groupsize == 32) return exec_kernel_tc<32>(p, stream, dense_tc::Overlap::kRequired);
+#if !USE_COMPACT_FPA_INTB_GEMM
+  if (p.groupsize == 64) return exec_kernel_tc<64>(p, stream, dense_tc::Overlap::kRequired);
+  if (p.groupsize == 128) return exec_kernel_tc<128>(p, stream, dense_tc::Overlap::kRequired);
+#endif
+  return false;
+}
+
 INSTANTIATE_WEIGHT_ONLY_CUDA_DISPATCHERS(
     KernelType::BF16Int8Groupwise, BF16DetailsA, Int8DetailsW, ColumnMajorInterleaved, true, 64);
 

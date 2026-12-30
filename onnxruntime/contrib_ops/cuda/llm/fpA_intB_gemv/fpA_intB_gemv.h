@@ -245,7 +245,8 @@ struct Params {
   // dependent launch the tensor-core GEMVs load them before waiting for the producer of the activations, so they use
   // a plain launch when this is false.
   bool constant_weights = true;
-  // Whether the kernel may start while the previous kernel of the stream still runs (programmatic dependent launch).
+  // Whether the kernel may start while the previous kernel of the stream still runs (programmatic dependent launch), if
+  // OverlapAvailable().
   bool programmatic_launch = true;
   // K steps of weights that the INT8 GEMV and the BF16 x INT4 short GEMM request for the L2 cache ahead of their loads
   // when they overlap the previous kernel.
@@ -254,6 +255,8 @@ struct Params {
   // dequantize with one FMA. Up to six (BF16) or nine (FP16) significant bits are enough, except for FP16 scales above 2729.
   // The dequantized weights are the same either way.
   bool short_scales = false;
+  // Set by the launch: whether the kernel was launched so that it may overlap the previous one.
+  bool overlapped = false;
 
   Params(ConstPointer _act, ConstPointer _act_scale, ConstPointer _weight, ConstPointer _scales, ConstPointer _zeros,
          ConstPointer _bias, Pointer _out, float _alpha, int _m, int _n, int _k, int _groupsize, KernelType _type,
@@ -280,22 +283,30 @@ struct Params {
 
 void kernel_launcher(int kernel_arch, Params& params, cudaStream_t s);
 
+// Whether kernels can overlap the previous kernel of their stream on the current device: the device and the kernel images
+// are SM 9.0 or newer, the driver accepts the launch attribute, and ORT_DENSE_PDL is not 0. The first call for a device
+// launches an empty kernel, so it must not happen while a CUDA graph is captured.
+bool OverlapAvailable();
+
 bool is_supported(int device_arch, int kernel_arch, KernelType kernel_type);
 
 // FP16/BF16 × symmetric INT4 with group size 32 and SM80-interleaved weights.
 bool LaunchFp16Int4ShortGemm(const Params& params, cudaStream_t stream, int max_m = 16);
-bool LaunchBf16Int4ShortGemm(const Params& params, cudaStream_t stream, int max_m = 16);
+bool LaunchBf16Int4ShortGemm(Params& params, cudaStream_t stream, int max_m = 16);
 // BF16 / FP16 x symmetric INT4, group size 32, SM80-interleaved weights, 1..16 rows: tensor-core GEMV with deep load
 // pipelining (see int4_tc_gemv.cuh). Returns false without launching for unsupported launches.
-bool LaunchBf16Int4TcGemv(const Params& params, cudaStream_t stream);
-bool LaunchFp16Int4TcGemv(const Params& params, cudaStream_t stream);
+bool LaunchBf16Int4TcGemv(Params& params, cudaStream_t stream);
+bool LaunchFp16Int4TcGemv(Params& params, cudaStream_t stream);
 // Whether all `count` scales (device memory; BF16Int4Groupwise or FP16Int4Groupwise gives their type) qualify for
 // Params::short_scales. `scratch` is one int of device memory. Synchronizes the stream.
 cudaError_t Int4ScalesAreShort(const void* scales, KernelType type, int64_t count, int* scratch, cudaStream_t stream,
                                bool& result);
 // 17..32 rows of a narrow projection on SM 9.0 (int4_tc_gemv.cuh); false without launching for any other launch.
-bool LaunchBf16Int4TcGemvWide(const Params& params, cudaStream_t stream);
+bool LaunchBf16Int4TcGemvWide(Params& params, cudaStream_t stream);
 bool LaunchBf16Int8ShortGemm(const Params& params, cudaStream_t stream);
+// BF16 x symmetric INT8, SM80-interleaved weights, 1..8 rows: tensor-core GEMV (int8_tc_gemv.cuh) that overlaps the
+// previous kernel of the stream. False without launching when it cannot do that here, and for unsupported launches.
+bool LaunchBf16Int8TcGemvOverlapping(Params& params, cudaStream_t stream);
 
 // Dequantizes symmetric INT8 weights in the SM80-interleaved layout that kernel_launcher reads for packing arch 80
 // into a row-major [n, k] matrix of the activation type of `type` (an FP16/BF16 Int8Groupwise kernel type).
