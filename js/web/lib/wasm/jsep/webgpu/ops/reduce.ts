@@ -7,14 +7,7 @@ import { ShapeUtil } from '../../util';
 import { AttributeWithCacheKey, createAttributeWithCacheKey } from '../attribute-with-cache-key';
 import { ComputeContext, ProgramInfo, ProgramShaderCacheInfo } from '../types';
 
-import {
-  createTensorShapeVariables,
-  getElementAt,
-  IndicesHelper,
-  inputVariable,
-  outputVariable,
-  ShaderHelper,
-} from './common';
+import { createTensorShapeVariables, IndicesHelper, inputVariable, outputVariable, ShaderHelper } from './common';
 import {
   reduceL1Shared,
   reduceL2Shared,
@@ -62,12 +55,14 @@ export const createReduceProgramInfo = (
   noopWithEmptyAxes = false,
 ): ProgramInfo => {
   const outputShape: number[] = [];
+  const reducedSizes: number[] = [];
   const inputShape = inputs[0].dims;
   const inputRank = inputShape.length;
   const axes = ShapeUtil.normalizeAxes(axesInput, inputRank);
   const reduceOnAllAxes = !noopWithEmptyAxes && axes.length === 0;
   inputShape.forEach((d, i) => {
     if (reduceOnAllAxes || axes.indexOf(i) >= 0) {
+      reducedSizes.push(d);
       if (keepDims) {
         outputShape.push(1);
       } // else { // skip this axis}
@@ -92,7 +87,7 @@ export const createReduceProgramInfo = (
           l++;
         }
         // loop over the d-th axis
-        reduceOps = `for(var j${k}: u32 = 0; j${k} < ${getElementAt(input.shape, k, inputRank)}; j${k}++) {
+        reduceOps = `for(var j${k}: u32 = 0; j${k} < ${inputShape[k]}; j${k}++) {
                   ${ops[2].includes('last_index') ? `let last_index = j${k};` : ''}
                   ${input.indicesSet('input_indices', k, `j${k}`)}
                   ${reduceOps}
@@ -122,7 +117,8 @@ export const createReduceProgramInfo = (
 
   return {
     name,
-    shaderCache,
+    // The sizes of the reduced axes are constants in the shader, so they must be part of the cache key.
+    shaderCache: { ...shaderCache, hint: `${shaderCache.hint};${reducedSizes.join(',')}` },
     getShaderSource,
     getRunData: () => ({
       outputs: [{ dims: outputShape, dataType: outputDataType }],
@@ -242,21 +238,19 @@ const reduceMaxNaive = (context: ComputeContext, attributes: ReduceAttributes): 
 const reduceMeanNaive = (context: ComputeContext, attributes: ReduceAttributes): void => {
   validateInputs(context.inputs);
   const reduceOp: ReduceOp = (input, output, axes) => {
-    // The divisor is read from the shape uniform: the program is cached by rank only, so a size written into the
-    // shader would be reused for inputs with other dims.
-    const sizes: string[] = [];
+    let size = 1.0;
     for (let k = 0; k < input.rank; k++) {
       if (axes.indexOf(k) >= 0 || axes.length === 0) {
-        sizes.push(`f32(${getElementAt(input.shape, k, input.rank)})`);
+        // This depends on the input dims: createReduceProgramInfo adds the reduced sizes to the cache key.
+        size *= context.inputs[0].dims[k];
       }
     }
-    const size = sizes.length > 0 ? sizes.join(' * ') : 'f32(1)';
 
     return [
       'var sum = f32(0);',
       '',
       `sum += f32(${input.getByIndices('input_indices')});`,
-      `let value = ${output.type.value}(sum / (${size}));`,
+      `let value = ${output.type.value}(sum / ${size});`,
     ];
   };
   runReduceProgram(context, 'ReduceMean', attributes, reduceOp);
