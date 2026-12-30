@@ -1004,6 +1004,44 @@ __global__ void __launch_bounds__(128, 4)
 #endif
 }
 
+// The unscaled scores of four (query, key) pairs, where s[pair][head] is a lane's share of a dot product. Lane 8 * pair
+// gets the sum of the positive products of the pair, added in the order of the heads. Called by a whole warp.
+__device__ __forceinline__ float QsaReduceFourPairs(const float (&s)[4][kQwenNumHeads]) {
+  const int lane = static_cast<int>(threadIdx.x) % kWarpSize;
+  float a[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float v_lo = s[i >> 2][i & 3];
+    const float v_hi = s[(i + 8) >> 2][(i + 8) & 3];
+    const float send = (lane & 16) ? v_lo : v_hi;
+    const float recv = __shfl_xor_sync(0xffffffffu, send, 16);
+    a[i] = ((lane & 16) ? v_hi : v_lo) + recv;
+  }
+  float b[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float send = (lane & 8) ? a[i] : a[i + 4];
+    const float recv = __shfl_xor_sync(0xffffffffu, send, 8);
+    b[i] = ((lane & 8) ? a[i + 4] : a[i]) + recv;
+  }
+  float c[2];
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const float send = (lane & 4) ? b[i] : b[i + 2];
+    const float recv = __shfl_xor_sync(0xffffffffu, send, 4);
+    c[i] = ((lane & 4) ? b[i + 2] : b[i]) + recv;
+  }
+  const float send2 = (lane & 2) ? c[0] : c[1];
+  const float recv2 = __shfl_xor_sync(0xffffffffu, send2, 2);
+  float d = ((lane & 2) ? c[1] : c[0]) + recv2;
+  d += __shfl_xor_sync(0xffffffffu, d, 1);
+  const float hs = fmaxf(d, 0.0f);
+  const float h1 = __shfl_xor_sync(0xffffffffu, hs, 2);
+  const float h2 = __shfl_xor_sync(0xffffffffu, hs, 4);
+  const float h3 = __shfl_xor_sync(0xffffffffu, hs, 6);
+  return (((0.0f + hs) + h1) + h2) + h3;
+}
+
 // One CTA per packed query row. Eight state blocks are scored concurrently, with one warp per
 // (state block, query head). Unlike the generic rectangular launch, each CTA stops at its row's
 // live causal block count and never launches or writes work for unused fixed-capacity slots.
@@ -1025,41 +1063,6 @@ __global__ void QsaRaggedPrefillScoreKernel(const TState* present_key_state, con
   const int head = warp % kQwenNumHeads;
 
   if constexpr (WarpHeads) {
-    auto reduce_4tokens_4heads = [&](float (&s)[4][kQwenNumHeads]) -> float {
-      float a[8];
-#pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        const float v_lo = s[i >> 2][i & 3];
-        const float v_hi = s[(i + 8) >> 2][(i + 8) & 3];
-        const float send = (lane & 16) ? v_lo : v_hi;
-        const float recv = __shfl_xor_sync(0xffffffffu, send, 16);
-        a[i] = ((lane & 16) ? v_hi : v_lo) + recv;
-      }
-      float b[4];
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const float send = (lane & 8) ? a[i] : a[i + 4];
-        const float recv = __shfl_xor_sync(0xffffffffu, send, 8);
-        b[i] = ((lane & 8) ? a[i + 4] : a[i]) + recv;
-      }
-      float c[2];
-#pragma unroll
-      for (int i = 0; i < 2; ++i) {
-        const float send = (lane & 4) ? b[i] : b[i + 2];
-        const float recv = __shfl_xor_sync(0xffffffffu, send, 4);
-        c[i] = ((lane & 4) ? b[i + 2] : b[i]) + recv;
-      }
-      const float send2 = (lane & 2) ? c[0] : c[1];
-      const float recv2 = __shfl_xor_sync(0xffffffffu, send2, 2);
-      float d = ((lane & 2) ? c[1] : c[0]) + recv2;
-      d += __shfl_xor_sync(0xffffffffu, d, 1);
-      const float hs = fmaxf(d, 0.0f);
-      const float h1 = __shfl_xor_sync(0xffffffffu, hs, 2);
-      const float h2 = __shfl_xor_sync(0xffffffffu, hs, 4);
-      const float h3 = __shfl_xor_sync(0xffffffffu, hs, 6);
-      return (((0.0f + hs) + h1) + h2) + h3;
-    };
-
     for (int token_base = static_cast<int>(blockIdx.x) * 8; token_base < params.total_tokens;
          token_base += static_cast<int>(gridDim.x) * 8) {
       if (threadIdx.x < 8) {
@@ -1135,7 +1138,7 @@ __global__ void QsaRaggedPrefillScoreKernel(const TState* present_key_state, con
                 s0[t][query_head] = qv.x * key_value.x + qv.y * key_value.y + qv.z * key_value.z + qv.w * key_value.w;
               }
             }
-            const float tot0 = reduce_4tokens_4heads(s0);
+            const float tot0 = QsaReduceFourPairs(s0);
             if (is_writer && block_index < s_block_counts[t_lane]) {
               const float scaled_score = tot0 * params.scale;
               block_scores[static_cast<int64_t>(token_base + t_lane) * params.state_capacity + block_index] =
@@ -1152,7 +1155,7 @@ __global__ void QsaRaggedPrefillScoreKernel(const TState* present_key_state, con
                 s1[t][query_head] = qv.x * key_value.x + qv.y * key_value.y + qv.z * key_value.z + qv.w * key_value.w;
               }
             }
-            const float tot1 = reduce_4tokens_4heads(s1);
+            const float tot1 = QsaReduceFourPairs(s1);
             if (is_writer && block_index < s_block_counts[4 + t_lane]) {
               const float scaled_score = tot1 * params.scale;
               block_scores[static_cast<int64_t>(token_base + 4 + t_lane) * params.state_capacity + block_index] =
@@ -1678,11 +1681,17 @@ __device__ __forceinline__ QsaEmitMeta QsaLoadEmitMeta(int token, const int32_t*
   return meta;
 }
 
-// Emits what follows the `selected` blocks of a row: the visible tokens of the trailing block, the padding and the
-// count.
-__device__ __forceinline__ void QsaEmitTailAndCount(int32_t* output, int token, const QsaEmitMeta& meta, int selected,
-                                                    int32_t* selected_counts,
-                                                    const PackedSparseAttentionIndexerParams& params) {
+__device__ __forceinline__ void QsaEmitTopKRowMeta(const uint64_t* top_keys, int token, const QsaEmitMeta& meta,
+                                                   int32_t* selected_indices, int32_t* selected_counts,
+                                                   const PackedSparseAttentionIndexerParams& params) {
+  int32_t* output = selected_indices + static_cast<int64_t>(token) * params.output_capacity;
+  const int selected = min(params.block_topk, meta.block_count);
+  for (int rank = threadIdx.x; rank < selected; rank += blockDim.x) {
+    const int selected_block = topk::UnpackStableSortIndex(top_keys[rank]);
+    for (int t = 0; t < params.compress_ratio; ++t) {
+      output[rank * params.compress_ratio + t] = selected_block * params.compress_ratio + t;
+    }
+  }
   const int64_t block_start = static_cast<int64_t>(meta.block_count) * params.compress_ratio;
   const int64_t natural_tail = meta.abs_position >= block_start ? meta.abs_position - block_start + 1 : 0;
   const int remaining_capacity = params.capacity - selected * params.compress_ratio;
@@ -1698,20 +1707,6 @@ __device__ __forceinline__ void QsaEmitTailAndCount(int32_t* output, int token, 
   if (threadIdx.x == 0) {
     selected_counts[token] = selected * params.compress_ratio + tail_count;
   }
-}
-
-__device__ __forceinline__ void QsaEmitTopKRowMeta(const uint64_t* top_keys, int token, const QsaEmitMeta& meta,
-                                                   int32_t* selected_indices, int32_t* selected_counts,
-                                                   const PackedSparseAttentionIndexerParams& params) {
-  int32_t* output = selected_indices + static_cast<int64_t>(token) * params.output_capacity;
-  const int selected = min(params.block_topk, meta.block_count);
-  for (int rank = threadIdx.x; rank < selected; rank += blockDim.x) {
-    const int selected_block = topk::UnpackStableSortIndex(top_keys[rank]);
-    for (int t = 0; t < params.compress_ratio; ++t) {
-      output[rank * params.compress_ratio + t] = selected_block * params.compress_ratio + t;
-    }
-  }
-  QsaEmitTailAndCount(output, token, meta, selected, selected_counts, params);
 }
 
 __device__ __forceinline__ void QsaEmitTopKRow(const uint64_t* top_keys, int token,
@@ -2989,7 +2984,7 @@ size_t GetQsaPackedSelectionWorkspaceFloatCount(const PackedSparseAttentionIndex
     const size_t key_count = rows * GetHierarchicalTileCount(params) * kHierarchicalTopKTileBlocks;
     return query_count + 4 * key_count;
   }
-  // The two-pass prompt selection keeps the largest key norm, a flag per row and, from a 16-byte boundary, the keys in
+  // The two-pass prompt selection keeps a flag per row, the largest key norm and, from a 16-byte boundary, the keys in
   // FP16 behind the scores.
   const size_t two_pass_count =
       UseTwoPassQsaPrefill(params) ? rows + 1 + 4 + static_cast<size_t>(params.state_capacity) * kQwenHeadSize / 2 : 0;
@@ -3011,6 +3006,11 @@ size_t QsaTreeCommittedBufferElements(const PackedSparseAttentionIndexerParams& 
   return static_cast<size_t>(params.batch_size) * params.buffer_capacity * params.head_size;
 }
 }  // namespace
+
+size_t GetQsaExactRowsOffset(const PackedSparseAttentionIndexerParams& params) {
+  const size_t row_elements = static_cast<size_t>(params.num_heads) * params.head_size + params.state_capacity;
+  return params.total_tokens * row_elements;
+}
 
 size_t GetQsaPackedWorkspaceFloatCount(const PackedSparseAttentionIndexerParams& params) {
   // A tree call also keeps one int64 selection position per row and a snapshot of the committed trailing buffer
@@ -3293,11 +3293,11 @@ Status LaunchQsaPackedSparseAttentionIndexerImpl(
       }
     } else if (UseTwoPassQsaPrefill(params)) {
       LOGS_DEFAULT(VERBOSE) << "PackedSparseAttentionIndexer: using the two-pass prompt selection";
-      float* max_key_norm = block_scores + static_cast<int64_t>(params.total_tokens) * params.state_capacity;
-      int32_t* exact_rows = reinterpret_cast<int32_t*>(max_key_norm) + 1;
+      int32_t* exact_rows = reinterpret_cast<int32_t*>(float_workspace + GetQsaExactRowsOffset(params));
+      float* max_key_norm = reinterpret_cast<float*>(exact_rows + params.total_tokens);
       CUDA_RETURN_IF_ERROR(cudaMemsetAsync(max_key_norm, 0, sizeof(float), stream));
       __half* half_keys = reinterpret_cast<__half*>(
-          (reinterpret_cast<uintptr_t>(exact_rows + params.total_tokens) + 15) & ~static_cast<uintptr_t>(15));
+          (reinterpret_cast<uintptr_t>(max_key_norm + 1) + 15) & ~static_cast<uintptr_t>(15));
       QsaPrepareKeysKernel<TState><<<48, 256, 0, stream>>>(present_key_state, present_state_lengths, half_keys,
                                                            max_key_norm);
       const int tc_blocks = static_cast<int>(std::min<int64_t>((params.total_tokens + 15) / 16, kSaiMaxGridDimX));

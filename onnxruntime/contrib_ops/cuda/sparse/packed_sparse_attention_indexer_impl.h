@@ -56,6 +56,9 @@ struct PackedSparseAttentionIndexerParams {
 // Scratch requirements, in float elements.
 size_t GetQsaPackedWorkspaceFloatCount(const PackedSparseAttentionIndexerParams& params);
 size_t GetCsaPackedWorkspaceFloatCount(const PackedSparseAttentionIndexerParams& params);
+// Offset, in float elements, of the int32 flags that the two-pass prompt selection keeps in the QSA scratch: 1 for a row
+// that it leaves to the exact kernels, otherwise 0.
+size_t GetQsaExactRowsOffset(const PackedSparseAttentionIndexerParams& params);
 
 // A second stream (with fork and join events, all owned by the caller) on which the QSA query rotation runs next to
 // the key-state update; the selection kernels wait for it.

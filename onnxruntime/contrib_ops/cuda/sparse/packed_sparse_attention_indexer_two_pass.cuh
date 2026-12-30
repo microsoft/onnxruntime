@@ -9,10 +9,9 @@
 // constants below also cover the FP16 subnormals and the FP32 accumulation of both passes. The scores are stored as
 // FP16, which adds at most 2^-11 of their bound |s| <= scale * sum_h |q_h| * |k|.
 //
-// Let L be the block_topk-th largest approximate score. At least block_topk blocks have s >= L - W and fewer than
-// block_topk have s > L + W, so the smallest selected s lies in [L - W, L + W]. A block above L + 2W is therefore
-// selected and one below L - 2W is not. Only the blocks in between are scored again in FP32, and the best of them fill
-// the selection: it is the selection of the FP32 scorer.
+// Let L be the block_topk-th largest approximate score. At least block_topk blocks have s >= L - W, while a block with an
+// approximate score below L - 2W has s < L - W: it is not selected. The other blocks are scored again in FP32. The best
+// of them, in the order of these scores, are the selection of the FP32 scorer.
 
 // Rounds the keys to FP16 and finds their largest Euclidean norm, a float at `result`.
 template <typename TState>
@@ -40,14 +39,15 @@ __global__ void QsaPrepareKeysKernel(const TState* keys, const int32_t* present_
 }
 
 constexpr int kTwoPassThreads = 256;      // one per histogram bucket
-constexpr int kTwoPassMaxBlocks = 65536;  // visible blocks of a row: they have a bitmap and 16-bit indices
+constexpr int kTwoPassMaxBlocks = 65536;  // visible blocks of a row: they have 16-bit indices
 constexpr int kTwoPassCandidates = 2560;
-constexpr int kTwoPassUncertain = 1024;
+constexpr int kTwoPassRescored = 1536;
 
-// Selects the blocks of every row from the approximate scores and emits them like QsaSelectKernel, in ascending block
-// order. Rows that the bound cannot serve are scored again in full and flagged in exact_rows for the exact kernels.
+// Selects the blocks of every row from the approximate scores and emits them like QsaPartialTopKKernel and
+// QsaSelectKernel. Rows that the bound cannot serve are scored again in full and flagged in exact_rows for these kernels.
+// The launch bounds keep the registers at 64 per thread, so that four CTAs fit on an SM.
 template <typename TState>
-__global__ void __launch_bounds__(kTwoPassThreads)
+__global__ void __launch_bounds__(kTwoPassThreads, 4)
     QsaTwoPassTopKKernel(const TState* keys, const float* query_rotated, const float* max_key_norm,
                          const int32_t* cumulative_sequence_lengths, const int32_t* past_sequence_lengths,
                          const int64_t* position_ids, const int32_t* present_state_lengths,
@@ -61,11 +61,18 @@ __global__ void __launch_bounds__(kTwoPassThreads)
   constexpr int kSampleRuns = kTwoPassThreads * kSampleLoads;
   constexpr int kSample = kSampleRuns * 4;
   __shared__ uint32_t histogram[256];
-  __shared__ uint32_t bitmap[kTwoPassMaxBlocks / 32];
-  __shared__ __align__(16) float candidate_score[kTwoPassCandidates];
-  __shared__ float uncertain_score[kTwoPassUncertain];
-  __shared__ uint16_t candidate_block[kTwoPassCandidates];
-  __shared__ uint16_t uncertain_block[kTwoPassUncertain];
+  // The candidates and then, for the blocks that are scored again, the FP32 scores and the buffers of the sort.
+  __shared__ union {
+    struct {
+      alignas(16) float score[kTwoPassCandidates];
+      uint16_t block[kTwoPassCandidates];
+    } candidate;
+    struct {
+      float score[kTwoPassRescored];
+      uint64_t keys[2][kBoundedTopKMax];
+    } rescored;
+  } shared;
+  __shared__ uint16_t rescored_block[kTwoPassRescored];
   __shared__ float head_squares[kWarps];
   __shared__ int warp_totals[kWarps];
   __shared__ uint32_t prefix;
@@ -73,7 +80,6 @@ __global__ void __launch_bounds__(kTwoPassThreads)
   __shared__ int sharing;
   __shared__ int count;
   __shared__ int above_floor;
-  __shared__ int uncertain_count;
 
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
@@ -102,6 +108,12 @@ __global__ void __launch_bounds__(kTwoPassThreads)
       if (w < warp) v += warp_totals[w];
     }
     return v;
+  };
+  // The slots of the threads of a warp that append an entry to an array with `count` entries. Called by a whole warp.
+  const auto append = [&](bool take) {
+    const unsigned int takes = __ballot_sync(0xffffffffu, take);
+    const int first = lane == 0 && takes != 0 ? atomicAdd(&count, __popc(takes)) : 0;
+    return __shfl_sync(0xffffffffu, first, 0) + __popc(takes & ((1u << lane) - 1u));
   };
   // The leading `bytes` bytes of the rank-th largest sort key among n scores. Its rank among the keys that share them
   // is left in `remaining`, and their number in `sharing`.
@@ -144,57 +156,35 @@ __global__ void __launch_bounds__(kTwoPassThreads)
     float* exact_row = block_scores + static_cast<int64_t>(token) * params.state_capacity;
     const __half* scores = reinterpret_cast<const __half*>(exact_row);
     const TState* key_row = keys + static_cast<int64_t>(batch) * params.state_capacity * kQwenHeadSize;
-    for (int word = tid; word * 32 < min(block_count, kTwoPassMaxBlocks); word += kTwoPassThreads) bitmap[word] = 0;
-
-    if (selected == block_count) {
-      __syncthreads();
-      for (int word = tid; word * 32 < block_count; word += kTwoPassThreads) {
-        const int bits = block_count - word * 32;
-        bitmap[word] = bits >= 32 ? 0xffffffffu : (1u << bits) - 1u;
+    // The query of this row: four dimensions of every head per lane, in all warps.
+    float4 query[kQwenNumHeads];
+#pragma unroll
+    for (int head = 0; head < kQwenNumHeads; ++head) {
+      query[head] = LoadQsaVector4(query_rotated +
+                                   (static_cast<int64_t>(token) * kQwenNumHeads + head) * kQwenHeadSize + lane * 4);
+    }
+    // The score that QsaRaggedPrefillScoreKernel gives blocks[i], in lane 8 * i. Called by a whole warp.
+    constexpr int kBatch = 4;
+    const auto exact_scores = [&](const int (&blocks)[kBatch]) -> float {
+      float s[kBatch][kQwenNumHeads];
+#pragma unroll
+      for (int i = 0; i < kBatch; ++i) {
+        const float4 k = LoadQsaVector4(key_row + static_cast<int64_t>(blocks[i]) * kQwenHeadSize + lane * 4);
+#pragma unroll
+        for (int head = 0; head < kQwenNumHeads; ++head) {
+          const float4 q = query[head];
+          s[i][head] = q.x * k.x + q.y * k.y + q.z * k.z + q.w * k.w;
+        }
       }
+      const float score = QsaReduceFourPairs(s) * params.scale;
+      return score == 0.0f ? 0.0f : score;
+    };
+
+    int rescored = block_count;  // the blocks that are scored in FP32, listed in rescored_block
+    if (selected == block_count) {
+      for (int i = tid; i < block_count; i += kTwoPassThreads) rescored_block[i] = static_cast<uint16_t>(i);
       __syncthreads();
     } else {
-      // The query of this row: four dimensions of every head per lane, in all warps.
-      float4 query[kQwenNumHeads];
-#pragma unroll
-      for (int head = 0; head < kQwenNumHeads; ++head) {
-        query[head] = LoadQsaVector4(query_rotated +
-                                     (static_cast<int64_t>(token) * kQwenNumHeads + head) * kQwenHeadSize + lane * 4);
-      }
-      // The scores of QsaRaggedPrefillScoreKernel for kBatch blocks, with its order of additions; called by a whole
-      // warp.
-      constexpr int kBatch = 4;
-      const auto exact_scores = [&](const int (&blocks)[kBatch], float (&result)[kBatch]) {
-        float s[kBatch][kQwenNumHeads];
-#pragma unroll
-        for (int i = 0; i < kBatch; ++i) {
-          const float4 k = LoadQsaVector4(key_row + static_cast<int64_t>(blocks[i]) * kQwenHeadSize + lane * 4);
-#pragma unroll
-          for (int head = 0; head < kQwenNumHeads; ++head) {
-            const float4 q = query[head];
-            s[i][head] = q.x * k.x + q.y * k.y + q.z * k.z + q.w * k.w;
-          }
-        }
-#pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) {
-#pragma unroll
-          for (int i = 0; i < kBatch; ++i) {
-#pragma unroll
-            for (int head = 0; head < kQwenNumHeads; ++head) {
-              s[i][head] += __shfl_xor_sync(0xffffffffu, s[i][head], offset);
-            }
-          }
-        }
-#pragma unroll
-        for (int i = 0; i < kBatch; ++i) {
-          float total = 0.0f;
-#pragma unroll
-          for (int head = 0; head < kQwenNumHeads; ++head) total += fmaxf(s[i][head], 0.0f);
-          const float score = total * params.scale;
-          result[i] = score == 0.0f ? 0.0f : score;
-        }
-      };
-
       if (warp < kQwenNumHeads) {
         const float4 q = query[warp];
         float square = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
@@ -202,7 +192,6 @@ __global__ void __launch_bounds__(kTwoPassThreads)
         for (int offset = 16; offset > 0; offset >>= 1) square += __shfl_xor_sync(0xffffffffu, square, offset);
         if (lane == 0) head_squares[warp] = square;
       }
-      if (tid == 0) uncertain_count = 0;
       __syncthreads();
       float query_norm = 0.0f;
 #pragma unroll
@@ -228,7 +217,7 @@ __global__ void __launch_bounds__(kTwoPassThreads)
       for (int attempt = 0; usable; ++attempt) {
         if (overflow) {
           // The floor was too low. The next one has block_topk of the collected scores above it, so it is not too high.
-          floor_score = key_score(select_key(candidate_score, kTwoPassCandidates, selected, 4));
+          floor_score = key_score(select_key(shared.candidate.score, kTwoPassCandidates, selected, 4));
         } else if (sampled) {
 #pragma unroll
           for (int load = 0; load < kSampleLoads; ++load) {
@@ -237,11 +226,11 @@ __global__ void __launch_bounds__(kTwoPassThreads)
                 reinterpret_cast<const half2*>(scores + ((run * (block_count - 4) / (kSampleRuns - 1)) & ~1));
             const half2 low = source[0];
             const half2 high = source[1];
-            *reinterpret_cast<float4*>(candidate_score + run * 4) =
+            *reinterpret_cast<float4*>(shared.candidate.score + run * 4) =
                 make_float4(__half2float(low.x), __half2float(low.y), __half2float(high.x), __half2float(high.y));
           }
           __syncthreads();
-          floor_score = key_score(select_key(candidate_score, kSample, min(sample_rank, kSample), 2));
+          floor_score = key_score(select_key(shared.candidate.score, kSample, min(sample_rank, kSample), 2));
           sample_rank *= 2;
         }
         if (tid == 0) {
@@ -293,8 +282,8 @@ __global__ void __launch_bounds__(kTwoPassThreads)
             for (int e = 0; e < 4; ++e) {
               if (!take[e]) continue;
               if (slot < kTwoPassCandidates) {
-                candidate_score[slot] = loaded[v][e];
-                candidate_block[slot] = static_cast<uint16_t>(base + v * kWarpSize * 4 + lane * 4 + e);
+                shared.candidate.score[slot] = loaded[v][e];
+                shared.candidate.block[slot] = static_cast<uint16_t>(base + v * kWarpSize * 4 + lane * 4 + e);
               }
               ++slot;
             }
@@ -311,94 +300,83 @@ __global__ void __launch_bounds__(kTwoPassThreads)
       }
 
       if (usable) {
-        // The block_topk-th largest approximate score lies in [low, high]: its key has these three leading bytes.
+        // The three leading bytes of a key are a lower bound of its score, so this is at most L - 2W.
         const int candidates = count;
-        const uint32_t leading = select_key(candidate_score, candidates, selected, 3);
-        const float upper = key_score(leading | 0xffu) + 2.0f * width;
-        const float lower = key_score(leading) - 2.0f * width;
+        const float lower = key_score(select_key(shared.candidate.score, candidates, selected, 3)) - 2.0f * width;
         if (tid == 0) count = 0;
         __syncthreads();
-        for (int i = tid; i < candidates; i += kTwoPassThreads) {
-          const float score = candidate_score[i];
-          const int block = candidate_block[i];
-          if (score > upper) {
-            atomicOr(&bitmap[block >> 5], 1u << (block & 31));
-            atomicAdd(&count, 1);
-          } else if (score >= lower) {
-            const int slot = atomicAdd(&uncertain_count, 1);
-            if (slot < kTwoPassUncertain) uncertain_block[slot] = static_cast<uint16_t>(block);
-          }
+        for (int base = warp * kWarpSize; base < candidates; base += kTwoPassThreads) {
+          const int i = base + lane;
+          const bool take = i < candidates && shared.candidate.score[i] >= lower;
+          const int slot = append(take);
+          if (take && slot < kTwoPassRescored) rescored_block[slot] = shared.candidate.block[i];
         }
         __syncthreads();
-        usable = uncertain_count <= kTwoPassUncertain;
+        rescored = count;
+        usable = rescored <= kTwoPassRescored;
       }
 
       if (!usable) {
         for (int block = warp * kBatch; block < block_count; block += kWarps * kBatch) {
           int blocks[kBatch];
-          float result[kBatch];
 #pragma unroll
           for (int i = 0; i < kBatch; ++i) blocks[i] = min(block + i, block_count - 1);
-          exact_scores(blocks, result);
-          if (lane < kBatch && block + lane < block_count) exact_row[block + lane] = result[lane];
+          const float result = exact_scores(blocks);
+          if ((lane & 7) == 0 && block + lane / 8 < block_count) exact_row[block + lane / 8] = result;
         }
         if (tid == 0) exact_rows[token] = 1;
         __syncthreads();
         continue;
       }
+    }
 
-      // The best `selected - count` uncertain blocks, the lower block of equal scores first.
-      const int uncertain = uncertain_count;
-      const int missing = selected - count;
-      for (int first = warp * kBatch; first < uncertain; first += kWarps * kBatch) {
-        int blocks[kBatch];
-        float result[kBatch];
+    float* score = shared.rescored.score;
+    for (int first = warp * kBatch; first < rescored; first += kWarps * kBatch) {
+      int blocks[kBatch];
 #pragma unroll
-        for (int i = 0; i < kBatch; ++i) blocks[i] = uncertain_block[min(first + i, uncertain - 1)];
-        exact_scores(blocks, result);
-        if (lane < kBatch && first + lane < uncertain) uncertain_score[first + lane] = result[lane];
-      }
-      __syncthreads();
-      if (missing > 0) {
-        const uint32_t last_key = select_key(uncertain_score, uncertain, missing, 4);
-        const int ties = remaining;
-        const bool all_ties = ties == sharing;
-        for (int i = tid; i < uncertain; i += kTwoPassThreads) {
-          const uint32_t key = sort_key(uncertain_score[i]);
-          const int block = uncertain_block[i];
-          if (key > last_key || (key == last_key && all_ties)) atomicOr(&bitmap[block >> 5], 1u << (block & 31));
-          // For the selection below: the lower a tied block, the higher its score.
-          uncertain_score[i] = key == last_key ? -static_cast<float>(block) : -INFINITY;
-        }
-        if (!all_ties) {
-          __syncthreads();
-          const uint32_t last_tie = select_key(uncertain_score, uncertain, ties, 4);
-          for (int i = tid; i < uncertain; i += kTwoPassThreads) {
-            const int block = uncertain_block[i];
-            if (sort_key(uncertain_score[i]) >= last_tie) atomicOr(&bitmap[block >> 5], 1u << (block & 31));
-          }
-        }
-      }
-      __syncthreads();
+      for (int i = 0; i < kBatch; ++i) blocks[i] = rescored_block[min(first + i, rescored - 1)];
+      const float result = exact_scores(blocks);
+      if ((lane & 7) == 0 && first + lane / 8 < rescored) score[first + lane / 8] = result;
     }
+    __syncthreads();
 
-    // Every thread emits the selected blocks of a range of bitmap words.
-    const int words = (block_count + 31) / 32;
-    const int range = (words + kTwoPassThreads - 1) / kTwoPassThreads;
-    int own = 0;
-    for (int word = tid * range; word < min((tid + 1) * range, words); ++word) own += __popc(bitmap[word]);
-    int rank = inclusive_scan(own) - own;
-    int32_t* output = selected_indices + static_cast<int64_t>(token) * params.output_capacity;
-    for (int word = tid * range; word < min((tid + 1) * range, words); ++word) {
-      for (uint32_t bits = bitmap[word]; bits != 0; bits &= bits - 1) {
-        const int block = word * 32 + __ffs(bits) - 1;
-        for (int t = 0; t < params.compress_ratio; ++t) {
-          output[rank * params.compress_ratio + t] = block * params.compress_ratio + t;
+    // The best `selected` of them, the lower block of equal scores first. The sort reads and writes keys[1].
+    uint64_t* best = shared.rescored.keys[1];
+    if (rescored > selected) {
+      const uint32_t last_key = select_key(score, rescored, selected, 4);
+      const int ties = remaining;
+      const bool all_ties = ties == sharing;
+      if (tid == 0) count = 0;
+      __syncthreads();
+      for (int base = warp * kWarpSize; base < rescored; base += kTwoPassThreads) {
+        const int i = base + lane;
+        const uint32_t key = i < rescored ? sort_key(score[i]) : 0u;
+        const bool take = key > last_key || (key == last_key && all_ties);
+        const int slot = append(take);
+        if (take) best[slot] = topk::PackStableSortKey(score[i], rescored_block[i]);
+        // For the selection below: the lower a tied block, the higher its score.
+        if (i < rescored) score[i] = key == last_key ? -static_cast<float>(rescored_block[i]) : -INFINITY;
+      }
+      if (!all_ties) {
+        __syncthreads();
+        const uint32_t last_tie = select_key(score, rescored, ties, 4);
+        for (int base = warp * kWarpSize; base < rescored; base += kTwoPassThreads) {
+          const int i = base + lane;
+          const bool take = i < rescored && sort_key(score[i]) >= last_tie;
+          const int slot = append(take);
+          if (take) best[slot] = topk::PackStableSortKey(key_score(last_key), rescored_block[i]);
         }
-        ++rank;
+      }
+    } else {
+      for (int i = tid; i < selected; i += kTwoPassThreads) {
+        best[i] = topk::PackStableSortKey(score[i], rescored_block[i]);
       }
     }
-    QsaEmitTailAndCount(output, token, meta, selected, selected_counts, params);
+    for (int i = selected + tid; i < kBoundedTopKMax; i += kTwoPassThreads) best[i] = topk::kPaddingSortKey;
+    __syncthreads();
+    QsaBitonicSort512x4(shared.rescored.keys, best, nullptr);
+    __syncthreads();
+    QsaEmitTopKRowMeta(best, token, meta, selected_indices, selected_counts, params);
     __syncthreads();
   }
 }
