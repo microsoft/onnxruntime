@@ -228,9 +228,10 @@ __global__ void __launch_bounds__(KWarps * 32, MinBlocks)
       load_constants(st[s], s);
     }
   }
-  // The weights of the next `prefetch` steps are requested for the L2 cache, which keeps more of them in flight than
+  // The weights of the next `distance` steps are requested for the L2 cache, which keeps more of them in flight than
   // the registers can hold. Requesting all of them at once would delay the loads of the kernels that still run. A line
   // holds one K tile of a column pair.
+  const int distance = min(prefetch, iters);
   const auto prefetch_weights = [&](int i) {
     if (t == 0 && (g & 1) == 0 && i < iters) {
 #pragma unroll
@@ -242,7 +243,7 @@ __global__ void __launch_bounds__(KWarps * 32, MinBlocks)
       }
     }
   };
-  for (int i = Depth; i < Depth + prefetch; ++i) prefetch_weights(i);
+  for (int i = Depth; i < Depth + distance; ++i) prefetch_weights(i);
 #if (__CUDA_ARCH__ >= 900)
   asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
@@ -260,7 +261,7 @@ __global__ void __launch_bounds__(KWarps * 32, MinBlocks)
         consume(st[s]);
         if (i + Depth < iters) {
           load(st[s], i + Depth);
-          if (prefetch > 0) prefetch_weights(i + Depth + prefetch);
+          if (distance > 0) prefetch_weights(i + Depth + distance);
         }
       }
     }

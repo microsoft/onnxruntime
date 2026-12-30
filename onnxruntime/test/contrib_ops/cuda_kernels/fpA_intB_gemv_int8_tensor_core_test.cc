@@ -11,10 +11,12 @@
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/fpA_intB_gemv.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <random>
 #include <stdexcept>
@@ -614,6 +616,25 @@ TEST_F(Int8TensorCoreGemvTest, OverlapsOnlyWhenRequestedWithConstantWeights) {
     }
     EXPECT_FALSE(Launch(p, {.programmatic_launch = false, .overlap_only = true}).has_value());
     EXPECT_FALSE(Launch(p, {.constant_weights = false, .overlap_only = true}).has_value());
+  }
+}
+
+// A prefetch distance beyond the K steps requests each remaining step once.
+TEST_F(Int8TensorCoreGemvTest, PrefetchDistanceIsBoundedByTheKSteps) {
+  if (!MustOverlap()) {
+    GTEST_SKIP() << "Only launches that overlap the previous kernel prefetch";
+  }
+  Problem p(8, 2048, 2048, 32, 8);
+  const auto expected = Launch(p, {});
+  for (int steps : {-1, 1, 4, 32, 1 << 30, std::numeric_limits<int>::max()}) {
+    SCOPED_TRACE("prefetch_steps=" + std::to_string(steps));
+    const auto start = std::chrono::steady_clock::now();
+    const auto prefetched = Launch(p, {.prefetch_steps = steps});
+    const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+    EXPECT_TRUE(prefetched->second);
+    EXPECT_TRUE(BitwiseEqual(prefetched->first, expected->first.data()));
+    // The launch takes microseconds, a loop over 2^30 steps more than a second.
+    EXPECT_LT(elapsed.count(), 0.5);
   }
 }
 

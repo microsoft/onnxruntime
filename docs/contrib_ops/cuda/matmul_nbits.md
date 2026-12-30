@@ -894,6 +894,8 @@ accumulation) and the 1-8 activation rows the B operand, so all activation rows 
   accepts the launch attribute, the loaded kernel has SM 9.0 code, and neither
   `ORT_MATMUL_NBITS_PDL` nor `ORT_DENSE_PDL` is `0`. Everywhere else, and with
   deterministic compute, the choice is the same as for the other nodes.
+- **L2 prefetch.** A launch that overlaps can also request the weights of the
+  next `ORT_MATMUL_NBITS_L2_PREFETCH` K steps for the L2 cache (§8).
 - **Early dependent-launch trigger.** The tensor-core kernel and the scalar GEMV
   kernel (`kernel` in `dispatcher.h`) issue `griddepcontrol.launch_dependents`
   first thing on SM 9.0+. A successor launched with programmatic dependent
@@ -1243,6 +1245,7 @@ present. `ComputeInternal` then:
 | `ORT_FPA_INTB_DEQUANT_GEMM_MIN_M` | int in `[0, INT_MAX]`, `512` on SM 9.0 and `0` elsewhere | Minimum `M` for the dequantize-once + cuBLAS route of eligible symmetric INT8 nodes (§6.6). `0` disables it. Session option `ep.cuda.fpa_intb_dequant_gemm_min_m` takes precedence. Read once during kernel construction; an invalid value fails session initialization. |
 | `ORT_DISABLE_FPA_INTB_GEMV_TC` | `1` disables, unset | Use the scalar fpA_intB GEMV kernel instead of the SM 9.0 tensor-core INT8 GEMV (§6.5). Accepts `0` or `1` (default `0`); session option `ep.cuda.disable_fpa_intb_gemv_tc` takes precedence. Read once during kernel construction. |
 | `ORT_MATMUL_NBITS_PDL` | `0` or `1`, `1` | `0` starts the GEMV and short GEMM kernels only after the previous kernel has finished, also in the tactic profiler (§6.5). Read once during kernel construction. `ORT_DENSE_PDL=0` turns the overlap off for all kernels of the process that use it. |
+| `ORT_MATMUL_NBITS_L2_PREFETCH` | int, `4` on integrated GPUs and `0` elsewhere | K steps of weights that the tensor-core INT8 GEMV (§6.5) and the BF16 x INT4 short GEMM request for the L2 cache ahead of their loads when they overlap the previous kernel. Values are limited to `[0, K / 64]`. Read once during kernel construction. |
 | `ORT_MATMUL_NBITS_FP8_PREFILL` | `0` or `1`, `0` | Run the large-`M` products of eligible INT4 nodes on SM 9.0 as FP8 E4M3 GEMMs (§6.9). Session option `ep.cuda.matmul_nbits_fp8_prefill` takes precedence. Read once during kernel construction; any other value fails session initialization. |
 
 > Environment variables are read with ORT's cross-platform

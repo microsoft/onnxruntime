@@ -391,9 +391,10 @@ class MatMulNBits final : public CudaKernel {
     programmatic_launch_ = sm_ >= 90 && ParseEnvironmentVariableWithDefault<int>("ORT_MATMUL_NBITS_PDL", 1) != 0 &&
                            onnxruntime::llm::kernels::fpA_intB_gemv::OverlapAvailable();
     // The prefetch hides the latency of the slow memory of an integrated GPU. With the memory of a discrete one it only
-    // takes bandwidth from the kernels that still run.
-    prefetch_steps_ = ParseEnvironmentVariableWithDefault<int>("ORT_MATMUL_NBITS_L2_PREFETCH",
-                                                               this->GetDeviceProp().integrated != 0 ? 4 : 0);
+    // takes bandwidth from the kernels that still run. A K step has at least 64 elements, so K / 64 steps are all of them.
+    const int prefetch_steps = ParseEnvironmentVariableWithDefault<int>(
+        "ORT_MATMUL_NBITS_L2_PREFETCH", this->GetDeviceProp().integrated != 0 ? 4 : 0);
+    prefetch_steps_ = static_cast<int>(std::min<int64_t>(std::max(prefetch_steps, 0), K_ / 64));
     weight_prepacked_ = info.GetAttrOrDefault<int64_t>("weight_prepacked", kMatMulNBitsWeightNotPrepacked);
     ORT_ENFORCE(weight_prepacked_ == kMatMulNBitsWeightNotPrepacked ||
                     weight_prepacked_ == kMatMulNBitsWeightPrepackedSm80 ||

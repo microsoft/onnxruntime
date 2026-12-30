@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -523,7 +524,7 @@ TEST_F(Int4TensorCoreGemvTest, ShortGemmMatchesReference) {
     Problem p(32, shape.n, shape.k, 16);
     const std::vector<float> w = ProbeWeights(p);
     for (int rows : {1, 8, 9, 17, 32}) {
-      for (int prefetch_steps : {0, 4}) {
+      for (int prefetch_steps : {0, 4, -1, std::numeric_limits<int>::max()}) {
         SCOPED_TRACE(testing::Message() << "n=" << p.n << " k=" << p.k << " prefetch_steps=" << prefetch_steps);
         CheckCuda(cudaMemsetAsync(p.d_out.data(), 0xFF, p.d_out.bytes(), stream_));
         LaunchShortGemm(p, p.d_act.data(), p.d_out.data(), rows, prefetch_steps, /*overlap=*/true);

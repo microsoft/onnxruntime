@@ -70,7 +70,8 @@ __global__ __launch_bounds__(KWarps * 32) void Bf16Int4ShortGemmKernel(
   // Requests the weights of the first steps after those for the L2 cache. A line holds one half of a K step for four
   // columns.
   if ((t & 1) == 0 && (g & 3) == 0) {
-    for (int step = warp + kDepth * KWarps; step < min(steps, warp + (kDepth + prefetch) * KWarps); step += KWarps) {
+    const int distance = min(prefetch, steps);
+    for (int step = warp + kDepth * KWarps; step < min(steps, warp + (kDepth + distance) * KWarps); step += KWarps) {
       onnxruntime::cuda::PrefetchL2(w_base + 256LL * step);
       onnxruntime::cuda::PrefetchL2(w_base + 256LL * step + 2 * row_bytes);
     }
