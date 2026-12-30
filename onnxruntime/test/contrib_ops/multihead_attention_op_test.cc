@@ -902,8 +902,10 @@ TEST(MultiHeadAttentionTest, PastStateRejectsValueHeadSizeMismatch) {
     tester.AddOutput<float>("output", {1, 2, v}, std::vector<float>(static_cast<size_t>(2 * v), 0.0f));
     tester.AddOutput<float>("present_key", {1, 1, present_length, qk},
                             std::vector<float>(static_cast<size_t>(present_length * qk)));
-    tester.AddOutput<float>("present_value", {1, 1, present_length, v},
-                            std::vector<float>(static_cast<size_t>(present_length * v)));
+    // Shape inference derives present_value from past_value, so declare it with the past head size. The kernel
+    // rejects the node before outputs are compared.
+    tester.AddOutput<float>("present_value", {1, 1, present_length, qk},
+                            std::vector<float>(static_cast<size_t>(present_length * qk)));
 
     std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
     execution_providers.push_back(DefaultCpuExecutionProvider());
