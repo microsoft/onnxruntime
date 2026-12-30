@@ -19,6 +19,7 @@
 #include "core/common/exceptions.h"
 #include "core/common/hash_combine.h"
 #include "core/common/inlined_containers.h"
+#include "core/common/narrow.h"
 #include "core/common/safeint.h"
 #include "core/platform/env.h"
 #include "core/framework/data_types.h"
@@ -1295,7 +1296,6 @@ class PlannerImpl {
     // so a consumer cannot overwrite a view while its backing storage is still in use.
     struct InputUsage {
       OrtValueIndex alias_source{-1};
-      bool variadic_alias{false};
       size_t uses{0};
     };
     std::vector<InputUsage> input_usage(num_ml_values);
@@ -1311,22 +1311,28 @@ class PlannerImpl {
           const auto& ci = *kci->second;
           const auto inputs = node->InputDefs();
           const auto outputs = node->OutputDefs();
-          auto record_alias = [&](size_t input, size_t output, bool variadic) {
-            if (input < inputs.size() && output < outputs.size() &&
-                inputs[input]->Exists() && outputs[output]->Exists()) {
-              const auto source = Index(inputs[input]->Name());
-              const auto target = Index(outputs[output]->Name());
-              if (allocation_plan[target].alloc_kind == AllocKind::kAllocate && input_usage[target].alias_source == -1) {
-                input_usage[target].alias_source = source;
-                input_usage[target].variadic_alias = variadic;
-              }
+          auto record_alias = [&](int input, int output, bool variadic) {
+            if (input < 0 || output < 0 || static_cast<size_t>(input) >= inputs.size() ||
+                static_cast<size_t>(output) >= outputs.size()) {
+              return;
+            }
+            if (!inputs[input]->Exists() || !outputs[output]->Exists()) return;
+
+            const auto source = Index(inputs[input]->Name());
+            const auto target = Index(outputs[output]->Name());
+            if (allocation_plan[target].alloc_kind == AllocKind::kAllocate && input_usage[target].alias_source == -1 &&
+                (!variadic || allocation_plan[source].alloc_kind == AllocKind::kAllocate)) {
+              input_usage[target].alias_source = source;
             }
           };
           for (const auto& [input, output] : GetAliasMap(*node, ci)) {
             record_alias(input, output, false);
           }
-          if (const auto& offsets = ci.kernel_def->VariadicAlias()) {
-            for (size_t i = offsets->first, j = offsets->second; i < inputs.size() && j < outputs.size(); ++i, ++j) {
+          const auto& offsets = ci.kernel_def->VariadicAlias();
+          if (offsets && offsets->first >= 0 && offsets->second >= 0) {
+            const int input_count = narrow<int>(inputs.size());
+            const int output_count = narrow<int>(outputs.size());
+            for (int i = offsets->first, j = offsets->second; i < input_count && j < output_count; ++i, ++j) {
               record_alias(i, j, true);
             }
           }
@@ -1357,7 +1363,8 @@ class PlannerImpl {
     // same allocation more than once. Every link in a chain of views must be exclusive.
     auto has_exclusive_use = [&](OrtValueIndex value) {
       for (; value != -1; value = input_usage[value].alias_source) {
-        if (allocation_plan[value].alloc_kind != AllocKind::kAllocate || input_usage[value].uses != 1) {
+        if (allocation_plan[value].alloc_kind != AllocKind::kAllocate || input_usage[value].uses != 1 ||
+            reused.count(value) != 0) {
           return false;
         }
       }
@@ -1394,9 +1401,8 @@ class PlannerImpl {
           }
         }
 
-        const auto& usage = input_usage[output_idx_global];
-        const auto source = usage.alias_source;
-        if (source != -1 && (!usage.variadic_alias || allocation_plan[source].alloc_kind == AllocKind::kAllocate)) {
+        const auto source = input_usage[output_idx_global].alias_source;
+        if (source != -1) {
           allocation_plan[output_idx_global].alloc_kind = AllocKind::kReuse;
           allocation_plan[output_idx_global].reused_buffer = source;
           value_consumer_map[source].insert(value_consumer_map[output_idx_global].begin(),
@@ -1405,42 +1411,35 @@ class PlannerImpl {
           continue;
         }
 
-        const auto& inplace_map = ci.kernel_def->MayInplace();
-        for (auto& pair : inplace_map) {
-          size_t inplace_map_second = (size_t)pair.second;
-          if (inplace_map_second == output_arg_num) {
-            if ((0 <= pair.first) && (static_cast<size_t>(pair.first) < input_args.size())) {
-              auto p_input_arg = input_args[pair.first];
-              if (p_input_arg->Exists()) {
-                bool need_skip = false;
+        for (const auto& [input, output] : ci.kernel_def->MayInplace()) {
+          if (output < 0 || static_cast<size_t>(output) != output_arg_num ||
+              input < 0 || static_cast<size_t>(input) >= input_args.size()) {
+            continue;
+          }
+          const auto* input_arg = input_args[input];
+          if (!input_arg->Exists()) continue;
+
 #if !defined(ORT_MINIMAL_BUILD) || defined(ORT_EXTENDED_MINIMAL_BUILD)
-                // If the producer node does not has external outputs, we can reuse the input buffer;
-                // Otherwise, we cannot reuse the buffer.
-                const Node* producer_node = graph_viewer.GetProducerNode(p_input_arg->Name());
-                need_skip = producer_node && HasExternalOutputs(*producer_node);
+          const Node* producer = graph_viewer.GetProducerNode(input_arg->Name());
+          if (producer && HasExternalOutputs(*producer)) {
+            LOGS(logger_, VERBOSE) << "Node " << node->Name() << " cannot reuse the external output of "
+                                   << producer->Name();
+            continue;
+          }
 #endif
 
-                if (!need_skip) {
-                  OrtValueIndex input_arg_index{};
-                  if (value_map.GetIdx(p_input_arg->Name(), input_arg_index).IsOK() &&
-                      has_exclusive_use(input_arg_index)) {
-                    if (value_consumer_map[input_arg_index].size() == 1 && SameSize(*p_input_arg, *p_output_arg)) {
-                      allocation_plan[output_idx_global].alloc_kind = AllocKind::kReuse;
-                      allocation_plan[output_idx_global].reused_buffer = input_arg_index;
-                      value_consumer_map[input_arg_index].insert(value_consumer_map[output_idx_global].begin(),
-                                                                 value_consumer_map[output_idx_global].end());
-                      reused.insert(input_arg_index);
-                    }
-                  }
-                } else {
-#if !defined(ORT_MINIMAL_BUILD) || defined(ORT_EXTENDED_MINIMAL_BUILD)
-                  LOGS(logger_, VERBOSE) << "Node " << node->Name() << " cannot reuse input buffer for node "
-                                         << producer_node->Name() << " as it has external outputs";
-#endif
-                }
-              }
-            }
+          OrtValueIndex candidate{};
+          if (!value_map.GetIdx(input_arg->Name(), candidate).IsOK() || !has_exclusive_use(candidate) ||
+              value_consumer_map[candidate].size() != 1 || !SameSize(*input_arg, *p_output_arg)) {
+            continue;
           }
+
+          allocation_plan[output_idx_global].alloc_kind = AllocKind::kReuse;
+          allocation_plan[output_idx_global].reused_buffer = candidate;
+          value_consumer_map[candidate].insert(value_consumer_map[output_idx_global].begin(),
+                                               value_consumer_map[output_idx_global].end());
+          reused.insert(candidate);
+          break;
         }
       }
     };  // TryReuseInput

@@ -233,6 +233,8 @@ Status RunSkipLayerNormProgram(ComputeContext& context,
   const uint32_t norm_count = onnxruntime::narrow<uint32_t>(x_shape.SizeToDimension(x_shape.NumDimensions() - 1));
   const bool reuse_input = has_input_skip_bias_sum && x->DataRaw() == input_skip_bias_sum->DataRaw();
   const bool reuse_skip = skip->DataRaw() == output->DataRaw();
+  ORT_RETURN_IF((reuse_input || reuse_skip) && x->DataRaw() == skip->DataRaw(),
+                "SkipLayerNorm cannot write in place when input and skip share a WebGPU buffer.");
   // The single-row split rereads the entire row in each workgroup. In-place writes
   // would race those reads, so use the row-local reduction when either input is reused.
   const bool split_hidden_dim = hidden_size % 512 == 0 && norm_count == 1 && !reuse_input && !reuse_skip;
@@ -241,6 +243,7 @@ Status RunSkipLayerNormProgram(ComputeContext& context,
 
   SkipLayerNormProgram program{
       beta != nullptr, bias != nullptr, has_input_skip_bias_sum, simplified, split_hidden_dim, reuse_input, reuse_skip};
+  // Match GenerateShaderCode's output order: reused x, normalized output (possibly skip), then a separate sum.
   if (reuse_input) {
     program.AddOutput({input_skip_bias_sum, ProgramTensorMetadataDependency::Type, components});
   } else {
