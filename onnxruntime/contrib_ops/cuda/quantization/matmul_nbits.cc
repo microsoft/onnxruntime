@@ -715,6 +715,23 @@ static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
     const int packing_ratio = onnxruntime::llm::kernels::weight_only::FP16_BITS / SafeInt<int>(nbits);
     const int packed_n = SafeInt<int>(N) / packing_ratio;
     const int original_n = packed_n * packing_ratio;
+    using onnxruntime::llm::kernels::fpA_intB_gemv::KernelType;
+    const KernelType gemv_type = input0_elem_type == ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16
+                                     ? (nbits == 8   ? KernelType::BF16Int8Groupwise
+                                        : nbits == 4 ? KernelType::BF16Int4Groupwise
+                                                     : KernelType::BF16Int2Groupwise)
+                                     : (nbits == 8   ? KernelType::FP16Int8Groupwise
+                                        : nbits == 4 ? KernelType::FP16Int4Groupwise
+                                                     : KernelType::FP16Int2Groupwise);
+    // Resolved like the kernel constructor does. An invalid value fails the session, so the node gets no estimate.
+    const bool tensor_core_gemv =
+        ResolveCudaSessionOption(options.disable_gemv_tc.has_value()
+                                     ? std::optional<std::string>{std::string{*options.disable_gemv_tc}}
+                                     : std::nullopt,
+                                 kOrtSessionOptionsCudaDisableFpAIntBGemvTc, kDisableFpAIntBGemvTcEnvVar, 0, 0, 1) == 0;
+    const onnxruntime::llm::kernels::weight_only::WeightStreamingTraits streaming_traits{
+        gemv_type, SafeInt<int>(block_size), /*sm80_layout=*/weight_prepacked != kMatMulNBitsWeightPrepackedSm90,
+        has_zero_points, has_bias, device_sm, tensor_core_gemv, static_cast<size_t>(device_prop.l2CacheSize)};
     const auto compute_profiler_scratch = [&](int profile_bucket_m) -> std::optional<size_t> {
       const auto profiler_runner_workspace =
           onnxruntime::llm::kernels::cutlass_kernels::ComputeFpAIntBGemmWorkspaceSize(
@@ -726,11 +743,7 @@ static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
       return onnxruntime::llm::kernels::weight_only::ComputeWeightOnlyGemmProfilerScratchSize(
           profile_bucket_m, SafeInt<size_t>(packed_n), SafeInt<size_t>(K), SafeInt<int>(nbits),
           SafeInt<size_t>(block_size), *profiler_runner_workspace,
-          onnxruntime::llm::kernels::weight_only::GetProfilerStreamingL2Bytes(
-              profile_bucket_m, SafeInt<int>(nbits),
-              block_size == 32 && !has_bias && !has_zero_points &&
-                  weight_prepacked != kMatMulNBitsWeightPrepackedSm90,
-              /*has_int8_tensor_core_gemv=*/true, static_cast<size_t>(device_prop.l2CacheSize)),
+          onnxruntime::llm::kernels::weight_only::GetProfilerStreamingL2Bytes(streaming_traits, profile_bucket_m),
           swiglu);
     };
 

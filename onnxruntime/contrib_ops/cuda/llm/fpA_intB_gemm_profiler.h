@@ -64,13 +64,24 @@ constexpr int kDefaultProfileMaxM = 2048;
 float GetWeightOnlyGemmSelectionTime(int m, size_t weight_bytes, size_t l2_cache_bytes,
                                      bool is_cuda_kernel, float time);
 
+// What decides whether the profiler streams the weights of a node from DRAM.
+struct WeightStreamingTraits {
+  KernelType kernel_type = KernelType::FP16Int4Groupwise;  // activation type and weight bits
+  int group_size = 0;
+  bool sm80_layout = false;  // false for the SM90 weight layout
+  bool has_zero_points = false;
+  bool has_bias = false;
+  int device_sm = 0;
+  bool tensor_core_gemv = false;  // not disabled by ep.cuda.disable_fpa_intb_gemv_tc
+  size_t l2_cache_bytes = 0;
+};
+
 // L2 capacity that the profiled weights must overflow, or 0 to replay one weight matrix. Decode streams every weight
 // matrix from DRAM once per step, so small-M candidates are timed on rotating weight copies instead of an L2-resident
 // matrix. INT8 weights up to twice the L2 size rotate as well: a matrix slightly above L2 replays mostly from L2.
-// `scale_only_sm80` means the SM80 weight layout, group size 32, and no zero points or bias. Shared with the
-// partition-time memory estimate, which passes has_int8_tensor_core_gemv = true as an upper bound.
-size_t GetProfilerStreamingL2Bytes(int m, int quant_bits, bool scale_only_sm80, bool has_int8_tensor_core_gemv,
-                                   size_t l2_cache_bytes);
+// The profiler and the partition-time memory estimate both call this, so that a node is charged for the copies exactly
+// when the profiler allocates them.
+size_t GetProfilerStreamingL2Bytes(const WeightStreamingTraits& traits, int m);
 
 // Computes the single temporary CUDA allocation used while profiling tactics.
 // `packed_n` is the number of 16-bit elements that hold one packed weight row.
@@ -185,14 +196,9 @@ class WeightOnlyGroupwiseQuantGemmPluginProfiler
   }
 
   size_t streamingL2Bytes(int m) const {
-    const bool int4 = mCudaKernelType == KernelType::FP16Int4Groupwise ||
-                      mCudaKernelType == KernelType::BF16Int4Groupwise;
-    const bool int8_tensor_core =
-        mTensorCoreGemv && mDeviceSm >= 89 && mCudaKernelType == KernelType::BF16Int8Groupwise;
-    const bool sm80_layout = mDecodeInterleave == 4;
-    return GetProfilerStreamingL2Bytes(
-        m, mQuantBits, (int4 || int8_tensor_core) && sm80_layout && mGroupSize == 32 && !mHasBiases && !mHasZeros,
-        int8_tensor_core, mL2CacheBytes);
+    return GetProfilerStreamingL2Bytes({mCudaKernelType, mGroupSize, /*sm80_layout=*/mDecodeInterleave == 4, mHasZeros,
+                                        mHasBiases, mDeviceSm, mTensorCoreGemv, mL2CacheBytes},
+                                       m);
   }
 
   // The BF16 / FP16 INT4 tensor-core GEMV (fpA_intB_gemv/int4_tc_gemv.cuh) also serves M = 16, the row count of a

@@ -15,7 +15,8 @@
 //      guard against the Level-1 / constructor drift described in the issue.
 //   2. GetMatMulNBitsLastComputeWorkspaceBytes(): a small provider-world probe used by the companion
 //      end-to-end test (matmul_nbits_e2e_workspace_test.cc) to read the runtime workspace request off
-//      a constructed MatMulNBits<MLFloat16> kernel.
+//      a constructed MatMulNBits<MLFloat16> kernel. GetTacticProfilerScratchBytes() is another one, for the
+//      scratch of the tactic profiler.
 //
 // This is a plain .cc (host-compiled), NOT a .cu: it contains no device code, and including
 // matmul_nbits.h drags in gtest's re2-backed regex support, which the CUDA front-end (nvcc) cannot
@@ -465,21 +466,44 @@ TEST(MatMulNBitsWorkspace, TacticSelectionPenalizesCutlassOnlyForSmallMAndL2Resi
 TEST(MatMulNBitsWorkspace, TacticProfilerStreamsInt8DecodeWeightsNearL2FromDram) {
   using llm::kernels::weight_only::ComputeWeightOnlyGemmProfilerBufferSizes;
   using llm::kernels::weight_only::GetProfilerStreamingL2Bytes;
+  using llm::kernels::weight_only::WeightStreamingTraits;
   constexpr size_t kL2 = 24 << 20;
+  const WeightStreamingTraits int8{KernelType::BF16Int8Groupwise, /*group_size=*/32, /*sm80_layout=*/true,
+                                   /*has_zero_points=*/false, /*has_bias=*/false, /*device_sm=*/89,
+                                   /*tensor_core_gemv=*/true, kL2};
   // K = 2048, N = 12352 INT8: 24.1 MiB of weights, just above L2, must still rotate through more than 2x L2.
   for (const int m : {1, 2, 8}) {
-    const size_t streaming = GetProfilerStreamingL2Bytes(m, 8, true, true, kL2);
-    const auto sizes = ComputeWeightOnlyGemmProfilerBufferSizes(m, 12352 / 2, 2048, 8, 32, 0, streaming);
+    const auto sizes = ComputeWeightOnlyGemmProfilerBufferSizes(
+        m, 12352 / 2, 2048, 8, 32, 0, GetProfilerStreamingL2Bytes(int8, m));
     ASSERT_TRUE(sizes.has_value());
     EXPECT_GT((*sizes)[1] + (*sizes)[2], 2 * kL2) << "m=" << m;
   }
-  // Prefill rows, devices without the tensor-core GEMV, and other quantization layouts replay one matrix.
-  EXPECT_EQ(GetProfilerStreamingL2Bytes(16, 8, true, true, kL2), 0u);
-  EXPECT_EQ(GetProfilerStreamingL2Bytes(8, 8, true, false, kL2), 0u);
-  EXPECT_EQ(GetProfilerStreamingL2Bytes(8, 8, false, true, kL2), 0u);
-  // INT4 keeps its single-row rule.
-  EXPECT_EQ(GetProfilerStreamingL2Bytes(1, 4, true, false, kL2), kL2);
-  EXPECT_EQ(GetProfilerStreamingL2Bytes(8, 4, true, true, kL2), 0u);
+  EXPECT_EQ(GetProfilerStreamingL2Bytes(int8, 16), 0u);  // prefill rows
+
+  // Without the tensor-core GEMV, and in the other quantization layouts, the profiler replays one matrix.
+  const auto streams_with = [&int8](auto change) {
+    WeightStreamingTraits traits = int8;
+    change(traits);
+    return GetProfilerStreamingL2Bytes(traits, 8) != 0;
+  };
+  EXPECT_TRUE(streams_with([](auto& t) { t.device_sm = 120; }));
+  EXPECT_FALSE(streams_with([](auto& t) { t.device_sm = 86; }));
+  EXPECT_FALSE(streams_with([](auto& t) { t.kernel_type = KernelType::FP16Int8Groupwise; }));
+  EXPECT_FALSE(streams_with([](auto& t) { t.tensor_core_gemv = false; }));
+  EXPECT_FALSE(streams_with([](auto& t) { t.group_size = 64; }));
+  EXPECT_FALSE(streams_with([](auto& t) { t.sm80_layout = false; }));
+  EXPECT_FALSE(streams_with([](auto& t) { t.has_zero_points = true; }));
+  EXPECT_FALSE(streams_with([](auto& t) { t.has_bias = true; }));
+
+  // INT4 keeps its single-row rule, on every device.
+  for (const KernelType type : {KernelType::FP16Int4Groupwise, KernelType::BF16Int4Groupwise}) {
+    WeightStreamingTraits int4 = int8;
+    int4.kernel_type = type;
+    int4.device_sm = 80;
+    int4.tensor_core_gemv = false;
+    EXPECT_EQ(GetProfilerStreamingL2Bytes(int4, 1), kL2);
+    EXPECT_EQ(GetProfilerStreamingL2Bytes(int4, 8), 0u);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -605,6 +629,30 @@ TEST(MatMulNBitsWorkspace, EligibilitySm90PrepackedConstraints) {
 size_t GetMatMulNBitsLastComputeWorkspaceBytes(const OpKernel* kernel) {
   const auto* mm_kernel = static_cast<const MatMulNBits<MLFloat16>*>(kernel);
   return mm_kernel->LastComputeWorkspaceBytes();
+}
+
+size_t GetTacticProfilerScratchBytes(const TacticProfilerProblem& problem, int m) {
+  class TestProfiler : public WeightOnlyGroupwiseQuantGemmPluginProfiler {
+   public:
+    explicit TestProfiler(const TacticProfilerProblem& p) {
+      using onnxruntime::llm::kernels::cutlass_kernels::CutlassFpAIntBGemmRunner;
+      // The workspace of the runner does not depend on its types.
+      mRunner = std::make_shared<CutlassFpAIntBGemmRunner<half, uint8_t,
+                                                          cutlass::WeightOnlyQuantOp::FINEGRAINED_SCALE_ONLY>>();
+      mRunner->setArch(80);
+      setCudaKernelType(p.bits == 8 ? (p.bf16 ? KernelType::BF16Int8Groupwise : KernelType::FP16Int8Groupwise)
+                                    : (p.bf16 ? KernelType::BF16Int4Groupwise : KernelType::FP16Int4Groupwise),
+                        80);
+      setTensorCoreGemv(p.tensor_core_gemv);
+      setL2CacheBytes(p.l2_cache_bytes);
+      setDeviceInfo(p.device_sm, /*smCount=*/108);
+      setQuant(p.bits, /*has_bias=*/false, /*has_zeros=*/false);
+      setGroupSize(32);
+      setDecodeInterleave(4);
+    }
+    using WeightOnlyGroupwiseQuantGemmPluginProfiler::computeTmpSize;
+  };
+  return TestProfiler(problem).computeTmpSize(m, problem.n / (16 / problem.bits), problem.k);
 }
 
 #endif  // USE_FPA_INTB_GEMM

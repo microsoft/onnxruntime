@@ -45,18 +45,23 @@ bool SameConfigColumns(const std::optional<onnxruntime::llm::cutlass_extensions:
 
 namespace onnxruntime::llm::kernels::weight_only {
 
-size_t GetProfilerStreamingL2Bytes(int m, int quant_bits, bool scale_only_sm80, bool has_int8_tensor_core_gemv,
-                                   size_t l2_cache_bytes) {
-  if (!scale_only_sm80 || m < 1) {
+size_t GetProfilerStreamingL2Bytes(const WeightStreamingTraits& traits, int m) {
+  if (m < 1 || !traits.sm80_layout || traits.group_size != 32 || traits.has_zero_points || traits.has_bias) {
     return 0;
   }
-  if (quant_bits == INT4_BITS && m == 1) {
-    return l2_cache_bytes;
+  switch (traits.kernel_type) {
+    case KernelType::FP16Int4Groupwise:
+    case KernelType::BF16Int4Groupwise:
+      return m == 1 ? traits.l2_cache_bytes : 0;
+    case KernelType::BF16Int8Groupwise:
+      // Rows and devices of the tensor-core INT8 GEMV.
+      if (m <= 8 && traits.tensor_core_gemv && traits.device_sm >= 89) {
+        return SafeInt<size_t>(traits.l2_cache_bytes) * 2;
+      }
+      return 0;
+    default:
+      return 0;
   }
-  if (quant_bits == INT8_BITS && m <= 8 && has_int8_tensor_core_gemv) {
-    return SafeInt<size_t>(l2_cache_bytes) * 2;
-  }
-  return 0;
 }
 
 std::optional<std::array<size_t, 8>> ComputeWeightOnlyGemmProfilerBufferSizes(
