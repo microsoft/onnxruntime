@@ -4248,6 +4248,24 @@ TEST(GatedDeltaNetPlanTest, SplitEngineIsTwoCtasPerSmAndBoundedWorkspace) {
   EXPECT_EQ(sm86_auto.chunk_size, 32);
   EXPECT_EQ(sm86_auto.v_block, 64);
 
+  // An explicit request splits on every device where the narrow block fits, also with more heads than automatic
+  // selection splits.
+  for (const auto& [major, minor] : {std::pair{8, 6}, std::pair{8, 9}, std::pair{12, 0}, std::pair{12, 1}}) {
+    SCOPED_TRACE("SM " + std::to_string(major) + "." + std::to_string(minor));
+    gdn::Descriptor d_wide = d;
+    d_wide.sm_major = major;
+    d_wide.sm_minor = minor;
+    d_wide.num_heads_v = 64;
+    const gdn::Plan forced = gdn::SelectPlan(d_wide, 101376);
+    EXPECT_EQ(forced.engine, gdn::Engine::kChunkedSplit);
+    EXPECT_EQ(forced.chunk_size, 32);
+    EXPECT_EQ(forced.v_block, 32);
+    EXPECT_LE(forced.smem_bytes, 101376u);
+    EXPECT_LE(forced.smem_bytes_prepare, 101376u);
+    d_wide.preferred_engine = gdn::Engine::kAuto;
+    EXPECT_EQ(gdn::SelectPlan(d_wide, 101376).engine, gdn::Engine::kChunked);
+  }
+
   // Where neither split chunk fits, the request degrades rather than failing.
   const gdn::Plan tiny = gdn::SelectPlan(d, 48 * 1024);
   EXPECT_TRUE(tiny.supported);
