@@ -1423,6 +1423,45 @@ TEST(InferenceSessionTests, LoadInvalidGraphReturnsError) {
   ASSERT_THAT(status.ErrorMessage(), ::testing::HasSubstr("undefined_input"));
 }
 
+TEST(InferenceSessionTests, StringInitializerWithoutDataRejectedBeforeAllocation) {
+  // A string initializer whose shape declares elements but carries no string_data must be rejected
+  // by the embedded data validation, not after allocating a std::string per declared element.
+  ONNX_NAMESPACE::ModelProto model_proto;
+  model_proto.set_ir_version(7);
+  auto* opset = model_proto.add_opset_import();
+  opset->set_domain("");
+  opset->set_version(13);
+
+  auto* graph_proto = model_proto.mutable_graph();
+  graph_proto->set_name("string_initializer_without_data");
+  auto* initializer = graph_proto->add_initializer();
+  initializer->set_name("S");
+  initializer->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_STRING);
+  initializer->add_dims(1000);
+
+  auto* node = graph_proto->add_node();
+  node->set_op_type("Identity");
+  node->set_domain("");
+  node->add_input("S");
+  node->add_output("Y");
+  auto* output = graph_proto->add_output();
+  output->set_name("Y");
+  output->mutable_type()->mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_STRING);
+
+  std::string serialized;
+  ASSERT_TRUE(model_proto.SerializeToString(&serialized));
+
+  SessionOptions so;
+  so.session_logid = "InferenceSessionTests.StringInitializerWithoutDataRejectedBeforeAllocation";
+  InferenceSession session_object{so, GetEnvironment()};
+  auto status = session_object.Load(serialized.data(), static_cast<int>(serialized.size()));
+  if (status.IsOK()) {
+    status = session_object.Initialize();
+  }
+  ASSERT_FALSE(status.IsOK());
+  ASSERT_THAT(status.ErrorMessage(), ::testing::HasSubstr("does not match expected count from shape"));
+}
+
 TEST(InferenceSessionTests, CheckRunLogger) {
   if constexpr (!SessionOptions::DEFAULT_USE_PER_SESSION_THREADS) {
     GTEST_SKIP() << "Skipping the test";
