@@ -53,6 +53,9 @@ class FoldResultRing {
   int64_t Address() const { return static_cast<int64_t>(reinterpret_cast<intptr_t>(device_)); }
   const int64_t* Host() const { return host_; }
   size_t Words() const { return words_; }
+  // The run config entry that binds the first `words` words of the ring.
+  std::string RunConfig(size_t words) const { return std::to_string(Address()) + ":" + std::to_string(words * 8); }
+  std::string RunConfig() const { return RunConfig(words_); }
 
  private:
   size_t words_;
@@ -140,6 +143,8 @@ struct FoldInputs {
   std::vector<int64_t> context;
   std::vector<int64_t> prefixes;
   std::vector<int64_t> ptrs;
+  // Value of the ep.cuda.speculative_result_ring run config entry; empty binds no ring.
+  std::string ring_entry;
 };
 
 struct FoldOutputs {
@@ -168,7 +173,12 @@ Status RunFold(InferenceSession& session, const FoldInputs& in, FoldOutputs* out
   feed("ptrs", {2}, in.ptrs);
   std::vector<OrtValue> outputs;
   const std::vector<std::string> output_names{"head_c", "updated_ctl", "updated_context"};
-  ORT_RETURN_IF_ERROR(session.Run(RunOptions{}, feeds, output_names, &outputs));
+  RunOptions run_options;
+  if (!in.ring_entry.empty()) {
+    ORT_RETURN_IF_ERROR(run_options.config_options.AddConfigEntry("ep.cuda.speculative_result_ring",
+                                                                  in.ring_entry.c_str()));
+  }
+  ORT_RETURN_IF_ERROR(session.Run(run_options, feeds, output_names, &outputs));
   auto copy = [](const OrtValue& value, auto* dest) {
     const auto& tensor = value.Get<Tensor>();
     dest->assign(tensor.DataAsSpan<typename std::decay_t<decltype(*dest)>::value_type>().begin(),
@@ -230,6 +240,7 @@ TEST(SpeculativeFoldTest, SupportsBatchedSpeculativePrefixCommitS8) {
     }
   }
   in.ptrs = {ring.Address(), kRingCap};
+  in.ring_entry = ring.RunConfig();
 
   FoldOutputs out;
   ASSERT_STATUS_OK(RunFold(*session, in, &out));
@@ -283,6 +294,7 @@ TEST(SpeculativeFoldTest, CarriesUpdatedStateIntoNextRun) {
   in.prefixes.resize(kCtlWords);
   for (int i = 0; i < kCtlWords; ++i) in.prefixes[i] = 100 + i;
   in.ptrs = {ring.Address(), kRingCap};
+  in.ring_entry = ring.RunConfig();
 
   for (int run = 1; run <= 3; ++run) {
     SCOPED_TRACE(run);
@@ -334,6 +346,78 @@ TEST(SpeculativeFoldTest, MutedPrefillAcceptsMoreRowsThanHeadRows) {
   EXPECT_EQ(out.ctl, in.ctl);
   EXPECT_EQ(out.context, in.context);
   EXPECT_EQ(std::count(ring.Host(), ring.Host() + ring.Words(), int64_t{-1}), static_cast<int64_t>(ring.Words()));
+}
+
+// The ring passed through `ptrs` must lie within the allocation bound by the run config entry, and a malformed entry
+// fails the Run.
+TEST(SpeculativeFoldTest, RingMustLieWithinBoundAllocation) {
+  if (!HasCudaEnvironment(800)) GTEST_SKIP() << "Requires CUDA SM80 or newer";
+  constexpr int kRows = 8;
+  constexpr int kRingCap = 2;
+  constexpr size_t kRingWords = kRingCap * 8;
+  // Two ring-sized slots; only the first one is bound.
+  FoldResultRing ring(2 * kRingWords);
+
+  FoldModel model(std::vector<int64_t>{1, kRows}, 1);
+  ASSERT_STATUS_OK(model.ResolveStatus());
+  std::unique_ptr<InferenceSession> session;
+  ASSERT_STATUS_OK(model.CreateSession(session));
+
+  FoldInputs in;
+  in.token_shape = {1, kRows};
+  in.tokens = {10, 11, 12, 13, 14, 15, 16, 17};
+  in.ids = {1, 10, 11, 99, 99, 99, 99, 99};
+  in.ctl.assign(kCtlWords, 0);
+  in.ctl[1] = 10;
+  in.ctl[7] = 10;
+  in.context = {1, 2};
+  in.prefixes.resize(kCtlWords);
+  for (int i = 0; i < kCtlWords; ++i) in.prefixes[i] = 100 + i;
+  in.ring_entry = ring.RunConfig(kRingWords);
+
+  for (const auto& ptrs : {std::vector<int64_t>{ring.Address() + static_cast<int64_t>(kRingWords * 8), kRingCap},
+                           std::vector<int64_t>{ring.Address() + 8, kRingCap},
+                           std::vector<int64_t>{ring.Address(), kRingCap + 1}}) {
+    SCOPED_TRACE(ptrs[0] - ring.Address());
+    in.ptrs = ptrs;
+    FoldOutputs out;
+    ASSERT_STATUS_OK(RunFold(*session, in, &out));
+    EXPECT_EQ(out.head_c[0], 0);
+    EXPECT_EQ(out.ctl[3], 1);
+    EXPECT_EQ(out.ctl[4], 0);
+    EXPECT_EQ(out.ctl[5] & 16, 16);
+    EXPECT_EQ(std::count(ring.Host(), ring.Host() + ring.Words(), int64_t{-1}), static_cast<int64_t>(ring.Words()));
+  }
+
+  // Without a bound ring the request is muted as well.
+  in.ptrs = {ring.Address(), kRingCap};
+  in.ring_entry.clear();
+  {
+    FoldOutputs out;
+    ASSERT_STATUS_OK(RunFold(*session, in, &out));
+    EXPECT_EQ(out.ctl[5] & 16, 16);
+    EXPECT_EQ(std::count(ring.Host(), ring.Host() + ring.Words(), int64_t{-1}), static_cast<int64_t>(ring.Words()));
+  }
+
+  for (const std::string& entry : {std::string("abc"), std::to_string(ring.Address()), ring.RunConfig(0),
+                                   std::to_string(ring.Address() + 4) + ":64", std::string("-8:64")}) {
+    SCOPED_TRACE(entry);
+    in.ring_entry = entry;
+    FoldOutputs out;
+    const Status status = RunFold(*session, in, &out);
+    EXPECT_FALSE(status.IsOK());
+    EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("ep.cuda.speculative_result_ring"));
+  }
+
+  // The bound ring is written.
+  in.ring_entry = ring.RunConfig(kRingWords);
+  FoldOutputs out;
+  ASSERT_STATUS_OK(RunFold(*session, in, &out));
+  EXPECT_EQ(out.ctl[4], 1);
+  EXPECT_EQ(out.ctl[5], 0);
+  EXPECT_EQ(ring.Host()[0], 1);
+  EXPECT_EQ(std::count(ring.Host() + kRingWords, ring.Host() + ring.Words(), int64_t{-1}),
+            static_cast<int64_t>(kRingWords));
 }
 
 TEST(SpeculativeFoldTest, RejectsNextTokensRankOutsideOneAndTwo) {

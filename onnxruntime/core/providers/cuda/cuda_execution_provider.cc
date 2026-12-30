@@ -30,6 +30,7 @@
 #include "core/providers/cuda/cuda_mempool_arena.h"
 #include "core/providers/cuda/cudnn_loader.h"
 #include "core/providers/cuda/decode_active_rows.h"
+#include "core/providers/cuda/speculative_result_ring.h"
 #include "core/session/onnxruntime_run_options_config_keys.h"
 
 #ifndef USE_CUDA_MINIMAL
@@ -603,10 +604,18 @@ class QMoEControllerRunRollback {
 
 Status CUDAExecutionProvider::OnRunStart(const onnxruntime::RunOptions& run_options) {
   onnxruntime::cuda::ThreadCaptureDecodeActiveRows() = nullptr;
+  onnxruntime::cuda::ThreadSpeculativeResultRing() = {};
   const int64_t* decode_active_rows = nullptr;
   if (auto entry = run_options.GetConfigOptions().GetConfigEntry(onnxruntime::cuda::kDecodeActiveRowsRunConfig)) {
     std::string error;
     if (!onnxruntime::cuda::ParseDecodeActiveRowsAddress(*entry, decode_active_rows, error)) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, error);
+    }
+  }
+  onnxruntime::cuda::SpeculativeResultRing result_ring{};
+  if (auto entry = run_options.GetConfigOptions().GetConfigEntry(onnxruntime::cuda::kSpeculativeResultRingRunConfig)) {
+    std::string error;
+    if (!onnxruntime::cuda::ParseSpeculativeResultRing(*entry, result_ring, error)) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, error);
     }
   }
@@ -642,12 +651,14 @@ Status CUDAExecutionProvider::OnRunStart(const onnxruntime::RunOptions& run_opti
     GetPerThreadContext().CaptureBegin(cuda_graph_annotation_id);
     onnxruntime::cuda::ThreadCaptureDecodeActiveRows() = decode_active_rows;
   }
+  onnxruntime::cuda::ThreadSpeculativeResultRing() = result_ring;
   controller_rollback.Release();
   return Status::OK();
 }
 
 Status CUDAExecutionProvider::OnRunEnd(bool sync_stream, const onnxruntime::RunOptions& run_options) {
   onnxruntime::cuda::ThreadCaptureDecodeActiveRows() = nullptr;
+  onnxruntime::cuda::ThreadSpeculativeResultRing() = {};
   const bool has_offload = qmoe_controller_ && qmoe_controller_->HasOffloadNodes();
   // The session marks a run that did not complete (error, termination, or leaving before the graph executed).
   const bool run_failed =
