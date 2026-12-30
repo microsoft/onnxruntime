@@ -33,8 +33,9 @@ namespace fpA_intB_gemv {
 
 namespace {
 
-// Launched to find out whether the driver accepts the attribute of programmatic dependent launch.
-__global__ void OverlapProbeKernel() {}
+// Launched to find out whether the driver accepts the attribute of programmatic dependent launch. It has a parameter because
+// cudaLaunchKernelEx puts the arguments into an array, and MSVC rejects an empty one.
+__global__ void OverlapProbeKernel(int /*unused*/) {}
 
 }  // namespace
 
@@ -50,7 +51,7 @@ bool OverlapAvailable() {
       static_cast<void>(cudaGetLastError());
       return false;
     }
-    const bool accepted = TryLaunchOverlapping(OverlapProbeKernel, dim3(1), dim3(1), stream);
+    const bool accepted = TryLaunchOverlapping(OverlapProbeKernel, dim3(1), dim3(1), stream, 0);
     static_cast<void>(cudaStreamDestroy(stream));
     return accepted;
   });

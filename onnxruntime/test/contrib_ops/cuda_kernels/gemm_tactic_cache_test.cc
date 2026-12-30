@@ -638,8 +638,11 @@ TEST(GemmTacticCacheTest, GemvOptionsArePartOfPersistentKey) {
   }
 
   // Rows from before the last key column do not say how their GEMV was launched.
-  std::ifstream in(file);
-  std::string contents((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  std::string contents;
+  {
+    std::ifstream in(file);
+    contents.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  }
   const std::string column = "\toverlapped_gemv\t";
   ASSERT_NE(contents.find(column), std::string::npos);
   contents.replace(contents.find(column), column.size(), "\tanother_column\t");
