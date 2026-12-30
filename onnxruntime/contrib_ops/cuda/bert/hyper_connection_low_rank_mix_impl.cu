@@ -2509,8 +2509,8 @@ Status LaunchFusedTc8(bool use_pdl, cudaStream_t stream,
 }
 
 // Non-cluster single-wave Tensor-Core (m16n8k16) + 8-bit hc8 fused kernels for rows=8, branches=4 (BF16) supporting
-// both (2560, 320) and (2048, 256) on SM 8.0+ / consumer Blackwell SM 12.0 & SM 12.1 (where cluster size > 1 is not
-// supported). Halves down/up weight DRAM traffic compared to BF16 Tc8 kernels with full 32B coalesced sector loads.
+// both (2560, 320) and (2048, 256) on SM 8.0+, where the cluster kernels (Hc8Tc8) cannot run. Halves down/up weight
+// DRAM traffic compared to BF16 Tc8 kernels with full 32B coalesced sector loads.
 template <bool kPost, int kHidden, int kRank>
 __global__ void __launch_bounds__(kThreads, 2)
     HcDownTc8Hc8Kernel(const __nv_bfloat16* __restrict__ streams, const __nv_bfloat16* __restrict__ prev_out,
@@ -3569,24 +3569,24 @@ bool IsHc8Tc8ProgrammaticLaunchAvailable() {
 #endif
 }
 
-// Whether the current device can hold a cluster of the Hc8Tc8 down kernel. Cached per device.
-template <int kHidden, int kRank>
-bool DeviceRunsHc8Tc8Clusters() {
-  static thread_local int cached_device = -1;
-  static thread_local bool cached_result = false;
-  int device = -1;
-  if (cudaGetDevice(&device) == cudaSuccess && device != cached_device) {
+// Whether the current device can run the two kernels that LaunchFusedHc8Tc8 launches with (kPost) or without a
+// prologue: the images have their sm_90+ code, and the device can hold a cluster of the down kernel.
+template <bool kPost, int kHidden, int kRank>
+bool CanLaunchHc8Tc8() {
+  static onnxruntime::cuda::CudaPerDeviceFlag available;
+  return available.Get([](int /*device*/) {
+    constexpr auto down_kernel = HcDownHc8Tc8Kernel<kPost, kHidden, kRank>;
+    if (!onnxruntime::cuda::KernelImagesAtLeast(90, down_kernel, HcUpPreHc8Tc8Kernel<kHidden, kRank>)) return false;
     cudaLaunchConfig_t config{};
     config.gridDim = dim3(kRank / 32 + 1, 8, 1);
     config.blockDim = dim3(kDownThreads);
     int clusters = 0;
-    cached_result = cudaOccupancyMaxActiveClusters(&clusters, HcDownHc8Tc8Kernel<true, kHidden, kRank>, &config) ==
-                        cudaSuccess &&
-                    clusters > 0;
-    cached_device = device;
-  }
-  (void)cudaGetLastError();
-  return cached_result;
+    if (cudaOccupancyMaxActiveClusters(&clusters, down_kernel, &config) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    return clusters > 0;
+  });
 }
 
 template <int kHidden = 2560, int kRank = 320>
@@ -3705,21 +3705,18 @@ Status LaunchHyperConnectionLowRankMixFused(const cudaDeviceProp& device_prop, c
            ((reinterpret_cast<uintptr_t>(tensors.prev_block_output) & 15u) == 0 &&
             (reinterpret_cast<uintptr_t>(tensors.streams_out) & 15u) == 0))) {
         cudaFuncAttributes tc8_attr{};
-        // Where the device can run the clusters of the down kernel, use the cluster-fused Hc8Tc8 kernels for both
-        // (2560, 320) and (2048, 256), else Tc8Hc8.
+        // Where the device can run the cluster-fused Hc8Tc8 kernels, use them for both (2560, 320) and (2048, 256),
+        // else Tc8Hc8.
         if (!config.hc8_noncluster && device_prop.major >= 9) {
-          if (config.hidden == 2560 && DeviceRunsHc8Tc8Clusters<2560, 320>() &&
-              cudaFuncGetAttributes(&tc8_attr, HcDownHc8Tc8Kernel<true, 2560, 320>) == cudaSuccess &&
-              tc8_attr.ptxVersion >= 90) {
-            return LaunchFusedHc8Tc8<2560, 320>(use_pdl, stream, tensors, partial, inv_rms, down, up);
-          }
-          if (config.hidden == 2048 && DeviceRunsHc8Tc8Clusters<2048, 256>() &&
-              cudaFuncGetAttributes(&tc8_attr, HcDownHc8Tc8Kernel<true, 2048, 256>) == cudaSuccess &&
-              tc8_attr.ptxVersion >= 90) {
+          const bool has_prologue = tensors.prev_block_output != nullptr;
+          if (config.hidden == 2560) {
+            if (has_prologue ? CanLaunchHc8Tc8<true, 2560, 320>() : CanLaunchHc8Tc8<false, 2560, 320>()) {
+              return LaunchFusedHc8Tc8<2560, 320>(use_pdl, stream, tensors, partial, inv_rms, down, up);
+            }
+          } else if (has_prologue ? CanLaunchHc8Tc8<true, 2048, 256>() : CanLaunchHc8Tc8<false, 2048, 256>()) {
             return LaunchFusedHc8Tc8<2048, 256>(use_pdl, stream, tensors, partial, inv_rms, down, up);
           }
         }
-        (void)cudaGetLastError();
         if (g.splits == 8 && (g.partial_stride & 3) == 0 && (reinterpret_cast<uintptr_t>(partial) & 15u) == 0) {
           if (config.hidden == 2560) {
             if (cudaFuncGetAttributes(&tc8_attr, HcDownTc8Hc8Kernel<true, 2560, 320>) == cudaSuccess &&
