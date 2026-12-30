@@ -169,11 +169,11 @@ OrtStatus* ORT_API_CALL Ep::GetCapabilityImpl(OrtEp* this_ptr, const OrtGraph* g
       }
     }
 
-    // Match the legacy GetCapability path: opset 24/25 Pad lists FP16, but its shared
-    // shader needs ShaderF16. Preserve CPU fallback via InsertCastTransformer when the
-    // device lacks ShaderF16.
+    // Match the legacy GetCapability path: Pad kernels list FP16, but the shared shader
+    // needs ShaderF16. Preserve CPU fallback via InsertCastTransformer for every opset
+    // when the device lacks ShaderF16.
     if (node.GetOperatorType() == "Pad" && node.GetDomain() == kOnnxDomain &&
-        node.GetSinceVersion() >= 24 && !ep.DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
+        !ep.DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
       const auto& inputs = node.GetInputs();
       if (!inputs.empty() && inputs[0] != nullptr &&
           inputs[0].TypeInfo().GetTensorTypeAndShapeInfo().GetElementType() ==

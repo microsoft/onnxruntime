@@ -433,7 +433,8 @@ static const BuildKernelCreateInfoFn build_kernel_create_info_function_table[] =
     BuildKernelCreateInfo<class ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 21, 22, Pad)>,
     BuildKernelCreateInfo<class ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 23, 23, Pad)>,
     BuildKernelCreateInfo<class ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 24, 24, Pad)>,
-    BuildKernelCreateInfo<class ONNX_OPERATOR_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 25, Pad)>,
+    BuildKernelCreateInfo<class ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 25, 29, Pad)>,
+    BuildKernelCreateInfo<class ONNX_OPERATOR_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 30, Pad)>,
 
     BuildKernelCreateInfo<class ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 1, 10, If)>,
     BuildKernelCreateInfo<class ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 11, 12, If)>,
@@ -845,10 +846,10 @@ std::vector<std::unique_ptr<ComputeCapability>> WebGpuExecutionProvider::GetCapa
       }
     }
 
-    // The opset 24/25 Pad registrations include FP16, but the shared Pad shader requires
-    // ShaderF16. Leave FP16 Pad unassigned so InsertCastTransformer can insert CPU
-    // FP16->FP32/FP32->FP16 casts and execute Pad on CPU when the device lacks ShaderF16.
-    if (node.OpType() == "Pad" && node.Domain() == kOnnxDomain && node.SinceVersion() >= 24 &&
+    // The Pad registrations include FP16, but the shared Pad shader requires ShaderF16.
+    // Leave FP16 Pad nodes unassigned for every opset so InsertCastTransformer can insert
+    // CPU FP16->FP32/FP32->FP16 casts and execute Pad on CPU when the device lacks ShaderF16.
+    if (node.OpType() == "Pad" && node.Domain() == kOnnxDomain &&
         !DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
       const auto& inputs = node.InputDefs();
       if (!inputs.empty() && inputs[0] != nullptr && inputs[0]->Type() != nullptr &&

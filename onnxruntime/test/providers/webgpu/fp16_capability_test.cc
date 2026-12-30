@@ -172,8 +172,8 @@ void RunFp16PadAndVerify(int opset,
   }
 }
 
-TEST_F(WebGpuFp16CapabilityTest, PadFallsBackToCpuForFp16Opset24And25WithoutShaderF16) {
-  for (int opset : {24, 25}) {
+TEST_F(WebGpuFp16CapabilityTest, PadFallsBackToCpuForFp16PadWithoutShaderF16) {
+  for (int opset : {23, 24, 25}) {
     SCOPED_TRACE(::testing::Message() << "opset=" << opset);
     RunFp16PadAndVerify(opset, CreateEp(), /*disable_cpu_fallback=*/false);
   }
