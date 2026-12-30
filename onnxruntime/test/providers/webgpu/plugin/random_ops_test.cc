@@ -9,7 +9,9 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -18,10 +20,12 @@
 #include "gtest/gtest.h"
 
 #include "core/providers/webgpu/webgpu_provider_options.h"
+#include "core/session/inference_session.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/util/include/asserts.h"
 #include "test/util/include/default_providers.h"
+#include "test/util/include/test_environment.h"
 
 namespace onnxruntime::test {
 namespace {
@@ -42,8 +46,54 @@ std::unique_ptr<IExecutionProvider> CreateWebGpuProvider(bool enable_int64 = fal
   ConfigOptions config;
   EXPECT_STATUS_OK(config.AddConfigEntry(webgpu::options::kValidationMode, "full"));
   EXPECT_STATUS_OK(config.AddConfigEntry(webgpu::options::kEnableInt64, enable_int64 ? "1" : "0"));
+  EXPECT_STATUS_OK(
+      config.AddConfigEntry(webgpu::options::kEnableGraphCapture, webgpu::options::kEnableGraphCapture_OFF));
   return WebGpuExecutionProviderWithOptions(config);
 }
+
+class MultiRunOpTester final : public OpTester {
+ public:
+  using OpTester::OpTester;
+
+  void RunTwiceOnSameWebGpuSession(std::unique_ptr<IExecutionProvider> provider,
+                                   std::vector<float>& first_output,
+                                   std::vector<float>& second_output) {
+    SetTestFunctionCalled();
+    Model& model = BuildModel();
+    ASSERT_STATUS_OK(model.MainGraph().Resolve());
+
+    std::string serialized_model;
+    ASSERT_TRUE(model.ToProto().SerializeToString(&serialized_model));
+
+    SessionOptions session_options;
+    session_options.graph_optimization_level = TransformerLevel::Default;
+    ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+
+    InferenceSession session{session_options, GetEnvironment()};
+    ASSERT_STATUS_OK(session.RegisterExecutionProvider(std::move(provider)));
+
+    std::istringstream model_stream(serialized_model);
+    ASSERT_STATUS_OK(session.Load(model_stream));
+    ASSERT_STATUS_OK(session.Initialize());
+
+    std::unordered_map<std::string, OrtValue> feeds;
+    std::vector<std::string> output_names;
+    FillFeedsAndOutputNames(feeds, output_names);
+
+    RunOptions run_options;
+    std::vector<OrtValue> fetches_1;
+    ASSERT_STATUS_OK(session.Run(run_options, feeds, output_names, &fetches_1));
+    ASSERT_EQ(fetches_1.size(), 1u);
+    const auto span_1 = fetches_1[0].Get<Tensor>().DataAsSpan<float>();
+    first_output.assign(span_1.begin(), span_1.end());
+
+    std::vector<OrtValue> fetches_2;
+    ASSERT_STATUS_OK(session.Run(run_options, feeds, output_names, &fetches_2));
+    ASSERT_EQ(fetches_2.size(), 1u);
+    const auto span_2 = fetches_2[0].Get<Tensor>().DataAsSpan<float>();
+    second_output.assign(span_2.begin(), span_2.end());
+  }
+};
 
 void RunOnWebGpu(OpTester& test, std::unique_ptr<IExecutionProvider> provider) {
   SessionOptions session_options;
@@ -280,6 +330,17 @@ void RunUniformCases(gsl::span<const UniformCase> cases, bool fp16_subnormals_pr
 
       const std::vector<float> values = ExtractOutputAsFloats(output_tensor, tc.expected_dtype);
       ASSERT_EQ(values.size(), expected_size);
+      if (expected_low == expected_high) {
+        const float clean_low = (expected_low == 0.0f) ? 0.0f : expected_low;
+        const float expected_const = (tc.expected_dtype == TensorProto::FLOAT16)
+                                         ? MLFloat16(clean_low).ToFloat()
+                                         : clean_low;
+        for (float v : values) {
+          ASSERT_TRUE(std::isfinite(v));
+          EXPECT_FLOAT_EQ(v, expected_const);
+        }
+        return;
+      }
       for (float v : values) {
         ASSERT_TRUE(std::isfinite(v));
         ASSERT_GE(v, expected_low);
@@ -454,8 +515,41 @@ TEST(WebGpuRandomTest, RandomUniformAndLike) {
       {"UniformLike_FP32_Subnormal_Deep", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {4095}, std::ldexp(1.0f, -140), std::ldexp(1.0f, -130), 107.0f},
       {"Uniform_FP32_Direct_SubnormalLow", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {4096}, 0.5f * flt_min, 1.0f, 107.0f},
       {"UniformLike_FP32_Direct_SubnormalHigh", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {4095}, -1.0f, -0.5f * flt_min, 107.0f},
+      // Degenerate finite equal bounds (`low == high`) return constant outputs matching CPU/ONNX reference behavior.
+      {"Uniform_FP32_EqualBounds_NonEmpty", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {4}, 1.0f, 1.0f, 107.0f},
+      {"Uniform_FP32_EqualBounds_Empty", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {0}, 1.0f, 1.0f, 107.0f},
+      {"UniformLike_FP32_EqualBounds_NonEmpty", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {4}, 1.0f, 1.0f, 107.0f},
+      {"UniformLike_FP32_EqualBounds_Unaligned", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {15}, -3.5f, -3.5f, 107.0f},
+      {"UniformLike_FP32_EqualBounds_Empty", 22, LikeInputType::kFloat, std::nullopt, TensorProto::FLOAT, {0}, 1.0f, 1.0f, 107.0f},
+      {"Uniform_FP32_EqualBounds_NegZero", 22, LikeInputType::kNone, TensorProto::FLOAT, TensorProto::FLOAT, {4}, -0.0f, 0.0f, 107.0f},
   };
   RunUniformCases(cases);
+
+  // Also verify finite equal bounds with default SessionOptions (CPU fallback allowed) for both operators.
+  for (const bool is_like : {false, true}) {
+    for (const std::vector<int64_t> dims : {std::vector<int64_t>{4}, std::vector<int64_t>{0}}) {
+      SCOPED_TRACE(testing::Message() << (is_like ? "RandomUniformLike" : "RandomUniform")
+                                      << " fallback_allowed size=" << TensorShape(dims).Size());
+      auto provider = CreateWebGpuProvider(/*enable_int64=*/false);
+      if (!provider) {
+        GTEST_SKIP() << "WebGPU execution provider is not available.";
+      }
+      OpTester test(is_like ? "RandomUniformLike" : "RandomUniform", 22);
+      test.AddAttribute("low", 1.0f);
+      test.AddAttribute("high", 1.0f);
+      if (is_like) {
+        AddLikeInput(test, LikeInputType::kFloat, dims);
+      } else {
+        test.AddAttribute<int64_t>("dtype", static_cast<int64_t>(TensorProto::FLOAT));
+        test.AddAttribute("shape", dims);
+      }
+      const std::vector<float> expected(static_cast<size_t>(TensorShape(dims).Size()), 1.0f);
+      test.AddOutput<float>("Y", dims, expected);
+      SessionOptions session_options;
+      session_options.graph_optimization_level = TransformerLevel::Default;
+      test.Config(session_options).ConfigEp(std::move(provider)).RunWithConfig();
+    }
+  }
 }
 
 // Separate FP16 cases so non-ShaderF16 adapters that unwind on skip still run all FP32 cases above.
@@ -494,6 +588,13 @@ TEST(WebGpuRandomTest, RandomUniformAndLikeFP16) {
       {"UniformLike_FP16_MinFiniteClamp", 22, LikeInputType::kFloat16, std::nullopt, TensorProto::FLOAT16, {255}, -70000.0f, -65503.0f, 107.0f},
       {"Uniform_FP16_OverflowSpan", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {4096}, -2e38f, 2e38f, 107.0f},
       {"UniformLike_FP16_SmallSpan_CrossZero", 22, LikeInputType::kFloat16, std::nullopt, TensorProto::FLOAT16, {255}, -std::ldexp(1.0f, -105), std::ldexp(1.0f, -105), 107.0f},
+      // Degenerate finite equal bounds within [-65504, 65504] return constant FLOAT16 outputs.
+      {"Uniform_FP16_EqualBounds_NonEmpty", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {4}, 1.0f, 1.0f, 107.0f},
+      {"Uniform_FP16_EqualBounds_Empty", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {0}, 1.0f, 1.0f, 107.0f},
+      {"UniformLike_FP16_EqualBounds_NonEmpty", 22, LikeInputType::kFloat16, std::nullopt, TensorProto::FLOAT16, {15}, 1.0f, 1.0f, 107.0f},
+      {"UniformLike_FP16_EqualBounds_Empty", 22, LikeInputType::kFloat16, std::nullopt, TensorProto::FLOAT16, {0}, 1.0f, 1.0f, 107.0f},
+      {"Uniform_FP16_EqualBounds_NonExactDecimal", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {16}, 0.1f, 0.1f, 107.0f},
+      {"Uniform_FP16_Empty_EqualAboveMax", 22, LikeInputType::kNone, TensorProto::FLOAT16, TensorProto::FLOAT16, {0, 4}, 70000.0f, 70000.0f, 107.0f},
   };
   RunUniformCases(cases, fp16_subnormals_preserved);
 
@@ -513,9 +614,8 @@ TEST(WebGpuRandomTest, RandomUniformAndLikeFP16) {
       {"UniformLike_FP16_AboveMax", true, {15}, 70000.0f, 80000.0f, "contains no finite FLOAT16 value"},
       {"Uniform_FP16_BelowMin", false, {16}, -80000.0f, -70000.0f, "contains no finite FLOAT16 value"},
       {"UniformLike_FP16_BelowMin", true, {15}, -80000.0f, -70000.0f, "contains no finite FLOAT16 value"},
-      {"Uniform_FP16_EqualNarrowBounds", false, {16}, 1.0001f, 1.0001f, "requires finite bounds with low < high"},
-      {"Uniform_FP16_EqualAboveMax", false, {16}, 70000.0f, 70000.0f, "requires finite bounds with low < high"},
-      {"UniformLike_FP16_ReversedAboveMax", true, {15}, 80000.0f, 70000.0f, "requires finite bounds with low < high"},
+      {"Uniform_FP16_EqualAboveMax", false, {16}, 70000.0f, 70000.0f, "contains no finite FLOAT16 value"},
+      {"UniformLike_FP16_ReversedAboveMax", true, {15}, 80000.0f, 70000.0f, "requires finite bounds with low <= high"},
       {"Uniform_FP16_ExcludedNegMax", false, {16}, -70000.0f, -65504.0f, "contains no finite FLOAT16 value"},
       {"UniformLike_FP16_LowJustAboveMax", true, {15}, std::nextafter(65504.0f, std::numeric_limits<float>::infinity()), 70000.0f, "contains no finite FLOAT16 value"},
   };
@@ -552,10 +652,8 @@ TEST(WebGpuRandomTest, InvalidAttributes) {
   const float inf = std::numeric_limits<float>::infinity();
   const float nan = std::numeric_limits<float>::quiet_NaN();
   const std::vector<InvalidUniformCase> uniform_cases = {
-      {"Uniform_EqualBounds", false, {16}, 1.0f, 1.0f},
-      {"Uniform_EqualBounds_Empty", false, {0, 4}, 1.0f, 1.0f},
-      {"UniformLike_EqualBounds", true, {15}, 1.0f, 1.0f},
       {"Uniform_ReversedBounds", false, {16}, 5.0f, 2.0f},
+      {"Uniform_ReversedBounds_Empty", false, {0, 4}, 5.0f, 2.0f},
       {"UniformLike_ReversedBounds", true, {15}, 5.0f, 2.0f},
       {"Uniform_NegInfLow", false, {16}, -inf, 1.0f},
       {"Uniform_PosInfHigh", false, {16}, 0.0f, inf},
@@ -581,7 +679,7 @@ TEST(WebGpuRandomTest, InvalidAttributes) {
       test.AddAttribute("shape", tc.dims);
     }
     AddDummyOutput(test, TensorProto::FLOAT, tc.dims);
-    RunOnWebGpuExpectFailure(test, std::move(provider), "requires finite bounds with low < high");
+    RunOnWebGpuExpectFailure(test, std::move(provider), "requires finite bounds with low <= high");
   }
 
   struct InvalidNormalCase {
@@ -694,15 +792,30 @@ TEST(WebGpuRandomTest, SeedDeterminismVectorScalarEquivalenceAndRunProgression) 
     EXPECT_NE(first_call, second_call_a);
     EXPECT_EQ(second_call_a, second_call_b);
 
-    // 5. Unseeded Run() calls must also advance PhiloxGenerator::Default() across runs.
-    // OpTester::SetCustomOutputVerifier runs once with the final Run() output, so compare two invocations.
-    std::vector<float> unseeded_first;
-    std::vector<float> unseeded_second;
-    capture_nth_run(op_name, {16}, std::nullopt, 1, unseeded_first);
-    capture_nth_run(op_name, {16}, std::nullopt, 2, unseeded_second);
-    ASSERT_EQ(unseeded_first.size(), 16u);
-    ASSERT_EQ(unseeded_second.size(), 16u);
-    EXPECT_NE(unseeded_first, unseeded_second);
+    // 5. Unseeded Run() calls must advance PhiloxGenerator::Default() within the same session (graph capture off).
+    for (const bool is_like : {false, true}) {
+      const std::string unseeded_op = is_like ? std::string(op_name) + "Like" : std::string(op_name);
+      SCOPED_TRACE(unseeded_op);
+      auto provider = CreateWebGpuProvider(/*enable_int64=*/false);
+      if (!provider) {
+        GTEST_SKIP() << "WebGPU execution provider is not available.";
+      }
+      const std::vector<int64_t> dims{16};
+      MultiRunOpTester test(unseeded_op, 22);
+      if (is_like) {
+        AddLikeInput(test, LikeInputType::kFloat, dims);
+      } else {
+        test.AddAttribute("shape", dims);
+        test.AddAttribute<int64_t>("dtype", TensorProto::FLOAT);
+      }
+      AddDummyOutput(test, TensorProto::FLOAT, dims);
+      std::vector<float> unseeded_first;
+      std::vector<float> unseeded_second;
+      test.RunTwiceOnSameWebGpuSession(std::move(provider), unseeded_first, unseeded_second);
+      ASSERT_EQ(unseeded_first.size(), 16u);
+      ASSERT_EQ(unseeded_second.size(), 16u);
+      EXPECT_NE(unseeded_first, unseeded_second);
+    }
   }
 }
 

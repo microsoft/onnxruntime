@@ -106,8 +106,24 @@ UniformParams ComputeUniformParams(float low, float high, int32_t dtype) noexcep
       /*scale_mode=*/UniformScaleMode::kDirect,
       /*has_valid_fp16_range=*/true,
   };
-  if (!std::isfinite(low) || !std::isfinite(high) || !(low < high)) {
+  if (!std::isfinite(low) || !std::isfinite(high) || !(low <= high)) {
     params.has_valid_fp16_range = false;
+    return params;
+  }
+
+  if (low == high) {
+    constexpr float kMaxF16 = 65504.0f;
+    constexpr float kMinF16 = -65504.0f;
+    const float const_val = (low == 0.0f) ? 0.0f : low;
+    params.scale_mode = UniformScaleMode::kDirect;
+    params.scale = 0.0f;
+    params.bias = const_val;
+    params.min_val = const_val;
+    params.max_val = const_val;
+    params.zero_replacement = 0.0f;
+    if (dtype == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16) {
+      params.has_valid_fp16_range = (const_val >= kMinF16 && const_val <= kMaxF16);
+    }
     return params;
   }
 
@@ -515,9 +531,9 @@ Status RandomBase::ComputeUniform(ComputeContext& context,
                                   int32_t dtype,
                                   float low,
                                   float high) const {
-  if (!std::isfinite(low) || !std::isfinite(high) || !(low < high)) {
+  if (!std::isfinite(low) || !std::isfinite(high) || !(low <= high)) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
-                           "WebGPU RandomUniform requires finite bounds with low < high, got [",
+                           "WebGPU RandomUniform requires finite bounds with low <= high, got [",
                            low, ", ", high, ").");
   }
   const UniformParams params = ComputeUniformParams(low, high, dtype);
