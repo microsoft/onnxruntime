@@ -1727,7 +1727,7 @@ set of 4b integers with a scaling factor and an optional offset.
         nargs="?",
         type=ort_convert_str_to_bool,
         choices=[True, False],
-        help="Indicate whether to quantize the model symmetrically, symmetric is not supported by hqq",
+        help="Indicate whether to quantize the model symmetrically, symmetric is not supported by hqq and k_quant",
     )
     parser.add_argument(
         "--accuracy_level",
@@ -1824,8 +1824,8 @@ if __name__ == "__main__":
         logger.error(f"file {output_model_path} already exists")
         raise Exception(f"file {output_model_path} already exists")
 
-    if args.symmetric and args.quant_method == "hqq":
-        logger.warning("symmetric is not supportted by hqq, will force to symmetric=False")
+    if args.symmetric and args.quant_method in ("hqq", "k_quant"):
+        logger.warning(f"symmetric is not supported by {args.quant_method}, will force to symmetric=False")
         args.symmetric = False
 
     model = onnx.load(input_model_path)
@@ -1875,6 +1875,8 @@ if __name__ == "__main__":
     quant = MatMulNBitsQuantizer(
         model=model,
         bits=args.bits,
+        block_size=args.block_size,
+        is_symmetric=args.symmetric,
         accuracy_level=args.accuracy_level,
         nodes_to_exclude=args.nodes_to_exclude,
         nodes_to_include=args.nodes_to_include,
