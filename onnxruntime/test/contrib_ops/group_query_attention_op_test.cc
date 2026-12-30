@@ -607,7 +607,7 @@ static void RunEmptyBatchGqaTest(int sequence_length, int bit_width, bool causal
                                  bool output_qk = false, int rotary = 0) {
   constexpr int num_heads = 2;
   constexpr int kv_num_heads = 1;
-  constexpr int head_size = 8;
+  const int head_size = rotary != 0 ? 16 : 8;
   constexpr int cache_capacity = 4;
   const int packed_head_size = bit_width == 4 ? head_size / 2 : head_size;
 
