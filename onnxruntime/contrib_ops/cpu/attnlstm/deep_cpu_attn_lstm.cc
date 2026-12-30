@@ -11,6 +11,8 @@
 #include "core/common/narrow.h"
 #include "core/platform/threadpool.h"
 #include "core/framework/allocator.h"
+
+#include <algorithm>
 // TODO: fix the warnings
 #if defined(_MSC_VER) && !defined(__clang__)
 // Chance of arithmetic overflow could be reduced
@@ -492,6 +494,17 @@ Status DeepCpuAttnLstmOp::ValidateInputs(
                            num_directions_, ",", memory_depth, ", am_attn_size}, Got:", memory_layer_shape);
   }
   const int am_attn_size = narrow<int>(memory_layer_shape[2]);
+
+  // The attention buffers hold batch_size * max_memory_step elements times the memory or attention depth, and
+  // they are sized and indexed with int arithmetic.
+  const int64_t max_depth = std::max<int64_t>({int64_t{1}, memory_depth, am_attn_size});
+  if (max_memory_step > 0 &&
+      static_cast<int64_t>(batch_size) > std::numeric_limits<int>::max() / max_memory_step / max_depth) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                           "Attention memory size is too large. batch_size: ", batch_size,
+                           ", max_memory_step: ", max_memory_step, ", memory_depth: ", memory_depth,
+                           ", am_attn_size: ", am_attn_size);
+  }
 
   // check query layer weights of [num_directions, query_depth(hidden_size of lstm), am_attn_size]
   auto query_layer_shape = am_query_layer_weights.Shape();

@@ -585,5 +585,37 @@ TEST(AttnLSTMTest, BidirectionLstmWithBahdanauAM2BatchShortenSeqLen) {
       "bidirectional", -9999.f, true, false);
 }
 
+TEST(AttnLSTMTest, RejectsMemorySizeAboveIntMax) {
+  // batch_size * max_memory_step = 4 * (2^30 + 1) does not fit in int; memory_depth = 0 keeps M empty.
+  constexpr int64_t batch_size = 4;
+  constexpr int64_t max_memory_step = (int64_t{1} << 30) + 1;
+
+  OpTester test("AttnLSTM", 1, onnxruntime::kMSDomain);
+  test.AddShapeToTensorData(false);
+  test.AddAttribute<std::vector<std::string>>("activations", {"sigmoid", "tanh", "tanh"});
+  test.AddAttribute<std::string>("direction", "forward");
+  test.AddAttribute<int64_t>("hidden_size", 1);
+
+  test.AddInput<float>("X", {1, batch_size, 1}, {1.0f, 1.0f, 1.0f, 1.0f});
+  test.AddInput<float>("W", {1, 4, 2}, std::vector<float>(8, 0.1f));
+  test.AddInput<float>("R", {1, 4, 1}, std::vector<float>(4, 0.1f));
+  test.AddOptionalInputEdge<float>();  // B
+  test.AddOptionalInputEdge<int>();    // sequence_lens
+  test.AddOptionalInputEdge<float>();  // initial_h
+  test.AddOptionalInputEdge<float>();  // initial_c
+  test.AddOptionalInputEdge<float>();  // P
+  test.AddInput<float>("QW", {1, 1, 1}, {0.1f});
+  test.AddInput<float>("MW", {1, 0, 1}, {});
+  test.AddInput<float>("V", {1, 1}, {0.1f});
+  test.AddInput<float>("M", {batch_size, max_memory_step, 0}, {});
+  test.AddOptionalInputEdge<int>();  // memory_seq_lens
+  test.AddInput<float>("AW", {1, 1, 1}, {0.1f});
+
+  test.AddOptionalOutputEdge<float>();  // Y
+  test.AddOutput<float>("Y_h", {1, batch_size, 1}, {0.0f, 0.0f, 0.0f, 0.0f});
+
+  test.Run(OpTester::ExpectResult::kExpectFailure, "Attention memory size is too large");
+}
+
 }  // namespace test
 }  // namespace onnxruntime
