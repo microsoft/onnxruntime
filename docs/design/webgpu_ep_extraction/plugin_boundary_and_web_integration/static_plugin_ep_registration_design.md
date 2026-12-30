@@ -181,11 +181,12 @@ Shared plugins use `ORT_API_MANUAL_INIT` because they must initialize the C++ AP
 MSVC requires every translation unit in one binary to agree on that mode, so using it in a statically linked plugin
 causes `LNK2038` against ORT core and test code.
 
-For a static plugin, `ORT_PLUGIN_EP_STATICALLY_LINKED` leaves `onnxruntime_cxx_api.h` in its normal mode and skips
+For a static plugin, `ORT_PLUGIN_EP_SKIP_API_MANUAL_INIT` leaves `onnxruntime_cxx_api.h` in its normal mode and skips
 `Ort::InitApi`. `OrtGetApiBase()` resolves in the same binary and returns the same-version API. The EP-specific
 `ApiPtrs` are still populated from the `OrtApiBase*` passed to `CreateEpFactories`.
 
-The macro is generic rather than specific to the WebGPU EP because `ep/api.h` is shared with the CUDA plugin EP.
+`ORT_PLUGIN_EP_SKIP_API_MANUAL_INIT` is generic rather than specific to the WebGPU EP because `ep/api.h` is shared
+with the CUDA plugin EP.
 
 ## Limitations and follow-ups
 

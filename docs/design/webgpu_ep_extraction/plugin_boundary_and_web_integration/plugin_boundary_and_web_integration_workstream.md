@@ -116,16 +116,12 @@ not be moved into ORT's public API merely to simplify extraction.
 
 Known gaps:
 
-- **External-data loading in WebAssembly:** the static plugin cannot expose the built-in EP's direct
-  external-initializer loading through the current EP ABI, so GPU-targeted external weights are staged through the
-  WebAssembly heap. #33937 proposed an optional `OrtEp::CreateExternalDataLoader` callback for this and was closed
-  without merging.
+- **External-data loading in WebAssembly:** for the static plugin, ORT selects a Wasm-only external data loader by EP
+  name, which uploads eligible weights directly into WebGPU buffers as the built-in EP does. This is a private host
+  shim that depends on the EP's name and memory type, which the public EP ABI cannot express. A public plugin EP API for
+  external data loading, which would let the provider supply its own loader, is a likely direction.
 - **Host access to WebGPU devices:** `onnxruntime-web` obtains device handles through a private call into the provider;
   see [Browser/Wasm bridge](#browserwasm-bridge).
-- **EP default configuration:** the adapter's `Missing parts` section in
-  `onnxruntime/core/providers/webgpu/ep/README.md` records the lack of a way to set EP defaults before a session
-  exists, equivalent to the existing `SetCurrentGpuDeviceId`. The factory reads environment configuration entries, so
-  this matters only for hosts that do not expose environment configuration.
 
 The Windows native static plugin runs the full test suite in CI, but `onnxruntime-web` has run on the static plugin
 only in a local prototype. Moving its shipping builds onto the static plugin, and the provider-isolation dependency
@@ -212,5 +208,6 @@ the numbers can no longer be captured.
 
 ## Open questions
 - Which private-dependency findings require a public plugin EP API addition rather than a provider-owned replacement?
-- Should Wasm external-data loading be restored through a new plugin EP API, as #33937 proposed, or through a
-  provider-owned mechanism?
+- How should the Wasm external-data loading shim be resolved: kept as a documented ORT integration shim, or replaced
+  by a public mechanism? The current loader reads weight files from the `onnxruntime-web` host and uploads them
+  through its JavaScript, so the design also involves the browser bridge.

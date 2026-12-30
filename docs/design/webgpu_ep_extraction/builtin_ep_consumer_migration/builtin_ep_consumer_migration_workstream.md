@@ -55,6 +55,7 @@ existing ones, so they go to the WebGPU EP repository with the rest of the stagi
 | `onnxruntime-node` | Windows x64 and arm64, Linux x64, macOS arm64 | Not available | Replace with an npm plugin package; see [Node](#node) |
 | Java | macOS arm64 native library in the JAR | `OrtEnvironment.registerExecutionProviderLibrary` | Not yet decided; see [Java and Android](#java-and-android) |
 | Android full AAR | Included by the default full AAR build | Java API | Not yet decided; see [Java and Android](#java-and-android) |
+| `Microsoft.ML.OnnxRuntime` NuGet on Android | Included unintentionally, through the full AAR it packages | C# API | Drop the built-in EP. A replacement needs Android support in the NuGet plugin EP package, which is outstanding work |
 | macOS native package | `onnxruntime-osx-arm64` archive | C API | Not yet decided; see [macOS native package](#macos-native-package) |
 | macOS native NuGet binaries | No | C# API | Done; the WebGPU EP comes from the NuGet plugin package |
 | Python `onnxruntime-webgpu` | Publication has stopped | — | Retired; do not resurrect it or convert it into a plugin-dependent package |
@@ -163,8 +164,8 @@ Required coverage includes:
   uses the same Java API.
 - `OrtProvider.WEBGPU` and `SessionOptions.addWebGPU()` are public API. `addWebGPU()` appends the EP by name, which
   works only with the built-in EP. Using the plugin EP requires adding its package and registering it, so callers
-  change their code regardless. `addWebGPU()` is deprecated in favor of generic plugin EP registration and device
-  selection. Once the built-in EP is removed, it returns an error.
+  change their code regardless. `addWebGPU()` will be deprecated in favor of generic plugin EP registration and
+  device selection. Once the built-in EP is removed, it returns an error.
 - A replacement needs a plugin package for each ecosystem, for example a Maven artifact with the native plugin
   libraries for Java and an AAR for Android.
 - On Android, the application must be able to obtain a file system path to the plugin library for registration,
