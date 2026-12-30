@@ -3856,7 +3856,8 @@ std::map<std::string, std::pair<size_t, size_t>> GemmProfilerBackend::getProfile
   size_t output_size1 = inter_size * num_expanded_tokens * dtype_bytes;
 
   size_t input_size2 = inter_size * num_expanded_tokens * dtype_bytes;
-  size_t output_size2 = hidden_size * output_bytes;
+  // FC2 is timed together with the finalize kernel, which writes an FP16/BF16 row for every token.
+  size_t output_size2 = hidden_size * maxM * gemm_output_bytes;
 
   size_t input_size = mGemmToProfile == GemmToProfile::GEMM_1 ? input_size1 : input_size2;
   size_t output_size = mGemmToProfile == GemmToProfile::GEMM_1 ? output_size1 : output_size2;

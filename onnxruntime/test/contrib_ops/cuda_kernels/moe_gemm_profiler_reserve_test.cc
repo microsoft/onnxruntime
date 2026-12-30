@@ -221,6 +221,24 @@ TEST(MoeGemmProfilerTest, QMoEProfilesTheTypesItsRouteMultiplies) {
   }
 }
 
+// The profiler runs FC2 with the finalize step, which writes a row for every token.
+TEST(MoeGemmProfilerTest, Fc2OutputHoldsARowPerToken) {
+  const int sm = llm::common::getSMVersion();
+  if (sm < 80) {
+    GTEST_SKIP() << "MoE GEMM requires SM80 or later";
+  }
+  MoeGemmProfiler profiler;
+  Configure(profiler, /*arena=*/nullptr, sm);
+  Runner runner(sm, ActivationType::Swiglu, /*normalize_routing_weights=*/true, /*use_sparse_mixer=*/false);
+  const MoeGemmId fc2(static_cast<int>(kHidden), static_cast<int>(kInter), DataType::kHALF, DataType::kINT4,
+                      MoeGemmId::GemmType::Gemm2);
+  auto backend = profiler.BackendForTesting(&runner, fc2);
+  for (const int rows : {1, 64}) {
+    EXPECT_GE(backend.getProfilerWorkspaces(rows, /*is_tma_ws=*/sm >= 90).at("output").first,
+              rows * static_cast<size_t>(kHidden) * sizeof(half));
+  }
+}
+
 // The next three tests cover the block scales of the native NVFP4 GEMMs, one per 16 values. A read past a buffer that is
 // too small need not fault, so they check the sizes that the profiler reserves.
 
