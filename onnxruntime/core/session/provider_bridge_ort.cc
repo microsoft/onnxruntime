@@ -2102,18 +2102,17 @@ void ProviderLibrary::Unload() {
   }
 }
 
-static ProviderLibrary s_library_cuda(LIBRARY_PREFIX ORT_TSTR("onnxruntime_providers_cuda") LIBRARY_EXTENSION
-#ifndef _WIN32
-                                      ,
-                                      false /* unload - On Linux if we unload the cuda shared provider we crash */
-#endif
+static ProviderLibrary s_library_cuda(LIBRARY_PREFIX ORT_TSTR("onnxruntime_providers_cuda") LIBRARY_EXTENSION,
+                                      false /* unload - Unloading the cuda shared provider crashes: execution provider
+                                             * objects it created can outlive the library (e.g. in a partially
+                                             * initialized InferenceSession, or after a failed Initialize()), and
+                                             * their vtables then point into the unloaded module (use-after-unload).
+                                             * Observed on both Linux and Windows. Keep the library loaded for the
+                                             * process lifetime. */
 );
 // This lib is only for unittest.
-static ProviderLibrary s_library_cuda_test(LIBRARY_PREFIX ORT_TSTR("onnxruntime_providers_cuda_ut") LIBRARY_EXTENSION
-#ifndef _WIN32
-                                           ,
-                                           false /* unload - On Linux if we unload the cuda shared provider we crash */
-#endif
+static ProviderLibrary s_library_cuda_test(LIBRARY_PREFIX ORT_TSTR("onnxruntime_providers_cuda_ut") LIBRARY_EXTENSION,
+                                           false /* unload - Same use-after-unload crash as s_library_cuda; keep loaded. */
 );
 static ProviderLibrary s_library_cann(LIBRARY_PREFIX ORT_TSTR("onnxruntime_providers_cann") LIBRARY_EXTENSION
 #ifndef _WIN32
