@@ -20,7 +20,7 @@ class MlasDynamicQgemmTestBase {
   MatrixGuardBuffer<float> buffer_c_ref;
 
  protected:
-  void Run(size_t M, size_t N, size_t K, size_t BatchSize,
+  void Run(size_t M, size_t N, size_t K, size_t BatchSize, size_t lda,
            MLAS_THREADPOOL* threadpool, bool require_threadpool, const char* run_tag) {
     if (require_threadpool && threadpool == nullptr)
       GTEST_SKIP() << "Dynamic QGEMM threading path requested but no MLAS thread pool is available.";
@@ -32,7 +32,7 @@ class MlasDynamicQgemmTestBase {
     }
 
     // Setup buffers for holding various data
-    float* A = buffer_a.GetBuffer(M * K * BatchSize);
+    float* A = buffer_a.GetBuffer(M * lda * BatchSize);
     // Buffer for holding floating point version of weight matrix
     float* Bf = buffer_bf.GetBuffer(K * N * BatchSize);
     // Buffer for holding quantized version of weight matrix
@@ -41,8 +41,9 @@ class MlasDynamicQgemmTestBase {
     float* CRef = buffer_c_ref.GetBuffer(M * N * BatchSize);
 
     // Initialize A and Bf
-    for (size_t i = 0; i < M * K * BatchSize; ++i)
-      A[i] = static_cast<float>((rand() % 255 - 128) / 16.0f);
+    // Values past column K are out of range, so reading them changes the result.
+    for (size_t i = 0; i < M * lda * BatchSize; ++i)
+      A[i] = i % lda < K ? static_cast<float>((rand() % 255 - 128) / 16.0f) : 1000.0f;
     for (size_t i = 0; i < K * N * BatchSize; ++i)
       Bf[i] = static_cast<float>((rand() % 255 - 128) / 16.0f);
 
@@ -80,7 +81,7 @@ class MlasDynamicQgemmTestBase {
         float min_val = std::numeric_limits<float>::max();
         float max_val = std::numeric_limits<float>::lowest();
         for (size_t k = 0; k < K; ++k) {
-          float v = A[b * M * K + m * K + k];
+          float v = A[b * M * lda + m * lda + k];
           min_val = std::min(min_val, v);
           max_val = std::max(max_val, v);
         }
@@ -102,7 +103,7 @@ class MlasDynamicQgemmTestBase {
         a_zero_point_batches[b][m] = zp;
 
         for (size_t k = 0; k < K; ++k) {
-          float v = A[b * M * K + m * K + k];
+          float v = A[b * M * lda + m * lda + k];
           int32_t q = static_cast<int32_t>(std::round(v * inv_scale)) + zp;
           q = std::clamp(q, -128, 127);
           a_quant_batches[b][m * K + k] = static_cast<int8_t>(q);
@@ -118,8 +119,8 @@ class MlasDynamicQgemmTestBase {
     std::vector<MLAS_GEMM_DYN_QUANT_DATA_PARAMS> params(BatchSize);
 
     for (size_t b = 0; b < BatchSize; ++b) {
-      params[b].A = A + b * M * K;
-      params[b].lda = K;
+      params[b].A = A + b * M * lda;
+      params[b].lda = lda;
       params[b].C = C + b * M * N;
       params[b].ldc = N;
 
@@ -177,24 +178,24 @@ class MlasDynamicQgemmTestBase {
 
 class MlasDynamicQgemmSingleThreadTest : public MlasDynamicQgemmTestBase {
  public:
-  void Test(size_t M, size_t N, size_t K, size_t BatchSize) {
+  void Test(size_t M, size_t N, size_t K, size_t BatchSize, size_t lda) {
     // Currently, MlasDynamicQGemmBatch() and associated functions require SME or else they are no-ops.
     if (!MlasIsDynamicQGemmAvailable(nullptr))
       GTEST_SKIP() << "MlasDynamicQGemmBatch() requires ARM64 SME or SME2 but it was not detected. Skipping test.";
-    Run(M, N, K, BatchSize, /*threadpool*/ nullptr, /*require_threadpool*/ false, "SingleThread");
+    Run(M, N, K, BatchSize, lda, /*threadpool*/ nullptr, /*require_threadpool*/ false, "SingleThread");
   }
   static const char* GetTestSuiteName() { return "DynamicQgemmSingleThread"; }
 };
 
 class MlasDynamicQgemmThreadPoolTest : public MlasDynamicQgemmTestBase {
  public:
-  void Test(size_t M, size_t N, size_t K, size_t BatchSize) {
+  void Test(size_t M, size_t N, size_t K, size_t BatchSize, size_t lda) {
     // Currently, MlasDynamicQGemmBatch() and associated functions require SME or else they are no-ops.
     if (!MlasIsDynamicQGemmAvailable(nullptr))
       GTEST_SKIP() << "MlasDynamicQGemmBatch() requires ARM64 SME or SME2 but it was not detected. Skipping test.";
     MLAS_THREADPOOL* tp = GetMlasThreadPool();
     if (!tp) GTEST_SKIP() << "Mlas thread pool not available";
-    Run(M, N, K, BatchSize, tp, /*require_threadpool*/ true, "ThreadPool");
+    Run(M, N, K, BatchSize, lda, tp, /*require_threadpool*/ true, "ThreadPool");
   }
   static const char* GetTestSuiteName() { return "DynamicQgemmThreaded"; }
 };
@@ -202,15 +203,17 @@ class MlasDynamicQgemmThreadPoolTest : public MlasDynamicQgemmTestBase {
 template <typename TMlasTester>
 class DynamicQgemmExecuteTest : public MlasTestFixture<TMlasTester> {
  public:
-  DynamicQgemmExecuteTest(size_t M, size_t N, size_t K, size_t BatchSize)
-      : M_(M), N_(N), K_(K), BatchSize_(BatchSize) {}
+  DynamicQgemmExecuteTest(size_t M, size_t N, size_t K, size_t BatchSize, size_t lda)
+      : M_(M), N_(N), K_(K), BatchSize_(BatchSize), lda_(lda) {}
 
   void TestBody() override {
-    MlasTestFixture<TMlasTester>::mlas_tester->Test(M_, N_, K_, BatchSize_);
+    MlasTestFixture<TMlasTester>::mlas_tester->Test(M_, N_, K_, BatchSize_, lda_);
   }
-  static size_t RegisterSingleTest(size_t M, size_t N, size_t K, size_t BatchSize) {
+  static size_t RegisterSingleTest(size_t M, size_t N, size_t K, size_t BatchSize, size_t lda_padding = 0) {
+    const size_t lda = K + lda_padding;
     std::stringstream ss;
     ss << "M" << M << "_N" << N << "_K" << K << "_B" << BatchSize;
+    if (lda_padding != 0) ss << "_lda" << lda;
     std::string test_name = ss.str();
 
     testing::RegisterTest(
@@ -221,7 +224,7 @@ class DynamicQgemmExecuteTest : public MlasTestFixture<TMlasTester> {
         __FILE__,
         __LINE__,
         [=]() -> MlasTestFixture<TMlasTester>* {
-          return new DynamicQgemmExecuteTest(M, N, K, BatchSize);
+          return new DynamicQgemmExecuteTest(M, N, K, BatchSize, lda);
         });
 
     return 1;
@@ -238,6 +241,13 @@ class DynamicQgemmExecuteTest : public MlasTestFixture<TMlasTester> {
           for (size_t B : batch_size)
             count += RegisterSingleTest(M, N, K, B);
 
+    // Rows that do not fill the last packed panel, with and without padding between rows of A.
+    for (size_t B : {1, 2}) {
+      count += RegisterSingleTest(65, 32, 32, B);
+      count += RegisterSingleTest(64, 32, 32, B, /*lda_padding*/ 7);
+      count += RegisterSingleTest(65, 32, 32, B, /*lda_padding*/ 7);
+    }
+
     // Zero-dimension probes: these should exercise the early-return behavior in implementations
     // that treat M==0 or N==0 as a no-op.
     count += RegisterSingleTest(0, 16, 16, 1);  // M==0
@@ -250,7 +260,7 @@ class DynamicQgemmExecuteTest : public MlasTestFixture<TMlasTester> {
   }
 
  private:
-  size_t M_, N_, K_, BatchSize_;
+  size_t M_, N_, K_, BatchSize_, lda_;
 };
 
 static UNUSED_VARIABLE bool added_single = AddTestRegister([](bool is_short_execute) {
