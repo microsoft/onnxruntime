@@ -20,7 +20,9 @@ namespace cuda {
 namespace {
 
 using test::MakeQsaBlockScores;
+using test::MakeQsaSmallKeys;
 using test::QsaHighScores;
+using test::QsaSmallKeys;
 
 constexpr int kTokens = 65;
 constexpr int kPastBlocks = 20001;
@@ -72,13 +74,12 @@ struct Selection {
   bool within_scratch;  // nothing was written behind the scratch
 };
 
-// Runs a prompt chunk in which all queries are 1 and the keys of a past block are its score.
-Selection Select(const PackedSparseAttentionIndexerParams& params, const std::vector<float>& block_scores) {
+// Runs a prompt chunk in which all queries are 1 and all new keys are key_norm_weight.
+Selection Select(const PackedSparseAttentionIndexerParams& params, const std::vector<float>& past_keys,
+                 float key_norm_weight = 1.0f) {
   std::vector<float> keys(static_cast<size_t>(params.state_capacity) * kHeadSize, 0.0f);
-  for (size_t block = 0; block < block_scores.size(); ++block) {
-    std::fill_n(keys.begin() + block * kHeadSize, kHeadSize, block_scores[block]);
-  }
-  const int past_blocks = static_cast<int>(block_scores.size());
+  std::copy(past_keys.begin(), past_keys.end(), keys.begin());
+  const int past_blocks = static_cast<int>(past_keys.size() / kHeadSize);
   const size_t tokens = static_cast<size_t>(params.total_tokens);
   Selection result;
   result.indices.resize(tokens * params.output_capacity);
@@ -86,6 +87,7 @@ Selection Select(const PackedSparseAttentionIndexerParams& params, const std::ve
   result.exact_rows.resize(kTokens);
   const auto ones = Upload(std::vector<float>(tokens * kNumHeads * kHeadSize, 1.0f));
   const auto zeros = Upload(std::vector<float>(kHeadSize, 0.0f));
+  const auto key_weights = Upload(std::vector<float>(kHeadSize, key_norm_weight));
   const auto cumulative_lengths = Upload<int32_t>({0, params.total_tokens});
   const auto past_length = Upload<int32_t>({past_blocks * kCompressRatio});
   const auto key_state = Upload(keys);
@@ -101,9 +103,10 @@ Selection Select(const PackedSparseAttentionIndexerParams& params, const std::ve
   CheckCuda(cudaMemset(workspace.get(), 0xff, (scratch_size + guard.size()) * sizeof(float)));
 
   ORT_THROW_IF_ERROR((LaunchQsaPackedSparseAttentionIndexer<float, float>(
-      nullptr, params, ones.get(), ones.get(), ones.get(), ones.get(), ones.get(), zeros.get(), cumulative_lengths.get(),
-      past_length.get(), nullptr, key_state.get(), buffer.get(), state_lengths.get(), nullptr, false, indices.get(),
-      counts.get(), key_state.get(), buffer.get(), state_lengths.get(), nullptr, workspace.get(), overflow_flag.get())));
+      nullptr, params, ones.get(), ones.get(), ones.get(), key_weights.get(), ones.get(), zeros.get(),
+      cumulative_lengths.get(), past_length.get(), nullptr, key_state.get(), buffer.get(), state_lengths.get(), nullptr,
+      false, indices.get(), counts.get(), key_state.get(), buffer.get(), state_lengths.get(), nullptr, workspace.get(),
+      overflow_flag.get())));
   const auto download = [](std::vector<int32_t>& values, const void* source) {
     CheckCuda(cudaMemcpy(values.data(), source, values.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
   };
@@ -115,8 +118,16 @@ Selection Select(const PackedSparseAttentionIndexerParams& params, const std::ve
   return result;
 }
 
-std::vector<int32_t> GetExactRows(const std::vector<float>& block_scores, float scale) {
-  return Select(MakeParams(kTokens, kStateCapacity, kBlockTopK, scale), block_scores).exact_rows;
+std::vector<int32_t> GetExactRows(const std::vector<float>& past_keys, float scale, float key_norm_weight = 1.0f) {
+  return Select(MakeParams(kTokens, kStateCapacity, kBlockTopK, scale), past_keys, key_norm_weight).exact_rows;
+}
+
+// The keys of every past block are its score.
+std::vector<float> MakeConstantKeys(const std::vector<float>& block_scores) {
+  std::vector<float> keys;
+  keys.reserve(block_scores.size() * kHeadSize);
+  for (float score : block_scores) keys.insert(keys.end(), kHeadSize, score);
+  return keys;
 }
 
 bool HasTwoPassSelection() {
@@ -138,16 +149,23 @@ TEST(PackedSparseAttentionIndexerKernelTest, TwoPassSelectionServesRows) {
   for (QsaHighScores high_scores :
        {QsaHighScores::kLongRuns, QsaHighScores::kNotSampled, QsaHighScores::kFewSampledRuns}) {
     SCOPED_TRACE("high_scores=" + std::to_string(static_cast<int>(high_scores)));
-    EXPECT_EQ(GetExactRows(MakeQsaBlockScores(high_scores, kPastBlocks), scale), std::vector<int32_t>(kTokens, 0));
+    EXPECT_EQ(GetExactRows(MakeConstantKeys(MakeQsaBlockScores(high_scores, kPastBlocks)), scale),
+              std::vector<int32_t>(kTokens, 0));
+  }
+  // The bound depends on the largest key, so the new ones must be small as well.
+  for (QsaSmallKeys small_keys : {QsaSmallKeys::kRounded, QsaSmallKeys::kSubnormal}) {
+    SCOPED_TRACE("small_keys=" + std::to_string(static_cast<int>(small_keys)));
+    EXPECT_EQ(GetExactRows(MakeQsaSmallKeys(small_keys, 6001), scale, std::ldexp(1.0f, -25)),
+              std::vector<int32_t>(kTokens, 0));
   }
 }
 
 TEST(PackedSparseAttentionIndexerKernelTest, TwoPassSelectionLeavesRowsBeyondFloat16) {
   if (!HasTwoPassSelection()) GTEST_SKIP() << "This build or device has no two-pass selection.";
   std::vector<float> scores = MakeQsaBlockScores(QsaHighScores::kLongRuns, kPastBlocks);
-  EXPECT_EQ(GetExactRows(scores, 1000.0f), std::vector<int32_t>(kTokens, 1));
+  EXPECT_EQ(GetExactRows(MakeConstantKeys(scores), 1000.0f), std::vector<int32_t>(kTokens, 1));
   scores[5] = 1.0e5f;
-  EXPECT_EQ(GetExactRows(scores, 1.0e-3f), std::vector<int32_t>(kTokens, 1));
+  EXPECT_EQ(GetExactRows(MakeConstantKeys(scores), 1.0e-3f), std::vector<int32_t>(kTokens, 1));
 }
 
 // Without an image for the tensor cores, or for inputs that a scorer does not take, the chunk needs an FP32 scorer.
@@ -185,10 +203,11 @@ TEST(PackedSparseAttentionIndexerKernelTest, PromptScorersStayWithinTheirScratch
   for (int block = 0; block < 300; ++block) {
     scores[block] = static_cast<float>(block * 37 % 23 - 11) / 8.0f + 1.0f / 16.0f;
   }
+  const std::vector<float> keys = MakeConstantKeys(scores);
   for (int block_topk : {32, kBlockTopK}) {
     PackedSparseAttentionIndexerParams params = MakeParams(1200, 65536, block_topk, 1.0f);
     params.prompt_scorer = QsaPromptScorer::kFp32;
-    const Selection expected = Select(params, scores);
+    const Selection expected = Select(params, keys);
     EXPECT_TRUE(expected.within_scratch);
     std::vector<QsaPromptScorer> scorers{QsaPromptScorer::kFp32WarpHeads};
     if (HasTwoPassSelection()) {
@@ -198,7 +217,7 @@ TEST(PackedSparseAttentionIndexerKernelTest, PromptScorersStayWithinTheirScratch
     for (QsaPromptScorer scorer : scorers) {
       SCOPED_TRACE("block_topk=" + std::to_string(block_topk) + " scorer=" + std::to_string(static_cast<int>(scorer)));
       params.prompt_scorer = scorer;
-      const Selection actual = Select(params, scores);
+      const Selection actual = Select(params, keys);
       EXPECT_TRUE(actual.within_scratch);
       EXPECT_EQ(actual.counts, expected.counts);
       EXPECT_EQ(actual.indices, expected.indices);

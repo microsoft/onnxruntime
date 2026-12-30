@@ -1621,6 +1621,31 @@ TEST(PackedSparseAttentionIndexerTest, QsaTwoPassPrefillAllowsForSubnormalQuerie
   RunQsaPrefillTest<BFloat16, float>(std::move(problem));
 }
 
+// The same for ordinary queries and small keys. In the subnormal range of FP16 the error of a key does not shrink with the
+// key. It takes up to a third from the scores right above the cutoff and adds a third to those right below it, which are
+// only 1% apart, so the first pass ranks most of them the wrong way round. PackedSparseAttentionIndexerKernelTest checks
+// that no row is left to the exact kernels.
+TEST(PackedSparseAttentionIndexerTest, QsaTwoPassPrefillAllowsForSubnormalKeys) {
+  if (!HasQsaTwoPassPrefill()) GTEST_SKIP() << "This build or device has no two-pass selection.";
+  const auto make_problem = [](QsaSmallKeys small_keys) {
+    QsaPackedProblem problem = MakeQsaTwoPassPrefillProblem(65, 6001, 6603);
+    for (auto* values : {&problem.query, &problem.key, &problem.past_kv_buffer}) {
+      std::fill(values->begin(), values->end(), 1.0f);
+    }
+    // The bound depends on the largest key, so the new ones must be small as well.
+    std::fill(problem.key_norm_weight.begin(), problem.key_norm_weight.end(), std::ldexp(1.0f, -25));
+    const std::vector<float> keys = MakeQsaSmallKeys(small_keys, 6001);
+    std::copy(keys.begin(), keys.end(), problem.past_key_state.begin());
+    return problem;
+  };
+  const QsaPackedProblem rounded = make_problem(QsaSmallKeys::kRounded);
+  CheckQsaTwoPassPrefillAgainstExactKernels<float, float>(rounded);
+  CheckQsaTwoPassPrefillAgainstExactKernels<BFloat16, BFloat16>(rounded);
+  CheckQsaTwoPassPrefillAgainstExactKernels<BFloat16, float>(rounded);
+  // Keys in FP16 do not round, but the products must not take their subnormals as 0.
+  CheckQsaTwoPassPrefillAgainstExactKernels<MLFloat16, MLFloat16>(make_problem(QsaSmallKeys::kSubnormal));
+}
+
 // A key that overflows FP16 leaves the selection to the exact kernels, also when NaN and finite keys follow it.
 TEST(PackedSparseAttentionIndexerTest, QsaTwoPassPrefillFallsBackForOverflowingKeys) {
   if (!HasQsaTwoPassPrefill()) GTEST_SKIP() << "This build or device has no two-pass selection.";
