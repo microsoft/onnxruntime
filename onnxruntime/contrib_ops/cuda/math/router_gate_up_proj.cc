@@ -129,6 +129,7 @@ Status RouterGateUpProj<T>::PrePack(const Tensor& tensor, int input_idx, Allocat
   sm80_counters_ = dst_counters;
   packed_k_ = k;
   packed_n_ = n;
+  resident_units_ = RouterGateUpProjResidentUnits(is_bf16, k);
   is_packed = true;
   return Status::OK();
 }
@@ -211,11 +212,10 @@ Status RouterGateUpProj<T>::ComputeInternal(OpKernelContext* context) const {
         }
       }
     }
-    return LaunchRouterGateUpProjFused(Stream(context), GetDeviceProp().multiProcessorCount,
-                                       weight_is_constant_ && pdl_enabled, is_bf16, x->DataRaw(), w_ptr,
-                                       router->MutableDataRaw(), act->MutableDataRaw(), rows, k, n, router_size_, inter,
-                                       limit_, alpha_, beta_, w_shexp_q8_, s_shexp_f16_, sm80_partials.get(),
-                                       sm80_counters);
+    return LaunchRouterGateUpProjFused(Stream(context), resident_units_, weight_is_constant_ && pdl_enabled, is_bf16,
+                                       x->DataRaw(), w_ptr, router->MutableDataRaw(), act->MutableDataRaw(), rows, k, n,
+                                       router_size_, inter, limit_, alpha_, beta_, w_shexp_q8_, s_shexp_f16_,
+                                       sm80_partials.get(), sm80_counters);
   }
 
   // With |a|, |w| <= 127 the INT32 accumulator of the W8A8 GEMM cannot overflow while K <= (2^31 - 1) / 127^2.

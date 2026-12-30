@@ -61,11 +61,11 @@ struct Params {
   float limit;
   float alpha;
   float beta;
+  // Half-tile kernel: clusters that fit on the device at once (ResidentHalfTileUnits). If there are more, the first
+  // ones request the Q8 weights of those that start only when they exit. 0 if not known: no requests.
+  int resident_units;
   // Sum each CTA's warps before the cross-CTA reduction (see RouterGateUpProjKernel).
   bool pre_reduce;
-  // Half-tile kernel: clusters that fit on the device at once. The first ones request the Q8 weights of the clusters
-  // that start only when they exit. 0 disables this.
-  int resident_units;
 };
 
 // Shapes the kernel handles; everything else must use the generic path. The kernel also needs `w` aligned to 16 bytes
@@ -80,10 +80,6 @@ inline bool SupportsSm80(int rows, int k, int router, int inter) {
   return rows >= 1 && rows <= kMaxRows && k >= 256 && (k % 256) == 0 &&
          router >= 16 && (router % 16) == 0 && inter >= 8 && (inter % 8) == 0;
 }
-
-// Clusters of the half-tile kernel that a device holds at once. An SM has room for at least two of its CTAs. Where more
-// fit, some of the clusters that are taken for waiting ones already run, and requesting their lines does no harm.
-constexpr int ResidentHalfTileUnits(int sm_count) { return 2 * sm_count / kKSplit; }
 
 // Cluster `unit + resident_units` of the half-tile kernel starts when `unit` exits, so `unit` can request its Q8
 // weights. The columns of kGatedUnitsPerLine gated clusters share a 128-byte line of a Q8 row, which one cluster
@@ -169,7 +165,7 @@ __device__ __forceinline__ void Mma16816(float (&d)[4], const uint32_t (&a)[4], 
 template <int NI, bool kBf16, int kPre>
 __global__ void RouterGateUpProjKernel(Params) {}
 
-template <int NI, bool kBf16>
+template <int NI, bool kBf16, bool kRequests>
 __global__ void RouterGateUpProjKernel32(Params) {}
 #else
 // The weights of the first kPre K iterations are loaded into registers before griddepcontrol.wait and those of the
@@ -398,7 +394,9 @@ __global__ void __launch_bounds__(kThreads, kPre < NI ? 2 : 1) __cluster_dims__(
 
 // Half-tile (32-column) variant doubling CTA count (e.g. 80 -> 160 CTAs for router=256, inter=512 on 170-SM GPUs),
 // halving SMEM and register pressure so all NI iterations preload into registers at >=2 CTAs/SM.
-template <int NI, bool kBf16>
+// kRequests: running clusters request the Q8 weights of waiting ones (RequestedQ8Lines). This is a kernel of its own,
+// so devices that hold all clusters at once run the code without the requests.
+template <int NI, bool kBf16, bool kRequests>
 __global__ void __launch_bounds__(kThreads, 2) __cluster_dims__(kKSplit, 1, 1)
     RouterGateUpProjKernel32(Params p) {
   constexpr int kHalfTileCols = 32;
@@ -440,7 +438,7 @@ __global__ void __launch_bounds__(kThreads, 2) __cluster_dims__(kKSplit, 1, 1)
 
   // Before this CTA's own loads: next to them, the requests would raise the register count of the kernel, and fewer
   // CTAs would fit on an SM.
-  if (p.resident_units > 0 && p.w_shexp_q8 != nullptr) {
+  if constexpr (kRequests) {
     constexpr int kLineBytes = kGatedUnitsPerLine * kHalfGatedUnit;
     static_assert(kLineBytes == 128);
     const Q8Lines lines = RequestedQ8Lines(unit, p.resident_units, router_units, p.inter / kHalfGatedUnit);
@@ -592,6 +590,36 @@ __global__ void __launch_bounds__(kThreads, 2) __cluster_dims__(kKSplit, 1, 1)
 }
 #endif
 
+// Clusters of the half-tile kernel for K = `k` that the current device holds at once, or 0 if the runtime cannot tell.
+// The SM count alone does not give this: the registers of the compiled kernel limit the CTAs per SM, and a cluster
+// cannot span GPCs.
+template <bool kBf16>
+inline int ResidentHalfTileUnits(int k) {
+  const auto query = [](auto kernel) {
+    cudaLaunchConfig_t config = {};
+    config.gridDim = dim3(kKSplit, 1, 1);
+    config.blockDim = dim3(kThreads, 1, 1);
+    int clusters = 0;
+    if (cudaOccupancyMaxActiveClusters(&clusters, kernel, &config) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return 0;
+    }
+    return clusters;
+  };
+  switch (k / kKSplit / kKPerIter) {
+    case 1:
+      return query(RouterGateUpProjKernel32<1, kBf16, true>);
+    case 2:
+      return query(RouterGateUpProjKernel32<2, kBf16, true>);
+    case 3:
+      return query(RouterGateUpProjKernel32<3, kBf16, true>);
+    case 4:
+      return query(RouterGateUpProjKernel32<4, kBf16, true>);
+    default:
+      return query(RouterGateUpProjKernel32<5, kBf16, true>);
+  }
+}
+
 template <int NI, bool kBf16, int kPre>
 inline cudaError_t LaunchIters(const Params& p, cudaStream_t stream, bool use_pdl) {
   const int units = p.router / kRouterUnit + p.inter / kGatedUnit;
@@ -605,8 +633,12 @@ inline cudaError_t LaunchIters(const Params& p, cudaStream_t stream, bool use_pd
   config.attrs = attr;
   config.numAttrs = use_pdl ? 1 : 0;
   if (units * kKSplit < 128) {
-    config.gridDim = dim3(units * 2 * kKSplit, 1, 1);
-    return cudaLaunchKernelEx(&config, RouterGateUpProjKernel32<NI, kBf16>, p);
+    const int half_units = 2 * units;
+    config.gridDim = dim3(half_units * kKSplit, 1, 1);
+    if (p.w_shexp_q8 != nullptr && p.resident_units > 0 && p.resident_units < half_units) {
+      return cudaLaunchKernelEx(&config, RouterGateUpProjKernel32<NI, kBf16, true>, p);
+    }
+    return cudaLaunchKernelEx(&config, RouterGateUpProjKernel32<NI, kBf16, false>, p);
   }
   config.gridDim = dim3(units * kKSplit, 1, 1);
   return cudaLaunchKernelEx(&config, RouterGateUpProjKernel<NI, kBf16, kPre>, p);
