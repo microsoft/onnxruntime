@@ -446,9 +446,13 @@ Status GatedDeltaNetMixer<T>::ComputeUnfused(OpKernelContext* context, const Lay
         "GatedDeltaNetMixer: ep.cuda.decode_active_rows_ptr capture is unsupported for fallback geometries "
         "that cannot run the active-row-aware recurrent kernel.");
   }
-  const bool direct_packed_qkv = direct_packed_decode || plan.engine == gdn::Engine::kChunked;
+  // The chunked engines read the packed convolution output in place, as for GatedDeltaNet with a packed query.
+  const bool direct_packed_qkv = direct_packed_decode || plan.engine == gdn::Engine::kChunked ||
+                                 (plan.engine == gdn::Engine::kChunkedSplit && !desc.decay_per_key_dim);
   const size_t unpacked_bytes =
       direct_packed_qkv ? 0 : static_cast<size_t>(tokens) * (2 * key_row_bytes + value_row_bytes);
+  LOGS_DEFAULT(VERBOSE) << "GatedDeltaNetMixer: using the " << gdn::EngineName(plan.engine) << " engine on "
+                        << (direct_packed_qkv ? "packed" : "unpacked") << " query, key and value";
   IAllocatorUniquePtr<uint8_t> workspace;
   if (unpacked_bytes + plan.workspace_bytes > 0) {
     workspace = GetScratchBuffer<uint8_t>(unpacked_bytes + plan.workspace_bytes, compute_stream);

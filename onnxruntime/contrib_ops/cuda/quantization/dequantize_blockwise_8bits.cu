@@ -82,12 +82,12 @@ __device__ __forceinline__ void DequantizeFourElements(uint32_t values_quant, fl
 // REVIEW: Deprecate reorder_idx (Recommend to reorder scales and zero points during model conversion instead of using reorder_idx).
 // Reorder index is a 1D array of size [K] to support desc_act used in GPTQ quantization.
 // However, it impacts inference performance of the kernel since it is not optimized for coalescing memory access.
-template <class T>
+template <class T, typename ZeroT>
 __global__ void Dequantize8BitsKernelReOrder(
     T* output,
     const uint8_t* quant_data,
     const T* scale_data,
-    const uint8_t* zero_points,  // Assuming uint8_t zero points for reorder case
+    const ZeroT* zero_points,
     const int32_t* reorder_idx,
     int block_size,
     int groups_per_K,
@@ -121,25 +121,31 @@ __global__ void Dequantize8BitsKernelReOrder(
     ptrdiff_t scale_zp_offset = static_cast<ptrdiff_t>(n_idx) * groups_per_K + rid;
     T scale = *(scale_data + scale_zp_offset);
 
-    uint8_t zp = 128;  // Default zero point
-    if (zero_points) {
-      zp = zero_points[scale_zp_offset];
+    T zp;
+    if constexpr (std::is_same_v<ZeroT, uint8_t>) {
+      uint8_t zp_byte = zero_points ? zero_points[scale_zp_offset] : 128;
+      if constexpr (std::is_same_v<T, half>) {
+        zp = __ushort2half_rn(zp_byte);
+      } else if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+        zp = __uint2bfloat16_rn(zp_byte);
+      } else {
+        zp = static_cast<T>(zp_byte);
+      }
+    } else {
+      zp = zero_points ? zero_points[scale_zp_offset] : static_cast<T>(0.0f);
     }
 
     // Extract the i-th uint8_t value
     uint8_t q_val = (quant_value >> (8 * i)) & 0xFF;
 
     if constexpr (std::is_same_v<T, half>) {
-      T zp_T = __ushort2half_rn(zp);
-      T zp_adjust = -scale * zp_T;
+      T zp_adjust = -scale * zp;
       output_i[i] = __ushort2half_rn(q_val) * scale + zp_adjust;
     } else if constexpr (std::is_same_v<T, __nv_bfloat16>) {
-      T zp_T = __uint2bfloat16_rn(zp);
-      T zp_adjust = -scale * zp_T;
+      T zp_adjust = -scale * zp;
       output_i[i] = __uint2bfloat16_rn(q_val) * scale + zp_adjust;
     } else {
-      T zp_T = static_cast<T>(zp);
-      T zp_adjust = -scale * zp_T;
+      T zp_adjust = -scale * zp;
       output_i[i] = static_cast<T>(q_val) * scale + zp_adjust;
     }
   }
@@ -196,10 +202,10 @@ Status Dequantize8Bits(
     T* output,
     const uint8_t* quant_data,
     const T* scales_data,
-    const ZeroT* zero_points,    // Shape: [N, K_blocks] or [N * K_blocks]
-    const int32_t* reorder_idx,  // If provided, ZeroT is expected to be uint8_t
-    int k,                       // Original dimension before padding
-    int n,                       // Other dimension
+    const ZeroT* zero_points,  // Shape: [N, K_blocks] or [N * K_blocks]
+    const int32_t* reorder_idx,
+    int k,  // Original dimension before padding
+    int n,  // Other dimension
     int block_size,
     cudaStream_t stream) {
   ORT_ENFORCE(k % block_size == 0, "k must be a multiple of block_size");  // K shall be padded to multiple of block_size.
@@ -216,7 +222,7 @@ Status Dequantize8Bits(
   dim3 block_dim(GridDim::maxThreadsPerBlock);
 
   DUMP_TENSOR_INIT();
-  if (!reorder_idx || std::is_same_v<ZeroT, T>) {
+  if (!reorder_idx) {
     DUMP_STRING("Launch standard kernel for Dequantize8Bits");
     Dequantize8BitsKernel<T, ZeroT><<<grid_dim, block_dim, 0, stream>>>(
         output,
@@ -227,22 +233,17 @@ Status Dequantize8Bits(
         groups_per_threadblock,
         total_groups);
   } else {
-    if constexpr (std::is_same_v<ZeroT, uint8_t>) {
-      DUMP_STRING("Launch reorder kernel for Dequantize8Bits");
-      Dequantize8BitsKernelReOrder<T><<<grid_dim, block_dim, 0, stream>>>(
-          output,
-          quant_data,
-          scales_data,
-          (const uint8_t*)zero_points,
-          reorder_idx,
-          block_size,
-          groups_per_K,
-          groups_per_threadblock,
-          total_groups);
-    } else {
-      return Status(::onnxruntime::common::ONNXRUNTIME, ::onnxruntime::common::INVALID_ARGUMENT,
-                    "Reorder kernel currently expects uint8_t zero points.");
-    }
+    DUMP_STRING("Launch reorder kernel for Dequantize8Bits");
+    Dequantize8BitsKernelReOrder<T, ZeroT><<<grid_dim, block_dim, 0, stream>>>(
+        output,
+        quant_data,
+        scales_data,
+        zero_points,
+        reorder_idx,
+        block_size,
+        groups_per_K,
+        groups_per_threadblock,
+        total_groups);
   }
 
   return CUDA_CALL(cudaGetLastError());  // Check for launch errors

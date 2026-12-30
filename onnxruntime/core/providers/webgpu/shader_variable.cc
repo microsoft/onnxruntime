@@ -265,6 +265,11 @@ void ShaderIndicesHelper::Impl(OStringStream& ss) const {
   }
 }
 
+std::string ShaderVariableHelper::SegmentName(uint32_t segment) const {
+  // Keep numbered segments distinct from every base name, including storage_input11.
+  return segment == 0 ? storage_name_ : MakeString("segment", segment, "_", storage_name_);
+}
+
 void ShaderVariableHelper::Impl(OStringStream& ss) const {
   ShaderIndicesHelper::Impl(ss);
 
@@ -348,7 +353,7 @@ void ShaderVariableHelper::Impl(OStringStream& ss) const {
     // case 0 (base buffer name_)
     SS_APPEND(ss, "    case 0u: { return ", make_get_return_expr(storage_name_), "; }\n");
     for (uint32_t i = 1; i < segments_; ++i) {
-      SS_APPEND(ss, "    case ", i, "u: { return ", make_get_return_expr(storage_name_ + std::to_string(i)), "; }\n");
+      SS_APPEND(ss, "    case ", i, "u: { return ", make_get_return_expr(SegmentName(i)), "; }\n");
     }
     SS_APPEND(ss, "    default: { return ", make_get_return_expr(storage_name_), "; }\n");
     SS_APPEND(ss, "  }\n");
@@ -363,7 +368,7 @@ void ShaderVariableHelper::Impl(OStringStream& ss) const {
     SS_APPEND(ss, "  switch(buffer_index) {\n");
     SS_APPEND(ss, "    case 0u: { return ", storage_name_, "[local_offset]; }\n");
     for (uint32_t i = 1; i < segments_; ++i) {
-      SS_APPEND(ss, "    case ", i, "u: { return ", storage_name_, i, "[local_offset]; }\n");
+      SS_APPEND(ss, "    case ", i, "u: { return ", SegmentName(i), "[local_offset]; }\n");
     }
     SS_APPEND(ss, "    default: { return ", storage_name_, "[local_offset]; }\n");
     SS_APPEND(ss, "  }\n");
@@ -395,7 +400,7 @@ void ShaderVariableHelper::Impl(OStringStream& ss) const {
     SS_APPEND(ss, "  switch(buffer_index) {\n");
     SS_APPEND(ss, "    case 0u: { ", storage_name_, "[local_offset] = ", stored_value, "; return; }\n");
     for (uint32_t i = 1; i < segments_; ++i) {
-      SS_APPEND(ss, "    case ", i, "u: { ", storage_name_, i, "[local_offset] = ", stored_value, "; return; }\n");
+      SS_APPEND(ss, "    case ", i, "u: { ", SegmentName(i), "[local_offset] = ", stored_value, "; return; }\n");
     }
     SS_APPEND(ss, "    default: { ", storage_name_, "[local_offset] = ", stored_value, "; return; }\n");
     SS_APPEND(ss, "  }\n");
@@ -410,7 +415,7 @@ void ShaderVariableHelper::Impl(OStringStream& ss) const {
     SS_APPEND(ss, "  switch(buffer_index) {\n");
     SS_APPEND(ss, "    case 0u: { ", storage_name_, "[local_offset] = value; return; }\n");
     for (uint32_t i = 1; i < segments_; ++i) {
-      SS_APPEND(ss, "    case ", i, "u: { ", storage_name_, i, "[local_offset] = value; return; }\n");
+      SS_APPEND(ss, "    case ", i, "u: { ", SegmentName(i), "[local_offset] = value; return; }\n");
     }
     SS_APPEND(ss, "    default: { ", storage_name_, "[local_offset] = value; return; }\n");
     SS_APPEND(ss, "  }\n");
@@ -543,13 +548,15 @@ std::string ShaderVariableHelper::AtomicPointer(std::string_view word_offset) co
   }
   if (use_uniform_storage_offset_) {
     if (element_bytes == 4) {
-      return MakeStringWithClassicLocale("&", storage_name_, "[(", word_offset, ") + uniforms.", name_, "_offset]");
+      return MakeStringWithClassicLocale("&", storage_name_, "[(", word_offset, ") + uniforms.",
+                                         name_, kViewOffsetSuffix, "]");
     }
     if (element_bytes % 4 == 0) {
-      return MakeStringWithClassicLocale("&", storage_name_, "[(", word_offset, ") + uniforms.", name_, "_offset * ",
-                                         element_bytes / 4, "u]");
+      return MakeStringWithClassicLocale("&", storage_name_, "[(", word_offset, ") + uniforms.",
+                                         name_, kViewOffsetSuffix, " * ", element_bytes / 4, "u]");
     }
-    return MakeStringWithClassicLocale("&", storage_name_, "[(", word_offset, ") + uniforms.", name_, "_offset / 2u]");
+    return MakeStringWithClassicLocale("&", storage_name_, "[(", word_offset, ") + uniforms.",
+                                       name_, kViewOffsetSuffix, " / 2u]");
   }
   const uint64_t byte_offset = static_cast<uint64_t>(storage_offset_in_elements_) * element_bytes;
   ORT_ENFORCE(byte_offset % 4 == 0, "Atomic buffer view must be aligned to a 32-bit word: ", name_);
@@ -601,11 +608,12 @@ std::string ShaderVariableHelper::SubgroupMatrixStore(std::string_view layout, s
 }
 
 std::string ShaderVariableHelper::StorageOffset(std::string_view offset) const {
+  // WGSL accepts signed array indices, but adding a u32 view offset requires a u32 index.
   if (use_uniform_storage_offset_) {
-    return MakeString("(", offset, ") + uniforms.", name_, "_offset");
+    return MakeString("u32(", offset, ") + uniforms.", name_, kViewOffsetSuffix);
   }
   if (storage_offset_in_elements_ != 0) {
-    return MakeString("(", offset, ") + ", storage_offset_in_elements_, "u");
+    return MakeString("u32(", offset, ") + ", storage_offset_in_elements_, "u");
   }
   return std::string{offset};
 }

@@ -575,6 +575,92 @@ TEST(MoeExpertCountingTest, CudaQMoEPackedIntGemv) {
     }
   }
 }
+
+#if defined(USE_FP8_QMOE)
+// Up to 8 FP8 rows run whole experts in a fused kernel and return before the other routes.
+TEST(MoeExpertCountingTest, CudaQMoEFusedFp8) {
+  auto provider = DefaultCudaExecutionProvider();
+  if (!provider) {
+    GTEST_SKIP() << "CUDA execution provider is unavailable.";
+  }
+  if (GetCudaArchitecture() < 800) {
+    GTEST_SKIP() << "The fused kernel requires compute capability 8.0 or newer.";
+  }
+  if (provider->GetOrtEp() != nullptr) {
+    GTEST_SKIP() << "MoE expert counting is not supported by the CUDA plugin execution provider.";
+  }
+  ScopedEnvironmentVariables env_vars{{{"ORT_ENABLE_QMOE_KERNEL_DEBUG_INFO", "1"}}};
+  auto options = CountingOptions();
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+
+  constexpr int64_t rows = 4, hidden = 2048, inter = 512, block_size = 16;
+  ModelProto model;
+  model.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
+  auto* opset = model.add_opset_import();
+  opset->set_domain(kMSDomain);
+  opset->set_version(1);
+  auto& graph = *model.mutable_graph();
+  graph.set_name("fused_expert_counting");
+  SetValue(*graph.add_input(), "input", TensorProto_DataType_FLOAT16, {rows, hidden});
+  SetValue(*graph.add_input(), "router", TensorProto_DataType_FLOAT16, {rows, kExperts});
+  SetValue(*graph.add_output(), "output", TensorProto_DataType_FLOAT16, {rows, hidden});
+  // The blocks of FP8 weights span block_size rows as well.
+  const auto scale_type = TensorProto_DataType_FLOAT16;
+  AddZeroInitializer(graph, "w1", TensorProto_DataType_FLOAT8E4M3FN, {kExperts, 2 * inter, hidden}, 1);
+  AddZeroInitializer(graph, "w2", TensorProto_DataType_FLOAT8E4M3FN, {kExperts, hidden, inter}, 1);
+  AddZeroInitializer(graph, "s1", scale_type, {kExperts, 2 * inter / block_size, hidden / block_size}, 2);
+  AddZeroInitializer(graph, "s2", scale_type, {kExperts, hidden / block_size, inter / block_size}, 2);
+  auto* node = graph.add_node();
+  node->set_name("fused_moe");
+  node->set_op_type("QMoE");
+  node->set_domain(kMSDomain);
+  for (const char* input : {"input", "router", "w1", "s1", "", "w2", "s2"}) {
+    node->add_input(input);
+  }
+  node->add_output("output");
+  for (const auto& [name, value] : {std::pair{"k", int64_t{1}}, {"expert_weight_bits", int64_t{8}}, {"block_size", block_size}, {"swiglu_fusion", int64_t{1}}}) {
+    auto* attribute = node->add_attribute();
+    attribute->set_name(name);
+    attribute->set_type(AttributeProto_AttributeType_INT);
+    attribute->set_i(value);
+  }
+  for (const auto& [name, value] : {std::pair{"activation_type", "swiglu"}, {"quant_type", "fp8"}}) {
+    auto* attribute = node->add_attribute();
+    attribute->set_name(name);
+    attribute->set_type(AttributeProto_AttributeType_STRING);
+    attribute->set_s(value);
+  }
+
+  InferenceSessionWrapper session(options, GetEnvironment());
+  ASSERT_STATUS_OK(session.RegisterExecutionProvider(std::move(provider)));
+  const auto serialized = model.SerializeAsString();
+  ASSERT_STATUS_OK(session.Load(serialized.data(), static_cast<int>(serialized.size())));
+  ASSERT_STATUS_OK(session.Initialize());
+  const auto* state = session.GetSessionState().GetMoeExpertState();
+  ASSERT_NE(state, nullptr);
+
+  auto allocator = TestCPUExecutionProvider()->CreatePreferredAllocators()[0];
+  NameMLValMap feeds;
+  CreateMLValue<MLFloat16>(allocator, {rows, hidden}, std::vector<MLFloat16>(rows * hidden, MLFloat16(1.0f)),
+                           &feeds["input"]);
+  std::vector<MLFloat16> router(rows * kExperts, MLFloat16(0.0f));
+  for (int64_t row = 0; row < rows; ++row) {
+    router[row * kExperts + 2 * (row % 2)] = MLFloat16(9.0f);  // experts 0 and 2
+  }
+  CreateMLValue<MLFloat16>(allocator, {rows, kExperts}, router, &feeds["router"]);
+  const std::array<std::string, 1> output_names{"output"};
+  std::vector<OrtValue> outputs;
+  testing::internal::CaptureStdout();
+  const auto status = session.Run(RunOptions{}, feeds, output_names, &outputs);
+  const std::string diagnostics = testing::internal::GetCapturedStdout();
+  ASSERT_STATUS_OK(status);
+  // The other routes count the same experts.
+  EXPECT_NE(diagnostics.find("Route=fp8_fused_gemv "), std::string::npos) << diagnostics;
+  InlinedVector<double> counters;
+  ASSERT_STATUS_OK(state->GetCounters(session.GetSessionState().GetKernel(0), counters));
+  EXPECT_EQ(counters, (InlinedVector<double>{0.1, 0, 0.1, 0}));
+}
+#endif
 #endif
 
 TEST(MoeExpertCountingTest, DisabledAndIndependentSessions) {

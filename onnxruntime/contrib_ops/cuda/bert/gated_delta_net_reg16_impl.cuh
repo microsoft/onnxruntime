@@ -19,6 +19,7 @@
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "contrib_ops/cuda/bert/gated_delta_net_impl.h"
 #include "contrib_ops/cuda/bert/gated_delta_net_mma.cuh"
@@ -56,7 +57,7 @@ struct alignas(256) Control {
   float mqk[kCK * kCK];    // decayed inclusive lower Q K^T in TF32 MMA A-fragment order
   float prefix[kCK];       // exp(G_i - G_0)
   float suffix[kCK];       // exp(G_last - G_i)
-  float head[4];           // [0] = exp(G_0); others zero
+  float head[4];           // [0] = exp(G_0), [1] = the sum of |solve| over all of its elements; others zero
   uint32_t pad[28];
 };
 
@@ -220,6 +221,19 @@ __device__ __forceinline__ void MatrixX(float (&acc)[4], const float* m, const f
   const uint4 a1 = *reinterpret_cast<const uint4*>(m + (32 + lane) * 4);
   MmaTf32(acc, a0.x, a0.y, a0.z, a0.w, __float_as_uint(lo0), __float_as_uint(hi0));
   MmaTf32(acc, a1.x, a1.y, a1.z, a1.w, __float_as_uint(lo1), __float_as_uint(hi1));
+}
+
+// The sums of |m| over the two rows of m that MatrixX(acc, m, x, lane) multiplies in this lane.
+__device__ __forceinline__ void AbsRowSums(float (&sums)[2], const float* m, int lane) {
+  const float4 a0 = *reinterpret_cast<const float4*>(m + lane * 4);
+  const float4 a1 = *reinterpret_cast<const float4*>(m + (32 + lane) * 4);
+  sums[0] = fabsf(a0.x) + fabsf(a0.z) + fabsf(a1.x) + fabsf(a1.z);
+  sums[1] = fabsf(a0.y) + fabsf(a0.w) + fabsf(a1.y) + fabsf(a1.w);
+#pragma unroll
+  for (int o = 1; o < 4; o <<= 1) {
+    sums[0] += __shfl_xor_sync(0xffffffffu, sums[0], o);
+    sums[1] += __shfl_xor_sync(0xffffffffu, sums[1], o);
+  }
 }
 #endif
 
@@ -404,6 +418,7 @@ __global__ void __launch_bounds__(kPrepThreads, 2) GatedDeltaNetReg16PrepareKern
     const int c = lane & 15;
     const float* lower = sm.lower[warp];
     float* solve = sm.inv[warp];
+    float sum = 0.0f;
 #pragma unroll
     for (int r = 0; r < kCK; ++r) {
       float val = (r == c) ? 1.0f : 0.0f;
@@ -412,8 +427,13 @@ __global__ void __launch_bounds__(kPrepThreads, 2) GatedDeltaNetReg16PrepareKern
         val = fmaf(-lower[r * kCK + j], solve[SquareIndex(j, c)], val);
       }
       if (lane < kCK) solve[SquareIndex(r, c)] = val;
+      sum += fabsf(val);
       __syncwarp();
     }
+    sum = lane < kCK ? sum * fabsf(sm.beta[warp][c]) : 0.0f;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    if (lane == 0) sm.control[warp].head[1] = sum;
   }
   __syncthreads();
 
@@ -450,8 +470,17 @@ __global__ void __launch_bounds__(kPrepThreads, 2) GatedDeltaNetReg16PrepareKern
 #endif
 }
 
-template <int kDV>
-__global__ void __launch_bounds__((kDV / 8 + 1) * 32) GatedDeltaNetReg16ScanKernel(
+// The scan blocks that share an SM, which bounds the registers of the scan. The shared memory of SM 9.x and 10.x holds five,
+// but five would leave the scan too few registers. That of SM 8.x and 12.x holds at most three.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1100
+constexpr int kScanBlocksPerSm = 4;
+#else
+constexpr int kScanBlocksPerSm = 3;
+#endif
+
+// Trace is void except in the kernel tests, where a warp calls Trace::Record(wide) for each chunk.
+template <int kDV, typename Trace = void>
+__global__ void __launch_bounds__((kDV / 8 + 1) * 32, kScanBlocksPerSm) GatedDeltaNetReg16ScanKernel(
     VariantPack<__nv_bfloat16> pack, KernelParams p, const QkChunk* __restrict__ qk_in,
     const Control* __restrict__ ctl_in, float* __restrict__ carry,
     int chunk_base, int chunks_per_pass, int n_chunks, bool first_pass, bool last_pass) {
@@ -599,7 +628,7 @@ __global__ void __launch_bounds__((kDV / 8 + 1) * 32) GatedDeltaNetReg16ScanKern
     const float unpack2 = ldexpf(1.0f, unpack_exp - unpack_a - unpack_b);
     const auto unpack = [&](float x) { return x * unpack0 * unpack1 * unpack2; };
 
-    float hist_acc[4] = {};
+    float hist[4] = {};
     float pred[4] = {};
     bool loses_range = false;
 #pragma unroll
@@ -617,7 +646,7 @@ __global__ void __launch_bounds__((kDV / 8 + 1) * 32) GatedDeltaNetReg16ScanKern
       const uint32_t b0 = MovmatrixTrans(PackBf16x2(scaled[0], scaled[1]));
       const uint32_t b1 = MovmatrixTrans(PackBf16x2(scaled[2], scaled[3]));
       MmaBf16(pred, ka[0], ka[1], ka[2], ka[3], b0, b1);
-      MmaBf16(hist_acc, qa[0], qa[1], qa[2], qa[3], b0, b1);
+      MmaBf16(hist, qa[0], qa[1], qa[2], qa[3], b0, b1);
     }
 
     const float2 v0p = __bfloat1622float2(
@@ -627,24 +656,66 @@ __global__ void __launch_bounds__((kDV / 8 + 1) * 32) GatedDeltaNetReg16ScanKern
     const float values[4] = {v0p.x, v0p.y, v1p.x, v1p.y};
     float r[4];
     bool needs_wide = loses_range && head_decay != 0.0f;
+    float p_scaled[4];
+    float h_scaled[4];
+    float hist_acc[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const float prefix = ctl.prefix[g + (j >= 2 ? 8 : 0)];
-      const float p_scaled = prefix * pred[j];
-      const float h_scaled = prefix * hist_acc[j];
-      // A large restoration exponent can make a flushed MMA result significant. Also catch underflow in the
-      // separate prefix multiply, even when the normalized MMA result itself was normal.
-      needs_wide |= prefix != 0.0f && head_decay != 0.0f &&
-                    ((unpack_exp > 32 && (fabsf(pred[j]) < 0x1p-126f || fabsf(hist_acc[j]) < 0x1p-126f)) ||
-                     (unpack_exp > 0 && ((pred[j] != 0.0f && fabsf(p_scaled) < 0x1p-126f) ||
-                                         (hist_acc[j] != 0.0f && fabsf(h_scaled) < 0x1p-126f))));
-      r[j] = values[j] - unpack(p_scaled);
-      hist_acc[j] = unpack(h_scaled);
+      p_scaled[j] = prefix * pred[j];
+      h_scaled[j] = prefix * hist[j];
+      // A large restoration exponent can make a flushed MMA result significant.
+      needs_wide |= prefix != 0.0f && head_decay != 0.0f && unpack_exp > 32 &&
+                    (fabsf(pred[j]) < 0x1p-126f || fabsf(hist[j]) < 0x1p-126f);
+      r[j] = values[j] - unpack(p_scaled[j]);
+      hist_acc[j] = unpack(h_scaled[j]);
       needs_wide |= !isfinite(r[j]) || !isfinite(hist_acc[j]);
     }
 
+    // Output = scale * (diag(prefix) * Q S + mqk * Delta).
     float d[4] = {};
-    if (__any_sync(0xffffffffu, needs_wide)) {
+    needs_wide = __any_sync(0xffffffffu, needs_wide);
+    if (!needs_wide) {
+      MatrixX(d, ctl.solve, r, lane);
+      MatrixX(hist_acc, ctl.mqk, d, lane);
+
+      // A product with the prefix that underflows changes its residual or output by less than e = 2^(unpack_exp - 126),
+      // and row i of Delta by less than e * sum_j |solve[i][j]|. Next to a result that is at least 2^24 times larger this is
+      // below the rounding error of FP32, the precision in which the wide path returns its results, too. The residuals do
+      // not tell, because the solve can cancel larger ones. The products of fast-decaying heads underflow in most chunks
+      // of a real prompt, next to values of ordinary size, so look for them only when a result is small.
+      const float matters_below = unpack_exp > 0 ? __int_as_float(min(unpack_exp + 25, 255) << 23) : 0.0f;  // 2^24 e
+      const float smallest_d = fminf(fminf(fabsf(d[0]), fabsf(d[1])), fminf(fabsf(d[2]), fabsf(d[3])));
+      const float smallest_out = fminf(fminf(fabsf(hist_acc[0]), fabsf(hist_acc[1])),
+                                       fminf(fabsf(hist_acc[2]), fabsf(hist_acc[3])));
+      if (__any_sync(0xffffffffu, smallest_d < matters_below * ctl.head[1] || smallest_out < matters_below)) {
+        bool prediction_underflows[4];
+        bool history_underflows[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const bool has_decay = ctl.prefix[g + (j >= 2 ? 8 : 0)] != 0.0f;
+          prediction_underflows[j] = has_decay && pred[j] != 0.0f && fabsf(p_scaled[j]) < 0x1p-126f;
+          history_underflows[j] = has_decay && hist[j] != 0.0f && fabsf(h_scaled[j]) < 0x1p-126f;
+        }
+        // The rows of a column of Delta depend on the residuals of all of its rows.
+        const uint32_t column_lanes = 0x11111111u << t;
+        const bool column_underflows[2] = {
+            (__ballot_sync(0xffffffffu, prediction_underflows[0] || prediction_underflows[2]) & column_lanes) != 0,
+            (__ballot_sync(0xffffffffu, prediction_underflows[1] || prediction_underflows[3]) & column_lanes) != 0};
+        float solve_sums[2];
+        AbsRowSums(solve_sums, ctl.solve, lane);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          needs_wide |= column_underflows[j & 1] && fabsf(d[j]) < matters_below * solve_sums[j >> 1];
+          needs_wide |= history_underflows[j] && fabsf(hist_acc[j]) < matters_below;
+        }
+        needs_wide = __any_sync(0xffffffffu, needs_wide);
+      }
+    }
+    if constexpr (!std::is_void_v<Trace>) {
+      if (lane == 0) Trace::Record(needs_wide);
+    }
+    if (needs_wide) {
       // Restore Q*S in wide arithmetic, and keep the residual wide through the beta-weighted solve.
       double q_sum[4] = {};
       double k_sum[4] = {};
@@ -696,8 +767,7 @@ __global__ void __launch_bounds__((kDV / 8 + 1) * 32) GatedDeltaNetReg16ScanKern
       for (int j = 0; j < 4; ++j) {
         d[j] = static_cast<float>(delta[j]);
       }
-    } else {
-      MatrixX(d, ctl.solve, r, lane);
+      MatrixX(hist_acc, ctl.mqk, d, lane);
     }
 
 #pragma unroll
@@ -708,9 +778,6 @@ __global__ void __launch_bounds__((kDV / 8 + 1) * 32) GatedDeltaNetReg16ScanKern
       st[m][2] *= head_decay;
       st[m][3] *= head_decay;
     }
-
-    // Output = scale * (diag(prefix) * Q S + mqk * Delta).
-    MatrixX(hist_acc, ctl.mqk, d, lane);
 
     const int t0 = (chunk_base + c_local) * kCK + g;
     if (t0 < seq_len) {
@@ -817,9 +884,9 @@ inline bool CanUseReg16Split(const Descriptor& desc, const Plan& plan, const Var
   return plan.workspace_bytes >= per_chunk + carry_bytes + 512;
 }
 
-inline Status LaunchGatedDeltaNetReg16Split(const Descriptor& desc, const Plan& plan,
-                                            const VariantPack<__nv_bfloat16>& pack, float scale,
-                                            cudaStream_t stream) {
+template <typename Trace = void>
+Status LaunchGatedDeltaNetReg16Split(const Descriptor& desc, const Plan& plan, const VariantPack<__nv_bfloat16>& pack,
+                                     float scale, cudaStream_t stream) {
   KernelParams p{};
   p.total_tokens = desc.total_tokens;
   p.uniform_len = desc.batch > 0 ? desc.total_tokens / desc.batch : 0;
@@ -869,7 +936,7 @@ inline Status LaunchGatedDeltaNetReg16Split(const Descriptor& desc, const Plan& 
   constexpr int kDV = 32;
   constexpr size_t kScanSmem = sizeof(ScanShared<kDV>);
   // The attribute is per device, so set it on every launch rather than caching it process-wide.
-  ORT_RETURN_IF_ERROR(CUDA_CALL(cudaFuncSetAttribute(GatedDeltaNetReg16ScanKernel<kDV>,
+  ORT_RETURN_IF_ERROR(CUDA_CALL(cudaFuncSetAttribute(GatedDeltaNetReg16ScanKernel<kDV, Trace>,
                                                      cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                      static_cast<int>(kScanSmem))));
 
@@ -902,7 +969,7 @@ inline Status LaunchGatedDeltaNetReg16Split(const Descriptor& desc, const Plan& 
       default:
         return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "GatedDeltaNetReg16: unsupported GQA ratio ", g);
     }
-    GatedDeltaNetReg16ScanKernel<kDV><<<scan_grid, kScanThreads, kScanSmem, stream>>>(
+    GatedDeltaNetReg16ScanKernel<kDV, Trace><<<scan_grid, kScanThreads, kScanSmem, stream>>>(
         pack, p, qk_buf, ctl_buf, carry, base, chunks_per_pass, n, first, last);
     ORT_RETURN_IF_ERROR(CUDA_CALL(cudaGetLastError()));
   }

@@ -282,7 +282,7 @@ Status NmsGpu(cudaStream_t stream,
   IAllocatorUniquePtr<void> d_indices_ptr{allocator(num_boxes * sizeof(int))};
   auto* d_indices = static_cast<int*>(d_indices_ptr.get());
 
-  blocksPerGrid = (int)(ceil(static_cast<float>(num_boxes) / GridDim::maxThreadsPerBlock));
+  blocksPerGrid = static_cast<int>(CeilDiv(num_boxes, GridDim::maxThreadsPerBlock));
   Iota<int><<<blocksPerGrid, GridDim::maxThreadsPerBlock, 0, stream>>>(num_boxes, 0, d_indices);
 
   NMSReduce<<<1, 1024, bit_mask_len * sizeof(int), stream>>>(d_delete_mask, bit_mask_len, num_boxes, max_boxes, d_selected_boxes);
@@ -374,7 +374,7 @@ Status NonMaxSuppressionImpl(
   auto* d_sorted_boxes = static_cast<float*>(d_sorted_boxes_ptr.get());
 
   // create sequense of indices
-  int blocksPerGrid = (int)(ceil(static_cast<float>(num_boxes) / GridDim::maxThreadsPerBlock));
+  int blocksPerGrid = static_cast<int>(CeilDiv(num_boxes, GridDim::maxThreadsPerBlock));
   Iota<int><<<blocksPerGrid, GridDim::maxThreadsPerBlock, 0, stream>>>(num_boxes, 0, d_indices);
   CUDA_RETURN_IF_ERROR(cudaGetLastError());
 
@@ -435,7 +435,7 @@ Status NonMaxSuppressionImpl(
     IAllocatorUniquePtr<void> d_normalized_output_indices_ptr{allocator(num_to_keep * 3 * sizeof(int64_t))};
     auto* d_normalized_output_indices = static_cast<int64_t*>(d_normalized_output_indices_ptr.get());
 
-    blocksPerGrid = (int)(ceil(static_cast<float>(num_to_keep) / GridDim::maxThreadsPerBlock));
+    blocksPerGrid = static_cast<int>(CeilDiv(num_to_keep, GridDim::maxThreadsPerBlock));
     IndexMultiSelect<int, int><<<blocksPerGrid, GridDim::maxThreadsPerBlock, 0, stream>>>(num_to_keep, d_selected_indices, d_sorted_indices, d_output_indices);
     NormalizeOutput<<<blocksPerGrid, GridDim::maxThreadsPerBlock, 0, stream>>>(num_to_keep, d_output_indices, d_normalized_output_indices, batch_index, class_index);
     CUDA_RETURN_IF_ERROR(cudaGetLastError());

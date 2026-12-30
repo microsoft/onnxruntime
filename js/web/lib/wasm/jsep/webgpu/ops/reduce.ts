@@ -55,12 +55,14 @@ export const createReduceProgramInfo = (
   noopWithEmptyAxes = false,
 ): ProgramInfo => {
   const outputShape: number[] = [];
+  const reducedSizes: number[] = [];
   const inputShape = inputs[0].dims;
   const inputRank = inputShape.length;
   const axes = ShapeUtil.normalizeAxes(axesInput, inputRank);
   const reduceOnAllAxes = !noopWithEmptyAxes && axes.length === 0;
   inputShape.forEach((d, i) => {
     if (reduceOnAllAxes || axes.indexOf(i) >= 0) {
+      reducedSizes.push(d);
       if (keepDims) {
         outputShape.push(1);
       } // else { // skip this axis}
@@ -115,7 +117,8 @@ export const createReduceProgramInfo = (
 
   return {
     name,
-    shaderCache,
+    // The sizes of the reduced axes are constants in the shader, so they must be part of the cache key.
+    shaderCache: { ...shaderCache, hint: `${shaderCache.hint};${reducedSizes.join(',')}` },
     getShaderSource,
     getRunData: () => ({
       outputs: [{ dims: outputShape, dataType: outputDataType }],
@@ -150,8 +153,12 @@ const runReduceProgram = (
   reduceOp: ReduceOp,
 ): void => {
   const inputs = context.inputs;
+  // The kernel attributes have no cache key of their own. The axes and keepDims are constants in the shader, so they must
+  // be part of the cache key.
   const updatedAttributes: ReduceAttributes =
-    inputs.length === 1 ? attributes : createReduceAttributesFromInputs(inputs, attributes);
+    inputs.length === 1
+      ? createAttributeWithCacheKey({ ...attributes })
+      : createReduceAttributesFromInputs(inputs, attributes);
 
   context.compute(
     createReduceProgramInfo(
@@ -238,7 +245,7 @@ const reduceMeanNaive = (context: ComputeContext, attributes: ReduceAttributes):
     let size = 1.0;
     for (let k = 0; k < input.rank; k++) {
       if (axes.indexOf(k) >= 0 || axes.length === 0) {
-        // TODO: this depends on the input dims. If we want to use uniform, this need to be updated.
+        // This depends on the input dims: createReduceProgramInfo adds the reduced sizes to the cache key.
         size *= context.inputs[0].dims[k];
       }
     }

@@ -51,6 +51,7 @@ using onnxruntime::contrib::cuda::ComputeMatMulNBitsLegacyWorkspacePlan;
 using onnxruntime::contrib::cuda::CheckFpAIntBEligibility;
 using onnxruntime::contrib::cuda::ComputeMatMulNBitsFpAIntBChunkMinRows;
 using onnxruntime::contrib::cuda::ComputeMatMulNBitsPrepackMemoryEstimate;
+using onnxruntime::contrib::cuda::ComputeMatMulNBitsW8A8MinM;
 using onnxruntime::contrib::cuda::EffectiveFpAIntBWorkspaceSm;
 using onnxruntime::contrib::cuda::FpAIntBProfileSafeMCap;
 using onnxruntime::contrib::cuda::kMatMulNBitsWeightNotPrepacked;
@@ -59,6 +60,8 @@ using onnxruntime::contrib::cuda::kMatMulNBitsWeightPrepackedSm90;
 using onnxruntime::contrib::cuda::MatMulNBits;
 using onnxruntime::contrib::cuda::MatMulNBitsFpAIntBMaxRowsPerLaunch;
 using onnxruntime::contrib::cuda::MatMulNBitsFpAIntBRowsPerLaunch;
+using onnxruntime::contrib::cuda::SelectW8A8Kernel;
+using onnxruntime::contrib::cuda::W8A8Kernel;
 using onnxruntime::llm::kernels::cutlass_kernels::ComputeFpAIntBGemmWorkspaceSize;
 using onnxruntime::llm::kernels::weight_only::ComputeWeightOnlyGemmProfilerScratchSize;
 using onnxruntime::llm::kernels::weight_only::GetProfileTimedRuns;
@@ -571,6 +574,51 @@ TEST(MatMulNBitsWorkspace, EligibilitySm90PrepackedConstraints) {
 }
 #endif
 
+// The kernel and both workspace estimates share ComputeMatMulNBitsW8A8MinM. The W8A8 route writes all N columns, so 4-bit
+// nodes with activation="swiglu", whose output has N / 2, must not take it.
+TEST(MatMulNBitsWorkspace, W8A8RouteSkipsFusedSwiGlu) {
+  const auto min_m = [](int64_t nbits, bool swiglu) {
+    return ComputeMatMulNBitsW8A8MinM(/*min_m_env*/ -1, /*device_sm*/ 120, /*packing_sm*/ 80, /*n*/ 256, /*k*/ 1024, nbits,
+                                      /*accuracy_level*/ 0, /*w8a8_prefill*/ "2", /*fused*/ true,
+                                      /*has_zero_points*/ false, /*has_bias*/ false, swiglu);
+  };
+  EXPECT_EQ(min_m(4, /*swiglu*/ false), 512);
+  EXPECT_EQ(min_m(4, /*swiglu*/ true), 0);
+}
+
+// The route starts at 512 rows on SM 12.0 and SM 8.9 and is off on the others. ORT_FPA_INTB_W8A8_MIN_M replaces both.
+TEST(MatMulNBitsWorkspace, W8A8MinimumRowsByDevice) {
+  const auto min_m = [](int min_m_env, int device_sm) {
+    return ComputeMatMulNBitsW8A8MinM(min_m_env, device_sm, /*packing_sm*/ 80, /*n*/ 256, /*k*/ 1024, /*nbits*/ 8,
+                                      /*accuracy_level*/ 4, /*w8a8_prefill*/ "", /*fused*/ false,
+                                      /*has_zero_points*/ false, /*has_bias*/ false, /*swiglu*/ false);
+  };
+  for (const int device_sm : {80, 86, 89, 90, 100, 120, 121}) {
+    SCOPED_TRACE(device_sm);
+    EXPECT_EQ(min_m(/*min_m_env*/ -1, device_sm), device_sm == 120 || device_sm == 89 ? 512 : 0);
+    EXPECT_EQ(min_m(/*min_m_env*/ 100, device_sm), 100);
+    EXPECT_EQ(min_m(/*min_m_env*/ 0, device_sm), 0);
+  }
+}
+
+// Tensors that are not aligned enough for the fused kernel take the cuBLAS route, which is for 8-bit weights only.
+TEST(MatMulNBitsWorkspace, W8A8KernelFollowsTensorAlignment) {
+  const auto select = [](bool fused, int64_t nbits, uintptr_t a_offset, uintptr_t y_offset) {
+    constexpr uintptr_t kAligned = 4096;
+    return SelectW8A8Kernel(fused, nbits, reinterpret_cast<const void*>(kAligned + a_offset),
+                            reinterpret_cast<const void*>(kAligned + y_offset));
+  };
+  EXPECT_EQ(select(true, 8, 32, 64), W8A8Kernel::kFused);
+  EXPECT_EQ(select(true, 4, 32, 64), W8A8Kernel::kFused);
+  EXPECT_EQ(select(true, 8, 16, 0), W8A8Kernel::kCublas);
+  EXPECT_EQ(select(true, 8, 0, 8), W8A8Kernel::kCublas);
+  EXPECT_EQ(select(false, 8, 0, 0), W8A8Kernel::kCublas);
+  EXPECT_EQ(select(true, 8, 8, 0), W8A8Kernel::kNone);
+  EXPECT_EQ(select(true, 8, 0, 2), W8A8Kernel::kNone);
+  EXPECT_EQ(select(true, 4, 16, 0), W8A8Kernel::kNone);
+  EXPECT_EQ(select(false, 4, 0, 0), W8A8Kernel::kNone);
+}
+
 // ---------------------------------------------------------------------------
 // Provider-world probe (Major 1). The end-to-end test that proves Level 1 == Level 2 == runtime
 // lives in matmul_nbits_e2e_workspace_test.cc, which runs a real InferenceSession and therefore
@@ -585,6 +633,10 @@ TEST(MatMulNBitsWorkspace, EligibilitySm90PrepackedConstraints) {
 size_t GetMatMulNBitsLastComputeWorkspaceBytes(const OpKernel* kernel) {
   const auto* mm_kernel = static_cast<const MatMulNBits<MLFloat16>*>(kernel);
   return mm_kernel->LastComputeWorkspaceBytes();
+}
+
+bool HasFusedW8A8Kernel(int device_id, int device_sm) {
+  return contrib::cuda::HasFusedW8A8Kernel(device_id, device_sm);
 }
 
 #endif  // USE_FPA_INTB_GEMM

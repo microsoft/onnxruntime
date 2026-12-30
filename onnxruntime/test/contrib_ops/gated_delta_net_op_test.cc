@@ -26,6 +26,7 @@
 #include "test/common/cuda_op_test_utils.h"
 #include "test/common/tensor_op_test_utils.h"
 #include "contrib_ops/cuda/bert/gated_delta_net_plan.h"
+#include "test/contrib_ops/gated_delta_net_test_inputs.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/unittest_util/framework_test_utils.h"
 #include "test/util/include/default_providers.h"
@@ -45,16 +46,23 @@
 namespace onnxruntime {
 namespace test {
 
+#if defined(USE_WEBGPU)
+TEST(GatedDeltaNetTest, WebGpuSubgroupCapabilityFallback) {
+  using contrib::webgpu::detail::SupportsAppleGdnSubgroups;
+  EXPECT_TRUE(SupportsAppleGdnSubgroups("apple", wgpu::BackendType::Metal, 32, 32));
+  for (std::string_view vendor : {"intel", "amd", "nvidia", "qualcomm"}) {
+    EXPECT_FALSE(SupportsAppleGdnSubgroups(vendor, wgpu::BackendType::Metal, 32, 32));
+  }
+  EXPECT_FALSE(SupportsAppleGdnSubgroups("apple", wgpu::BackendType::WebGPU, 32, 32));
+  EXPECT_FALSE(SupportsAppleGdnSubgroups("apple", wgpu::BackendType::Metal, 16, 32));
+}
+#endif
+
 namespace {
 
-struct Geometry {
-  int total_tokens;
-  int batch;
-  int hq;  // == hk
-  int hv;
-  int dk;
-  int dv;
-};
+using gated_delta_net::Geometry;
+using gated_delta_net::Inputs;
+using gated_delta_net::MakeInputs;
 
 struct Options {
   std::string update_rule = "gated_delta";
@@ -66,13 +74,6 @@ struct Options {
   float scale = 0.0f;
   float gate_lower_bound = -5.0f;
   bool gates_in_input_type = false;
-};
-
-struct Inputs {
-  std::vector<float> q, k, v, decay, beta, state0, a_log, dt_bias;
-  std::vector<int32_t> cu_seqlens;  // empty means uniform packing
-  std::vector<int32_t> capture_count;
-  std::vector<int32_t> state_update_active;
 };
 
 void VerifyPackedQkvShapeInference(const std::vector<int64_t>& packed_qkv_shape,
@@ -251,44 +252,6 @@ TEST(GatedDeltaNetShapeInferenceTest, StateUpdateWithUnknownRankDecay) {
       EXPECT_FALSE(state_update.Shape()->dim(1).has_dim_value());
     }
   }
-}
-
-Inputs MakeInputs(const Geometry& g, uint32_t seed, bool with_state = true) {
-  std::mt19937 rng(seed);
-  std::uniform_real_distribution<float> u(-1.0f, 1.0f);
-  Inputs in;
-  in.q.resize(static_cast<size_t>(g.total_tokens) * g.hq * g.dk);
-  in.k.resize(static_cast<size_t>(g.total_tokens) * g.hq * g.dk);
-  in.v.resize(static_cast<size_t>(g.total_tokens) * g.hv * g.dv);
-  in.decay.resize(static_cast<size_t>(g.total_tokens) * g.hv);
-  in.beta.resize(static_cast<size_t>(g.total_tokens) * g.hv);
-  in.a_log.resize(g.hv);
-  in.dt_bias.resize(g.hv);
-  for (auto& x : in.q) x = u(rng) * 0.5f;
-  for (auto& x : in.k) x = u(rng) * 0.5f;
-  // The delta family needs L2-normalized keys: without them (I + M) is arbitrarily
-  // ill-conditioned and the recurrence diverges. Real callers either normalize upstream or
-  // set qk_l2_norm=1.
-  for (int t = 0; t < g.total_tokens; ++t) {
-    for (int h = 0; h < g.hq; ++h) {
-      float* kp = in.k.data() + (static_cast<size_t>(t) * g.hq + h) * g.dk;
-      float n = 0.0f;
-      for (int i = 0; i < g.dk; ++i) n += kp[i] * kp[i];
-      n = 1.0f / std::sqrt(n + 1e-12f);
-      for (int i = 0; i < g.dk; ++i) kp[i] *= n;
-    }
-  }
-  for (auto& x : in.v) x = u(rng) * 0.5f;
-  // Decay must be <= 0 in log space so the recurrence contracts.
-  for (auto& x : in.decay) x = -0.05f * (u(rng) + 1.2f);
-  for (auto& x : in.beta) x = 0.5f + 0.25f * u(rng);
-  for (auto& x : in.a_log) x = 0.1f * u(rng);
-  for (auto& x : in.dt_bias) x = 0.1f * u(rng);
-  if (with_state) {
-    in.state0.resize(static_cast<size_t>(g.batch) * g.hv * g.dv * g.dk);
-    for (auto& x : in.state0) x = 0.05f * u(rng);
-  }
-  return in;
 }
 
 float SoftPlus(float x) { return x > 20.0f ? x : std::log1p(std::exp(x)); }
@@ -473,6 +436,24 @@ std::vector<float> RoundToTensorType(const std::vector<float>& data) {
 // Runs the operator and compares against the float64 reference.
 // With rank4 the leading token axis is spelled [batch, sequence] instead of [total_tokens];
 // the buffers are byte-identical, only the declared shapes differ.
+#if defined(USE_WEBGPU) && !defined(ORT_USE_EP_API_ADAPTERS)
+bool SupportsSingleSubgroupTrace(const IExecutionProvider& ep) {
+  const auto& context = GetWebGpuTestContext(ep);
+  const auto& adapter = context.AdapterInfo();
+  return contrib::webgpu::detail::SupportsAppleGdnSubgroups(
+             adapter.vendor, adapter.backendType, adapter.subgroupMinSize, adapter.subgroupMaxSize) &&
+         context.DeviceHasFeature(wgpu::FeatureName::Subgroups);
+}
+
+void CheckSingleSubgroupTrace(const FlashAttentionProgramTrace& trace, bool expected) {
+  if (expected) {
+    trace.Check({"GatedDeltaNetSingleSubgroup"}, "GatedDeltaNetCopy");
+  } else {
+    trace.Check({}, "GatedDeltaNetSingleSubgroup");
+  }
+}
+#endif
+
 template <typename T>
 void RunTypedCase(const Geometry& g, const Options& o, const Inputs& in_raw, float out_tol,
                   float state_tol, bool rank4 = false, std::vector<OrtValue>* fetches = nullptr,
@@ -480,7 +461,8 @@ void RunTypedCase(const Geometry& g, const Options& o, const Inputs& in_raw, flo
                   [[maybe_unused]] const ConfigOptions* webgpu_config = nullptr,
                   [[maybe_unused]] uint64_t test_max_storage_buffer_binding_size = 0,
                   bool packed_qkv = false,
-                  [[maybe_unused]] std::optional<bool> expect_chunkwise_on_apple = std::nullopt) {
+                  [[maybe_unused]] std::optional<bool> expect_chunkwise_on_apple = std::nullopt,
+                  [[maybe_unused]] std::optional<bool> expect_single_subgroup = std::nullopt) {
   Inputs in = in_raw;
   in.q = RoundToTensorType<T>(in_raw.q);
   in.k = RoundToTensorType<T>(in_raw.k);
@@ -673,6 +655,14 @@ void RunTypedCase(const Geometry& g, const Options& o, const Inputs& in_raw, flo
     eps.push_back(DefaultCudaExecutionProvider());
   }
 #if defined(USE_WEBGPU) && !defined(ORT_USE_EP_API_ADAPTERS)
+  if (use_webgpu && expect_single_subgroup.has_value()) {
+    const bool expected = *expect_single_subgroup && SupportsSingleSubgroupTrace(*eps.front());
+    const FlashAttentionProgramTrace trace{*eps.front()};
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, trace.Options(), &eps);
+    CheckSingleSubgroupTrace(trace, expected);
+    if (fetches != nullptr) *fetches = test.GetFetches();
+    return;
+  }
   if (use_webgpu && expect_chunkwise_on_apple.has_value()) {
     // Both routes match the reference, so the profile has to show which one ran.
     const bool is_apple = GetWebGpuTestContext(*eps.front()).AdapterInfo().vendor == std::string_view{"apple"};
@@ -1440,6 +1430,80 @@ TEST(GatedDeltaNetWebGpuTest, CompactStateUpdatesFp16QwenGeometry) {
           /*rank4=*/false, /*fetches=*/nullptr, /*use_webgpu=*/true);
 }
 
+TEST(GatedDeltaNetWebGpuTest, SubgroupReductionsRaggedCapturedState) {
+  if (NeedSkipGatedDeltaNetWebGpuTest()) {
+    GTEST_SKIP() << "WebGPU execution provider is not available";
+  }
+  ConfigOptions config;
+  ASSERT_STATUS_OK(config.AddConfigEntry("ep.webgpuexecutionprovider.validationMode", "full"));
+  for (int dk : {32, 64, 128}) {
+    SCOPED_TRACE(MakeString("dk=", dk));
+    Geometry geometry{257, 3, 2, 6, dk, 7};
+    Inputs inputs = MakeInputs(geometry, 1523 + dk);
+    inputs.cu_seqlens = {0, 8, 8, 257};
+    inputs.capture_count = {8, -1, 7};
+    Options options;
+    options.gate_activation = "softplus";
+    options.beta_activation = "sigmoid";
+    options.qk_l2_norm = 1;
+    options.state_update_capacity = 8;
+    RunTypedCase<float>(geometry, options, inputs, 4e-4f, 4e-4f,
+                        false, nullptr, true, false, &config);
+    RunTypedCase<MLFloat16>(geometry, options, inputs, 2e-3f, 4e-4f,
+                            false, nullptr, true, false, &config);
+  }
+}
+
+TEST(GatedDeltaNetWebGpuTest, SubgroupRecurrentEmptyRowsAndPackedCaptures) {
+  if (NeedSkipGatedDeltaNetWebGpuTest()) {
+    GTEST_SKIP() << "WebGPU execution provider is not available";
+  }
+  ConfigOptions config;
+  ASSERT_STATUS_OK(config.AddConfigEntry("ep.webgpuexecutionprovider.validationMode", "full"));
+  const Geometry geometry{9, 3, 2, 6, 128, 128};
+  Options options;
+  options.gate_activation = "softplus";
+  options.beta_activation = "sigmoid";
+  options.qk_l2_norm = 1;
+  options.state_update_capacity = 7;
+  for (bool with_state : {false, true}) {
+    Inputs inputs = MakeInputs(geometry, 1559, with_state);
+    inputs.cu_seqlens = {0, 0, 1, 9};
+    inputs.capture_count = {8, -1, 99};
+    for (bool packed : {false, true}) {
+      if (packed && !with_state) {
+        continue;
+      }
+      for (bool input_type_gates : {false, true}) {
+        if (input_type_gates && (!with_state || packed)) {
+          continue;
+        }
+        options.gates_in_input_type = input_type_gates;
+        SCOPED_TRACE(MakeString("with_state=", with_state, " packed=", packed,
+                                " input_type_gates=", input_type_gates));
+        RunTypedCase<MLFloat16>(geometry, options, inputs, 3e-3f, 1e-3f,
+                                false, nullptr, true, false, &config, 0, packed);
+      }
+    }
+  }
+}
+
+TEST(GatedDeltaNetWebGpuTest, SubgroupRecurrentDecode) {
+  if (NeedSkipGatedDeltaNetWebGpuTest()) {
+    GTEST_SKIP() << "WebGPU execution provider is not available";
+  }
+  Options options;
+  options.gate_activation = "softplus";
+  options.beta_activation = "sigmoid";
+  options.qk_l2_norm = 1;
+  for (int tokens : {1, 8, 16, 31, 32}) {
+    SCOPED_TRACE(tokens);
+    const Geometry geometry{tokens, 1, 2, 6, 128, 128};
+    RunTypedCase<MLFloat16>(geometry, options, MakeInputs(geometry, 1609 + tokens), 3e-3f, 1e-3f,
+                            true, nullptr, true, false, nullptr, 0, false, std::nullopt, tokens < 32);
+  }
+}
+
 #ifdef USE_WEBGPU
 TEST(GatedDeltaNetWebGpuTest, CapturedStateReplayMatchesIndependentPrefixes) {
   auto replay_ep = DefaultWebGpuExecutionProvider();
@@ -1801,7 +1865,8 @@ TEST(GatedDeltaNetTest, ChunkedSplit_RaggedUnevenRowsMultiPass) {
   ScopedEnvironmentVariables scoped_env_vars{
       EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}}};
 
-  Geometry g{1200, 3, 4, 32, kDim, kDim};
+  // batch * hv <= 48 lets the split engine fit devices with ~99 KB of shared memory per block (SM 8.9, SM 12.0).
+  Geometry g{1200, 3, 4, 16, kDim, kDim};
   const std::vector<int32_t> cu_seqlens = {0, 16, 1116, 1200};
 #ifdef USE_CUDA
   {
@@ -2049,6 +2114,42 @@ TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16RestoresOverflowedHistoryAfter
   ASSERT_EQ(fetches.size(), 3u);
   const double expected = 0x1p66 / std::sqrt(static_cast<double>(g.dk));
   EXPECT_NEAR(fetches[0].Get<Tensor>().Data<BFloat16>()[g.dv].ToFloat() / expected, 1.0, 0.01);
+}
+
+TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16FastDecayMatchesReference) {
+  if (NeedSkipGatedDeltaNetSplitTest()) return;
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+
+  Geometry g{149, 1, 1, 3, kDim, kDim};
+  RunTypedCase<BFloat16>(g, Options{}, gated_delta_net::FastDecayInputs(g), 3e-2f, 3e-2f);
+}
+
+constexpr Geometry kReg16UnderflowGeometry{64, 1, 1, 1, kDim, kDim};
+
+// The first value of a token of the output, against its expected value before the scale 1 / sqrt(128).
+void CheckReg16Underflow(const Inputs& in, int token, double expected) {
+  if (NeedSkipGatedDeltaNetSplitTest()) return;
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+
+  std::vector<OrtValue> fetches;
+  RunTypedCase<BFloat16>(kReg16UnderflowGeometry, Options{}, in, 3e-2f, 3e-2f, false, &fetches);
+  ASSERT_EQ(fetches.size(), 3u);
+  expected /= std::sqrt(static_cast<double>(kDim));
+  EXPECT_NEAR(fetches[0].Get<Tensor>().Data<BFloat16>()[token * kDim].ToFloat() / expected, 1.0, 0.01);
+}
+
+TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16RestoresUnderflowedHistoryOfModerateState) {
+  CheckReg16Underflow(gated_delta_net::UnderflowedHistoryInputs(kReg16UnderflowGeometry), 1, std::exp(-82.0));
+}
+
+TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16RestoresUnderflowedPrediction) {
+  CheckReg16Underflow(gated_delta_net::UnderflowedPredictionInputs(kReg16UnderflowGeometry), 2, -std::exp(-82.0));
+}
+
+TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16RestoresUnderflowedPredictionBehindCancelledValues) {
+  CheckReg16Underflow(gated_delta_net::CancelledValuesInputs(kReg16UnderflowGeometry), 3, 0x1p119 * std::exp(-82.0));
 }
 
 // A large state with no decay on token 0 and a strong decay afterwards: scaling the state by the first-token decay
@@ -3450,7 +3551,8 @@ TEST(GatedDeltaNetTest, TwoCallContinuationMatchesSingleRun) {
 template <typename T = MLFloat16>
 void RunAliasedStateIoBindingCase(int total_tokens, std::unique_ptr<IExecutionProvider> ep,
                                   const char* execution_provider_type, const Options& options = Options{},
-                                  size_t input_element_offset = 0, size_t output_element_offset = 0) {
+                                  size_t input_element_offset = 0, size_t output_element_offset = 0,
+                                  [[maybe_unused]] bool expect_single_subgroup = false) {
   ASSERT_NE(ep, nullptr);
 
   constexpr int kIoElemType = std::is_same_v<T, BFloat16> ? ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16
@@ -3511,10 +3613,20 @@ void RunAliasedStateIoBindingCase(int total_tokens, std::unique_ptr<IExecutionPr
   std::vector<NodeArg*> node_inputs = {
       &query_arg, &key_arg, &value_arg, &empty, needs_decay ? &decay_arg : &empty,
       needs_beta ? &beta_arg : &empty, &state_arg};
+  const bool qwen_gate = options.gate_activation == "softplus";
+  if (qwen_gate) {
+    for (const char* name : {"a_log", "dt_bias"}) {
+      node_inputs.push_back(&graph.GetOrCreateNodeArg(
+          name, tensor_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT, {geometry.hv})));
+    }
+  }
   std::vector<NodeArg*> node_outputs = {&output_arg, &final_state_arg};
   auto& node = graph.AddNode("gdn", "GatedDeltaNet", "aliased recurrent state",
                              node_inputs, node_outputs, nullptr, kMSDomain);
   node.AddAttribute("update_rule", options.update_rule);
+  node.AddAttribute("gate_activation", options.gate_activation);
+  node.AddAttribute("beta_activation", options.beta_activation);
+  node.AddAttribute("qk_l2_norm", static_cast<int64_t>(options.qk_l2_norm));
   if (options.chunk_size > 0) {
     node.AddAttribute("chunk_size", static_cast<int64_t>(options.chunk_size));
   }
@@ -3603,12 +3715,26 @@ void RunAliasedStateIoBindingCase(int total_tokens, std::unique_ptr<IExecutionPr
   if (needs_beta) {
     ASSERT_STATUS_OK(binding->BindInput("beta", beta_value));
   }
+  if (qwen_gate) {
+    const auto fp32 = DataTypeImpl::GetType<float>();
+    ASSERT_STATUS_OK(binding->BindInput("a_log", make_gpu(inputs.a_log, fp32, TensorShape({geometry.hv}))));
+    ASSERT_STATUS_OK(binding->BindInput("dt_bias", make_gpu(inputs.dt_bias, fp32, TensorShape({geometry.hv}))));
+  }
   ASSERT_STATUS_OK(binding->BindInput("initial_state", state_value));
   ASSERT_STATUS_OK(binding->BindOutput("output", output_value));
   ASSERT_STATUS_OK(binding->BindOutput("final_state", state_value));
   RunOptions run_options;
   ASSERT_STATUS_OK(session.Run(run_options, *binding));
-  ASSERT_STATUS_OK(session.Run(run_options, *binding));
+#if defined(USE_WEBGPU) && !defined(ORT_USE_EP_API_ADAPTERS)
+  if (expect_single_subgroup) {
+    const FlashAttentionProgramTrace trace{*ep_ptr};
+    ASSERT_STATUS_OK(session.Run(trace.Options() ? *trace.Options() : run_options, *binding));
+    CheckSingleSubgroupTrace(trace, SupportsSingleSubgroupTrace(*ep_ptr));
+  } else
+#endif
+  {
+    ASSERT_STATUS_OK(session.Run(run_options, *binding));
+  }
   ASSERT_EQ(binding->GetOutputs().size(), 2u);
   EXPECT_EQ(binding->GetOutputs()[1].Get<Tensor>().Data<float>(),
             state_value.Get<Tensor>().Data<float>());
@@ -3697,6 +3823,21 @@ TEST(GatedDeltaNetWebGpuTest, AliasedStateIoBinding) {
   Options options;
   options.update_rule = "linear";
   RunAliasedStateIoBindingCase(/*total_tokens=*/1, std::move(webgpu_ep), kWebGpuExecutionProvider, options);
+}
+
+TEST(GatedDeltaNetWebGpuTest, SubgroupRecurrentAliasedStateDecode) {
+  if (NeedSkipGatedDeltaNetWebGpuTest()) {
+    GTEST_SKIP() << "WebGPU execution provider is not available";
+  }
+  Options options;
+  options.gate_activation = "softplus";
+  options.beta_activation = "sigmoid";
+  options.qk_l2_norm = 1;
+  for (int tokens : {1, 8}) {
+    SCOPED_TRACE(tokens);
+    RunAliasedStateIoBindingCase(tokens, DefaultWebGpuExecutionProvider(), kWebGpuExecutionProvider,
+                                 options, 0, 0, true);
+  }
 }
 
 // Device-supplied offsets must not be able to steer an out-of-bounds access.
@@ -4248,6 +4389,24 @@ TEST(GatedDeltaNetPlanTest, SplitEngineIsTwoCtasPerSmAndBoundedWorkspace) {
   EXPECT_EQ(sm86_auto.chunk_size, 32);
   EXPECT_EQ(sm86_auto.v_block, 64);
 
+  // An explicit request splits on every device where the narrow block fits, also with more heads than automatic
+  // selection splits.
+  for (const auto& [major, minor] : {std::pair{8, 6}, std::pair{8, 9}, std::pair{12, 0}, std::pair{12, 1}}) {
+    SCOPED_TRACE("SM " + std::to_string(major) + "." + std::to_string(minor));
+    gdn::Descriptor d_wide = d;
+    d_wide.sm_major = major;
+    d_wide.sm_minor = minor;
+    d_wide.num_heads_v = 64;
+    const gdn::Plan forced = gdn::SelectPlan(d_wide, 101376);
+    EXPECT_EQ(forced.engine, gdn::Engine::kChunkedSplit);
+    EXPECT_EQ(forced.chunk_size, 32);
+    EXPECT_EQ(forced.v_block, 32);
+    EXPECT_LE(forced.smem_bytes, 101376u);
+    EXPECT_LE(forced.smem_bytes_prepare, 101376u);
+    d_wide.preferred_engine = gdn::Engine::kAuto;
+    EXPECT_EQ(gdn::SelectPlan(d_wide, 101376).engine, gdn::Engine::kChunked);
+  }
+
   // Where neither split chunk fits, the request degrades rather than failing.
   const gdn::Plan tiny = gdn::SelectPlan(d, 48 * 1024);
   EXPECT_TRUE(tiny.supported);
@@ -4602,6 +4761,17 @@ TEST(GatedDeltaNetWebGpuTest, KdaRecurrentVarlenAndCompactCapture) {
   RunKdaTest<float>(g, {0, 5, 13}, /*use_cpu=*/false, /*packed_qkv=*/false, 5e-4f, 5e-4f, 4,
                     {3, 2}, /*use_webgpu=*/true);
   RunKdaTest<MLFloat16>(g, {0, 5, 13}, /*use_cpu=*/false, /*packed_qkv=*/true, 5e-3f, 5e-3f, 4,
+                        {3, 2}, /*use_webgpu=*/true);
+}
+
+TEST(GatedDeltaNetWebGpuTest, KdaSubgroupReductionsShortUpdate) {
+  if (NeedSkipGatedDeltaNetWebGpuTest()) {
+    GTEST_SKIP() << "WebGPU execution provider is not available";
+  }
+  Geometry g{9, 2, 1, 2, 128, 128};
+  RunKdaTest<float>(g, {0, 3, 9}, /*use_cpu=*/false, /*packed_qkv=*/false, 5e-4f, 5e-4f, 4,
+                    {3, 2}, /*use_webgpu=*/true);
+  RunKdaTest<MLFloat16>(g, {0, 3, 9}, /*use_cpu=*/false, /*packed_qkv=*/true, 5e-3f, 5e-3f, 4,
                         {3, 2}, /*use_webgpu=*/true);
 }
 

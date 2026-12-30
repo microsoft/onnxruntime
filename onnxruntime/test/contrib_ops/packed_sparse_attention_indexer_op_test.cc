@@ -1827,9 +1827,13 @@ TEST(PackedSparseAttentionIndexerWebGpuTest, QsaStateUpdateActiveZeroClearsAllSl
 }
 
 TEST(PackedSparseAttentionIndexerWebGpuTest, QsaPortableStorageBindingLimit) {
-  ConfigOptions config_options;
-  ASSERT_STATUS_OK(config_options.AddConfigEntry(webgpu::options::kMaxStorageBuffersPerShaderStage, "8"));
-  RunQsaPackedTest<float>(1.0e-5f, MakeQsaPackedProblem(), ProviderKind::WebGpu, nullptr, false, &config_options);
+  // Both update and selection bind eight buffers directly. A cap of seven forces packing in both.
+  for (const char* limit : {"8", "7"}) {
+    SCOPED_TRACE(limit);
+    ConfigOptions config_options;
+    ASSERT_STATUS_OK(config_options.AddConfigEntry(webgpu::options::kMaxStorageBuffersPerShaderStage, limit));
+    RunQsaPackedTest<float>(1.0e-5f, MakeQsaPackedProblem(), ProviderKind::WebGpu, nullptr, false, &config_options);
+  }
 }
 
 TEST(PackedSparseAttentionIndexerWebGpuTest, QsaAllEmptyBatchPreservesState) {
@@ -2384,9 +2388,12 @@ TEST(PackedSparseAttentionIndexerWebGpuTest, CsaFloat16) {
 }
 
 TEST(PackedSparseAttentionIndexerWebGpuTest, CsaPortableStorageBindingLimit) {
-  ConfigOptions config_options;
-  ASSERT_STATUS_OK(config_options.AddConfigEntry(webgpu::options::kMaxStorageBuffersPerShaderStage, "8"));
-  RunCsaPackedTest<float>(MakeCsaPackedProblem(), 1.0e-5f, ProviderKind::WebGpu, nullptr, &config_options);
+  for (const char* limit : {"8", "7"}) {
+    SCOPED_TRACE(limit);
+    ConfigOptions config_options;
+    ASSERT_STATUS_OK(config_options.AddConfigEntry(webgpu::options::kMaxStorageBuffersPerShaderStage, limit));
+    RunCsaPackedTest<float>(MakeCsaPackedProblem(), 1.0e-5f, ProviderKind::WebGpu, nullptr, &config_options);
+  }
 }
 
 TEST(PackedSparseAttentionIndexerWebGpuTest, CsaAllEmptyBatchPreservesState) {

@@ -1689,6 +1689,8 @@ CUBIN_EXPORT __global__
                                                               ? carryLE<nbPartsPerKHead, 1U>(p + 1, idxBeam, 0U)
                                                               : carryLE<nbPartsPerKHead, beamWidth>(p + 1, idxBeam, 0U);
 
+          // All lanes must be done reading the K buffer that this prefetch overwrites.
+          __syncwarp();
           loadKTilePart(seqIter + seqStrideIters * nNextBias, idxBeamNext, idxPartNext);
           ldgsts::commitGroup();
           // @fixme: do L2 cache prefetch for next iter tile if last part

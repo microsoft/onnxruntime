@@ -24,6 +24,9 @@ jobs:
   cpu:
     uses: ./.github/workflows/macos-ci-build-and-test-workflow.yml
     with:
+      # Also build the EP op conformance runner and run its unit tests, to cover the runner on macOS; no EP runs the
+      # cases through it here.
+      build_ep_op_conformance_test_runner: true
       # Only build arm64 for CPU
       # Also run a Release build on Xcode 16 for legacy-toolchain coverage.
       matrix_include: >-

@@ -6,6 +6,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "core/common/path_string.h"
 #include "core/framework/data_types.h"
 #include "core/providers/cuda/shared_inc/device_memory_capacity.h"
 #include "core/session/onnxruntime_cxx_api.h"
@@ -28,6 +29,7 @@
 #include "test/autoep/test_autoep_utils.h"
 #include "test/util/include/api_asserts.h"
 #include "test/util/include/asserts.h"
+#include "test/util/include/temp_dir.h"
 
 extern std::unique_ptr<Ort::Env> ort_env;
 extern "C" void ortenv_setup();
@@ -527,8 +529,8 @@ TEST(OrtEpLibrary, LoadUnloadPluginLibraryCxxApi) {
   const char* metadata_library_path = metadata.GetValue(kOrtEpDevice_EpMetadataKey_LibraryPath);
   ASSERT_NE(metadata_library_path, nullptr) << "Expected library_path to be present in EP metadata.";
 
-  // Verify the library path matches the registered path
-  std::filesystem::path metadata_path{metadata_library_path};
+  // Verify the library path matches the registered path. The metadata value is UTF-8.
+  std::filesystem::path metadata_path{ToPathString(metadata_library_path)};
   ASSERT_EQ(std::filesystem::canonical(metadata_path), std::filesystem::canonical(library_path))
       << "Expected library_path in EP metadata to match the registered library path.";
 
@@ -546,6 +548,35 @@ TEST(OrtEpLibrary, LoadUnloadPluginLibraryCxxApi) {
 
   // and this should unload it without throwing
   ort_env->UnregisterExecutionProviderLibrary(registration_name.c_str());
+}
+
+// The library path in EP metadata is UTF-8 for a UTF-8 path on every platform. On Windows, where the path is converted
+// from UTF-16, this includes characters that the active code page cannot represent.
+TEST(OrtEpLibrary, LibraryPathMetadataIsUtf8) {
+  const auto& info = Utils::example_ep_info;
+  TemporaryDirectory temp_dir{ORT_TSTR("library_path_metadata_utf8_\u4e2d")};
+  std::error_code error;
+  const auto directory = std::filesystem::absolute(temp_dir.Path(), error);
+  ASSERT_FALSE(error) << error.message();
+  const auto library_path = directory / info.library_path.filename();
+  ASSERT_TRUE(std::filesystem::copy_file(info.library_path, library_path, error)) << error.message();
+
+  // The example EP names itself after its registration name.
+  const std::string& registration_name = info.registration_name;
+  ort_env->RegisterExecutionProviderLibrary(registration_name.c_str(), library_path.c_str());
+  // Declared after temp_dir, so the library is unloaded before the directory is deleted.
+  auto unregister = gsl::finally([&]() {
+    ort_env->UnregisterExecutionProviderLibrary(registration_name.c_str());
+  });
+
+  const auto ep_devices = ort_env->GetEpDevices();
+  const auto device = std::find_if(ep_devices.begin(), ep_devices.end(),
+                                   [&](const Ort::ConstEpDevice& ep_device) { return ep_device.EpName() == info.ep_name; });
+  ASSERT_NE(device, ep_devices.end());
+  const char* metadata_library_path = device->EpMetadata().GetValue(kOrtEpDevice_EpMetadataKey_LibraryPath);
+  ASSERT_NE(metadata_library_path, nullptr);
+  const auto expected = library_path.u8string();
+  EXPECT_EQ(std::string(metadata_library_path), std::string(expected.begin(), expected.end()));
 }
 
 TEST(OrtEpLibrary, UnsupportedMemoryCapacityQueryPreservesOutputs) {
