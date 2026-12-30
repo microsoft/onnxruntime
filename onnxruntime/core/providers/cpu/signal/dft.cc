@@ -55,6 +55,10 @@ template <typename T, typename GetOffsets>
 static void TransformSignals(OpKernelContext* ctx, const DftSignals<const T>& input, const DftSignals<T>& output,
                              size_t dft_length, const T* window, bool is_onesided, bool inverse,
                              size_t count, const GetOffsets& get_offsets) {
+  if (count == 0) {
+    return;
+  }
+
   const bool is_inverse_real = inverse && is_onesided;
   // The even and odd samples of a real signal are transformed as the real and imaginary part of one complex signal.
   const bool use_half_length = input.components == 1 && dft_length % 2 == 0;
@@ -143,8 +147,9 @@ static void TransformSignals(OpKernelContext* ctx, const DftSignals<const T>& in
       const T w_re = twiddle_re[k], w_im = twiddle_im[k];
       std::array<T, kMaxLanes> y_re, y_im;
       for (size_t lane = 0; lane < lanes; lane++) {
-        const T even_re = (re[a + lane] + re[b + lane]) / 2, even_im = (im[a + lane] - im[b + lane]) / 2;
-        const T odd_re = (im[a + lane] + im[b + lane]) / 2, odd_im = (re[b + lane] - re[a + lane]) / 2;
+        const T a_re = re[a + lane] / 2, a_im = im[a + lane] / 2, b_re = re[b + lane] / 2, b_im = im[b + lane] / 2;
+        const T even_re = a_re + b_re, even_im = a_im - b_im;
+        const T odd_re = a_im + b_im, odd_im = b_re - a_re;
         y_re[lane] = (even_re + odd_re * w_re - odd_im * w_im) * scale;
         y_im[lane] = (even_im + odd_re * w_im + odd_im * w_re) * scale_im;
       }
@@ -160,10 +165,6 @@ static void TransformSignals(OpKernelContext* ctx, const DftSignals<const T>& in
       }
     }
   };
-
-  if (count == 0) {
-    return;
-  }
 
   const size_t batch_count = (count + max_lanes - 1) / max_lanes;
   const size_t buffer_size = SafeInt<size_t>(fft.BufferLength()) * max_lanes * 4;
@@ -299,13 +300,13 @@ static Status short_time_fourier_transform(OpKernelContext* ctx, bool is_oneside
 
   // Get input signal shape
   const auto& signal_shape = signal->Shape();
+  const auto signal_rank = signal_shape.NumDimensions();
+  ORT_RETURN_IF_NOT(signal_rank == 2 || (signal_rank == 3 && (signal_shape[2] == 1 || signal_shape[2] == 2)),
+                    "signal must have the shape [batch, length], [batch, length, 1] (real) or [batch, length, 2] "
+                    "(real, imaginary).");
   const auto batch_size = signal_shape[0];
   const auto signal_size = signal_shape[1];
-  const auto signal_components = signal_shape.NumDimensions() == 2   ? 1
-                                 : signal_shape.NumDimensions() == 3 ? signal_shape[2]
-                                                                     : 0;  // error
-  ORT_ENFORCE(signal_components == 1 || signal_components == 2,
-              "signal shape must end in 1 (real) or 2 (real, imaginary).");
+  const auto signal_components = signal_rank == 2 ? 1 : signal_shape[2];
 
   // Get the frame length
   int64_t frame_length = std::numeric_limits<int64_t>::min();
@@ -328,6 +329,7 @@ static Status short_time_fourier_transform(OpKernelContext* ctx, bool is_oneside
 
   // Calculate the window size with preference to the window input.
   const auto window_size = window ? window->Shape()[0] : frame_length;
+  ORT_RETURN_IF_NOT(window_size > 0, "The frame length must be greater than zero.");
   ORT_ENFORCE(window_size <= signal_size, "Ensure that the dft size is smaller than the signal.");
 
   // Calculate the number of dfts to run
