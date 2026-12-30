@@ -104,7 +104,6 @@ _ALLOWED_PROVIDER_OPTIONS = {
             "trt_build_heuristics_enable",
             "trt_builder_optimization_level",
             "trt_context_memory_sharing_enable",
-            "trt_cuda_graph_enable",
             "trt_detailed_build_log",
             "trt_dla_core",
             "trt_dla_enable",
@@ -123,19 +122,6 @@ _ALLOWED_PROVIDER_OPTIONS = {
             "trt_profile_min_shapes",
             "trt_profile_opt_shapes",
             "trt_sparsity_enable",
-        }
-    ),
-    "ROCMExecutionProvider": frozenset(
-        {
-            "arena_extend_strategy",
-            "device_id",
-            "do_copy_in_default_stream",
-            "enable_hip_graph",
-            "gpu_mem_limit",
-            "miopen_conv_exhaustive_search",
-            "tunable_op_enable",
-            "tunable_op_max_tuning_duration_ms",
-            "tunable_op_tuning_enable",
         }
     ),
     "DmlExecutionProvider": frozenset(
@@ -205,6 +191,12 @@ def _validate_provider_options(provider_options):
                         f"Provider option 'CUDAExecutionProvider.{opt_key}' is not supported via the backend API "
                         "because OnnxRuntimeBackendRep.run() does not yet manage persistent device buffers or I/O "
                         "binding for CUDA graph replay."
+                    )
+                if ep_name == "TensorrtExecutionProvider" and opt_key == "trt_cuda_graph_enable":
+                    raise ValueError(
+                        "Provider option 'TensorrtExecutionProvider.trt_cuda_graph_enable' is not supported via "
+                        "the backend API because OnnxRuntimeBackendRep.run() does not yet manage persistent device "
+                        "buffers or I/O binding for CUDA graph replay."
                     )
                 raise ValueError(
                     f"Provider option '{opt_key}' is not permitted for '{ep_name}' via the backend API. "
@@ -347,17 +339,15 @@ class OnnxRuntimeBackend(Backend):
         validated_session_config = _validate_session_config(session_config) if session_config is not None else None
 
         if isinstance(model, OnnxRuntimeBackendRep):
-            if provider_options or session_config or any(k in _ALLOWED_SESSION_OPTIONS for k in kwargs):
+            if provider_options or session_config:
                 raise ValueError(
-                    "Cannot apply provider_options, session_config, or session options to an existing "
-                    "OnnxRuntimeBackendRep."
+                    "Cannot apply provider_options or session_config to an existing OnnxRuntimeBackendRep."
                 )
             return model
         elif isinstance(model, InferenceSession):
-            if provider_options or session_config or any(k in _ALLOWED_SESSION_OPTIONS for k in kwargs):
+            if provider_options or session_config:
                 raise ValueError(
-                    "Cannot apply provider_options, session_config, or session options to an existing "
-                    "InferenceSession."
+                    "Cannot apply provider_options or session_config to an existing InferenceSession."
                 )
             return OnnxRuntimeBackendRep(model)
         elif isinstance(model, (str, bytes)):
