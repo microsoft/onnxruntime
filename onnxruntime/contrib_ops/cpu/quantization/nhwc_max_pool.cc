@@ -79,15 +79,18 @@ Status NhwcMaxPool<T8Bits>::Compute(OpKernelContext* context) const {
   }
   output_dims.push_back(C);
 
-  Tensor* Y = context->Output(0, output_dims);
-
   constexpr int64_t output_batch_count = 512;
+  const int64_t col_buffer_batch_count = std::min(output_image_size, output_batch_count);
+  // The indirection buffer holds kernel_size pointers for each of up to output_batch_count output windows.
+  ORT_RETURN_IF_NOT(col_buffer_batch_count <= 0 || kernel_size <= max_kernel_size / col_buffer_batch_count,
+                    "kernel_shape volume exceeds the supported range");
+
+  Tensor* Y = context->Output(0, output_dims);
 
   // Allocate indirection buffer pointers and prepare a padding vector for the
   // im2col transform.
   AllocatorPtr alloc;
   ORT_RETURN_IF_ERROR(context->GetTempSpaceAllocator(&alloc));
-  int64_t col_buffer_batch_count = std::min(output_image_size, output_batch_count);
   auto* col_data = alloc->Alloc(SafeInt<size_t>(sizeof(const T8Bits*)) * kernel_size * col_buffer_batch_count);
   BufferUniquePtr col_buffer(col_data, BufferDeleter(std::move(alloc)));
   std::vector<T8Bits> padding_data(static_cast<size_t>(C), std::numeric_limits<T8Bits>::lowest());
