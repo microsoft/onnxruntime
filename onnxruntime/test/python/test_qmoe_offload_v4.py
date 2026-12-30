@@ -87,8 +87,8 @@ def _encode_act_dtype_u16(arr: np.ndarray, use_fp16: bool = False) -> np.ndarray
     return _float32_to_bfloat16_u16(arr)
 
 
-def _cuda_device_compute_capability(ordinal: int = 0) -> tuple[int, int] | None:
-    """Returns (major, minor) from the CUDA driver API, or None when the device cannot be queried."""
+def _cuda_device_attributes(ordinal: int, *attributes: int) -> tuple[int, ...] | None:
+    """Reads CUdevice_attribute values from the CUDA driver API, or returns None when the device cannot be queried."""
     lib_names = ("nvcuda.dll",) if sys.platform == "win32" else ("libcuda.so.1", "libcuda.so")
     cuda = None
     for lib_name in lib_names:
@@ -99,19 +99,29 @@ def _cuda_device_compute_capability(ordinal: int = 0) -> tuple[int, int] | None:
         return None
     try:
         device = ctypes.c_int()
-        major = ctypes.c_int()
-        minor = ctypes.c_int()
-        # CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR / _MINOR
-        if (
-            cuda.cuInit(0) != 0
-            or cuda.cuDeviceGet(ctypes.byref(device), ctypes.c_int(ordinal)) != 0
-            or cuda.cuDeviceGetAttribute(ctypes.byref(major), 75, device) != 0
-            or cuda.cuDeviceGetAttribute(ctypes.byref(minor), 76, device) != 0
-        ):
+        if cuda.cuInit(0) != 0 or cuda.cuDeviceGet(ctypes.byref(device), ctypes.c_int(ordinal)) != 0:
             return None
+        values = []
+        for attribute in attributes:
+            value = ctypes.c_int()
+            if cuda.cuDeviceGetAttribute(ctypes.byref(value), attribute, device) != 0:
+                return None
+            values.append(value.value)
     except (AttributeError, OSError):
         return None
-    return int(major.value), int(minor.value)
+    return tuple(values)
+
+
+def _cuda_device_compute_capability(ordinal: int = 0) -> tuple[int, int] | None:
+    """Returns (major, minor) from the CUDA driver API, or None when the device cannot be queried."""
+    # CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR / _MINOR
+    return _cuda_device_attributes(ordinal, 75, 76)
+
+
+def _cuda_vmm_supported(ordinal: int = 0) -> bool:
+    """Whether the device supports CUDA virtual memory management. NVIDIA vGPUs, such as those in CI, do not."""
+    # CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED
+    return _cuda_device_attributes(ordinal, 102) == (1,)
 
 
 def _load_cudart():
@@ -179,7 +189,14 @@ def _capture_native_stderr():
 
 _RESIDENT_LOG_RE = re.compile(r"resident layer=(\d+) slots=(\d+) hit_routes=(\d+) routes=(\d+)")
 # Per streaming call that consumed a cross-layer prestaging job: its waves and the waves DMA'd from the prestaged buffer.
-_LOOKAHEAD_LOG_RE = re.compile(r"lookahead layer=(\d+) waves=(\d+) prestaged=(\d+)")
+_LOOKAHEAD_LOG_RE = re.compile(
+    r"lookahead layer=(\d+) waves=(\d+) prestaged=(\d+) wait_ms=[\d.]+ device=(\d+) direct=(\d+)"
+)
+_LOOKAHEAD_EXPERTS_RE = re.compile(
+    r"lookahead layer=1 waves=(\d+) prestaged=(\d+) .*device=1 .*posted=(\d+) streamed=(\d+) skipped=(\d+)"
+)
+_LOOKAHEAD_LOAN_RE = re.compile(r"lookahead loan borrowed_mib=([\d.]+) mapped_mib=([\d.]+) slots=(\d+)/\d+")
+_LOOKAHEAD_RETURN_RE = re.compile(r"lookahead return released_mib=[\d.]+")
 
 
 def _resident_log_rows(log_text: str) -> dict[int, tuple[int, int, int]]:
@@ -1546,6 +1563,9 @@ class TestQMoEOffloadV4(unittest.TestCase):
         slot_bytes = hidden * inter + hidden * inter // 16 + 2 * 4
         fixed_bytes = 2 * num_experts * 4
         dense_re = re.compile(r"MXFP4 relu2 dense layer=(\d+) source=(\w+) routes=(\d+) dense_routes=(\d+)")
+        device_id = self._device_id(self._selected_plugin_device())
+        # Without VMM, device lookahead falls back to the pinned buffer and takes no loan.
+        vmm_supported = _cuda_vmm_supported(device_id)
 
         def make_inputs(rng, rows, use_fp16=False):
             x = _round_to_act_dtype(rng.standard_normal((rows, hidden), dtype=np.float32) * 0.5, use_fp16)
@@ -1578,6 +1598,8 @@ class TestQMoEOffloadV4(unittest.TestCase):
                 try:
                     for cpu_execution in ("enabled", "disabled"):
                         label = f"{dtype_tag}_cpu_{cpu_execution}"
+                        device_lookahead = cpu_execution == "enabled"
+                        device_buffer = device_lookahead and vmm_supported
                         with self.subTest(case=label):
                             rng = np.random.default_rng(4343)
                             with (
@@ -1589,15 +1611,25 @@ class TestQMoEOffloadV4(unittest.TestCase):
                                         # Registered banks skip prestaging, so the lookahead assertion below needs
                                         # unregistered banks.
                                         "ORT_QMOE_SHARED_PIN_EXPERTS": "0",
+                                        "ORT_QMOE_STREAM_LOOKAHEAD_DEVICE": str(int(device_lookahead)),
+                                        "ORT_QMOE_STREAM_LOOKAHEAD_DEVICE_MIN_ROWS": "4096",
                                     },
                                 ),
                                 _capture_native_stderr() as captured,
                             ):
                                 sess = self._make_session(model_path, offload_config(cpu_execution))
                                 try:
-                                    for rows in (1, 2, 4, 1, 300, 4096):
+                                    lengths = (1, 2, 4, 1, 300, 4096)
+                                    if device_lookahead:
+                                        lengths += (1, 4096)
+                                    for rows in lengths:
                                         x, r = make_inputs(rng, rows, use_fp16)
                                         self._assert_parity(runner(ref, x, r), runner(sess, x, r), f"{label}(T={rows})")
+                                    if device_lookahead:
+                                        # Two cold experts are prestaged but never routed.
+                                        x, r = make_inputs(rng, 4096, use_fp16)
+                                        r[:, [5, 8]] = -100.0
+                                        self._assert_parity(runner(ref, x, r), runner(sess, x, r), f"{label}(unrouted)")
                                 finally:
                                     del sess
                                     gc.collect()
@@ -1627,9 +1659,29 @@ class TestQMoEOffloadV4(unittest.TestCase):
                             else:
                                 cpu_calls = [int(m[2]) for m in _CPU_PATH_LOG_RE.finditer(log_text)]
                                 self.assertFalse(any(cpu_calls), log_text)
-                            # Layer 0's 4096-row call prestages layer 1's streamed experts, whose waves then only DMA.
-                            prestaged = [int(m[3]) for m in _LOOKAHEAD_LOG_RE.finditer(log_text) if m[1] == "1"]
-                            self.assertTrue(prestaged and max(prestaged) > 0, log_text)
+                            # Verify that the jobs (with device lookahead, two separated by decode) actually supply
+                            # layer 1's waves, from the device buffer where there is one.
+                            prestaged = [
+                                int(m[4]) for m in _LOOKAHEAD_LOG_RE.finditer(log_text) if m[1] == "1" and int(m[3]) > 0
+                            ]
+                            self.assertGreaterEqual(
+                                prestaged.count(int(device_buffer)), 2 if device_lookahead else 1, log_text
+                            )
+                            if device_buffer:
+                                self.assertTrue(any(int(m[5]) for m in _LOOKAHEAD_LOG_RE.finditer(log_text)), log_text)
+                                # Each prefill borrows the device buffer and the decode between them returns it.
+                                loans = [int(m[3]) for m in _LOOKAHEAD_LOAN_RE.finditer(log_text)]
+                                self.assertEqual(len(loans), 2, log_text)
+                                self.assertTrue(all(slots > 0 for slots in loans), log_text)
+                                self.assertEqual(len(_LOOKAHEAD_RETURN_RE.findall(log_text)), 1, log_text)
+                                # The last prefill streams all but the two unrouted experts, still from the job alone.
+                                experts = [tuple(map(int, m)) for m in _LOOKAHEAD_EXPERTS_RE.findall(log_text)]
+                                waves, prestaged_waves, posted, streamed, skipped = experts[-1]
+                                self.assertEqual(prestaged_waves, waves, log_text)
+                                self.assertEqual(posted - streamed, 2, log_text)
+                                self.assertLessEqual(skipped, 2, log_text)
+                            else:
+                                self.assertIsNone(_LOOKAHEAD_LOAN_RE.search(log_text), log_text)
 
                     if use_fp16:
                         continue
@@ -1641,39 +1693,229 @@ class TestQMoEOffloadV4(unittest.TestCase):
                             model_path, os.path.join(sub_dir, "graph.onnx"), hidden, num_experts
                         )
                         rows = 2
-                        sess_g = self._make_session(
-                            graph_model,
-                            offload_config("enabled"),
-                            cuda_options={"enable_cuda_graph": "1", "min_num_runs_before_cuda_graph_capture": "2"},
-                        )
-                        device_id = self._device_id(self._selected_plugin_device())
-                        x_ptr = _cuda_malloc(cudart, rows * hidden * 4, device_id)
-                        r_ptr = _cuda_malloc(cudart, rows * num_experts * 4, device_id)
-                        try:
-                            binding = sess_g.io_binding()
-                            binding.bind_input("X_f32", "cuda", device_id, np.float32, [rows, hidden], x_ptr.value)
-                            binding.bind_input("R_f32", "cuda", device_id, np.float32, [rows, num_experts], r_ptr.value)
-                            binding.bind_output("Y_f32", "cuda", device_id)
-                            rng = np.random.default_rng(4444)
-                            for step in range(6):
-                                x, r = make_inputs(rng, rows)
-                                _cuda_upload(cudart, x_ptr, x)
-                                _cuda_upload(cudart, r_ptr, r)
-                                sess_g.run_with_iobinding(binding)
-                                self._assert_parity(
-                                    self._run_bf16(ref, x, r),
-                                    binding.copy_outputs_to_cpu()[0],
-                                    f"bf16_cuda_graph_replay(step={step})",
+                        with (
+                            mock.patch.dict(
+                                os.environ,
+                                {
+                                    "ORT_QMOE_SHARED_RESIDENT_LOG": "1",
+                                    "ORT_QMOE_SHARED_PIN_EXPERTS": "0",
+                                    "ORT_QMOE_STREAM_LOOKAHEAD_DEVICE": "1",
+                                    "ORT_QMOE_STREAM_LOOKAHEAD_DEVICE_MIN_ROWS": "4096",
+                                },
+                            ),
+                            _capture_native_stderr() as captured,
+                        ):
+                            sess_g = self._make_session(
+                                graph_model,
+                                offload_config("enabled"),
+                                cuda_options={"enable_cuda_graph": "1", "min_num_runs_before_cuda_graph_capture": "2"},
+                            )
+                            x_ptr = _cuda_malloc(cudart, rows * hidden * 4, device_id)
+                            r_ptr = _cuda_malloc(cudart, rows * num_experts * 4, device_id)
+                            try:
+                                binding = sess_g.io_binding()
+                                binding.bind_input("X_f32", "cuda", device_id, np.float32, [rows, hidden], x_ptr.value)
+                                binding.bind_input(
+                                    "R_f32", "cuda", device_id, np.float32, [rows, num_experts], r_ptr.value
                                 )
-                            del binding
-                        finally:
-                            cudart.cudaFree(x_ptr)
-                            cudart.cudaFree(r_ptr)
-                            del sess_g
-                            gc.collect()
+                                binding.bind_output("Y_f32", "cuda", device_id)
+                                rng = np.random.default_rng(4444)
+                                for step in range(6):
+                                    if step == 3:
+                                        # The graph is captured by now. Annotation -1 keeps this prefill out of it. Its
+                                        # loan has to be returned by the next replay, which does not reach ComputeShared.
+                                        x, r = make_inputs(rng, 4096)
+                                        ro_skip = ort.RunOptions()
+                                        ro_skip.add_run_config_entry("gpu_graph_id", "-1")
+                                        self._assert_parity(
+                                            self._run_bf16(ref, x, r),
+                                            sess_g.run(["Y_f32"], {"X_f32": x, "R_f32": r}, ro_skip)[0],
+                                            "bf16_cuda_graph_prefill_between_replays",
+                                        )
+                                    x, r = make_inputs(rng, rows)
+                                    _cuda_upload(cudart, x_ptr, x)
+                                    _cuda_upload(cudart, r_ptr, r)
+                                    sess_g.run_with_iobinding(binding)
+                                    self._assert_parity(
+                                        self._run_bf16(ref, x, r),
+                                        binding.copy_outputs_to_cpu()[0],
+                                        f"bf16_cuda_graph_replay(step={step})",
+                                    )
+                                del binding
+                            finally:
+                                cudart.cudaFree(x_ptr)
+                                cudart.cudaFree(r_ptr)
+                                del sess_g
+                                gc.collect()
+                        log_text = captured[0]
+                        self.assertEqual(len(_LOOKAHEAD_LOAN_RE.findall(log_text)), int(vmm_supported), log_text)
+                        self.assertEqual(len(_LOOKAHEAD_RETURN_RE.findall(log_text)), int(vmm_supported), log_text)
                 finally:
                     del ref
                     gc.collect()
+
+    def test_v4_device_lookahead_borrows_elastic_tails(self):
+        # A weight bank takes 512 KiB per expert slot here, so the elastic tails of the expert caches hold whole 2 MiB VMM
+        # pages for the device lookahead buffer to borrow. A 4096-row prefill takes the loan and spans two tiles.
+        device_id = self._device_id(self._selected_plugin_device())
+        if not _cuda_vmm_supported(device_id):
+            self.skipTest("The device does not support CUDA virtual memory management")
+        cudart = _load_cudart()
+        if cudart is None:
+            self.skipTest("CUDA runtime library is required to update captured GPU inputs in place")
+        num_experts, hidden, inter, top_k, resident = 16, 512, 2048, 4, 12
+        slot_bytes = hidden * inter + hidden * inter // 16 + 2 * 4
+        # Decode routes to the eight most popular experts. They are resident in every layer, also after the reclaim below,
+        # except while their tail slots are on loan.
+        unused_in_decode = [(3 * rank) % num_experts for rank in range(8, num_experts)]
+        steps = (
+            ("decode_capture", None),
+            ("decode_replay", None),
+            # KV growth takes a page from both weight banks of the last layer just before the first loan.
+            ("prefill_with_reclaim", {"ep.cuda.qmoe_elastic_reclaim_bytes": str(4 << 20)}),
+            ("decode_replay_after_loan", None),
+            ("prefill", {}),
+            ("decode_replay_after_second_loan", None),
+        )
+        env = {
+            "ORT_QMOE_SHARED_RESIDENT_LOG": "1",
+            "ORT_QMOE_SHARED_CPU_TIMING": "1",
+            "ORT_QMOE_SHARED_PIN_EXPERTS": "0",
+            "ORT_QMOE_SHARED_STREAM_ROWS": "2048",
+            "ORT_QMOE_STREAM_LOOKAHEAD_DEVICE": "1",
+            "ORT_QMOE_STREAM_LOOKAHEAD_DEVICE_MIN_ROWS": "4096",
+        }
+
+        for num_layers in (2, 1):
+            with self.subTest(num_layers=num_layers), tempfile.TemporaryDirectory() as tmpdir:
+                model_path = _build_relu2_mxfp4_qmoe_model(tmpdir, num_layers, num_experts, hidden, inter, top_k)
+                graph_model = _wrap_qmoe_model_with_cast_io(
+                    model_path, os.path.join(tmpdir, "graph.onnx"), hidden, num_experts
+                )
+                config = {
+                    "session.moe.offload.mode": "required",
+                    "session.moe.offload.placement": "static",
+                    "session.moe.offload.popularity_file": "expert-profile.bin",
+                    "session.moe.offload.device_expert_bytes": str(
+                        num_layers * (2 * num_experts * 4 + resident * slot_bytes)
+                    ),
+                    "session.moe.offload.elastic_reclaim_bytes": str(num_layers * 8 * slot_bytes),
+                    "session.moe.offload.prefill_wave_experts": "4",
+                }
+                rng = np.random.default_rng(4646)
+                ref = self._make_session(model_path, {"session.moe.offload.mode": "disabled"})
+                with mock.patch.dict(os.environ, env), _capture_native_stderr() as captured:
+                    sess = self._make_session(
+                        graph_model,
+                        config,
+                        cuda_options={"enable_cuda_graph": "1", "min_num_runs_before_cuda_graph_capture": "2"},
+                    )
+                    x_ptr = _cuda_malloc(cudart, 2 * hidden * 4, device_id)
+                    r_ptr = _cuda_malloc(cudart, 2 * num_experts * 4, device_id)
+                    binding = sess.io_binding()
+                    binding.bind_input("X_f32", "cuda", device_id, np.float32, [2, hidden], x_ptr.value)
+                    binding.bind_input("R_f32", "cuda", device_id, np.float32, [2, num_experts], r_ptr.value)
+                    binding.bind_output("Y_f32", "cuda", device_id)
+                    try:
+                        for label, prefill_config in steps:
+                            is_decode = prefill_config is None
+                            rows = 2 if is_decode else 4096
+                            x = _round_to_act_dtype(rng.standard_normal((rows, hidden), dtype=np.float32) * 0.5)
+                            r = rng.standard_normal((rows, num_experts), dtype=np.float32)
+                            if is_decode:
+                                r[:, unused_in_decode] = -100.0
+                            r = _round_to_act_dtype(r)
+                            if is_decode:
+                                _cuda_upload(cudart, x_ptr, x)
+                                _cuda_upload(cudart, r_ptr, r)
+                                sess.run_with_iobinding(binding)
+                                y = binding.copy_outputs_to_cpu()[0]
+                            else:
+                                options = ort.RunOptions()
+                                for key, value in {"gpu_graph_id": "-1", **prefill_config}.items():
+                                    options.add_run_config_entry(key, value)
+                                y = sess.run(["Y_f32"], {"X_f32": x, "R_f32": r}, options)[0]
+                            self._assert_parity(self._run_bf16(ref, x, r), y, label)
+                    finally:
+                        cudart.cudaFree(x_ptr)
+                        cudart.cudaFree(r_ptr)
+                        del binding, sess
+                        gc.collect()
+                del ref
+                gc.collect()
+                log_text = captured[0]
+                layers = range(num_layers)
+                self.assertEqual(_stream_tiles_per_layer(log_text), dict.fromkeys(layers, 4), log_text)
+                loans = _LOOKAHEAD_LOAN_RE.findall(log_text)
+                if num_layers == 1:
+                    # There is no later layer to prestage for.
+                    self.assertEqual(loans, [], log_text)
+                else:
+                    self.assertEqual(len(loans), 2, log_text)
+                    for borrowed_mib, mapped_mib, _ in loans:
+                        self.assertGreater(float(borrowed_mib), 0.0, log_text)
+                        self.assertEqual(borrowed_mib, mapped_mib, log_text)
+                    # Both tiles of both prefills read experts straight from the device buffer.
+                    direct_waves = [int(m[5]) for m in _LOOKAHEAD_LOG_RE.finditer(log_text)]
+                    self.assertEqual(direct_waves, [2, 2], log_text)
+                self.assertEqual(len(_LOOKAHEAD_RETURN_RE.findall(log_text)), len(loans), log_text)
+                # A return restores the slots from before the loan and leaves the reclaimed memory to the KV cache.
+                slots = dict.fromkeys(layers, resident)
+                slots[num_layers - 1] = resident - 4
+                self.assertEqual(_resident_slots_per_layer(log_text), slots, log_text)
+                # Static placement promotes nothing, so the return itself has to reload the tail.
+                for calls, _, cold_routes in _cpu_path_route_rows(log_text).values():
+                    self.assertGreater(calls, 0, log_text)
+                    self.assertEqual(cold_routes, 0, log_text)
+                # The loans leave the captured graph valid: only the two runs before its capture were not replays.
+                self.assertEqual(_async_service_runs_per_layer(log_text), dict.fromkeys(layers, (2, 0)), log_text)
+
+    def test_v4_device_lookahead_job_with_skipped_experts_is_not_reused(self):
+        # The worker skips the experts of a device job that the layer's routing leaves unused, so the job serves that call
+        # only. A warm-up run posts no job of its own and must not take skipped experts from the previous one.
+        if not _cuda_vmm_supported(self._device_id(self._selected_plugin_device())):
+            self.skipTest("The device does not support CUDA virtual memory management")
+        num_layers, num_experts, hidden, inter, top_k, resident = 2, 64, 256, 512, 4, 8
+        slot_bytes = hidden * inter + hidden * inter // 16 + 2 * 4
+        ranked_experts = [(3 * rank) % num_experts for rank in range(num_experts)]
+        config = {
+            "session.moe.offload.mode": "required",
+            "session.moe.offload.placement": "static",
+            "session.moe.offload.popularity_file": "expert-profile.bin",
+            "session.moe.offload.device_expert_bytes": str(num_layers * (2 * num_experts * 4 + resident * slot_bytes)),
+        }
+        env = {
+            "ORT_QMOE_SHARED_RESIDENT_LOG": "1",
+            "ORT_QMOE_SHARED_PIN_EXPERTS": "0",
+            "ORT_QMOE_STREAM_LOOKAHEAD_DEVICE": "1",
+            "ORT_QMOE_STREAM_LOOKAHEAD_DEVICE_MIN_ROWS": "4096",
+        }
+        rng = np.random.default_rng(4747)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model_path = _build_relu2_mxfp4_qmoe_model(tmpdir, num_layers, num_experts, hidden, inter, top_k)
+            ref = self._make_session(model_path, {"session.moe.offload.mode": "disabled"})
+            with mock.patch.dict(os.environ, env), _capture_native_stderr() as captured:
+                sess = self._make_session(model_path, config)
+                try:
+                    # The job is sent most popular first: the first prefill uses its front, the warm-up run the rest.
+                    for in_warmup, experts in (("0", ranked_experts[8:24]), ("1", ranked_experts[24:])):
+                        x = _round_to_act_dtype(rng.standard_normal((4096, hidden), dtype=np.float32) * 0.5)
+                        r = np.full((4096, num_experts), -100.0, dtype=np.float32)
+                        r[:, experts] = rng.standard_normal((4096, len(experts)), dtype=np.float32)
+                        r = _round_to_act_dtype(r)
+                        options = ort.RunOptions()
+                        options.add_run_config_entry("ep.cuda.qmoe_in_warmup", in_warmup)
+                        self._assert_parity(
+                            self._run_bf16(ref, x, r),
+                            self._run_bf16(sess, x, r, run_options=options),
+                            f"prefill(in_warmup={in_warmup})",
+                        )
+                finally:
+                    del sess
+                    gc.collect()
+            del ref
+            gc.collect()
+        self.assertRegex(captured[0], _LOOKAHEAD_EXPERTS_RE)
 
     def test_v4_embedded_heap_weights_bounded_cache_eviction_safety(self):
         with tempfile.TemporaryDirectory() as tmpdir:
