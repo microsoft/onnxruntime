@@ -176,13 +176,16 @@ bool TryGetBinGridSize(int64_t sampling_ratio, T roi_extent, int64_t pooled_exte
 }
 
 // Number of PreCalc entries written by PreCalcForBilinearInterpolate. Negative grid sizes produce no samples.
+// The count must also fit the vector that holds them, so its constructor cannot throw inside the thread pool.
+template <typename T>
 bool TryGetPreCalcSize(int64_t roi_bin_grid_h, int64_t roi_bin_grid_w, int64_t pooled_height, int64_t pooled_width,
                        size_t& pre_calc_size) {
   int64_t size = 0;
   return SafeMultiply(std::max<int64_t>(roi_bin_grid_h, 0), std::max<int64_t>(roi_bin_grid_w, 0), size) &&
          SafeMultiply(size, pooled_height, size) &&
          SafeMultiply(size, pooled_width, size) &&
-         SafeCast(size, pre_calc_size);
+         SafeCast(size, pre_calc_size) &&
+         pre_calc_size <= std::vector<PreCalc<T>>().max_size();
 }
 
 template <typename T>
@@ -233,7 +236,7 @@ Status RoiAlignForward(const TensorShape& output_shape, const T* bottom_data, fl
       if (!TryGetBinGridSize(sampling_ratio, roi_height, pooled_height, roi_bin_grid_h) ||
           !TryGetBinGridSize(sampling_ratio, roi_width, pooled_width, roi_bin_grid_w) ||
           !SafeMultiply(roi_bin_grid_h, roi_bin_grid_w, bin_grid_size) ||
-          !TryGetPreCalcSize(roi_bin_grid_h, roi_bin_grid_w, pooled_height, pooled_width, pre_calc_size)) {
+          !TryGetPreCalcSize<T>(roi_bin_grid_h, roi_bin_grid_w, pooled_height, pooled_width, pre_calc_size)) {
         grid_too_large.store(true, std::memory_order_relaxed);
         continue;
       }
