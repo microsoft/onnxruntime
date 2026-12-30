@@ -2273,7 +2273,8 @@ class SymbolicShapeInference:
                 # No past input but present output still exists
                 else:
                     num_heads = get_attribute(node, "num_heads")
-                    head_size = input_shape[2] // num_heads
+                    # The cache stores projected keys and values, not the input activations.
+                    head_size = shape[2] // num_heads
                     present_shape = [2, input_shape[0], num_heads, input_shape[1], head_size]
                     vi = self.known_vi_[node.output[1]]
                     vi.CopyFrom(helper.make_tensor_value_info(vi.name, output_dtype, present_shape))
