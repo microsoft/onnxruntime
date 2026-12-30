@@ -6,16 +6,16 @@ Status: Working plan
 
 ## Objective
 
-Move every package that ships the built-in WebGPU EP, other than `onnxruntime-web`, to a separate WebGPU plugin
-package, or remove WebGPU from it by explicit decision, before the built-in EP build is removed.
+For every package that ships the built-in WebGPU EP, other than `onnxruntime-web`, provide WebGPU through a separately
+installed plugin package instead, or drop it by explicit decision, so that the built-in EP build can be removed.
 
-`onnxruntime-web` is out of scope here. It cannot load a dynamic library, so it statically links the plugin instead.
-Its migration is owned by the
+`onnxruntime-web` also stops using the built-in EP, but it is out of scope here. It cannot load a dynamic library, so
+it statically links the plugin instead. Its migration is owned by the
 [Plugin boundary and Web/Wasm integration](../plugin_boundary_and_web_integration/plugin_boundary_and_web_integration_workstream.md)
 workstream.
 
 This is a required extraction workstream, not optional new consumer enablement. The `provider-isolation` workstream
-removes the built-in EP build as part of code isolation, and it cannot do so while any consumer still ships the
+removes the built-in EP build before code isolation, and it cannot do so while any consumer still ships the
 built-in EP.
 
 ## Principles
@@ -26,7 +26,7 @@ built-in EP.
 - Removing WebGPU from a consumer, rather than replacing it, requires an explicit compatibility decision.
 - Deprecated packages with built-in WebGPU are retired rather than converted into plugin-dependent packages.
 
-## Scope
+## When a consumer is migrated
 
 A consumer whose built-in EP is replaced is migrated when:
 
@@ -38,27 +38,31 @@ A consumer whose built-in EP is replaced is migrated when:
 4. WebGPU-specific public API in its binding is deprecated, removed, or reimplemented over plugin registration.
 5. Existing users have migration documentation and a supported transition period.
 
+The transition period is to be decided per consumer. It may overlap with the built-in EP, shipping both the plugin
+package and the built-in EP for one or more releases before the built-in EP is removed, or it may follow a switch in a
+single release. Code isolation cannot start until every consumer has stopped shipping the built-in EP, so any overlap
+delays it, and the longest overlap is on the critical path.
+
 Creating the plugin packages is in scope, because a consumer is not migrated until its replacement exists. The Python
-(`onnxruntime-ep-webgpu`) and NuGet (`Microsoft.ML.OnnxRuntime.EP.WebGpu`) plugin packages already exist. Packages
-added before the source transfer live under `plugin-ep-webgpu/` with them, and the `provider-isolation` workstream
-moves them with the rest of the packaging. Packages added after the transfer start in the WebGPU repository.
+(`onnxruntime-ep-webgpu`) and NuGet (`Microsoft.ML.OnnxRuntime.EP.WebGpu`) plugin packages already exist. New plugin
+packages are built from the in-tree `--use_webgpu shared_lib` build and live under `plugin-ep-webgpu/` with the
+existing ones, so they go to the WebGPU EP repository with the rest of the staging root.
 
 ## Consumer inventory
 
 | Consumer | Built-in WebGPU today | Plugin registration in the binding | Disposition |
 | --- | --- | --- | --- |
 | `onnxruntime-node` | Windows x64 and arm64, Linux x64, macOS arm64 | Not available | Replace with an npm plugin package; see [Node](#node) |
-| Java | macOS arm64 | `OrtEnvironment.registerExecutionProviderLibrary` | Not yet decided; see [Java and Android](#java-and-android) |
+| Java | macOS arm64 native library in the JAR | `OrtEnvironment.registerExecutionProviderLibrary` | Not yet decided; see [Java and Android](#java-and-android) |
 | Android full AAR | Included by the default full AAR build | Java API | Not yet decided; see [Java and Android](#java-and-android) |
 | macOS native package | `onnxruntime-osx-arm64` archive | C API | Not yet decided; see [macOS native package](#macos-native-package) |
-| macOS native NuGet binaries | No; built without WebGPU since #34173 | C# API | Done; use the WebGPU NuGet plugin package |
+| macOS native NuGet binaries | No | C# API | Done; WebGPU comes from the NuGet plugin package |
 | Python `onnxruntime-webgpu` | Publication has stopped | — | Retired; do not resurrect it or convert it into a plugin-dependent package |
 
 Hosts that do not ship WebGPU today, such as the Apple `.framework` build, are outside this inventory. Adding one is a
 separate decision and is not an extraction prerequisite.
 
-Keep the inventory current as packages change. Dropping WebGPU from a consumer requires an explicit compatibility
-decision rather than silently removing support.
+Keep the inventory current as packages change.
 
 ## Node
 
@@ -167,10 +171,12 @@ Required coverage includes:
 ## macOS native package
 
 The `onnxruntime-osx-arm64` archive includes the built-in EP in `libonnxruntime.dylib`. The same packaging build also
-produces the macOS Java and Node binaries, so their transitions are coordinated.
+produces the macOS Java and Node binaries, so removing the built-in EP from it removes it from all three. Their
+dispositions must be decided together, or the build must be split.
 
 C and C++ consumers would need a native plugin archive. None is published for general use today; the Foundry Local
-zips produced by the plugin packaging pipeline are packaged for Foundry Local.
+zips produced by the plugin packaging pipeline are specific to Foundry Local rather than a general-purpose native
+package.
 
 ## Work packages
 
@@ -183,25 +189,19 @@ zips produced by the plugin packaging pipeline are packaged for Foundry Local.
    consumer's packaging.
 
 Consumers progress independently. Within a consumer, binding registration and the plugin package can proceed in
-parallel once the native plugin artifact contract is known.
+parallel.
 
 ## Interfaces with other workstreams
 
-### Plugin boundary and Web/Wasm integration
-
-- Reuses ORT's generic dynamic plugin registration and compatibility behavior.
-- Does not depend on the static WebAssembly registration path. `onnxruntime-web` is owned by that workstream.
-
 ### Provider isolation and repository migration
 
-- Consumes versioned native shared WebGPU plugin artifacts.
-- Packages added here before the source transfer move with the rest of the plugin packaging.
-- Coordinates platform naming, signing, compatibility metadata, and release timing.
-- Removing the built-in EP build waits for this workstream.
+- Packages added here live under `plugin-ep-webgpu/` and go to the WebGPU EP repository with the rest of the staging
+  root.
+- Removing the built-in EP build waits for `builtin-ep-consumer-migration`.
 
 ### Test ownership and operator conformance
 
-- Package installation and host integration tests for each consumer belong to this workstream.
+- Package installation and host integration tests for each consumer belong to `builtin-ep-consumer-migration`.
 - Portable operator cases can be reused to verify that the loaded provider executes correctly.
 
 ## Completion criteria
@@ -212,7 +212,7 @@ parallel once the native plugin artifact contract is known.
   failure-mode tests are blocking.
 - Existing WebGPU provider options, and GPU-buffer interoperability where supported, pass against the plugin.
 - Existing users have migration documentation and a supported transition window.
-- No consumer other than `onnxruntime-web` ships the built-in EP.
+- No consumer in the inventory ships the built-in EP.
 
 ## Open questions
 
@@ -224,4 +224,5 @@ parallel once the native plugin artifact contract is known.
 - Java and Android: should WebGPU be replaced with plugin packages or dropped, and what happens to `addWebGPU()`?
 - macOS native package: should WebGPU be replaced with a native plugin archive or dropped?
 - Which platforms and architectures are required for each replacement package at first release?
-- How long should each compatibility or deprecation period last?
+- For each consumer, does the transition period overlap with the built-in EP, and for how many releases? Any overlap
+  delays code isolation.

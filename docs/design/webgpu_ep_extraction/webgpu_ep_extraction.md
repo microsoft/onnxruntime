@@ -26,13 +26,14 @@ EP API adapter as a plugin EP. The extraction has three stages:
 
 1. **Move every consumer to the plugin EP.** `onnxruntime-web` switches to static plugin registration, since it cannot
    load a dynamic library. Every other package that ships the built-in EP moves to a separate plugin package, or drops
-   WebGPU by explicit decision.
+   WebGPU by explicit decision. Once no package uses the built-in EP, its build configuration, internal registration,
+   and CI lanes are removed.
 2. **Code isolation.** Replace the provider's dependencies on ORT internals, including the kernel-authoring types it
-   is written against, so that it builds standalone against the public plugin EP API in `plugin-ep-webgpu/`. After
-   this, the provider can be built only as a plugin EP, so the built-in EP build is removed. This is why stage 1 must
-   finish first.
-3. **Source transfer.** Copy the independently buildable staging root, with its history, to the new repository, and
-   switch ORT to consuming a pinned revision. This waits on test coverage being preserved: generic operator tests
+   is written against, so that it builds standalone against the public plugin EP API in `plugin-ep-webgpu/`. Those
+   types are what the built-in EP is built on, so the built-in EP must already be gone; this is why stage 1 must finish
+   first.
+3. **Source transfer.** Copy the independently buildable staging root, with its history, to the WebGPU EP repository,
+   and switch ORT to consuming a pinned revision. This waits on test coverage being preserved: generic operator tests
    through the EP op conformance suite, and provider-specific tests through relocation.
 
 Tests, the repository scaffold, and other preparation proceed alongside these stages.
@@ -43,7 +44,7 @@ Tests, the repository scaffold, and other preparation proceed alongside these st
   between ORT and the WebGPU EP.
 - Use the same provider implementation for dynamically loaded and statically linked builds.
 - Keep the WebGPU EP independently buildable, testable, versioned, and releasable.
-- A normal kernel change should be developed, tested, reviewed, and released in the WebGPU repository alone.
+- A normal kernel change should be developed, tested, reviewed, and released in the WebGPU EP repository alone.
 - Do not create an undocumented cross-repository C++ interface to private ORT implementation code.
 - Treat copied ORT helpers as WebGPU-owned forks. Preserve provenance and license, but do not keep the copies
   synchronized with ORT. A plugin EP is responsible for the correctness of its own implementation, whether or not
@@ -60,6 +61,9 @@ Tests, the repository scaffold, and other preparation proceed alongside these st
 | Plugin EP | The WebGPU EP built on the plugin EP API, either as a shared library loaded at runtime or statically linked into the host |
 | EP API adapter | Headers under `include/onnxruntime/ep/adapter/` that let kernels written against ORT's internal kernel-authoring types build as a plugin EP. Code isolation removes WebGPU's dependence on it |
 | Staging root | `plugin-ep-webgpu/`, the in-tree directory the provider is consolidated into before the source transfer |
+| WebGPU EP repository | The separate repository the WebGPU EP moves to |
+| Code isolation | Replacing the provider's dependencies on ORT internals so that it builds standalone against the public plugin EP API. It requires that no package still uses the built-in EP |
+| Source transfer | Copying the staging root, with its history, to the WebGPU EP repository, and switching ORT to a pinned WebGPU revision |
 
 The WebGPU build modes are:
 
@@ -108,8 +112,9 @@ Most work proceeds concurrently. The main dependencies are:
 
 ```mermaid
 graph LR
-    A[plugin-boundary:<br/>ORT Web on static plugin registration] --> B[provider-isolation:<br/>code isolation and standalone build]
-    N[builtin-ep-consumer-migration:<br/>other consumers off the built-in EP] --> B
+    A[plugin-boundary:<br/>ORT Web on static plugin registration] --> R[provider-isolation:<br/>built-in EP removal]
+    N[builtin-ep-consumer-migration:<br/>other consumers off the built-in EP] --> R
+    R --> B[provider-isolation:<br/>code isolation and standalone build]
     B --> C[provider-isolation:<br/>source transfer]
     D[test-conformance:<br/>WebGPU parity gate] --> C
     T[provider-isolation:<br/>provider-specific tests] --> C
@@ -124,8 +129,8 @@ The stages are described in [Approach](#approach). Other convergence points betw
 - Source transfer waits on two test gates: the `test-conformance` WebGPU parity gate for generic operator tests, and
   the `provider-isolation` gate for provider-specific tests.
 - Built-in EP consumer migration consumes generic plugin loading from ORT and native WebGPU artifacts from the
-  provider, and adds the plugin packages its consumers need. Packages added before source transfer move with the rest
-  of the plugin packaging.
+  provider, and adds the plugin packages its consumers need. Those packages live under `plugin-ep-webgpu/` and go to
+  the WebGPU EP repository with the rest of the staging root.
 
 ## Status
 

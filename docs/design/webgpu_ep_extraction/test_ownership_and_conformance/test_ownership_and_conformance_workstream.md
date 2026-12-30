@@ -94,7 +94,7 @@ Each test has one long-term owner:
 | Class | Long-term owner | Examples |
 | --- | --- | --- |
 | Portable operator conformance | ORT, through this workstream | ONNX and contrib operator semantics, type and shape combinations |
-| WebGPU-specific implementation | WebGPU repository, through `provider-isolation` | Shaders, Dawn behavior, device limits, caches, provider options, and EP-specific operator behavior |
+| WebGPU-specific implementation | WebGPU EP repository, through `provider-isolation` | Shaders, Dawn behavior, device limits, caches, provider options, and EP-specific operator behavior |
 | ORT/plugin integration | ORT | Registration, session integration, loading errors, generic lifecycle |
 | Host integration | Owning host repository | ORT Web module assembly, generic Node loading, package-host behavior |
 

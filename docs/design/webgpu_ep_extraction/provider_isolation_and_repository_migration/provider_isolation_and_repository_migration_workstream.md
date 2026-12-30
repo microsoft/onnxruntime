@@ -7,14 +7,14 @@ Status: Working plan
 ## Objective
 
 Make the WebGPU EP an independently buildable and releasable component, first under an isolated staging root in the
-ORT repository and then in a dedicated repository.
+ORT repository and then in the WebGPU EP repository.
 
-The repository move should become a controlled copy of an already independent subtree rather than a large refactor
-performed at the same time as the move.
+The source transfer should be a controlled copy of an already independent staging root rather than a large refactor
+performed at the same time as the transfer.
 
 ## Desired end state
 
-The WebGPU repository owns:
+The WebGPU EP repository owns:
 
 - `OrtEpFactory` and `OrtEp` provider implementation.
 - WebGPU kernels, contrib kernels, runtime, and device infrastructure.
@@ -24,7 +24,7 @@ The WebGPU repository owns:
 - WebGPU-specific unit, integration, package, and regression tests, and browser tests of provider behavior.
 - Shared and static provider build targets.
 - Plugin packaging, CI, and release pipelines.
-- Version metadata, compatibility policy, CI, and release artifacts.
+- Version metadata, compatibility policy, and release artifacts.
 - User-facing provider documentation, which onnxruntime.ai references rather than duplicates.
 - WebGPU issues and pull requests.
 
@@ -53,11 +53,9 @@ plugin-ep-webgpu/
     support/
   tools/
     wgsl/
-  tests/
+  test/
     unit/
-    operators/
     integration/
-    conformance/
   python/
   csharp/
   VERSION_NUMBER
@@ -65,51 +63,54 @@ plugin-ep-webgpu/
 ```
 
 Dawn keeps its current form: a pinned, fetched dependency with patches applied at build time. The staging root holds
-the pin and the patches, not a vendored copy of the source.
+the patches, and after code isolation also the pin, but not a vendored copy of the source.
 
 All provider-owned build inputs should be reachable from that root without consulting an implicit list of files
 elsewhere in the ORT tree.
 
 During isolation:
 
-- Move files into `plugin-ep-webgpu/` first, which clarifies the ownership boundary and simplifies the later history
-  extraction described in History migration.
+- Move files into `plugin-ep-webgpu/` before code isolation, as one behavior-preserving change, so that later work
+  lands at its final paths.
 - Avoid changing behavior merely to change ownership.
-- Keep ORT integration shims outside the provider root.
+- Keep ORT integration shims, the ORT code that adapts an ORT host or build to the provider, outside the staging
+  root.
 - Make generated files and downloaded dependencies explicit build outputs or inputs. WGSL generation remains a
   build-time step; the Python requirement it places on consuming builds is acceptable because ORT already requires
   Python.
-- Support an ORT build override pointing at an adjacent WebGPU checkout.
+- Add an ORT build option, the adjacent-checkout override, that takes the provider source from a WebGPU checkout
+  outside the ORT tree. ORT uses it to build against provider changes before and after the source transfer.
 
 ## Private dependency removal
 
 The provider uses ORT-internal code deliberately. While the implementation and the runtime live in one repository,
 reusing ORT's kernel-authoring types and operator helpers avoids duplicating code that is already maintained next to
 it. Moving the provider removes the condition that made that trade worthwhile: code it cannot reach from another
-repository has to be replaced or copied before the subtree builds on its own. Unwinding the coupling is a
-precondition of the move.
+repository has to be replaced or copied before the staging root builds on its own. Unwinding the coupling is a
+precondition of the source transfer.
 
 The dividing line is the public ORT API. Everything else the provider depends on has to be addressed, whether it is
 private implementation code or a utility ORT offers but does not ship. Those dependencies fall into three groups with
 different dispositions:
 
-- **Framework surface** — the kernel-authoring types the provider is written against. Replacing these is the
-  kernel-authoring foundation work in the code isolation package, not a copy decision.
+- **Framework surface** — ORT's internal kernel-authoring types the provider is written against, such as `OpKernel`,
+  `OpKernelInfo`, `KernelDef`, and `KernelRegistry`. In the plugin build, the EP API adapter under
+  `include/onnxruntime/ep/adapter/` provides these types on top of the plugin EP API. Code isolation replaces them with
+  WebGPU-owned equivalents, which also removes the provider's dependence on the adapter. The adapter itself stays in
+  ORT while other plugin EPs, such as the CUDA plugin EP, use it.
 - **Operator helpers** — parameter parsing, shape math, and similar utilities shared with the CPU and CUDA EPs today
   only because everything lives in one repository. Copying these is the intended outcome, and the provider owns the
   correctness of its copies afterwards.
 - **Plugin EP implementation utilities** — `include/onnxruntime/ep/api.h`, `common.h`, and
   `get_capability_utils.h`. ORT offers these for plugin EP implementations to use, and they depend only on the public
   C API, gsl, and the standard library. They are not shipped in the released package, so they are not public API and
-  the provider copies them like anything else in this section. The adapter headers under
-  `include/onnxruntime/ep/adapter/` are a separate tier that the provider stops depending on rather than copies. The
-  adapter itself stays in ORT while other plugin EPs, such as the CUDA plugin EP, use it.
+  the provider copies them like anything else in this section.
 
 Create a machine-reviewable inventory of:
 
 - Private ORT headers included by provider sources.
 - Private ORT libraries in provider link interfaces.
-- Source files compiled into WebGPU targets from outside the provider root.
+- Source files compiled into WebGPU targets from outside the staging root.
 - Test-only dependencies on ORT internals.
 
 Classify each dependency:
@@ -132,13 +133,13 @@ with the ORT implementation.
 
 ## Standalone build contract
 
-The isolated subtree should build against the public ORT headers and an installed or pinned ORT package, without an
+The staging root should build against the public ORT headers and an installed or pinned ORT package, without an
 ORT source checkout.
 
 Inventory the build variables and generated files ORT's build currently supplies to the provider, since each one is
-either reproduced by the subtree build or becomes an input it must be given.
+either reproduced by the standalone build or becomes an input it must be given.
 
-The subtree build should produce:
+The standalone build should produce:
 
 - A native shared plugin library.
 - A static plugin library for `onnxruntime-web`.
@@ -154,22 +155,23 @@ The build should support:
 - Reproducible source archives.
 - Adjacent-checkout development from ORT.
 
-Browser-hosted provider tests are an exception to the no-source-checkout rule. Static linkage requires building ORT
-Web with the provider, so the WebGPU repository builds ORT Web from a pinned ORT source revision using the
-adjacent-checkout override. That revision is selected by the
-[cross-repository version policy](#cross-repository-version-policy). ORT separately
-validates its pinned WebGPU revision as part of ORT Web release gating.
+Browser-hosted provider tests are an exception to the no-source-checkout rule, because static linkage requires
+building ORT Web with the provider. WebGPU EP repository CI checks out a pinned ORT source revision and builds ORT Web
+with the adjacent-checkout override pointing at the WebGPU checkout under test. That revision is selected by the
+[cross-repository version policy](#cross-repository-version-policy). ORT separately validates its pinned WebGPU
+revision as part of ORT Web release gating.
 
 ## Pipeline and packaging migration
 
 All WebGPU plugin packaging moves with the provider, together with the CI and release pipelines that produce it. That
 includes packages the
 [Built-in EP consumer migration](../builtin_ep_consumer_migration/builtin_ep_consumer_migration_workstream.md)
-workstream adds under `plugin-ep-webgpu/` before the source transfer; packages added after it start in the WebGPU
-repository. ORT keeps no WebGPU packaging inputs.
+workstream adds under `plugin-ep-webgpu/`. ORT keeps no WebGPU packaging inputs, other than what `onnxruntime-web`
+needs to statically link the pinned WebGPU source.
 
-Released packages must remain producible throughout. Packaging switches to the standalone build when that build
-replaces the in-tree one, with no period in which packages cannot be built.
+Released packages must remain producible throughout. Until code isolation, plugin packages are built from the
+in-tree `--use_webgpu shared_lib` build. Packaging switches to the standalone build when that build replaces the
+in-tree one, with no period in which packages cannot be built.
 
 WebGPU CI lanes in ORT do not share a single disposition:
 
@@ -180,11 +182,11 @@ WebGPU CI lanes in ORT do not share a single disposition:
   repository.
 
 WebGPU release branches use the `plugin-ep-webgpu/rel-*` prefix only because they share the ORT repository. After the
-move, the WebGPU repository uses ordinary release branches.
+source transfer, the WebGPU EP repository uses ordinary release branches.
 
 The packaging model is:
 
-- Core ORT packages do not depend on or bundle WebGPU.
+- Core ORT packages other than `onnxruntime-web` do not depend on or bundle WebGPU.
 - Users install the WebGPU plugin package separately.
 - Plugin packages declare compatible ORT versions and fail clearly on incompatibility.
 - Deprecated packages with built-in WebGPU are retired instead of being converted into plugin-dependent packages.
@@ -204,7 +206,7 @@ caches, provider options, `GPUDevice` and `GPUBuffer` interop, device loss, and 
 For these tests, this workstream:
 
 - Inventories and classifies them, and keeps the inventory current as tests are added.
-- Moves test sources and data into the staging root and then the external repository.
+- Moves test sources and data into the staging root and then the WebGPU EP repository.
 - Builds provider test targets against the plugin EP API and an installed ORT package rather than the ORT build
   graph.
 - Provides CI environments, devices, and browser hosts for the relocated lanes.
@@ -218,7 +220,7 @@ and the coverage continuity rules that apply to every moved or replaced test. Se
 
 ## Repository foundation
 
-The external repository skeleton can be created before isolation is complete to validate:
+The WebGPU EP repository skeleton can be created before isolation is complete to validate:
 
 - Directory and CMake layout.
 - Required checks and platform matrix.
@@ -237,25 +239,25 @@ with the skeleton keeps them off the critical path.
 
 Create a history-migration manifest that lists every current and historical path whose changes should be retained.
 The implementation has moved across multiple ORT directories, and path filtering does not automatically follow every
-rename. Filtering only the final `plugin-ep-webgpu/` subtree would therefore omit earlier provider history. The
+rename. Filtering only the final `plugin-ep-webgpu/` directory would therefore omit earlier provider history. The
 current WebGPU path list in `plugin-ep-webgpu/paths.txt`, used for release notes, is a starting point.
 
 Use `git filter-repo` or equivalent tooling to:
 
 - Select the complete historical path set.
-- Remap those paths into the new repository layout.
+- Remap those paths into the WebGPU EP repository layout.
 - Retain relevant authors, dates, commit messages, branches, tags, and merge relationships where practical.
 - Exclude unrelated ORT source and history.
 
 The filtered import rewrites commit IDs. Pull requests, reviews, issues, and other GitHub metadata are not Git objects
 and do not transfer with repository history. Record the source ORT repository, extraction commit, filtering command or
-script, and path manifest in the new repository so commits can be traced back to their original context.
+script, and path manifest in the WebGPU EP repository so commits can be traced back to their original context.
 
-After the cutover, WebGPU issues and pull requests belong in the new repository. Items open in `microsoft/onnxruntime`
-at transfer time need a disposition: those describing provider behavior move or are refiled, while those describing
-ORT-side integration stay where they are.
+After the source transfer, WebGPU issues and pull requests belong in the WebGPU EP repository. Items open in
+`microsoft/onnxruntime` at transfer time need a disposition: those describing provider behavior move or are refiled,
+while those describing ORT-side integration stay where they are.
 
-Perform and review a trial history import before the final source move. Verify representative files with `git log`
+Perform and review a trial history import before the source transfer. Verify representative files with `git log`
 and blame, and confirm that the resulting repository does not contain unrelated or sensitive content.
 
 ## Versioning and provenance
@@ -266,12 +268,12 @@ versions instead of coupling release numbers.
 Package signing, provenance, and release controls should meet the same requirements as comparable ORT core packages.
 
 ORT should consume WebGPU source using the standard mechanism used for comparable third-party source dependencies.
-The dependency inventory should compare existing ORT mechanisms before selecting the exact implementation.
+Staging-root design chooses that mechanism from the ones ORT already uses.
 
 ## Cross-repository version policy
 
 Each repository pins the other, so the pins must be arranged so that the dependency does not become circular. Only
-one lane floats, and it never blocks a merge:
+one lane, the integration lane, builds against an unreleased ORT, and it never blocks a merge:
 
 | Lane | Built or run against | Blocking |
 | --- | --- | --- |
@@ -293,10 +295,10 @@ Two ORT versions matter here, and they are not the same number:
   lower, because newer calls are gated on the ORT API version detected at runtime.
 
 They coincide only while nothing is gated above the floor. A build against newer headers cannot detect a mis-gated
-call, so the floor has to be exercised by running against it. That is the minimum-version validation package.
+call, so the floor has to be exercised by running against it. That is what the minimum-version validation lane does.
 
 The non-blocking integration lane against ORT main exists to catch ORT changes that break the provider while the fix
-is still cheap. Neither blocking lane can do this: both target already-released ORT versions, so a regression
+is still cheap. None of the blocking WebGPU lanes can do this: they all target released ORT versions, so a regression
 introduced on main stays invisible until it ships.
 
 A failure in the integration lane is an ORT compatibility regression and is fixed in ORT, because the boundary is the
@@ -305,8 +307,8 @@ repository. Without a stated owner the lane goes permanently red and stops being
 
 Adopting a newly added EP API therefore requires an ORT release carrying it before the provider can build against it.
 This does not force the runtime floor upward, since the new call can be gated. The wait is a scheduling cost rather
-than a deadlock: both repositories keep landing changes while it elapses, and the open question about consuming an
-ORT pre-release exists to shorten it.
+than a deadlock: both repositories keep landing changes while it elapses. Building against an ORT pre-release could
+shorten it; whether to allow that is an open question.
 
 ## Work packages
 
@@ -314,41 +316,43 @@ ORT pre-release exists to shorten it.
 2. **Staging-root design:** define layout, targets, ORT package inputs, and integration shims.
 3. **Staging-root move:** relocate provider sources, Dawn patches, the WGSL templates and generator, and remaining
    plugin packaging inputs into the staging root without changing behavior.
-4. **Code isolation and standalone build:** replace the kernel-authoring foundation with WebGPU-owned equivalents,
-   copy or replace the remaining implementation helpers, take over the Dawn dependency pin and fetch, produce static
-   and shared artifacts outside the ORT build graph, switch plugin packaging onto that build, and remove the
-   built-in EP build.
-5. **Minimum-version validation:** run the provider against its declared `MIN_ONNXRUNTIME_VERSION` runtime so the
+4. **Built-in EP removal:** once no package uses the built-in EP, remove its build configuration, internal
+   registration, and CI lanes, with the plugin lanes carrying the WebGPU test coverage those lanes provided.
+5. **Code isolation and standalone build:** replace the framework surface with WebGPU-owned equivalents, copy or
+   replace the remaining implementation helpers, take over the Dawn dependency pin and fetch, produce static and
+   shared artifacts outside the ORT build graph, and switch plugin packaging onto that build.
+6. **Minimum-version validation:** run the provider against its declared `MIN_ONNXRUNTIME_VERSION` runtime so the
    floor is verified rather than claimed.
-6. **Repository and CI scaffold:** validate clean-checkout development and release jobs, including component
-   governance and compliance registration for the new repository.
-7. **Source transfer:** copy the proven staging root, import filtered history, and switch ORT to pinned consumption.
+7. **Repository and CI scaffold:** validate clean-checkout development and release jobs, including component
+   governance and compliance registration for the WebGPU EP repository.
 8. **Provider-specific tests:** inventory and classify the provider-specific tests, relocate them with the provider
    sources, and make the relocated lanes blocking before removing the in-tree originals (see
-   [Test relocation](#test-relocation)). The inventory can start immediately; source transfer waits on its gate.
+   [Test relocation](#test-relocation)).
+9. **Source transfer:** copy the proven staging root, import filtered history, and switch ORT to pinned consumption.
 
 The staging-root move is deliberately separate and mechanical. It is one behavior-preserving relocation that
 conflicts with in-flight WebGPU changes exactly once, and it lets later contributions land in the destination rather
 than adding to the isolation work.
 
 Code isolation and the standalone build are one package because the provider is not independently buildable until the
-kernel-authoring foundation is replaced, and that replacement is most of the work. Once it is replaced, the provider
-can no longer be built as the built-in EP, so the built-in EP build is removed in the same package. Plugin packaging
-switches to the standalone build in the same package so that packages can be produced throughout. Until the
-separate build exists, isolation progress is visible in the WebGPU target's include and link lists in
-`cmake/onnxruntime_providers_webgpu.cmake`; those lists are expected to shrink monotonically.
+framework surface is replaced, and that replacement is most of the work. Plugin packaging switches to the standalone
+build in the same package so that packages can be produced throughout. Until the separate build exists, isolation
+progress is visible in the WebGPU target's include and link lists in `cmake/onnxruntime_providers_webgpu.cmake`;
+those lists are expected to shrink monotonically.
 
 Sequencing:
 
-- Dependency inventory, staging-root design, and repository and CI scaffold can start immediately and proceed in
-  parallel.
-- The staging-root move depends on staging-root design. Code isolation waits on it, but the move is short and can
-  start as soon as the layout is defined, so it is not expected to determine the end date. Relocating files does not
-  change which base classes the provider uses, and the existing built-in EP build keeps working from the new location.
-- Code isolation and standalone build depends on the dependency inventory and the staging-root move. Because it
-  removes the built-in EP build, it also depends on every consumer having moved off the built-in EP:
-  `onnxruntime-web` through static plugin registration in the `plugin-boundary` workstream, and the other consumers
-  through the `builtin-ep-consumer-migration` workstream.
+- Dependency inventory, staging-root design, repository and CI scaffold, and the provider-specific test inventory can
+  start immediately and proceed in parallel.
+- The staging-root move depends on staging-root design. It is short and can start as soon as the layout is defined,
+  so it is not expected to determine the end date.
+- Relocating files does not change which base classes the provider uses, so the existing built-in EP build keeps
+  working from the new location.
+- Built-in EP removal depends on every consumer having moved off the built-in EP: `onnxruntime-web` through static
+  plugin registration in the `plugin-boundary` workstream, and the other consumers through the
+  `builtin-ep-consumer-migration` workstream.
+- Code isolation and standalone build depends on the dependency inventory, the staging-root move, and built-in EP
+  removal, since the framework surface it replaces is what the built-in EP is built on.
 - Minimum-version validation depends on code isolation and standalone build for its final form, but can be
   prototyped against current in-tree artifacts.
 - Source transfer is the final package and depends on all of the others.
@@ -358,38 +362,39 @@ Sequencing:
 ### Plugin boundary and Web/Wasm integration
 
 - Private-dependency findings may create plugin API work.
-- This workstream consumes public plugin EP API headers and static registration contracts.
-- Browser-specific ownership must be agreed before moving bridge code.
+- `provider-isolation` consumes public plugin EP API headers and static registration contracts.
+- Ownership of the `onnxruntime-web` browser bridge code must be agreed before that code moves.
 
 ### Test ownership and operator conformance
 
-- This workstream owns the inventory, classification, relocation, and extraction gate for provider-specific tests.
+- `provider-isolation` owns the inventory, classification, relocation, and extraction gate for provider-specific
+  tests.
 - The `test-conformance` workstream owns the generic operator tests and the coverage continuity rules.
-- This workstream supplies external test targets, CI environments, and browser hosts.
+- `provider-isolation` supplies WebGPU EP repository test targets, CI environments, and browser hosts.
 
 ### Built-in EP consumer migration
 
-- This workstream supplies versioned native shared plugin artifacts.
-- The `builtin-ep-consumer-migration` workstream adds the plugin packages its consumers need and moves those
-  consumers off the built-in EP. Packages it adds under `plugin-ep-webgpu/` before the source transfer move with the
-  rest of the packaging.
-- Removing the built-in EP build waits for that workstream.
+- The `builtin-ep-consumer-migration` workstream adds the plugin packages its consumers need, built from the existing
+  plugin EP build, and moves those consumers off the built-in EP. Its packages live under `plugin-ep-webgpu/` and go
+  to the WebGPU EP repository with the rest of the staging root.
+- Built-in EP removal waits for that workstream.
 
 ## Completion criteria
 
 ### Isolation milestone
 
-The staging root is ready for transfer when a clean copy of it builds, tests, and packages everything listed in
-Desired end state, with every build input either inside the root or a declared external dependency, and no private
-ORT headers or libraries in the link interface. The ORT package and the pinned third-party dependencies are declared
-external inputs, not exceptions to the milestone.
+The staging root is ready for transfer when a clean copy of it builds the artifacts listed in
+[Standalone build contract](#standalone-build-contract), runs the provider-specific tests, and produces the plugin
+packages, with every build input either inside the root or a declared external dependency, and no private ORT headers
+or libraries in the link interface. The ORT package and the pinned third-party dependencies are declared external
+inputs, not exceptions to the milestone.
 
 ### End state
 
-The provider lives in its own repository:
+The provider lives in the WebGPU EP repository:
 
-- The external repository CI builds, tests, and packages a clean checkout.
-- ORT can consume a pinned external source artifact and can override it with an adjacent checkout.
+- The WebGPU EP repository CI builds, tests, and packages a clean checkout.
+- ORT can consume a pinned WebGPU source artifact and can override it with an adjacent checkout.
 - ORT retains provider integration shims only, not provider implementation, build, or packaging inputs.
 - Native ORT packages remain WebGPU-independent.
 
