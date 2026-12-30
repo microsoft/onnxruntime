@@ -197,8 +197,33 @@ inline size_t MatMulNBitsW8A8CublasScratchBytes(int64_t m, int64_t n, int64_t k)
          align256(chunk_m * static_cast<size_t>(n) * sizeof(int32_t));
 }
 
-// Scratch of the W8A8 route for M rows. fused is the result of UseFusedW8A8 for the node.
-size_t MatMulNBitsW8A8ScratchBytes(int64_t m, int64_t n, int64_t k, bool fused, const cudaDeviceProp& device_prop);
+// Scratch of the W8A8 route for M rows with the fused kernel; 0 in builds without it.
+size_t MatMulNBitsW8A8FusedScratchBytes(int64_t m, int64_t n, int64_t k, const cudaDeviceProp& device_prop);
+
+enum class W8A8Kernel {
+  kNone,
+  kFused,
+  kCublas,
+};
+
+// The W8A8 kernel for one call, by the alignment of its tensors. fused is the result of UseFusedW8A8 for the node. The
+// cuBLAS route reads A in 16-byte and writes Y in 8-byte vectors, while the fused kernel uses 32-byte vectors for both.
+inline W8A8Kernel SelectW8A8Kernel(bool fused, int64_t nbits, const void* a, const void* y) {
+  const auto aligned = [](const void* p, size_t alignment) { return reinterpret_cast<uintptr_t>(p) % alignment == 0; };
+  constexpr size_t kFusedAlignment = onnxruntime::llm::kernels::w8a8_prefill::kAlignment;
+  if (fused && aligned(a, kFusedAlignment) && aligned(y, kFusedAlignment)) {
+    return W8A8Kernel::kFused;
+  }
+  return nbits == 8 && aligned(a, 16) && aligned(y, 8) ? W8A8Kernel::kCublas : W8A8Kernel::kNone;
+}
+
+// Scratch that covers every kernel SelectW8A8Kernel can return for a node, for both workspace estimates: they do not
+// know the alignment of the tensors.
+inline size_t MatMulNBitsW8A8ScratchBytes(int64_t m, int64_t n, int64_t k, int64_t nbits, bool fused,
+                                          const cudaDeviceProp& device_prop) {
+  return std::max(fused ? MatMulNBitsW8A8FusedScratchBytes(m, n, k, device_prop) : 0,
+                  nbits == 8 ? MatMulNBitsW8A8CublasScratchBytes(m, n, k) : 0);
+}
 
 // Opt-in FP8 prefill for INT4 nodes on SM 9.0 (kOrtSessionOptionsCudaMatMulNBitsFp8Prefill, else this env var): the
 // rows that take the dequantize + cuBLAS route run as FP8 E4M3 cuBLASLt GEMMs instead, with power-of-two per-row

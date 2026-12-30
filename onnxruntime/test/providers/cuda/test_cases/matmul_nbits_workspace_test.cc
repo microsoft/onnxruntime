@@ -60,6 +60,8 @@ using onnxruntime::contrib::cuda::kMatMulNBitsWeightPrepackedSm90;
 using onnxruntime::contrib::cuda::MatMulNBits;
 using onnxruntime::contrib::cuda::MatMulNBitsFpAIntBMaxRowsPerLaunch;
 using onnxruntime::contrib::cuda::MatMulNBitsFpAIntBRowsPerLaunch;
+using onnxruntime::contrib::cuda::SelectW8A8Kernel;
+using onnxruntime::contrib::cuda::W8A8Kernel;
 using onnxruntime::llm::kernels::cutlass_kernels::ComputeFpAIntBGemmWorkspaceSize;
 using onnxruntime::llm::kernels::weight_only::ComputeWeightOnlyGemmProfilerScratchSize;
 using onnxruntime::llm::kernels::weight_only::GetProfileTimedRuns;
@@ -597,6 +599,24 @@ TEST(MatMulNBitsWorkspace, W8A8MinimumRowsByDevice) {
     EXPECT_EQ(min_m(/*min_m_env*/ 100, device_sm), 100);
     EXPECT_EQ(min_m(/*min_m_env*/ 0, device_sm), 0);
   }
+}
+
+// Tensors that are not aligned enough for the fused kernel take the cuBLAS route, which is for 8-bit weights only.
+TEST(MatMulNBitsWorkspace, W8A8KernelFollowsTensorAlignment) {
+  const auto select = [](bool fused, int64_t nbits, uintptr_t a_offset, uintptr_t y_offset) {
+    constexpr uintptr_t kAligned = 4096;
+    return SelectW8A8Kernel(fused, nbits, reinterpret_cast<const void*>(kAligned + a_offset),
+                            reinterpret_cast<const void*>(kAligned + y_offset));
+  };
+  EXPECT_EQ(select(true, 8, 32, 64), W8A8Kernel::kFused);
+  EXPECT_EQ(select(true, 4, 32, 64), W8A8Kernel::kFused);
+  EXPECT_EQ(select(true, 8, 16, 0), W8A8Kernel::kCublas);
+  EXPECT_EQ(select(true, 8, 0, 8), W8A8Kernel::kCublas);
+  EXPECT_EQ(select(false, 8, 0, 0), W8A8Kernel::kCublas);
+  EXPECT_EQ(select(true, 8, 8, 0), W8A8Kernel::kNone);
+  EXPECT_EQ(select(true, 8, 0, 2), W8A8Kernel::kNone);
+  EXPECT_EQ(select(true, 4, 16, 0), W8A8Kernel::kNone);
+  EXPECT_EQ(select(false, 4, 0, 0), W8A8Kernel::kNone);
 }
 
 // ---------------------------------------------------------------------------

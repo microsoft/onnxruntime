@@ -353,12 +353,14 @@ def _has_w8a8_device():
 
 
 def _create_w8a8_session(
-    target, n, k, weights, scale_bits, accuracy_level, option, bits=8, activation_type=TensorProto.BFLOAT16
+    target, n, k, weights, scale_bits, accuracy_level, option, bits=8, activation_type=TensorProto.BFLOAT16, casts=True
 ):
+    """A session with FP32 input and output around the node, or without casts to bind the tensors of the node."""
+    a_name, y_name, io_type = ("A_16", "Y_16", TensorProto.FLOAT) if casts else ("A", "Y", activation_type)
     node = helper.make_node(
         "MatMulNBits",
-        ["A_16", "B", "scales"],
-        ["Y_16"],
+        [a_name, "B", "scales"],
+        [y_name],
         domain="com.microsoft",
         N=n,
         K=k,
@@ -366,15 +368,15 @@ def _create_w8a8_session(
         block_size=BLOCK_SIZE,
         accuracy_level=accuracy_level,
     )
+    nodes = [node]
+    if casts:
+        nodes.insert(0, helper.make_node("Cast", ["A"], [a_name], to=activation_type))
+        nodes.append(helper.make_node("Cast", [y_name], ["Y"], to=TensorProto.FLOAT))
     graph = helper.make_graph(
-        [
-            helper.make_node("Cast", ["A"], ["A_16"], to=activation_type),
-            node,
-            helper.make_node("Cast", ["Y_16"], ["Y"], to=TensorProto.FLOAT),
-        ],
+        nodes,
         "w8a8_prefill",
-        [helper.make_tensor_value_info("A", TensorProto.FLOAT, ["M", k])],
-        [helper.make_tensor_value_info("Y", TensorProto.FLOAT, ["M", n])],
+        [helper.make_tensor_value_info("A", io_type, ["M", k])],
+        [helper.make_tensor_value_info("Y", io_type, ["M", n])],
         [
             helper.make_tensor("B", TensorProto.UINT8, list(weights.shape), weights.tobytes(), raw=True),
             helper.make_tensor("scales", activation_type, list(scale_bits.shape), scale_bits.tobytes(), raw=True),
@@ -437,6 +439,7 @@ def _w8a8_worker(cases, default_min_m=False):
 W8A8_FUSED_ENV = "ORT_FPA_INTB_W8A8_FUSED"
 W8A8_FUSED_RECEIPT = f"{W8A8_RECEIPT} fused"
 W8A8_NOT_FUSED_RECEIPT = "no fused kernel in this build"
+W8A8_SM12_DEVICE = "SM 12.x"
 # (N, K, rows). Partial tiles of 256 rows x 128 columns, tiles that two or many thread blocks share, and more rows than
 # one launch takes for K = 4096.
 W8A8_FUSED_SHAPES = (
@@ -490,6 +493,66 @@ def _w8a8_fused_worker():
     print("DONE", flush=True)
 
 
+# (byte offset of A, byte offset of Y) in 512-byte aligned buffers. The fused kernel needs 32-byte alignment of both,
+# the cuBLAS INT8 GEMM and its kernels 16 bytes for A and 8 for Y.
+W8A8_OFFSETS = ((0, 0), (32, 32), (16, 0), (0, 16), (16, 8), (8, 0), (0, 2), (2, 2))
+
+
+def _w8a8_offset_kernel(bits, a_offset, y_offset, has_fused):
+    if has_fused and a_offset % 32 == 0 and y_offset % 32 == 0:
+        return "fused"
+    # 4-bit weights take the route with the fused kernel only.
+    return "cublas" if bits == 8 and a_offset % 16 == 0 and y_offset % 8 == 0 else "other"
+
+
+def _w8a8_offset_worker():
+    """Tensors that are not aligned enough for the fused kernel keep the cuBLAS INT8 GEMM, with the same result."""
+    target = _cuda_target()
+    if target is None or not _has_w8a8_device():
+        print("SKIP", flush=True)
+        return
+    if torch.cuda.get_device_capability()[0] == 12:
+        print(W8A8_SM12_DEVICE, flush=True)
+    rng = np.random.default_rng(20261230)
+    n, k, m = 320, 512, 300
+    blocks = k // BLOCK_SIZE
+    scales, scale_bits = _bf16_values(rng.uniform(0.002, 0.02, (n, blocks)) * rng.choice((-1.0, 1.0), (n, blocks)))
+    a = torch.from_numpy(_bf16_values(rng.standard_normal((m, k)))[0]).to("cuda", torch.bfloat16)
+
+    def view(offset, columns):
+        buffer = torch.zeros(m * columns + 256, dtype=torch.bfloat16, device="cuda")
+        assert buffer.data_ptr() % 512 == 0
+        return buffer[offset // 2 : offset // 2 + m * columns].view(m, columns)
+
+    for bits, option in ((8, "1"), (4, "2")):
+        codes = rng.integers(0, 1 << bits, (n, blocks, BLOCK_SIZE), dtype=np.uint8)
+        weights = codes if bits == 8 else codes[..., ::2] | (codes[..., 1::2] << 4)
+        dequantized = (codes.astype(np.float64).reshape(n, k) - (1 << (bits - 1))) * np.repeat(
+            scales, BLOCK_SIZE, axis=1
+        )
+        expected = a.double().cpu().numpy() @ dequantized.T
+        session = _create_w8a8_session(target, n, k, weights, scale_bits, 0, option, bits=bits, casts=False)
+        w8a8 = None
+        for a_offset, y_offset in W8A8_OFFSETS:
+            a_view, y_view = view(a_offset, k), view(y_offset, n)
+            a_view.copy_(a)
+            torch.cuda.synchronize()
+            binding = session.io_binding()
+            binding.bind_input("A", "cuda", 0, TensorProto.BFLOAT16, a_view.shape, a_view.data_ptr())
+            binding.bind_output("Y", "cuda", 0, TensorProto.BFLOAT16, y_view.shape, y_view.data_ptr())
+            print(f"CASE {bits} {a_offset} {y_offset}", flush=True)
+            binding.synchronize_inputs()
+            session.run_with_iobinding(binding)
+            binding.synchronize_outputs()
+            y = y_view.float().cpu().numpy()
+            if _w8a8_offset_kernel(bits, a_offset, y_offset, has_fused=False) == "cublas":
+                w8a8 = y if w8a8 is None else w8a8
+                np.testing.assert_array_equal(y, w8a8)
+            np.testing.assert_allclose(y, expected, rtol=0, atol=3e-2 * np.abs(expected).max())
+        del session
+    print("DONE", flush=True)
+
+
 class TestMatMulNBitsW8A8Prefill(unittest.TestCase):
     def _run_worker(self, arg, min_m):
         # Run in a subprocess so the dispatch receipts (ORT_FPA_INTB_DEBUG) written to stdout can be inspected.
@@ -504,6 +567,22 @@ class TestMatMulNBitsW8A8Prefill(unittest.TestCase):
         return subprocess.run(
             [sys.executable, str(Path(__file__).resolve()), arg], capture_output=True, text=True, check=False, env=env
         )
+
+    def test_w8a8_offset_bindings(self):
+        result = self._run_worker("--w8a8-offset-worker", W8A8_MIN_M)
+        self.assertEqual(result.returncode, 0, result.stdout[-4000:] + result.stderr[-6000:])
+        if "SKIP" in result.stdout.splitlines():
+            self.skipTest("requires a CUDA sm_80+ device")
+        self.assertIn("DONE", result.stdout)
+        has_fused = W8A8_SM12_DEVICE in result.stdout and W8A8_NOT_FUSED_RECEIPT not in result.stdout
+        kernels = {}
+        for case in result.stdout.split("CASE ")[1:]:
+            bits, a_offset, y_offset = (int(v) for v in case.splitlines()[0].split())
+            kernels[bits, a_offset, y_offset] = (
+                "fused" if W8A8_FUSED_RECEIPT in case else "cublas" if W8A8_RECEIPT in case else "other"
+            )
+        expected = {(b, *o): _w8a8_offset_kernel(b, *o, has_fused) for b in (8, 4) for o in W8A8_OFFSETS}
+        self.assertEqual(kernels, expected)
 
     def test_w8a8_fused_kernel_matches_cublas(self):
         result = self._run_worker("--w8a8-fused-worker", W8A8_MIN_M)
@@ -562,5 +641,7 @@ if __name__ == "__main__":
         _w8a8_worker(W8A8_DEFAULT_MIN_M_CASES, default_min_m=True)
     elif sys.argv[1:] == ["--w8a8-fused-worker"]:
         _w8a8_fused_worker()
+    elif sys.argv[1:] == ["--w8a8-offset-worker"]:
+        _w8a8_offset_worker()
     else:
         unittest.main()

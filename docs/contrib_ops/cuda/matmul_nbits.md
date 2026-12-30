@@ -1219,14 +1219,16 @@ for one INT8 scale per output column and one per row:
 and other devices). INT8 activations have to be allowed: `accuracy_level = 4`, or
 `accuracy_level = 0` with `ep.cuda.matmul_nbits_w8a8_prefill = 1`. INT4 weights take
 the route on SM 12.x with the value `2` only, and not with `activation = "swiglu"`
-(§6.8). Deterministic compute, CUDA graph capture and tensors bound at an element
-offset keep CUTLASS.
+(§6.8). Deterministic compute and CUDA graph capture keep CUTLASS. The alignment of
+`A` and `Y` decides per call: the fused kernel needs 32 bytes for both, the cuBLAS
+route 16 bytes for `A` and 8 for `Y`. INT8 weights take the first of the two that
+fits and INT4 weights the fused kernel only; other tensors keep CUTLASS.
 
 **Fused kernel (SM 12.x).** `w8a8_prefill_sm120.cu` keeps the sums of a 256 x 128
 tile in the registers of one thread block per SM and writes `Y` directly. The
-older route (SM 8.9, or `ORT_FPA_INTB_W8A8_FUSED=0`) runs a cuBLAS INT8 GEMM and
-converts its INT32 output in a second kernel, which moves 8 more bytes per output
-value through memory. The results are the same bits:
+cuBLAS route (SM 8.9, less aligned tensors, or `ORT_FPA_INTB_W8A8_FUSED=0`) runs a
+cuBLAS INT8 GEMM and converts its INT32 output in a second kernel, which moves 8
+more bytes per output value through memory. The results are the same bits:
 
 - the quantizers write the INT8 copies in MMA fragment order, so a pipeline stage
   (64 K values) is two bulk copies and a fragment is one shared-memory load;
@@ -1259,7 +1261,9 @@ has a command that times both sides.
 
 **Memory.** INT8 copies of the weights and of up to 32 MiB of rows (8 MiB on
 integrated GPUs, whose L2 cache is smaller), plus 128 KiB per SM: 54 MiB instead of
-157 MiB for `4096 x 12352 x 2048`. Longer inputs run in several launches.
+157 MiB for `4096 x 12352 x 2048`. Longer inputs run in several launches. The Level-1
+and Level-2 workspace estimates do not know the alignment of the tensors and charge
+nodes with INT8 weights the larger scratch of the two routes.
 
 ## 7. Bias Handling
 
