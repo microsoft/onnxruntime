@@ -1210,8 +1210,8 @@ They can be captured in a CUDA graph. The host only uses sizes that follow from 
 is the largest number of tiles that the routes can need, and `PlanTilesKernel` fills in the tiles of the current routes on
 the device. A replay therefore follows the routes of its own inputs (`test_nvfp4_prefill_cuda_graph`).
 
-When the native path is unavailable (SM<120, disabled, or shape-unsupported), NVFP4 uses the
-dequant-to-A16 fallback ([§4.3](#43-dequant-to-a16-fallback)) for prefill / GEMV-unsupported shapes,
+When the native path is unavailable (SM<120, disabled, shape-unsupported, or no code for the device in
+this build), NVFP4 uses the dequant-to-A16 fallback ([§4.3](#43-dequant-to-a16-fallback)) for prefill / GEMV-unsupported shapes,
 and the **fused GEMV decode fast path** ([§4](#4-architecture-dispatch--kernel-paths)) for
 small-decode shapes. `enable_fp4_gemv_` is on by default for NVFP4 (opt-out `ORT_ENABLE_FP4_GEMV=0`);
 `enable_fp4_sm80_gemm_` stays off (the SM80 grouped-GEMM FP4 prefill path is MXFP4-only).

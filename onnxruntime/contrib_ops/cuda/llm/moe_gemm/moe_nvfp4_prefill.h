@@ -82,7 +82,11 @@ constexpr bool IsSupported(int sm, bool has_image, int64_t num_rows, int64_t hid
          SharedMemoryBytes(static_cast<int>(hidden_size), static_cast<int>(inter_size)) <= kMaxSharedMemoryBytes;
 }
 
-// IsSupported for the current device. Looks up whether the driver finds code of the kernels for it.
+// Whether the driver finds code of the fused kernels for the current device. The answer holds for the native NVFP4 grouped
+// GEMM too, which the build compiles for the same targets.
+bool HasImage(bool is_fp16);
+
+// IsSupported for the current device.
 bool CanLaunch(int sm, bool is_fp16, int64_t num_rows, int64_t hidden_size, int64_t inter_size, int64_t num_experts,
                int64_t top_k);
 

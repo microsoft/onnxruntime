@@ -609,9 +609,9 @@ size_t QuantizedRowsBytes(int64_t num_rows, int64_t hidden_size) {
   return (bytes + 255) / 256 * 256;
 }
 
-// Whether the provider has code of the kernels that LaunchTyped<T> launches for the current device.
+// HasImage for the kernels that LaunchTyped<T> launches.
 template <typename T>
-bool HasImage() {
+bool HasImageTyped() {
   static onnxruntime::cuda::CudaPerDeviceFlag has_image;
   return has_image.Get([](int) {
     return onnxruntime::cuda::KernelImagesAtLeast(120, QuantizeRowsNvfp4Kernel<T>, PlanTilesKernel, ExpertTileKernel<T>);
@@ -650,10 +650,11 @@ void LaunchTyped(const Params& params, void* workspace, cudaStream_t stream) {
 
 }  // namespace
 
+bool HasImage(bool is_fp16) { return is_fp16 ? HasImageTyped<half>() : HasImageTyped<__nv_bfloat16>(); }
+
 bool CanLaunch(int sm, bool is_fp16, int64_t num_rows, int64_t hidden_size, int64_t inter_size, int64_t num_experts,
                int64_t top_k) {
-  return IsSupported(sm, is_fp16 ? HasImage<half>() : HasImage<__nv_bfloat16>(), num_rows, hidden_size, inter_size,
-                     num_experts, top_k);
+  return IsSupported(sm, HasImage(is_fp16), num_rows, hidden_size, inter_size, num_experts, top_k);
 }
 
 size_t GetWorkspaceSize(int64_t num_rows, int64_t hidden_size, int64_t num_experts, int64_t top_k) {

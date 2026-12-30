@@ -767,8 +767,16 @@ QMoE::QMoE(const OpKernelInfo& op_kernel_info) : CudaKernel(op_kernel_info), MoE
 #if defined(ENABLE_FP4) && defined(USE_FP4_QMOE)
       const bool nvfp4_cutlass_shape_supported = StaticFp4CutlassShapeSupported(
           op_kernel_info, activation_type_ == onnxruntime::llm::kernels::cutlass_kernels::ActivationType::Swiglu);
+      // A provider can lack code for an SM 12.x device: sm_120a code, for example, runs on SM 12.0 only. The fused
+      // kernels live in the SM 12.x kernel library, which the build compiles for the same targets as the grouped GEMM.
+#if defined(ORT_ENABLE_SM120_KERNELS)
+      const bool has_native_code =
+          (sm_ == 120 || sm_ == 121) && onnxruntime::llm::kernels::moe_nvfp4_prefill::HasImage(is_fp16_);
+#else
+      constexpr bool has_native_code = false;
+#endif
       enable_nvfp4_cutlass_gemm_ =
-          (sm_ == 120 || sm_ == 121) && nvfp4_cutlass_shape_supported &&
+          has_native_code && nvfp4_cutlass_shape_supported &&
           onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_ENABLE_NVFP4_CUTLASS_GEMM", 1) == 1;
       if (enable_nvfp4_cutlass_gemm_) {
         use_fp4_dequant_fallback_ = false;
