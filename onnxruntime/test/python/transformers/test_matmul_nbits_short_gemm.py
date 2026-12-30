@@ -317,6 +317,7 @@ class TestMatMulNBitsShortGemm(unittest.TestCase):
 
 W8A8_OPTION = "ep.cuda.matmul_nbits_w8a8_prefill"
 W8A8_ENV = "ORT_MATMUL_NBITS_W8A8_PREFILL"
+W8A8_MIN_M_ENV = "ORT_FPA_INTB_W8A8_MIN_M"  # turns the route on for every device
 W8A8_RECEIPT = "kernel=w8a8_int8_tc"
 W8A8_MIN_M = 64
 
@@ -327,6 +328,7 @@ W8A8_CASES = (
     ("default", 0, None, None, 128, False),
     ("option_off", 0, "0", None, 128, False),
     ("option_on", 0, "1", None, 128, True),
+    ("option_on_at_min_m", 0, "1", None, W8A8_MIN_M, True),
     ("option_on_below_min_m", 0, "1", None, W8A8_MIN_M - 1, False),
     ("accuracy_level4", 4, None, None, 128, True),
     ("accuracy_level4_option_off", 4, "0", None, 128, True),
@@ -335,7 +337,7 @@ W8A8_CASES = (
     ("option_off_overrides_env_on", 0, "0", "1", 128, False),
     ("option_on_overrides_env_off", 0, "1", "0", 128, True),
 )
-# Without ORT_FPA_INTB_W8A8_MIN_M, SM 12.0 and SM 8.9 take W8A8 from 512 rows.
+# Without ORT_FPA_INTB_W8A8_MIN_M, SM 12.0 and SM 8.9 take W8A8 from 512 rows and the other devices never do.
 W8A8_DEFAULT_MIN_M = 512
 W8A8_DEFAULT_MIN_M_CASES = (
     ("default_min_m_below", 4, None, None, W8A8_DEFAULT_MIN_M - 1, False),
@@ -343,14 +345,11 @@ W8A8_DEFAULT_MIN_M_CASES = (
 )
 
 
-def _has_w8a8_device(default_min_m=False):
-    if not torch.cuda.is_available():
-        return False
-    capability = torch.cuda.get_device_capability()
-    # Other SM 12.x devices run W8A8 only with an explicit ORT_FPA_INTB_W8A8_MIN_M.
-    if default_min_m:
-        return capability in ((12, 0), (8, 9))
-    return capability[0] == 12 or capability == (8, 9)
+W8A8_NO_DEFAULT_MIN_M = "NO DEFAULT MIN M"
+
+
+def _has_w8a8_device():
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 0)
 
 
 def _create_w8a8_session(
@@ -399,9 +398,12 @@ def _create_w8a8_session(
 
 def _w8a8_worker(cases, default_min_m=False):
     target = _cuda_target()
-    if target is None or not _has_w8a8_device(default_min_m):
+    if target is None or not _has_w8a8_device():
         print("SKIP", flush=True)
         return
+    route_off = default_min_m and torch.cuda.get_device_capability() not in ((12, 0), (8, 9))
+    if route_off:
+        print(W8A8_NO_DEFAULT_MIN_M, flush=True)
     rng = np.random.default_rng(20260707)
     n, k = 256, 512
     weights = rng.integers(0, 256, (n, k // BLOCK_SIZE, BLOCK_SIZE), dtype=np.uint8)
@@ -420,7 +422,7 @@ def _w8a8_worker(cases, default_min_m=False):
         actual = session.run(None, {"A": a})[0]
         expected = a.astype(np.float64) @ dequantized.T
         # Per-row INT8 activations add about 1% of the output range; the BF16 paths round the output only.
-        tolerance = (3e-2 if expects_w8a8 else 1e-2) * np.abs(expected).max()
+        tolerance = (3e-2 if expects_w8a8 and not route_off else 1e-2) * np.abs(expected).max()
         np.testing.assert_allclose(actual, expected, rtol=0, atol=tolerance, err_msg=label)
         del session
     os.environ.pop(W8A8_ENV, None)
@@ -489,19 +491,22 @@ def _w8a8_fused_worker():
 
 
 class TestMatMulNBitsW8A8Prefill(unittest.TestCase):
-    def test_w8a8_fused_kernel_matches_cublas(self):
+    def _run_worker(self, arg, min_m):
+        # Run in a subprocess so the dispatch receipts (ORT_FPA_INTB_DEBUG) written to stdout can be inspected.
         env = os.environ.copy()
-        env.update({"ORT_FPA_INTB_DEBUG": "1", "ORT_FPA_INTB_W8A8_MIN_M": str(W8A8_MIN_M)})
-        env.pop(W8A8_ENV, None)
+        for name in (W8A8_ENV, W8A8_FUSED_ENV, W8A8_MIN_M_ENV):
+            env.pop(name, None)
+        env["ORT_FPA_INTB_DEBUG"] = "1"
+        if min_m is not None:
+            env[W8A8_MIN_M_ENV] = str(min_m)
         package_root = str(Path(ort.__file__).resolve().parent.parent)
         env["PYTHONPATH"] = os.pathsep.join(filter(None, [package_root, env.get("PYTHONPATH")]))
-        result = subprocess.run(
-            [sys.executable, str(Path(__file__).resolve()), "--w8a8-fused-worker"],
-            capture_output=True,
-            text=True,
-            check=False,
-            env=env,
+        return subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), arg], capture_output=True, text=True, check=False, env=env
         )
+
+    def test_w8a8_fused_kernel_matches_cublas(self):
+        result = self._run_worker("--w8a8-fused-worker", W8A8_MIN_M)
         # Without the fused kernel, 4-bit weights keep CUTLASS and differ from the cuBLAS reference, so the worker fails
         # after the first 8-bit case has printed this.
         if W8A8_NOT_FUSED_RECEIPT in result.stdout:
@@ -518,27 +523,11 @@ class TestMatMulNBitsW8A8Prefill(unittest.TestCase):
             self.assertEqual(case.count(W8A8_RECEIPT), 2 * len(rows), case)
         self.assertNotIn(W8A8_RECEIPT, cases[-1])
 
-    def _run_w8a8_subprocess(self, worker_arg, min_m, cases):
-        # Run in a subprocess so the dispatch receipts (ORT_FPA_INTB_DEBUG) written to stdout can be inspected.
-        env = os.environ.copy()
-        env["ORT_FPA_INTB_DEBUG"] = "1"
-        if min_m is None:
-            env.pop("ORT_FPA_INTB_W8A8_MIN_M", None)
-        else:
-            env["ORT_FPA_INTB_W8A8_MIN_M"] = str(min_m)
-        env.pop(W8A8_ENV, None)
-        package_root = str(Path(ort.__file__).resolve().parent.parent)
-        env["PYTHONPATH"] = os.pathsep.join(filter(None, [package_root, env.get("PYTHONPATH")]))
-        result = subprocess.run(
-            [sys.executable, str(Path(__file__).resolve()), worker_arg],
-            capture_output=True,
-            text=True,
-            check=False,
-            env=env,
-        )
+    def _run_w8a8_cases(self, worker_arg, min_m, cases):
+        result = self._run_worker(worker_arg, min_m)
         self.assertEqual(result.returncode, 0, result.stdout[-4000:] + result.stderr[-6000:])
         if "SKIP" in result.stdout.splitlines():
-            self.skipTest("requires a CUDA device that runs W8A8 prefill for this configuration")
+            self.skipTest("requires a CUDA sm_80+ device")
         self.assertIn("DONE", result.stdout)
         self.assertIn("Invalid MatMulNBits W8A8 prefill option 'on'", result.stdout)
 
@@ -550,13 +539,14 @@ class TestMatMulNBitsW8A8Prefill(unittest.TestCase):
                 receipts[case] = False
             elif case is not None and W8A8_RECEIPT in line:
                 receipts[case] = True
-        self.assertEqual(receipts, {label: expects for label, *_, expects in cases})
+        route_off = W8A8_NO_DEFAULT_MIN_M in result.stdout.splitlines()
+        self.assertEqual(receipts, {label: expects and not route_off for label, *_, expects in cases})
 
     def test_w8a8_prefill_option(self):
-        self._run_w8a8_subprocess("--w8a8-worker", W8A8_MIN_M, W8A8_CASES)
+        self._run_w8a8_cases("--w8a8-worker", W8A8_MIN_M, W8A8_CASES)
 
     def test_w8a8_prefill_default_min_m(self):
-        self._run_w8a8_subprocess("--w8a8-worker-default-min-m", None, W8A8_DEFAULT_MIN_M_CASES)
+        self._run_w8a8_cases("--w8a8-worker-default-min-m", None, W8A8_DEFAULT_MIN_M_CASES)
 
 
 if __name__ == "__main__":

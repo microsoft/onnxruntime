@@ -584,6 +584,21 @@ TEST(MatMulNBitsWorkspace, W8A8RouteSkipsFusedSwiGlu) {
   EXPECT_EQ(min_m(4, /*swiglu*/ true), 0);
 }
 
+// The route starts at 512 rows on SM 12.0 and SM 8.9 and is off on the others. ORT_FPA_INTB_W8A8_MIN_M replaces both.
+TEST(MatMulNBitsWorkspace, W8A8MinimumRowsByDevice) {
+  const auto min_m = [](int min_m_env, int device_sm) {
+    return ComputeMatMulNBitsW8A8MinM(min_m_env, device_sm, /*packing_sm*/ 80, /*n*/ 256, /*k*/ 1024, /*nbits*/ 8,
+                                      /*accuracy_level*/ 4, /*w8a8_prefill*/ "", /*fused*/ false,
+                                      /*has_zero_points*/ false, /*has_bias*/ false, /*swiglu*/ false);
+  };
+  for (const int device_sm : {80, 86, 89, 90, 100, 120, 121}) {
+    SCOPED_TRACE(device_sm);
+    EXPECT_EQ(min_m(/*min_m_env*/ -1, device_sm), device_sm == 120 || device_sm == 89 ? 512 : 0);
+    EXPECT_EQ(min_m(/*min_m_env*/ 100, device_sm), 100);
+    EXPECT_EQ(min_m(/*min_m_env*/ 0, device_sm), 0);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Provider-world probe (Major 1). The end-to-end test that proves Level 1 == Level 2 == runtime
 // lives in matmul_nbits_e2e_workspace_test.cc, which runs a real InferenceSession and therefore

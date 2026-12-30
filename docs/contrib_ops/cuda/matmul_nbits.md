@@ -1251,6 +1251,12 @@ device keep the cuBLAS route: for example a build for `120-real` on SM 12.1, or 
 | 1024 x 12352 x 2048 | 141 us | 97 us | -31% |
 | 512 x 2048 x 4096 | 40 us | 42 us | +5% |
 
+The minimum of 512 rows is that of §6.6. No measurement around it is recorded for
+SM 12.0 or SM 8.9: the table compares the two W8A8 kernels with each other, not with
+the CUTLASS GEMM that runs below the minimum. The usage text of
+[profile_matmul_nbits.py](../../../onnxruntime/test/python/transformers/profile_matmul_nbits.py)
+has a command that times both sides.
+
 **Memory.** INT8 copies of the weights and of up to 32 MiB of rows (8 MiB on
 integrated GPUs, whose L2 cache is smaller), plus 128 KiB per SM: 54 MiB instead of
 157 MiB for `4096 x 12352 x 2048`. Longer inputs run in several launches.
