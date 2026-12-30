@@ -149,6 +149,14 @@ Status MultiHeadAttention<T, QK>::ComputeInternal(OpKernelContext* context) cons
   DUMP_STRING("Buffer sharing = ", (parameters.past_present_share_buffer == true));
   DUMP_STRING("QKV format = ", parameters.qkv_format);
 
+  // past_value is validated against head_size, so it can only seed present_value when the head sizes match.
+  if (past_value != nullptr && parameters.v_head_size != parameters.head_size) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                           "Input 'value' head size (", parameters.v_head_size,
+                           ") should be same as head_size (", parameters.head_size,
+                           ") when 'past_key' and 'past_value' are provided");
+  }
+
   int sequence_length = parameters.sequence_length;
 
   TensorShapeVector output_shape(3);

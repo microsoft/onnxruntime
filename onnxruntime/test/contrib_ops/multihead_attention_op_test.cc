@@ -731,7 +731,7 @@ TEST(MultiHeadAttentionTest, CudaMask1DKeySeqLenStartSanitizesNegativeAndDescend
 
 #endif
 
-TEST(MultiHeadAttentionTest, PresentValueUsesValueHeadSizeWithoutPast) {
+static void RunPresentValueUsesValueHeadSizeTest(std::unique_ptr<IExecutionProvider> execution_provider) {
   constexpr int64_t batch_size = 1;
   constexpr int64_t sequence_length = 2;
   constexpr int64_t num_heads = 2;
@@ -760,11 +760,43 @@ TEST(MultiHeadAttentionTest, PresentValueUsesValueHeadSizeWithoutPast) {
                            10.0f, 20.0f, 30.0f, 30.0f, 40.0f, 50.0f});
 
   std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
-  execution_providers.push_back(DefaultCpuExecutionProvider());
-  if (auto cuda_ep = DefaultCudaExecutionProvider()) {
-    execution_providers.push_back(std::move(cuda_ep));
-  }
+  execution_providers.push_back(std::move(execution_provider));
   tester.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
+TEST(MultiHeadAttentionTest, PresentValueUsesValueHeadSizeWithoutPast) {
+  RunPresentValueUsesValueHeadSizeTest(DefaultCpuExecutionProvider());
+  if (auto cuda_ep = DefaultCudaExecutionProvider()) {
+    RunPresentValueUsesValueHeadSizeTest(std::move(cuda_ep));
+  }
+}
+
+TEST(MultiHeadAttentionTest, CudaPastRejectsDistinctValueHeadSize) {
+  auto cuda_ep = DefaultCudaExecutionProvider();
+  if (cuda_ep == nullptr) {
+    GTEST_SKIP() << "CUDA execution provider is not available.";
+  }
+
+  OpTester tester("MultiHeadAttention", 1, onnxruntime::kMSDomain);
+  tester.AddAttribute<int64_t>("num_heads", 1);
+
+  tester.AddInput<float>("query", {1, 1, 4}, std::vector<float>(4, 0.0f));
+  tester.AddInput<float>("key", {1, 1, 4}, std::vector<float>(4, 1.0f));
+  tester.AddInput<float>("value", {1, 1, 2}, std::vector<float>(2, 1.0f));
+  tester.AddOptionalInputEdge<float>();
+  tester.AddOptionalInputEdge<int32_t>();
+  tester.AddOptionalInputEdge<float>();
+  tester.AddInput<float>("past_key", {1, 1, 4, 4}, std::vector<float>(16, 1.0f));
+  tester.AddInput<float>("past_value", {1, 1, 4, 4}, std::vector<float>(16, 1.0f));
+
+  tester.AddOutput<float>("output", {1, 1, 2}, std::vector<float>(2, 0.0f));
+  tester.AddOutput<float>("present_key", {1, 1, 5, 4}, std::vector<float>(20, 0.0f));
+  tester.AddOutput<float>("present_value", {1, 1, 5, 4}, std::vector<float>(20, 0.0f));
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(std::move(cuda_ep));
+  tester.Run(OpTester::ExpectResult::kExpectFailure, "Input 'value' head size (2) should be same as head_size (4)",
+             {}, nullptr, &execution_providers);
 }
 
 TEST(MultiHeadAttentionTest, CacheIndirectionBatchBeamNotDivisibleByNumBeams) {
