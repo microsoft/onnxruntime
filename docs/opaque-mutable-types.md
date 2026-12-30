@@ -276,6 +276,20 @@ last use, including unused outputs. The original slot remains alive through the
 last use of the reuse group, so dead objects can release their private resources
 before later kernels execute rather than being retained until the run ends.
 
+### Plugin EP opaque types
+
+Plugin EPs register opaque types with `OrtEpApi::RegisterOpaqueDataType`, supplying the
+domain, name, create and release callbacks, and callback state. ORT wraps them in a
+datatype descriptor so plugin values use the same `OrtValue` ownership and reuse paths
+as in-tree opaque values: each newly allocated output calls `create`, and the last
+owning `OrtValue` calls `release`. Kernels access values with
+`KernelContext_GetOpaqueInput` and `KernelContext_GetOpaqueOutput`, which verify that
+the bound value has the registered type and is allocated.
+
+Register a type before loading models that use it. `UnregisterOpaqueDataType` must not
+be called while any session or `OrtValue` can still use the type. This API registers
+only the data type; it does not register operator schemas.
+
 ## Executable coverage
 
 [`OpaqueReuseTest`](../onnxruntime/test/framework/opaque_reuse_test.cc) defines
@@ -310,8 +324,8 @@ reuse. Value equality alone would not prove that the intended alias path execute
 
 This support is intentionally narrow:
 
-- Opaque types, schemas, and kernels still require in-tree registration.
-- No plugin registration, unload, or public custom factory API is added.
+- Plugin opaque type registration does not register operator schemas.
+- Plugin types use one create callback per type; there is no per-value factory argument.
 - ORT does not clone, assign, serialize, or copy back arbitrary opaque state.
 - `MayInplace` reuse is not guaranteed; those kernels must support distinct outputs.
 - `MustInplace` requires exclusive linear use and permits destructive graph inputs.

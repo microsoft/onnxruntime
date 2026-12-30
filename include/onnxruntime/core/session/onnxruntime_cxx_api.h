@@ -3147,6 +3147,10 @@ struct KernelContext {
   UnownedValue GetOutput(size_t index, const int64_t* dim_values, size_t dim_count) const;
   UnownedValue GetOutput(size_t index, const std::vector<int64_t>& dims) const;
   UnownedValue GetPreallocatedOutput(size_t index) const;
+  ///< Wraps OrtEpApi::KernelContext_GetOpaqueInput. `type` must come from OrtEpApi::RegisterOpaqueDataType.
+  const void* GetOpaqueInput(size_t index, const OrtDataType* type) const;
+  ///< Wraps OrtEpApi::KernelContext_GetOpaqueOutput. `type` must come from OrtEpApi::RegisterOpaqueDataType.
+  void* GetOpaqueOutput(size_t index, const OrtDataType* type) const;
   void* GetGPUComputeStream() const;
   OrtSyncStream* GetSyncStream() const;
   Logger GetLogger() const;
