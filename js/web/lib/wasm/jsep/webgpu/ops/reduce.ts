@@ -153,8 +153,12 @@ const runReduceProgram = (
   reduceOp: ReduceOp,
 ): void => {
   const inputs = context.inputs;
+  // The kernel attributes have no cache key of their own. The axes and keepDims are constants in the shader, so they must
+  // be part of the cache key.
   const updatedAttributes: ReduceAttributes =
-    inputs.length === 1 ? attributes : createReduceAttributesFromInputs(inputs, attributes);
+    inputs.length === 1
+      ? createAttributeWithCacheKey({ ...attributes })
+      : createReduceAttributesFromInputs(inputs, attributes);
 
   context.compute(
     createReduceProgramInfo(
