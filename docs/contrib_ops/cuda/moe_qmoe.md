@@ -1190,9 +1190,11 @@ give the same bits (`test_nvfp4_fused_prefill_matches_grouped_gemm`), and no tac
 
 It runs when the grouped GEMM would run natively and `hidden_size` is a multiple of 2048 and `inter_size` a multiple of
 512 with the tile fitting into shared memory (2048/512 today), SwiGLU is interleaved with alpha 1, beta 0 and no limit,
-there are no expert biases, and the input is not bound at an element offset. `ORT_ENABLE_NVFP4_FUSED_PREFILL` is 1 by
-default on SM 12.0 and 0 on SM 12.1, where the kernel has not been measured; the debug route name is
-`nvfp4_fused_prefill`. Whole operator on an RTX 5090 (one Qwen4-35B-A3B layer, 256 experts, top-8, tuned grouped GEMM):
+there are no expert biases, and the input is not bound at an element offset. The provider must also have code of the
+kernels for the device, which the operator looks up before it takes this route: `sm_120a` code runs on SM 12.0 only,
+`sm_121a` code on SM 12.1 only, and `sm_120f` code on both. `ORT_ENABLE_NVFP4_FUSED_PREFILL` is 1 by default on SM 12.0
+and 0 on SM 12.1, where the kernel has not been measured; the debug route name is `nvfp4_fused_prefill`. Whole operator
+on an RTX 5090 (one Qwen4-35B-A3B layer, 256 experts, top-8, tuned grouped GEMM):
 
 | rows | 64 | 256 | 1024 | 4096 | 8192 |
 |---|---:|---:|---:|---:|---:|

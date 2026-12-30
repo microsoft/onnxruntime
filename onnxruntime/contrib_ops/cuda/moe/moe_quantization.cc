@@ -2274,8 +2274,8 @@ Status QMoE::ComputeInternal(OpKernelContext* context) const {
         is_aligned(input->DataRaw(), fused::kInputAlignment) &&
         is_aligned(nvfp4_fc1_weights) && is_aligned(nvfp4_fc2_weights) &&
         is_aligned(fp4_fc1_block_scales->DataRaw()) && is_aligned(fp4_fc2_block_scales->DataRaw()) &&
-        fused::IsSupported(sm_, moe_params.num_rows, moe_params.hidden_size, moe_params.inter_size,
-                           moe_params.num_experts, k_);
+        fused::CanLaunch(sm_, is_fp16_, moe_params.num_rows, moe_params.hidden_size, moe_params.inter_size,
+                         moe_params.num_experts, k_);
   }
 #endif
   // Offline-packed SM80 bytes cannot be consumed by the dense dequantization fallback.

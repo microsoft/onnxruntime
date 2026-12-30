@@ -13,40 +13,12 @@
 #include "contrib_ops/cuda/llm/common/global_access_sm120.cuh"
 #include "core/common/common.h"
 #include "core/providers/cuda/cuda_common.h"
+#include "core/providers/cuda/cuda_per_device_flag.h"
 
 namespace onnxruntime::llm::kernels::moe_nvfp4_prefill {
 namespace {
 
 using common::LoadGlobal32;
-
-constexpr int kTileRoutes = 64;    // routes per tile, the N side of the MMA
-constexpr int kUnitsPerWarp = 32;  // weight rows a warp computes at a time, the M side of the MMA
-constexpr int kStepValues = 64;    // K values per MMA
-constexpr int kBlockValues = 16;   // K values per NVFP4 block scale
-constexpr int kStageSteps = 4;     // K steps per weight load: 256 codes, one 128-byte line of a weight row
-constexpr int kStageValues = kStageSteps * kStepValues;
-constexpr int kLineBytes = 128;
-constexpr int kThreads = 256;
-constexpr int kWarps = kThreads / 32;
-
-constexpr int kMaxSharedMemoryBytes = 101376;  // the per-block limit of SM 12.0 and 12.1
-
-// Shared memory of a thread block: the quantized rows of its routes, the quantized activation (one K step of FC2 per 64
-// units) and a transpose buffer of one K step x 8 rows x 4 steps per warp.
-__host__ __device__ constexpr int RowScaleOffset(int hidden_size) { return kTileRoutes * hidden_size / 2; }
-__host__ __device__ constexpr int ActivationOffset(int hidden_size) {
-  return RowScaleOffset(hidden_size) + kTileRoutes * hidden_size / kBlockValues;
-}
-__host__ __device__ constexpr int ActivationScaleOffset(int hidden_size, int inter_size) {
-  return ActivationOffset(hidden_size) + kTileRoutes * inter_size / 2;
-}
-__host__ __device__ constexpr int TransposeOffset(int hidden_size, int inter_size) {
-  return ActivationScaleOffset(hidden_size, inter_size) + kTileRoutes * inter_size / kBlockValues;
-}
-constexpr int kTransposeBytes = 8 * kLineBytes;
-constexpr int SharedMemoryBytes(int hidden_size, int inter_size) {
-  return TransposeOffset(hidden_size, inter_size) + kWarps * kTransposeBytes;
-}
 
 struct Tile {
   int expert;
@@ -637,6 +609,15 @@ size_t QuantizedRowsBytes(int64_t num_rows, int64_t hidden_size) {
   return (bytes + 255) / 256 * 256;
 }
 
+// Whether the provider has code of the kernels that LaunchTyped<T> launches for the current device.
+template <typename T>
+bool HasImage() {
+  static onnxruntime::cuda::CudaPerDeviceFlag has_image;
+  return has_image.Get([](int) {
+    return onnxruntime::cuda::KernelImagesAtLeast(120, QuantizeRowsNvfp4Kernel<T>, PlanTilesKernel, ExpertTileKernel<T>);
+  });
+}
+
 template <typename T>
 void LaunchTyped(const Params& params, void* workspace, cudaStream_t stream) {
   uint8_t* quantized_rows = static_cast<uint8_t*>(workspace);
@@ -669,14 +650,10 @@ void LaunchTyped(const Params& params, void* workspace, cudaStream_t stream) {
 
 }  // namespace
 
-bool IsSupported(int sm, int64_t num_rows, int64_t hidden_size, int64_t inter_size, int64_t num_experts,
-                 int64_t top_k) {
-  constexpr int64_t kStagePairValues = 2 * kStageValues;  // block scales are loaded for two stages at a time
-  constexpr int64_t kMaxRoutes = 1 << 24;
-  return (sm == 120 || sm == 121) && num_rows > 0 && top_k > 0 && num_experts > 0 && num_experts <= 4096 &&
-         num_rows <= kMaxRoutes / top_k && hidden_size > 0 && hidden_size <= 8192 && hidden_size % (4 * kStagePairValues) == 0 &&
-         inter_size > 0 && inter_size <= 8192 && inter_size % kStagePairValues == 0 &&
-         SharedMemoryBytes(static_cast<int>(hidden_size), static_cast<int>(inter_size)) <= kMaxSharedMemoryBytes;
+bool CanLaunch(int sm, bool is_fp16, int64_t num_rows, int64_t hidden_size, int64_t inter_size, int64_t num_experts,
+               int64_t top_k) {
+  return IsSupported(sm, is_fp16 ? HasImage<half>() : HasImage<__nv_bfloat16>(), num_rows, hidden_size, inter_size,
+                     num_experts, top_k);
 }
 
 size_t GetWorkspaceSize(int64_t num_rows, int64_t hidden_size, int64_t num_experts, int64_t top_k) {
