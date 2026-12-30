@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <atomic>
+
 #include "core/providers/cuda/cuda_kernel.h"
 
 namespace onnxruntime {
@@ -23,6 +25,10 @@ class ShiftMixTransition final : public CudaKernel {
   int64_t block_length_;
   float epsilon_;
   bool weights_are_constant_{false};
+  // Set when a launch of the cluster kernel failed, for example on a stream that is limited to too few SMs for the
+  // cluster; cuBLAS is used from then on. A CUDA graph captures such a launch without an error and then cannot be
+  // instantiated, but a session runs the node at least once before it captures it.
+  mutable std::atomic<bool> cluster_failed_{false};
 };
 
 }  // namespace cuda

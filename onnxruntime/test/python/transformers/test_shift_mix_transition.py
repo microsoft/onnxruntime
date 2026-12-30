@@ -4,6 +4,11 @@
 # -------------------------------------------------------------------------
 """ShiftMixTransition on CUDA against a NumPy implementation of its schema."""
 
+import contextlib
+import ctypes
+import functools
+import re
+import sys
 import unittest
 
 import numpy as np
@@ -13,6 +18,51 @@ from test_gated_delta_net_mixer import _cuda_value, _cuda_value_to_numpy, _has_c
 import onnxruntime
 
 _EPSILON = 1e-6
+
+
+def _call_driver(name, *args):
+    driver = ctypes.CDLL("nvcuda.dll" if sys.platform == "win32" else "libcuda.so.1")
+    if not hasattr(driver, name):
+        raise unittest.SkipTest(f"The CUDA driver has no {name}")
+    status = getattr(driver, name)(*args)
+    if status == 801:  # CUDA_ERROR_NOT_SUPPORTED
+        raise unittest.SkipTest(f"The CUDA driver does not support {name} here")
+    if status != 0:
+        raise RuntimeError(f"{name} failed with CUDA error {status}")
+
+
+def _cuda_device():
+    device = ctypes.c_int()
+    _call_driver("cuInit", 0)
+    _call_driver("cuDeviceGet", ctypes.byref(device), 0)
+    return device
+
+
+@functools.cache
+def _has_cluster_kernel():
+    """Whether the device can run the cluster kernel. The provider under test has to be built for this device."""
+    major, minor = ctypes.c_int(), ctypes.c_int()
+    _call_driver("cuDeviceComputeCapability", ctypes.byref(major), ctypes.byref(minor), _cuda_device())
+    return major.value >= 9
+
+
+@contextlib.contextmanager
+def _stream_on_two_sms():
+    """A stream that is limited to two SMs, on which a cluster of four or eight blocks cannot be launched."""
+    device = _cuda_device()
+    sms, two_sms = (ctypes.c_uint64 * 18)(), (ctypes.c_uint64 * 18)()  # CUdevResource: 144 opaque bytes
+    groups, descriptor, context, stream = ctypes.c_uint(1), ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+    _call_driver("cuDeviceGetDevResource", device, sms, 1)  # CU_DEV_RESOURCE_TYPE_SM
+    # CU_DEV_SM_RESOURCE_SPLIT_IGNORE_SM_COSCHEDULING allows a partition too small for clusters.
+    _call_driver("cuDevSmResourceSplitByCount", two_sms, ctypes.byref(groups), sms, None, 1, 2)
+    _call_driver("cuDevResourceGenerateDesc", ctypes.byref(descriptor), two_sms, 1)
+    _call_driver("cuGreenCtxCreate", ctypes.byref(context), descriptor, device, 1)  # CU_GREEN_CTX_DEFAULT_STREAM
+    _call_driver("cuGreenCtxStreamCreate", ctypes.byref(stream), context, 1, 0)  # CU_STREAM_NON_BLOCKING
+    try:
+        yield str(stream.value)
+    finally:
+        _call_driver("cuStreamDestroy_v2", stream)
+        _call_driver("cuGreenCtxDestroy", context)
 
 
 def _shift(x, block):
@@ -45,9 +95,24 @@ def _reference(feeds, elem_type, block):
     return mix(normed, c[:, 0], c[:, 1]), residual, c[:, 2:]
 
 
+def _make_feeds(rng, elem_type, rows, hidden, groups, first=False, last=False):
+    def value(*shape, scale=1.0):
+        return _round((rng.standard_normal(shape) * scale).astype(np.float32), elem_type)
+
+    feeds = {"residual": value(rows, hidden), "norm_weight": value(hidden)}
+    if not first:
+        feeds["block_output"] = value(rows, hidden)
+        feeds["finish_mix"] = value(rows, 2, hidden)
+    if not last:
+        feeds["mix_weight"] = value(hidden, 4 * groups, scale=0.02)
+        feeds["base_mix"] = value(1, 1, 4, groups, hidden // groups)
+    return feeds
+
+
 @unittest.skipUnless(_has_cuda(), "CUDA execution provider is not available")
 class TestShiftMixTransition(unittest.TestCase):
-    def _run(self, feeds, elem_type, block, constant_weights):
+    def _session(self, feeds, elem_type, block, constant_weights, **provider_options):
+        """A session that casts the inputs and outputs of the operator from and to float32, and its feeds."""
         names = ["block_output", "finish_mix", "residual", "norm_weight", "mix_weight", "base_mix"]
         while names[-1] not in feeds:
             names.pop()
@@ -85,8 +150,44 @@ class TestShiftMixTransition(unittest.TestCase):
             graph, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]
         )
         model.ir_version = 10
-        session = onnxruntime.InferenceSession(model.SerializeToString(), providers=["CUDAExecutionProvider"])
+        options = onnxruntime.SessionOptions()
+        options.intra_op_num_threads = 1
+        session = onnxruntime.InferenceSession(
+            model.SerializeToString(), options, providers=[("CUDAExecutionProvider", provider_options)]
+        )
+        return session, run_feeds
+
+    def _run(self, *args, **kwargs):
+        session, run_feeds = self._session(*args, **kwargs)
         return session.run(None, run_feeds)
+
+    @contextlib.contextmanager
+    def _expect_projection(self, want):
+        """Checks which projection the operator reports: cluster, cuBLAS or None."""
+        used = set()
+
+        def record(_severity, _category, _logid, _location, message):
+            if match := re.fullmatch(r"ShiftMixTransition: using the (\w+) projection", message):
+                used.add(match[1])
+
+        onnxruntime.set_default_logger_callback(record, severity=0)
+        try:
+            yield
+        finally:
+            onnxruntime.set_default_logger_severity(2)
+            onnxruntime.set_default_logger_callback(None)
+        # The CUDA plugin EP keeps the log severity of the time it was registered, so it reports nothing here.
+        if not any(device.ep_name == "CUDAExecutionProvider" for device in onnxruntime.get_ep_devices()):
+            self.assertEqual(used, {want} if want else set())
+
+    def _check(self, got, want, elem_type):
+        np.testing.assert_array_equal(got[1], want[1], err_msg="residual_out")
+        # The products are rounded before they are added, so where they cancel a different rounding of the projection
+        # shows as one unit in the last place of the products.
+        ulp = 2.0**-7 if elem_type == TensorProto.BFLOAT16 else 2.0**-10
+        for index, name in enumerate(("output", "residual_out", "finish_mix_out")[: len(got)]):
+            atol = ulp * np.abs(want[index]).max()
+            np.testing.assert_allclose(got[index], want[index], rtol=0, atol=atol, err_msg=name)
 
     def test_matches_reference(self):
         rng = np.random.default_rng(0)
@@ -102,26 +203,39 @@ class TestShiftMixTransition(unittest.TestCase):
                 with self.subTest(
                     elem_type=elem_type, rows=rows, block=block, first=first, last=last, constant=constant
                 ):
+                    feeds = _make_feeds(rng, elem_type, rows, hidden, groups, first, last)
+                    # The cluster kernel takes up to 8 rows and constant weights.
+                    cluster = constant and rows <= 8 and _has_cluster_kernel()
+                    with self._expect_projection(None if last else "cluster" if cluster else "cuBLAS"):
+                        got = self._run(feeds, elem_type, block, constant)
+                    self._check(got, _reference(feeds, elem_type, block), elem_type)
 
-                    def value(*shape, scale=1.0, elem_type=elem_type):
-                        return _round((rng.standard_normal(shape) * scale).astype(np.float32), elem_type)
-
-                    feeds = {"residual": value(rows, hidden), "norm_weight": value(hidden)}
-                    if not first:
-                        feeds["block_output"] = value(rows, hidden)
-                        feeds["finish_mix"] = value(rows, 2, hidden)
-                    if not last:
-                        feeds["mix_weight"] = value(hidden, 4 * groups, scale=0.02)
-                        feeds["base_mix"] = value(1, 1, 4, groups, hidden // groups)
-                    got = self._run(feeds, elem_type, block, constant)
-                    want = _reference(feeds, elem_type, block)
-                    np.testing.assert_array_equal(got[1], want[1], err_msg="residual_out")
-                    # The products are rounded before they are added, so where they cancel a different rounding of the
-                    # projection shows as one unit in the last place of the products.
-                    ulp = 2.0**-7 if elem_type == TensorProto.BFLOAT16 else 2.0**-10
-                    for index, name in enumerate(("output", "residual_out", "finish_mix_out")[: len(got)]):
-                        atol = ulp * np.abs(want[index]).max()
-                        np.testing.assert_allclose(got[index], want[index], rtol=0, atol=atol, err_msg=name)
+    def test_cublas_projection_when_the_cluster_cannot_be_launched(self):
+        if not _has_cluster_kernel():
+            self.skipTest("The cluster projection needs an SM 9.0 device")
+        rng = np.random.default_rng(2)
+        with _stream_on_two_sms() as stream:
+            for elem_type in (TensorProto.BFLOAT16, TensorProto.FLOAT16):
+                with self.subTest(elem_type=elem_type):
+                    feeds = _make_feeds(rng, elem_type, 8, 2048, 32)
+                    want = _reference(feeds, elem_type, 8)
+                    session, run_feeds = self._session(
+                        feeds, elem_type, 8, True, user_compute_stream=stream, enable_cuda_graph="1"
+                    )
+                    binding = session.io_binding()
+                    inputs = {name: _cuda_value(value) for name, value in run_feeds.items()}
+                    for name, value in inputs.items():
+                        binding.bind_ortvalue_input(name, value)
+                    outputs = [_cuda_value(np.zeros_like(value)) for value in want]
+                    for output, value in zip(session.get_outputs(), outputs, strict=True):
+                        binding.bind_ortvalue_output(output.name, value)
+                    # This runs the model before it captures it. The launch fails in the first run; a captured launch
+                    # would only fail when the graph is instantiated.
+                    with self._expect_projection("cuBLAS"):
+                        session.run_with_iobinding(binding)
+                    got = [_cuda_value_to_numpy(value, like) for value, like in zip(outputs, want, strict=True)]
+                    self._check(got, want, elem_type)
+                    del binding, session
 
     def test_large_norm_weights(self):
         # The normalized row times these weights fits in bfloat16; the row times the weights would overflow float32.

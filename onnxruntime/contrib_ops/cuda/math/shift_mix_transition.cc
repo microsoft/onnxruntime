@@ -108,19 +108,23 @@ Status ShiftMixTransition<T>::ComputeInternal(OpKernelContext* context) const {
   if (mix_weight == nullptr) return Status::OK();
 
   const int columns = narrow<int>(4 * groups);
-  const int cluster = weights_are_constant_
-                          ? SmallMClusterGemvClusterSize(rows, columns, hidden, normed, data(mix_weight), projection)
-                          : 0;
-  if (cluster > 0) {
-    ORT_RETURN_IF_ERROR(
-        LaunchSmallMClusterGemv<CudaT>(stream, normed, data(mix_weight), projection, m, columns, h, cluster));
-  } else {
+  int cluster = weights_are_constant_ && !cluster_failed_.load(std::memory_order_relaxed)
+                    ? SmallMClusterGemvClusterSize(rows, columns, hidden, normed, data(mix_weight), projection)
+                    : 0;
+  if (cluster > 0 &&
+      !LaunchSmallMClusterGemv<CudaT>(stream, normed, data(mix_weight), projection, m, columns, h, cluster).IsOK()) {
+    static_cast<void>(cudaGetLastError());
+    cluster_failed_.store(true, std::memory_order_relaxed);
+    cluster = 0;
+  }
+  if (cluster == 0) {
     const CudaT one = onnxruntime::cuda::OrtToCudaType<T>::FromFloat(1.f);
     const CudaT zero = onnxruntime::cuda::OrtToCudaType<T>::FromFloat(0.f);
     CUBLAS_RETURN_IF_ERROR(cublasGemmHelper(GetCublasHandle(context), CUBLAS_OP_N, CUBLAS_OP_N, columns, m, h, &one,
                                             data(mix_weight), columns, normed, h, &zero, projection, columns,
                                             GetDeviceProp(), UseTF32()));
   }
+  LOGS_DEFAULT(VERBOSE) << "ShiftMixTransition: using the " << (cluster > 0 ? "cluster" : "cuBLAS") << " projection";
   return shift_mix::LaunchPrepare<CudaT>(stream, normed, projection, data(base_mix), mutable_data(output),
                                          mutable_data(finish_mix_out), m, h, narrow<int>(groups), block,
                                          weights_are_constant_);
