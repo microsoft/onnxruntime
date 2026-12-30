@@ -92,11 +92,15 @@ class GatedDeltaNetReg16ScanTest : public testing::Test {
     desc.head_size_v = g.dv;
     desc.io_type = gdn::IoType::kBFloat16;
     desc.bf16_precision = gdn::Bf16Precision::kBf16;
-    desc.preferred_engine = gdn::Engine::kChunkedSplit;
     desc.sm_major = device_.major;
     desc.sm_minor = device_.minor;
-    const gdn::Plan plan = gdn::SelectPlan(desc, device_.sharedMemPerBlockOptin);
-    ASSERT_EQ(plan.engine, gdn::Engine::kChunkedSplit);
+    // The launcher only needs the size of the workspace. SelectPlan would leave out devices that can run the scan, because
+    // the split kernels for the other precisions do not fit the shared memory of SM 8.6.
+    const uint32_t chunks = (g.total_tokens + gdn::reg16::kCK - 1) / gdn::reg16::kCK;
+    gdn::Plan plan{};
+    plan.engine = gdn::Engine::kChunkedSplit;
+    plan.workspace_bytes =
+        512 + chunks * (g.hq * sizeof(gdn::reg16::QkChunk) + g.hv * sizeof(gdn::reg16::Control));
 
     const auto query = UploadBf16(in.q);
     const auto key = UploadBf16(in.k);
@@ -124,7 +128,6 @@ class GatedDeltaNetReg16ScanTest : public testing::Test {
     ASSERT_TRUE(status.IsOK()) << status.ErrorMessage();
     CheckCuda(cudaStreamSynchronize(stream));
     CheckCuda(cudaMemcpyFromSymbol(counts, scan_path_counts, sizeof(counts)));
-    const uint32_t chunks = (g.total_tokens + gdn::reg16::kCK - 1) / gdn::reg16::kCK;
     EXPECT_EQ(counts[0] + counts[1], chunks * g.hv * kWarpsPerHead);
     EXPECT_EQ(counts[1], wide);
   }
