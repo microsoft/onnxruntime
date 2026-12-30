@@ -1298,6 +1298,25 @@ TEST(TransposeOpTest, DoTransposeFloat4E2M1) {
     EXPECT_EQ(output_bytes[i], expected_bytes[i]) << "byte " << i;
   }
 }
+
+TEST(TransposeOpTest, DoTransposeFloat4E2M1SingletonAxes) {
+  AllocatorPtr allocator = CPUAllocator::DefaultInstance();
+  // Moving only a size-1 axis keeps the element order, so the packed bytes are copied unchanged.
+  Tensor input(DataTypeImpl::GetType<Float4E2M1x2>(), TensorShape{1, 3, 1}, allocator);
+  Tensor output(DataTypeImpl::GetType<Float4E2M1x2>(), TensorShape{3, 1, 1}, allocator);
+  ASSERT_EQ(input.SizeInBytes(), 2u);
+  ASSERT_EQ(output.SizeInBytes(), 2u);
+  const std::array<uint8_t, 2> input_bytes{0x21, 0x03};
+  std::memcpy(input.MutableDataRaw(), input_bytes.data(), input_bytes.size());
+
+  const std::array<size_t, 3> perm{1, 0, 2};
+  ASSERT_STATUS_OK(TransposeBase::DoTranspose(perm, input, output));
+
+  const auto* output_bytes = static_cast<const uint8_t*>(output.DataRaw());
+  for (size_t i = 0; i < input_bytes.size(); ++i) {
+    EXPECT_EQ(output_bytes[i], input_bytes[i]) << "byte " << i;
+  }
+}
 #endif  // !defined(DISABLE_FLOAT4_TYPES)
 
 }  // namespace test
