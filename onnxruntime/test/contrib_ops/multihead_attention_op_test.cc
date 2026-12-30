@@ -865,6 +865,54 @@ TEST(MultiHeadAttentionTest, SharedCacheRejectsDistinctValueHeadSize) {
              {}, nullptr, &execution_providers);
 }
 
+TEST(MultiHeadAttentionTest, PastStateRejectsValueHeadSizeMismatch) {
+  struct TestCase {
+    int64_t qk_hidden_size;
+    int64_t v_hidden_size;
+    bool share_buffer;
+  };
+  // past_value is shaped with the Q/K head size, which does not match the value head size used for present_value.
+  const std::vector<TestCase> cases{{2, 1, true}, {2, 1, false}, {1, 2, false}};
+
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(::testing::Message() << "qk=" << test_case.qk_hidden_size << " v=" << test_case.v_hidden_size
+                                      << " share_buffer=" << test_case.share_buffer);
+    const int64_t qk = test_case.qk_hidden_size;
+    const int64_t v = test_case.v_hidden_size;
+    constexpr int64_t past_length = 3;
+
+    OpTester tester("MultiHeadAttention", 1, onnxruntime::kMSDomain);
+    tester.AddAttribute<int64_t>("num_heads", 1);
+
+    tester.AddInput<float>("query", {1, 2, qk}, std::vector<float>(static_cast<size_t>(2 * qk), 0.0f), true);
+    tester.AddInput<float>("key", {1, 2, qk}, std::vector<float>(static_cast<size_t>(2 * qk), 1.0f), true);
+    tester.AddInput<float>("value", {1, 2, v}, std::vector<float>(static_cast<size_t>(2 * v), 1.0f), true);
+    tester.AddOptionalInputEdge<float>();
+    tester.AddOptionalInputEdge<int32_t>();
+    tester.AddOptionalInputEdge<float>();
+    tester.AddInput<float>("past_key", {1, 1, past_length, qk},
+                           std::vector<float>(static_cast<size_t>(past_length * qk), 1.0f), true);
+    tester.AddInput<float>("past_value", {1, 1, past_length, qk},
+                           std::vector<float>(static_cast<size_t>(past_length * qk), 1.0f), true);
+    const int64_t present_length = test_case.share_buffer ? past_length : past_length + 2;
+    if (test_case.share_buffer) {
+      tester.AddInput<int32_t>("past_sequence_length", {1}, {0}, true);
+    }
+
+    tester.AddOutput<float>("output", {1, 2, v}, std::vector<float>(static_cast<size_t>(2 * v), 0.0f));
+    tester.AddOutput<float>("present_key", {1, 1, present_length, qk},
+                            std::vector<float>(static_cast<size_t>(present_length * qk)));
+    tester.AddOutput<float>("present_value", {1, 1, present_length, v},
+                            std::vector<float>(static_cast<size_t>(present_length * v)));
+
+    std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+    execution_providers.push_back(DefaultCpuExecutionProvider());
+    tester.Run(OpTester::ExpectResult::kExpectFailure,
+               "should be num_heads * head_size",
+               {}, nullptr, &execution_providers);
+  }
+}
+
 TEST(MultiHeadAttentionTest, SharedCacheRequiresPresentOutputs) {
   OpTester tester("MultiHeadAttention", 1, onnxruntime::kMSDomain);
   tester.AddAttribute<int64_t>("num_heads", 1);
