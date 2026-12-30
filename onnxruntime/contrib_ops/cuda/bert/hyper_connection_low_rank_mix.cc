@@ -381,7 +381,7 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
   if constexpr (std::is_same_v<T, BFloat16>) {
     if (enable_lazy_norm_ && aligned && aligned16(tensors.pre_output) && aligned16(tensors.post_gate) &&
         tensors.down_q8 != nullptr && tensors.up_q8 != nullptr &&
-        HyperConnectionLazyNormWeightsInRange(norm_scale_amax_, inject_column_squares_) &&
+        HyperConnectionLazyNormInRange(config, norm_scale_amax_, inject_column_squares_) &&
         CanUseHyperConnectionLazyNorm(device_prop, config)) {
       constexpr const char* kReceipt = "HyperConnectionLowRankMix: using the SM 9.0 lazy RMSNorm prefill kernels";
 #ifdef BUILD_CUDA_EP_AS_PLUGIN

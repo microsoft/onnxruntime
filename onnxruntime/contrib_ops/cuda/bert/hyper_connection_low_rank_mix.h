@@ -35,7 +35,7 @@ class HyperConnectionLowRankMix final : public onnxruntime::cuda::CudaKernel {
   // SM 9.0 prefill with the norm and the pre-mix fused into the down and up GEMMs. On by default.
   bool enable_lazy_norm_{true};
   // max|norm_scale| and the largest sum of squares of a column of a branch of inject_weight, measured by PrePack: the
-  // lazy pre-norm path needs them in range (HyperConnectionLazyNormWeightsInRange), so it stays off until both are.
+  // lazy pre-norm path needs them in range (HyperConnectionLazyNormInRange), so it stays off until both are.
   double norm_scale_amax_{std::numeric_limits<double>::infinity()};
   double inject_column_squares_{std::numeric_limits<double>::infinity()};
   // SM120+ prefill that also quantizes the normalized streams to INT8 (down GEMM, PreMix, injection). Opt-in.

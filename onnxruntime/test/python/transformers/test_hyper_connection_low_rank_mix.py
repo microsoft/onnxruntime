@@ -273,6 +273,18 @@ def hc8_dequantized(weight):
     return (q * scale).view(rows, cols)
 
 
+def fp64_terms(streams, weights, C, attrs):
+    """For hc8 weights and without rounding the activations: the branch terms of pre_output, their gate inputs, post_gate."""
+    w = {k: v.to(torch.bfloat16).float() for k, v in weights.items()}
+    down, up = (hc8_dequantized(w[k]).to(torch.bfloat16).double() for k in ("down_weight", "up_weight"))
+    s = streams.double().view(streams.shape[0], C, -1)
+    hn = s * torch.rsqrt(s.pow(2).mean(-1, keepdim=True) + attrs["epsilon"]) * w["norm_scale"].double().view(C, -1)
+    z = hn.flatten(1) @ down * attrs["silu_alpha"]
+    gate_input = ((z * torch.sigmoid(z)) @ up).view_as(hn)
+    post_gate = attrs["gate_mul"] * torch.sigmoid(hn.flatten(1) @ w["inject_weight"].double() / attrs["gate_div"])
+    return attrs["reduction_scale"] * hn * torch.sigmoid(gate_input), gate_input, post_gate
+
+
 class SessionCache:
     def __init__(self):
         self.sessions = {}
@@ -788,13 +800,7 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
                 model = build_model(TP.BFLOAT16, C, H, R, False, ATTRS, weights=weights).SerializeToString()
                 feeds = {"streams": streams.reshape(-1, C * H).numpy()}
 
-                down, up = (hc8_dequantized(weights[k].to(dtype).float()) for k in ("down_weight", "up_weight"))
-                s = streams.double()
-                hn = s * torch.rsqrt(s.pow(2).mean(-1, keepdim=True) + ATTRS["epsilon"])
-                hn *= weights["norm_scale"].view(C, H)
-                z = hn.view(-1, C * H) @ down.to(dtype).double() * ATTRS["silu_alpha"]
-                gate_input = ((z * torch.sigmoid(z)) @ up.to(dtype).double()).view(-1, C, H)
-                terms = ATTRS["reduction_scale"] * hn * torch.sigmoid(gate_input)
+                terms, gate_input, _ = fp64_terms(streams, weights, C, ATTRS)
                 bound = 2.0**-7 * (terms.abs() * (3.0 + gate_input.abs())).sum(1)
                 for path, outputs in (
                     ("lazy", self._run_lazy_norm(lazy_norm_session(model, None, None), feeds)),
@@ -892,6 +898,46 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
         actual = self._run_lazy_norm(lazy_norm_session(serialized, None, None), feeds, expected=False)
         for a, e in zip(actual, lazy_norm_session(serialized, "0", None).run(None, feeds), strict=True):
             np.testing.assert_array_equal(a, e)
+
+    @unittest.skipUnless(has_lazy_norm_support(), "the lazy pre-norm prefill needs compute capability 9.0")
+    def test_hc8_lazy_norm_underflowing_weights(self):
+        """norm_scale * weight = 2^-134 vanishes in BF16, and a tiny gate_div or a huge silu_alpha would amplify the loss.
+
+        The lazy path therefore has a limit for both. Beyond, just outside and at the limit both paths must match FP64.
+        """
+        if not provider_has_lazy_norm_kernels():
+            self.skipTest("the CUDA provider was built without the SM 9.0 lazy pre-norm kernels")
+        C, H, R = 4, 2048, 256
+        rtol, _ = tolerances(TP.BFLOAT16)
+        streams = (2.0 ** (torch.arange(1024) % 32))[:, None].repeat(1, C * H)  # normalized to ones
+        even = torch.arange(C * H) % 2 == 0
+        weights = {
+            "down_weight": torch.full((C * H, R), 2.0**-7),
+            "up_weight": torch.full((R, C * H), 2.0**-7),
+            "inject_weight": torch.full((C * H, C), 2.0**-54),
+        }
+        below, above = (float(np.nextafter(np.float32(v), np.float32(to))) for v, to in ((2.0**-40, 0), (2.0**8, 1e9)))
+        # norm_scale of the even and of the odd features, whose products always vanish. Without the loss, all products
+        # together give inject / gate_div = 0.5 or 1 in the first three cases and down * silu_alpha = 1 in the others.
+        cases = (
+            ("tiny_gate_div", 2.0**-80, 2.0**-80, {"gate_div": 2.0**-120}, False),
+            ("gate_div_below_limit", 4.0, 2.0**-80, {"gate_div": below}, False),
+            ("gate_div_at_limit", 4.0, 2.0**-80, {"gate_div": 2.0**-40}, True),
+            ("huge_silu_alpha", 2.0**-127, 2.0**-127, {"silu_alpha": 2.0**121, "reduction_scale": 2.0**125}, False),
+            ("silu_alpha_above_limit", 2.0**-13, 2.0**-127, {"silu_alpha": above, "reduction_scale": 2.0**11}, False),
+            ("silu_alpha_at_limit", 2.0**-13, 2.0**-127, {"silu_alpha": 2.0**8, "reduction_scale": 2.0**11}, True),
+        )
+        for name, scale_even, scale_odd, overrides, expected in cases:
+            with self.subTest(name=name):
+                attrs = {**ATTRS, **overrides}
+                weights["norm_scale"] = torch.where(even, scale_even, scale_odd)
+                model = build_model(TP.BFLOAT16, C, H, R, False, attrs, weights=weights).SerializeToString()
+                terms, _, post_gate = fp64_terms(streams, weights, C, attrs)
+                for lazy_norm, lazy in ((None, expected), ("0", False)):
+                    session = lazy_norm_session(model, lazy_norm, None)
+                    outputs = self._run_lazy_norm(session, {"streams": streams.numpy()}, expected=lazy)
+                    np.testing.assert_allclose(outputs[0], terms.sum(1).numpy(), rtol=rtol)
+                    np.testing.assert_allclose(outputs[1], post_gate.numpy(), rtol=rtol)
 
     @unittest.skipUnless(has_lazy_norm_support(), "the lazy pre-norm prefill needs compute capability 9.0")
     def test_hc8_lazy_norm_premix_scales_in_order(self):

@@ -7,10 +7,11 @@
 //   (stream * inv_rms * norm_scale) @ down = inv_rms * (stream @ (norm_scale * down)).
 // The down kernel therefore multiplies the streams as they are, adds up their squares while the tensor cores run, and
 // scales each branch's product once at the end. The column-wise norm_scale is folded into the weights: rounded to BF16
-// for the hc8 down weights, and as two BF16 numbers that hold all bits of the product for the inject weights. The raw
-// products must stay in the FP32 range, which the operator checks on its constant weights
-// (HyperConnectionLazyNormWeightsInRange), except those of a row whose squares overflow: it is normalized to zeros. The
-// up kernel recomputes the normalized streams it needs for the pre-mix from the streams and the stored inv_rms.
+// for the hc8 down weights, and as two BF16 numbers that hold all bits of the product, down to 2^-133, for the inject
+// weights. The operator takes the path only if the raw products stay in the FP32 range, except those of a row whose
+// squares overflow, which is normalized to zeros, and if what the folded weights and the raw products lose to underflow
+// cannot show in a gate (HyperConnectionLazyNormInRange). The up kernel recomputes the normalized streams it needs for
+// the pre-mix from the streams and the stored inv_rms.
 // Compared with the cuBLAS path this removes two intermediates of [rows, 4 * 2048] (134 MB each for 8192 rows).
 //
 //   HcLazyImagesKernel   hc8 weights -> WGMMA operands
@@ -195,7 +196,7 @@ __global__ void __launch_bounds__(256)
         make_uint4(out[0], out[1], out[2], out[3]);
     if (col == 0) {
       // The product of two BF16 numbers has 16 significant bits: columns 4 ... 7 hold what rounding columns 0 ... 3 to
-      // BF16 drops, and the combine kernel adds the two halves.
+      // BF16 drops, and the combine kernel adds the two halves. Products from 2^-118 on lose nothing.
       const uint2 u = *reinterpret_cast<const uint2*>(inject + k * kBranches);
       const float p[4] = {Lo(u.x) * w, Hi(u.x) * w, Lo(u.y) * w, Hi(u.y) * w};
       float hi[4];
@@ -654,10 +655,8 @@ bool PrepareKernels() {
 }  // namespace
 
 bool CanUseHyperConnectionLazyNorm(const cudaDeviceProp& device_prop, const HyperConnectionLowRankMixConfig& config) {
-  // Without an epsilon, squares that underflow to zero would make inv_rms infinite, which does not commute with a sum.
   return device_prop.major == 9 && device_prop.minor == 0 && config.branches == kBranches &&
          config.hidden == kHidden && config.rank == kRank && config.rows >= kHyperConnectionLazyNormMinRows &&
-         config.epsilon > 0.0f &&
          (config.rows + 255) / 256 <= device_prop.maxGridSize[1] &&
          std::max(sizeof(DownShared), sizeof(UpShared)) <= device_prop.sharedMemPerBlockOptin && PrepareKernels();
 }
