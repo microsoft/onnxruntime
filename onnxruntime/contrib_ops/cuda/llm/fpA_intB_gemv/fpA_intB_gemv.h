@@ -290,7 +290,8 @@ bool OverlapAvailable();
 
 bool is_supported(int device_arch, int kernel_arch, KernelType kernel_type);
 
-// FP16/BF16 × symmetric INT4 with group size 32 and SM80-interleaved weights.
+// FP16/BF16 × symmetric INT4 with group size 32 and SM80-interleaved weights. The BF16 kernel overlaps the previous one
+// only for up to 16 rows and if its blocks fit on the device at once.
 bool LaunchFp16Int4ShortGemm(const Params& params, cudaStream_t stream, int max_m = 16);
 bool LaunchBf16Int4ShortGemm(Params& params, cudaStream_t stream, int max_m = 16);
 // BF16 / FP16 x symmetric INT4, group size 32, SM80-interleaved weights, 1..16 rows: tensor-core GEMV with deep load
