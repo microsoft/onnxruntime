@@ -510,6 +510,48 @@ TEST_F(GraphTransformationTests, ConstantSharingSkipsSubgraphCapturedExternalCon
 }
 #endif  // !defined(__EMSCRIPTEN__)
 
+TEST_F(GraphTransformationTests, ConstantFoldingRestoresSiblingShapeValuesInOneStep) {
+  Model model("sibling_shape_values", false, ModelMetaData(), PathString(),
+              IOnnxRuntimeOpSchemaRegistryList(), {{kOnnxDomain, 23}}, {}, *logger_);
+  Graph& graph = model.MainGraph();
+  ModelTestBuilder builder(graph);
+  auto* x = builder.MakeSymbolicInput<float>({std::string("batch"), int64_t{4}});
+  auto* data = builder.MakeInput<float>({{2, 2}});
+  auto* index = builder.Make1DInitializer<int32_t>({0});
+  auto* sliced_shape = builder.MakeIntermediate();
+  auto* indices = builder.MakeIntermediate();
+  auto* target = builder.MakeIntermediate();
+  auto* reshaped = builder.MakeIntermediate();
+  auto* output = builder.MakeOutput();
+
+  // Cast is visited first. The symbolic batch prevents folding Shape directly, but
+  // data propagation can recover [4] from the slice for Gather after Cast folds.
+  builder.AddNode("Shape", {x}, {sliced_shape}).AddAttribute("start", int64_t{1});
+  builder.AddNode("Cast", {index}, {indices}).AddAttribute("to", int64_t{TensorProto_DataType_INT64});
+  builder.AddNode("Gather", {sliced_shape, indices}, {target});
+  builder.AddNode("Reshape", {data, target}, {reshaped});
+  builder.AddNode("Shape", {reshaped}, {output});
+  builder.SetGraphOutputs();
+  ASSERT_STATUS_OK(graph.Resolve());
+  ASSERT_FALSE(sliced_shape->GetInferredShapeValues().has_value());
+
+  const ConfigOptions config_options;
+  CPUExecutionProvider cpu_ep(CPUExecutionProviderInfo{});
+  GraphTransformerManager mgr{1};
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<ConstantFolding>(cpu_ep, /*skip_dequantize_linear=*/false, config_options),
+      TransformerLevel::Level1));
+  ASSERT_STATUS_OK(mgr.ApplyTransformers(graph, TransformerLevel::Level1, *logger_));
+
+  const TensorProto* folded = nullptr;
+  ASSERT_TRUE(graph.GetInitializedTensor(output->Name(), folded));
+  ASSERT_EQ(folded->dims_size(), 1);
+  EXPECT_EQ(folded->dims(0), 1);
+  Initializer result{graph, *folded, graph.ModelPath()};
+  ASSERT_EQ(result.size(), 1);
+  EXPECT_EQ(result.data<int64_t>()[0], 4);
+}
+
 // Verify that ConstantFolding's targeted dirty-cone shape inference propagates dirtiness through
 // nested control-flow nodes (outer dynamic If containing an inner constant-condition If whose
 // inlining folds a constant shape) so a downstream Shape node in the parent graph still runs
@@ -800,14 +842,6 @@ TEST_F(GraphTransformationTests, ConstantFoldingTargetedShapeInferenceThroughNes
       add_i64_init(br, (prefix + "_o1").c_str(), {offset, 0});
       add_i64_init(br, (prefix + "_o2").c_str(), {0, offset});
 
-      // Independent constant Add that folds first inside the branch.
-      auto* br_const_add = br->add_node();
-      br_const_add->set_op_type("Add");
-      br_const_add->set_name(prefix + "_const_add");
-      br_const_add->add_input(prefix + "_o1");
-      br_const_add->add_input(prefix + "_o2");
-      br_const_add->add_output(prefix + "_bias");
-
       auto* br_reshape = br->add_node();
       br_reshape->set_op_type("Reshape");
       br_reshape->set_name(prefix + "_reshape");
@@ -820,6 +854,15 @@ TEST_F(GraphTransformationTests, ConstantFoldingTargetedShapeInferenceThroughNes
       br_shape->set_name(prefix + "_shape");
       br_shape->add_input(prefix + "_reshaped");
       br_shape->add_output(prefix + "_shp");
+
+      // Reverse DFS visits the higher-index predecessor of the final Add first,
+      // so this independent Add folds before the captured target reaches Reshape.
+      auto* br_const_add = br->add_node();
+      br_const_add->set_op_type("Add");
+      br_const_add->set_name(prefix + "_const_add");
+      br_const_add->add_input(prefix + "_o1");
+      br_const_add->add_input(prefix + "_o2");
+      br_const_add->add_output(prefix + "_bias");
 
       auto* br_final_add = br->add_node();
       br_final_add->set_op_type("Add");
@@ -856,6 +899,15 @@ TEST_F(GraphTransformationTests, ConstantFoldingTargetedShapeInferenceThroughNes
     std::shared_ptr<Model> b_model;
     ASSERT_STATUS_OK(Model::Load(std::move(branch_proto), b_model, nullptr, *logger_));
     Graph& bg = b_model->MainGraph();
+
+    const Node* dynamic_if = bg.GetProducerNode("Y");
+    ASSERT_NE(dynamic_if, nullptr);
+    for (const auto& [attr_name, branch] : dynamic_if->GetAttributeNameToSubgraphMap()) {
+      const GraphViewer viewer(*branch);
+      const auto& order = viewer.GetNodesInTopologicalOrder();
+      ASSERT_FALSE(order.empty());
+      ASSERT_EQ(branch->GetNode(order.front())->OpType(), "Add") << attr_name;
+    }
 
     GraphTransformerManager one_step_mgr{1};
     ASSERT_STATUS_OK(one_step_mgr.Register(

@@ -406,10 +406,9 @@ Status ConstantFolding::ApplyImplInternal(Graph& graph,
                                           int graph_level,
                                           const logging::Logger& logger,
                                           const InlinedHashSet<std::string_view>& dirty_outer_arg_names) const {
-  // Track which NodeArgs have been newly folded to constants or had their shapes updated by
-  // downstream re-inference, so we only re-run UpdateShapeInference on nodes within the dirty
-  // cone instead of every remaining node in the graph. If an `If` node is inlined, fall back to
-  // full re-inference because inlining introduces new nodes/edges outside the original topo order.
+  // Track folded constants, updated shapes and restored shape values to limit downstream
+  // re-inference. Inlining an If requires full re-inference because it introduces nodes
+  // and edges outside the original topological order.
   bool force_update_all_shapes = false;
   InlinedHashSet<const NodeArg*> updated_node_args;
   // Seed the dirty cone with any outer-scope values that were folded or re-inferred in an
@@ -496,11 +495,15 @@ Status ConstantFolding::ApplyImplInternal(Graph& graph,
           }
         }
       }
-      if (needs_shape_update) {
+      // Resolve clears temporary shape values. Shape can regenerate them from unchanged
+      // input metadata (e.g., a concrete slice of a symbolic shape). Propagate any restored
+      // values so they reach consumers of a separately folded input in this pass.
+      if (needs_shape_update || node->OpType() == "Shape") {
         ORT_RETURN_IF_ERROR(graph.UpdateShapeInference(*node));
         if (!force_update_all_shapes) {
           for (const NodeArg* output_def : node->OutputDefs()) {
-            if (output_def != nullptr && output_def->Exists()) {
+            if (output_def != nullptr && output_def->Exists() &&
+                (needs_shape_update || output_def->GetInferredShapeValues().has_value())) {
               updated_node_args.insert(output_def);
             }
           }
