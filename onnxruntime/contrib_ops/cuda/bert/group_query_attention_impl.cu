@@ -33,6 +33,7 @@ limitations under the License.
 #include "core/common/safeint.h"
 #include "contrib_ops/cpu/utils/debug_macros.h"
 #include "contrib_ops/cuda/bert/add_bias_transpose.h"
+#include "contrib_ops/cuda/bert/group_query_attention_workspace.h"
 #include "contrib_ops/cuda/bert/attention_impl.h"
 #include "contrib_ops/cuda/bert/attention_softmax.h"
 #include "contrib_ops/cuda/bert/bert_padding.h"
@@ -41,7 +42,6 @@ limitations under the License.
 #include "contrib_ops/cuda/bert/flash_attention/flash_api.h"
 #include "contrib_ops/cuda/bert/unfused_attention.h"
 #include "contrib_ops/cuda/bert/group_query_attention_impl.h"
-#include "contrib_ops/cuda/bert/group_query_attention_workspace.h"
 #include "contrib_ops/cpu/bert/attention_common.h"
 #include "contrib_ops/cuda/bert/group_query_attention_qkv.cuh"
 #include "contrib_ops/cuda/bert/group_query_attention_qdq.cuh"
@@ -171,7 +171,17 @@ Status CopyPastToPresent(cudaStream_t stream, const GroupQueryAttentionParameter
     if (past == present) {
       return Status::OK();
     }
-    ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemsetAsync(present, 0, SafeInt<size_t>(dst_pitch) * height, stream)));
+    // When past is absent and UnpackRoPEAppend will overwrite every row [0, sequence_length)
+    // (explicitly zeroing legacy right-padded rows), skip the redundant full-buffer memset.
+    const bool full_overwrite =
+        parameters.is_first_prompt &&
+        past == nullptr &&
+        data.query_seqlens == nullptr &&
+        parameters.kv_sequence_length == parameters.sequence_length &&
+        parameters.seqlen_present_kv_cache == parameters.sequence_length;
+    if (!full_overwrite) {
+      ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemsetAsync(present, 0, SafeInt<size_t>(dst_pitch) * height, stream)));
+    }
     if (past != nullptr && src_pitch > 0) {
       ORT_RETURN_IF_ERROR(CUDA_CALL(cudaMemcpy2DAsync(present, dst_pitch, past, src_pitch,
                                                       std::min(src_pitch, dst_pitch), height,
@@ -1196,6 +1206,8 @@ Status FlashDecoding(
   DUMP_PRINTF("[FlashDecoding] key=%p, value=%p, present_key=%p, present_value=%p, seqlens_k=%p, is_packed_qkv=%d",
               key, value, present_key, present_value, seqlens_k, static_cast<int>(parameters.is_packed_qkv));
 
+  const int local_window_size = parameters.local_window_size > 0 ? parameters.local_window_size - 1 : -1;
+
   ORT_RETURN_IF_ERROR(onnxruntime::flash::mha_fwd_kvcache(
       device_prop, stream, query, present_key, present_value, key, value, data.output,
       reinterpret_cast<void*>(data.softmax_lse), seqlens_k, cos_cache, sin_cache,
@@ -1204,8 +1216,8 @@ Status FlashDecoding(
       parameters.seqlen_present_kv_cache, kv_sequence_length, parameters.rotary_dim,
       scale, parameters.softcap, is_causal, is_bf16, parameters.use_smooth_softmax, past_bsnh, parameters.num_splits,
       reinterpret_cast<void*>(data.softmax_lse_accum), reinterpret_cast<void*>(data.out_accum),
-      parameters.local_window_size - 1, parameters.rotary_interleaved, parameters.is_packed_qkv,
-      0, 1));
+      local_window_size, parameters.rotary_interleaved, parameters.is_packed_qkv,
+      0, 1, /*seqused_q=*/nullptr, data.use_grouped_flash_decode));
 
   return Status::OK();
 }
@@ -1262,6 +1274,8 @@ Status FlashAttention(
   // After PrepareQKV, the input for flash attention is no longer packed.
   constexpr bool is_packed_qkv_for_flash = false;
 
+  const int local_window_size = parameters.local_window_size > 0 ? parameters.local_window_size - 1 : -1;
+
   ORT_RETURN_IF_ERROR(onnxruntime::flash::mha_fwd_kvcache(
       device_prop, stream, query, present_key, present_value,
       kernel_new_k, kernel_new_v,
@@ -1273,8 +1287,9 @@ Status FlashAttention(
       scale, parameters.softcap, is_causal, is_bf16,
       parameters.use_smooth_softmax, past_bsnh, parameters.num_splits,
       reinterpret_cast<void*>(data.softmax_lse_accum),
-      reinterpret_cast<void*>(data.out_accum), parameters.local_window_size - 1,
-      parameters.rotary_interleaved, is_packed_qkv_for_flash, 0, 1, data.query_seqlens));
+      reinterpret_cast<void*>(data.out_accum), local_window_size,
+      parameters.rotary_interleaved, is_packed_qkv_for_flash, 0, 1, data.query_seqlens,
+      data.use_grouped_flash_decode));
 
   DUMP_TENSOR("Total Seq Lens", data.total_seq_lens, batch_size, 1);
   DUMP_TENSOR("Past Seq Lens", data.past_seq_lens, batch_size, 1);
@@ -1387,7 +1402,7 @@ Status DequantizeFlashAttentionFallback(
       scale, parameters.softcap, is_causal, is_bf16, parameters.use_smooth_softmax, is_bsnh, parameters.num_splits,
       reinterpret_cast<void*>(data.softmax_lse_accum), reinterpret_cast<void*>(data.out_accum),
       local_window_size, parameters.rotary_interleaved, false,
-      0, 1, data.query_seqlens));
+      0, 1, data.query_seqlens, data.use_grouped_flash_decode));
 
   return Status::OK();
 }
