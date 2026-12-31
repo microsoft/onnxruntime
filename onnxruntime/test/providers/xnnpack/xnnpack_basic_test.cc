@@ -277,8 +277,10 @@ TEST(XnnpackEP, TestAddEpUsingPublicApi) {
 static void RunModelTest(
     const GetQDQTestCaseFn& build_test_case,
     const char* test_description,
-    const EPVerificationParams& params = EPVerificationParams()) {
-  onnxruntime::Model model(test_description, false, DefaultLoggingManager().DefaultLogger());
+    const EPVerificationParams& params = EPVerificationParams(),
+    const std::unordered_map<std::string, int>& domain_to_version = {}) {
+  onnxruntime::Model model(test_description, false, ModelMetaData(), PathString(), IOnnxRuntimeOpSchemaRegistryList(),
+                           domain_to_version, {}, DefaultLoggingManager().DefaultLogger());
   Graph& graph = model.MainGraph();
   ModelTestBuilder helper(graph);
   build_test_case(helper);
@@ -528,6 +530,53 @@ TEST(XnnpackEP, TestQDQSoftMax_axisLast) {  // error: Expected equality of these
                    0 /* output_zp */),
                "xnnpack_qdq_test_graph_softmax",
                {ExpectedEPNodeAssignment::All});
+}
+
+TEST(XnnpackEP, TestSoftMax_Opset12_UnknownDim) {
+  onnxruntime::Model model(
+      "xnnpack_test_graph_softmax_opset12_unknown_dim", false, ModelMetaData(), PathString(),
+      IOnnxRuntimeOpSchemaRegistryList(), {{kOnnxDomain, 12}}, {}, DefaultLoggingManager().DefaultLogger());
+  Graph& graph = model.MainGraph();
+  ModelTestBuilder helper(graph);
+
+  const std::vector<int64_t> concrete_shape = {1, 2, 3, 5};
+  const std::optional<std::vector<int64_t>> symbolic_shape = std::vector<int64_t>{1, 2, -1, 5};
+  auto* input_arg = helper.MakeInput<float>(symbolic_shape);
+  auto* output_arg = helper.MakeOutput();
+
+  Node& softmax_node = helper.AddNode("Softmax", {input_arg}, {output_arg});
+  softmax_node.AddAttribute("axis", static_cast<int64_t>(1));
+  helper.SetGraphOutputs();
+  ASSERT_STATUS_OK(graph.Resolve());
+
+  RandomValueGenerator generator;
+  std::vector<float> input_data = generator.Uniform<float>(concrete_shape, -10.f, 10.f);
+  OrtValue ml_value;
+  CreateMLValue<float>(concrete_shape, input_data.data(), OrtMemoryInfo(), &ml_value);
+  NameMLValMap feeds;
+  feeds.insert(std::make_pair(input_arg->Name(), ml_value));
+
+  std::string model_data;
+  model.ToProto().SerializeToString(&model_data);
+  const auto model_data_span = AsByteSpan(model_data.data(), model_data.size());
+  RunAndVerifyOutputsWithEP(model_data_span, "XnnpackEP.TestSoftMax_Opset12_UnknownDim",
+                            DefaultXnnpackExecutionProvider(),
+                            feeds, {ExpectedEPNodeAssignment::None});
+}
+
+// A negative axis has to be resolved before the dimensions from the axis on are checked.
+TEST(XnnpackEP, TestSoftMax_Opset12_NegativeAxis) {
+  for (const int64_t axis : {-1, -2, -3}) {
+    SCOPED_TRACE(axis);
+    auto modelCreator = [axis](ModelTestBuilder& builder) {
+      auto* input_arg = builder.MakeInput<float>({2, 3, 5}, -10.f, 10.f);
+      auto* output_arg = builder.MakeOutput();
+      Node& softmax_node = builder.AddNode("Softmax", {input_arg}, {output_arg});
+      softmax_node.AddAttribute("axis", axis);
+    };
+    RunModelTest(modelCreator, "xnnpack_test_graph_softmax_opset12_negative_axis",
+                 {ExpectedEPNodeAssignment::All}, {{kOnnxDomain, 12}});
+  }
 }
 
 TEST(XnnpackEP, TestConvTranspose) {
