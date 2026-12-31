@@ -53,11 +53,11 @@ struct alignas(256) QkChunk {
 // relative prefix exp(G_i - G_0) before restoring the normalization, so a large state that the chunk decays into range
 // cannot overflow and a small decayed state does not round to zero in BF16.
 struct alignas(256) Control {
-  float solve[kCK * kCK];  // (I + L)^-1 diag(beta) in TF32 MMA A-fragment order
+  float solve[kCK * kCK];  // (I + L)^-1 diag(beta) in TF32 MMA A-fragment order; the zeros above the diagonal are exact
   float mqk[kCK * kCK];    // decayed inclusive lower Q K^T in TF32 MMA A-fragment order
-  float prefix[kCK];       // exp(G_i - G_0)
+  float prefix[kCK];       // exp(G_i - G_0), or NaN if row i of solve is not finite
   float suffix[kCK];       // exp(G_last - G_i)
-  float head[4];           // [0] = exp(G_0), [1] = the sum of |solve| over all of its elements; others zero
+  float head[4];           // [0] = exp(G_0), [1] = the sum of |solve| over all elements, never NaN; others zero
   uint32_t pad[28];
 };
 
@@ -115,6 +115,13 @@ __device__ __forceinline__ float FastEx2(float x) {
 
 // 2^n, which has to be a normal number.
 __device__ __forceinline__ float Exp2(int n) { return __int_as_float((n + 127) << 23); }
+
+// The smaller value, or NaN if one of them is NaN, where fminf returns the other one.
+__device__ __forceinline__ float MinOrNan(float x, float y) {
+  float r;
+  asm("min.NaN.f32 %0, %1, %2;" : "=f"(r) : "f"(x), "f"(y));
+  return r;
+}
 
 __device__ __forceinline__ uint32_t PackBf16x2(float lo, float hi) {
   uint32_t out;
@@ -247,13 +254,28 @@ __device__ __forceinline__ void AbsRowSums(float (&sums)[2], const float* m, int
   }
 }
 
+// Sets the flags of all rows behind a flagged one in the same column. flag is in MMA accumulator layout, like d below.
+__device__ __forceinline__ void FlagLaterRows(bool (&flag)[4], int lane) {
+  const uint32_t column_lanes = 0x11111111u << (lane & 3);
+  const uint32_t up_to_lane = 0xffffffffu >> (31 - lane);
+#pragma unroll
+  for (int c = 0; c < 2; ++c) {
+    const uint32_t rows0to7 = __ballot_sync(0xffffffffu, flag[c]) & column_lanes;
+    const uint32_t rows8to15 = __ballot_sync(0xffffffffu, flag[c + 2]) & column_lanes;
+    flag[c] = (rows0to7 & up_to_lane) != 0;
+    flag[c + 2] = rows0to7 != 0 || (rows8to15 & up_to_lane) != 0;
+  }
+}
+
 // One chunk of the scan for the warp that owns 8 value columns of the state st. ScanDeltas computes the unscaled outputs
 // and the value deltas d of the transitions, and ScanUpdateState then advances the state. They are separate because the
-// split scan is about 10% slower if it stores its outputs after both. out and d are in MMA accumulator layout: the rows
+// split scan is about 3% faster if it stores its outputs in between. out and d are in MMA accumulator layout: the rows
 // (lane >> 2) and (lane >> 2) + 8 of the column pair at col, which is 8 * w + 2 * (lane & 3) for the w-th warp of the stage.
+// With kSpecial = false, ScanDeltas returns false if the chunk needs FP64 or has a NaN or an infinity. The caller then
+// starts it again with kSpecial = true. Such chunks are rare, and their code would take registers from the common path.
 // Trace is void except in the kernel tests, where the warp calls Trace::Record(wide).
-template <int kDV, typename Trace = void>
-__device__ __forceinline__ void ScanDeltas(float (&st)[kS / 16][4], const ScanStage<kDV>& stage, int col, int lane,
+template <bool kSpecial, int kDV, typename Trace = void, typename State>
+__device__ __forceinline__ bool ScanDeltas(const State& st, const ScanStage<kDV>& stage, int col, int lane,
                                            float (&out)[4], float (&d)[4]) {
   constexpr int kMT = kS / 16;  // 8 key tiles of 16
   const __nv_bfloat16* q_tile = stage.qk.q;
@@ -301,8 +323,9 @@ __device__ __forceinline__ void ScanDeltas(float (&st)[kS / 16][4], const ScanSt
     float scaled[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      scaled[j] = st[m][j] * pack_a * pack_b;
-      smallest = min(smallest, __float_as_uint(fabsf(st[m][j])) - 1);
+      const float x = st[m][j];
+      scaled[j] = x * pack_a * pack_b;
+      smallest = min(smallest, __float_as_uint(fabsf(x)) - 1);
     }
     const uint32_t b0 = MovmatrixTrans(PackBf16x2(scaled[0], scaled[1]));
     const uint32_t b1 = MovmatrixTrans(PackBf16x2(scaled[2], scaled[3]));
@@ -316,17 +339,31 @@ __device__ __forceinline__ void ScanDeltas(float (&st)[kS / 16][4], const ScanSt
   const float2 v1p = __bfloat1622float2(
       *reinterpret_cast<const __nv_bfloat162*>(stage.value + ValueIndex<kDV>(g + 8, col)));
   const float values[4] = {v0p.x, v0p.y, v1p.x, v1p.y};
+  // From the first row on whose value or prediction is NaN or infinite, the deltas and outputs of a column are NaN, as
+  // in the recurrence. The prefix is NaN where the key, decay or beta of the token make the solve NaN. A query affects
+  // only the output of its token. A caller may keep the rows before that one, so they must be the same as without it:
+  // they are computed as if the chunk ended there.
+  bool lost[4] = {};
+  if constexpr (kSpecial) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      lost[j] = !isfinite(values[j]) || !isfinite(pred[j]) || !isfinite(ctl.prefix[g + (j >= 2 ? 8 : 0)]);
+    }
+    FlagLaterRows(lost, lane);
+  }
   float r[4];
   bool needs_wide = loses_range && head_decay != 0.0f;
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     const float prefix = ctl.prefix[g + (j >= 2 ? 8 : 0)];
     // A large restoration exponent can make a flushed MMA result significant.
-    needs_wide |= prefix != 0.0f && head_decay != 0.0f && unpack_exp > 32 &&
-                  (fabsf(pred[j]) < 0x1p-126f || fabsf(hist[j]) < 0x1p-126f);
-    r[j] = values[j] - unpack(prefix * pred[j]);
+    const bool flushes = prefix != 0.0f && head_decay != 0.0f && unpack_exp > 32;
+    r[j] = lost[j] ? 0.0f : values[j] - unpack(prefix * pred[j]);
     out[j] = unpack(prefix * hist[j]);
-    needs_wide |= !isfinite(r[j]) || !isfinite(out[j]);
+    needs_wide |= !lost[j] && (!isfinite(r[j]) || (flushes && fabsf(pred[j]) < 0x1p-126f));
+    if (!kSpecial || (!lost[j] && isfinite(hist[j]))) {
+      needs_wide |= !isfinite(out[j]) || (flushes && fabsf(hist[j]) < 0x1p-126f);
+    }
   }
 
   // Unscaled output = diag(prefix) * Q S + mqk * Delta.
@@ -334,6 +371,10 @@ __device__ __forceinline__ void ScanDeltas(float (&st)[kS / 16][4], const ScanSt
   needs_wide = __any_sync(0xffffffffu, needs_wide);
   if (!needs_wide) {
     MatrixX(d, ctl.solve, r, lane);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      if (lost[j]) d[j] = 0.0f;
+    }
     MatrixX(out, ctl.mqk, d, lane);
 
     // A product with the prefix that underflows changes its residual or output by less than e = 2^(unpack_exp - 126),
@@ -343,17 +384,19 @@ __device__ __forceinline__ void ScanDeltas(float (&st)[kS / 16][4], const ScanSt
     // of a real prompt, next to values of ordinary size, so look for them only when a result is small.
     const float matters_below = unpack_exp > 0 ? __int_as_float(min(unpack_exp + 25, 255) << 23) : 0.0f;  // 2^24 e
     const float smallest_d = fminf(fminf(fabsf(d[0]), fabsf(d[1])), fminf(fabsf(d[2]), fabsf(d[3])));
-    const float smallest_out = fminf(fminf(fabsf(out[0]), fabsf(out[1])),
-                                     fminf(fabsf(out[2]), fabsf(out[3])));
-    if (__any_sync(0xffffffffu, smallest_d < matters_below * ctl.head[1] || smallest_out < matters_below)) {
+    // A delta that overflows shows in it as a NaN.
+    const float smallest_out = MinOrNan(MinOrNan(fabsf(out[0]), fabsf(out[1])),
+                                        MinOrNan(fabsf(out[2]), fabsf(out[3])));
+    if (__any_sync(0xffffffffu, smallest_d < matters_below * ctl.head[1] || !(smallest_out >= matters_below))) {
       bool prediction_underflows[4];
       bool history_underflows[4];
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         // Read it again instead of keeping the scaled products in registers for this check.
         const float prefix = *const_cast<const volatile float*>(&ctl.prefix[g + (j >= 2 ? 8 : 0)]);
-        prediction_underflows[j] = prefix != 0.0f && pred[j] != 0.0f && fabsf(prefix * pred[j]) < 0x1p-126f;
-        history_underflows[j] = prefix != 0.0f && hist[j] != 0.0f && fabsf(prefix * hist[j]) < 0x1p-126f;
+        const bool has_decay = !lost[j] && prefix != 0.0f;
+        prediction_underflows[j] = has_decay && pred[j] != 0.0f && fabsf(prefix * pred[j]) < 0x1p-126f;
+        history_underflows[j] = has_decay && hist[j] != 0.0f && fabsf(prefix * hist[j]) < 0x1p-126f;
       }
       // The rows of a column of Delta depend on the residuals of all of its rows.
       const uint32_t column_lanes = 0x11111111u << t;
@@ -364,12 +407,14 @@ __device__ __forceinline__ void ScanDeltas(float (&st)[kS / 16][4], const ScanSt
       AbsRowSums(solve_sums, ctl.solve, lane);
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        needs_wide |= column_underflows[j & 1] && fabsf(d[j]) < matters_below * solve_sums[j >> 1];
+        needs_wide |= !lost[j] && column_underflows[j & 1] && fabsf(d[j]) < matters_below * solve_sums[j >> 1];
         needs_wide |= history_underflows[j] && fabsf(out[j]) < matters_below;
+        needs_wide |= !isfinite(d[j]);
       }
       needs_wide = __any_sync(0xffffffffu, needs_wide);
     }
   }
+  if (!kSpecial && needs_wide) return false;
   if constexpr (!std::is_void_v<Trace>) {
     if (lane == 0) Trace::Record(needs_wide);
   }
@@ -405,7 +450,7 @@ __device__ __forceinline__ void ScanDeltas(float (&st)[kS / 16][4], const ScanSt
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const double decay = static_cast<double>(head_decay) * ctl.prefix[g + (j >= 2 ? 8 : 0)];
-      residual[j] = values[j] - k_sum[j] * decay;
+      residual[j] = lost[j] ? 0.0 : values[j] - k_sum[j] * decay;
       out[j] = static_cast<float>(q_sum[j] * decay);
     }
     double delta[4] = {};
@@ -421,21 +466,24 @@ __device__ __forceinline__ void ScanDeltas(float (&st)[kS / 16][4], const ScanSt
       delta[2] += a1 * r0;
       delta[3] += a1 * r1;
     }
+    // A delta can still leave the range of FP32.
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       d[j] = static_cast<float>(delta[j]);
+      lost[j] = lost[j] || !isfinite(d[j]);
+    }
+    FlagLaterRows(lost, lane);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      if (lost[j]) d[j] = 0.0f;
     }
     MatrixX(out, ctl.mqk, d, lane);
   }
-
 #pragma unroll
-  for (int m = 0; m < kMT; ++m) {
-    // The FP32 state carries the first-token decay from here on.
-    st[m][0] *= head_decay;
-    st[m][1] *= head_decay;
-    st[m][2] *= head_decay;
-    st[m][3] *= head_decay;
+  for (int j = 0; j < 4; ++j) {
+    if (lost[j]) d[j] = out[j] = NAN;
   }
+  return true;
 }
 
 // S = exp(G_last - G_0) * (exp(G_0) * S) + K^T * diag(suffix) * Delta (state stays FP32 in registers).
@@ -447,13 +495,12 @@ __device__ __forceinline__ void ScanUpdateState(float (&st)[kS / 16][4], const S
   const ControlTile& ctl = stage.control;
   const uint32_t db0 = MovmatrixTrans(PackBf16x2(d[0] * ctl.suffix[g], d[1] * ctl.suffix[g]));
   const uint32_t db1 = MovmatrixTrans(PackBf16x2(d[2] * ctl.suffix[g + 8], d[3] * ctl.suffix[g + 8]));
+  const float head_decay = ctl.head[0];
   const float decay = ctl.prefix[kCK - 1];
 #pragma unroll
   for (int m = 0; m < kMT; ++m) {
-    st[m][0] *= decay;
-    st[m][1] *= decay;
-    st[m][2] *= decay;
-    st[m][3] *= decay;
+#pragma unroll
+    for (float& x : st[m]) x = x * head_decay * decay;
     uint32_t af[4];
     LoadBf16ATrans(stage.qk.k, m * 16, lane, af);
     MmaBf16(st[m], af[0], af[1], af[2], af[3], db0, db1);
@@ -658,7 +705,12 @@ __global__ void __launch_bounds__(kPrepThreads, 2) GatedDeltaNetReg16PrepareKern
     const int j = e / (kCK * kCK);
     const int r = (e / kCK) % kCK;
     const int c = e % kCK;
-    sm.control[j].solve[FragmentIndex(r, c)] = sm.inv[j][SquareIndex(r, c)] * sm.beta[j][c];
+    const float value = r >= c ? sm.inv[j][SquareIndex(r, c)] * sm.beta[j][c] : 0.0f;
+    sm.control[j].solve[FragmentIndex(r, c)] = value;
+    if (!isfinite(value)) {
+      sm.control[j].prefix[r] = NAN;
+      sm.control[j].head[1] = INFINITY;
+    }
   }
   __syncthreads();
 
@@ -815,7 +867,9 @@ __global__ void __launch_bounds__((kDV / 8 + 1) * 32, kScanBlocksPerSm) GatedDel
     MbarWait(&sm.full[slot], (c_local / kStages) & 1);
     float out[4];
     float d[4];
-    ScanDeltas<kDV, Trace>(st, sm.stage[slot], col, lane, out, d);
+    if (!ScanDeltas<false, kDV, Trace>(st, sm.stage[slot], col, lane, out, d)) {
+      ScanDeltas<true, kDV, Trace>(st, sm.stage[slot], col, lane, out, d);
+    }
 
     const int t0 = (chunk_base + c_local) * kCK + g;
     if (t0 < seq_len) {

@@ -362,7 +362,31 @@ __device__ __forceinline__ void PrepareControl(const Params<BF16>& p, reg16::Sca
   sum = lane < kChunk ? sum * fabsf(column_beta) : 0.0f;
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(kAll, sum, o);
-  if (lane == 0) ctl.head[1] = sum;
+  if (lane == 0) ctl.head[1] = isfinite(sum) ? sum : INFINITY;
+  if (!isfinite(sum) && lane < kChunk) {
+#pragma unroll 1
+    for (int r = 0; r < kChunk; ++r) {
+      float& entry = ctl.solve[reg16::FragmentIndex(r, column)];
+      if (r < column) {
+        entry = 0.0f;
+      } else if (!isfinite(entry)) {
+        ctl.prefix[r] = NAN;
+      }
+    }
+  }
+}
+
+// ScanDeltas for a chunk that the common path leaves. The state is in local memory meanwhile, because the compiler
+// would otherwise spill values of the common path to make room for the FP64 sums.
+__device__ __forceinline__ void ScanSpecialChunk(float (&state)[kHeadSize / 16][4],
+                                                 const reg16::ScanStage<kHeadSize>& stage, int column, int lane,
+                                                 float (&out)[4], float (&delta)[4]) {
+  volatile float saved[kHeadSize / 16][4];
+#pragma unroll
+  for (int i = 0; i < kHeadSize / 4; ++i) saved[i / 4][i % 4] = state[i / 4][i % 4];
+  reg16::ScanDeltas<true>(saved, stage, column, lane, out, delta);
+#pragma unroll
+  for (int i = 0; i < kHeadSize / 4; ++i) state[i / 4][i % 4] = saved[i / 4][i % 4];
 }
 
 template <bool kSilu>
@@ -511,7 +535,9 @@ __global__ void __launch_bounds__(kPromptThreads, 1) GatedDeltaNetMixerPromptKer
     reg16::MbarWait(&sm.in_full[slot], (chunk / kPrepWarps) & 1);
     float out[4];
     float delta[4];
-    reg16::ScanDeltas(state, st, column, lane, out, delta);
+    if (!reg16::ScanDeltas<false>(state, st, column, lane, out, delta)) {
+      ScanSpecialChunk(state, st, column, lane, out, delta);
+    }
     reg16::ScanUpdateState(state, st, delta, lane);
     __syncwarp();
     if (lane == 0) reg16::MbarArrive(&sm.in_empty[slot]);

@@ -15,6 +15,7 @@ results than the composition does, so the NumPy reference checks it.
 """
 
 import ctypes
+import itertools
 import os
 import re
 import threading
@@ -921,6 +922,61 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
                 output, state = _numpy_reference(geo, feeds, bf16, True, activation)
                 np.testing.assert_allclose(got["output_f32"], output, rtol=3e-2, atol=3e-2)
                 np.testing.assert_allclose(got["present_recurrent_state"], state, rtol=1e-2, atol=5e-3)
+
+    def test_bf16_prompt_keeps_the_tokens_before_a_nan(self):
+        # A caller may commit only the finite transitions of a chunk. They and the outputs of these tokens must be the same,
+        # bit for bit, as with finite tokens behind them, although the kernel computes 16 tokens at a time.
+        if _cuda_sm() < 80:
+            self.skipTest("the fused prompt kernel needs an SM 8.0 device")
+        geo, seq_len, capacity, bf16 = _Geometry(2, 4), 40, 8, TensorProto.BFLOAT16
+        args = (geo, 1, seq_len, bf16, capacity, True, "sigmoid", False, True, False)
+        session = self._bf16_session(_build_model(*args, fused=True))
+        channels = {
+            "query": ("projected_f32", 5),
+            "key": ("projected_f32", geo.key_width + 5),
+            "value": ("projected_f32", 2 * geo.key_width + 5),
+            "decay": ("gates_f32", 0),
+            "beta": ("gates_f32", geo.hv),
+        }
+
+        def before(got, token):
+            count = min(token, capacity)
+            results = {"output": got["output_f32"][0, :token], "inputs": got["conv_state_update_f32"][0, :count]}
+            offset = 0
+            for name, width in (("decays", geo.hv), ("keys", geo.key_width), ("deltas", geo.value_width)):
+                results[name] = got["recurrent_state_update"][0, offset : offset + count * width]
+                offset += capacity * width
+            return results
+
+        for case in ("ordinary values", "products that underflow", "products that need float64"):
+            feeds = _make_feeds(geo, 1, seq_len, bf16, capacity, False, True, False, np.random.default_rng(21))
+            if case == "products that underflow":
+                # Fast decays; next to values of ordinary size the kernel stays in float32.
+                feeds["a_log"][:] = 0
+                feeds["dt_bias"][:] = 0
+                feeds["gates_f32"][0, :, : geo.hv] = np.random.default_rng(4).integers(5, 20, (seq_len, geo.hv))
+                feeds["past_recurrent_state"] *= 1024
+            elif case == "products that need float64":
+                # The keys are zero in the first channel, so nothing changes the tiny elements of the state there.
+                feeds["conv_weight_f32"][geo.key_width : 2 * geo.key_width : geo.dk] = 0
+                feeds["past_recurrent_state"][..., 0] = 1e-37
+            with self._prompt_route():
+                want = self._run(session, feeds)
+            for (name, (feed, channel)), bad, token in itertools.product(
+                channels.items(), (np.nan, np.inf, -np.inf), (5, 11, 21)
+            ):
+                with self.subTest(case=case, input=name, bad=bad, token=token):
+                    changed = {**feeds, feed: feeds[feed].copy()}
+                    changed[feed][0, token, channel] = bad
+                    with self._prompt_route():
+                        got = self._run(session, changed)
+                    expected = before(want, token)
+                    for result, value in before(got, token).items():
+                        np.testing.assert_array_equal(value, expected[result], err_msg=result)
+                    if np.isnan(bad):
+                        output, state = _numpy_reference(geo, changed, bf16, True, "sigmoid")
+                        np.testing.assert_allclose(got["output_f32"], output, rtol=5e-2, atol=5e-2)
+                        np.testing.assert_allclose(got["present_recurrent_state"], state, rtol=1e-2, atol=5e-3)
 
     def test_bf16_prompt_with_unaligned_state_updates(self):
         # The prompt kernel stores captured keys 16 bytes at a time; for another address the composition takes over.
