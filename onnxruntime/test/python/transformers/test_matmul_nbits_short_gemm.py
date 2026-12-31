@@ -10,9 +10,12 @@ and an invalid option value fails the session.
 """
 
 import os
+import re
 import subprocess
 import sys
+import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import numpy as np
@@ -313,6 +316,232 @@ class TestMatMulNBitsShortGemm(unittest.TestCase):
 
     def test_int8_short_gemm_disabled_fallback(self):
         self._run_int8_subprocess(disabled=True)
+
+
+def _create_chain_session(target, width, layers, provider_options, deterministic=False, results_prefix=None):
+    """`layers` are the (bits, weights, scale bits) of square MatMulNBits nodes that follow each other directly."""
+    nodes = [helper.make_node("Cast", ["A"], ["x0"], to=TensorProto.BFLOAT16)]
+    initializers = []
+    for i, (bits, weights, scale_bits) in enumerate(layers):
+        nodes.append(
+            helper.make_node(
+                "MatMulNBits",
+                [f"x{i}", f"B{i}", f"scales{i}"],
+                [f"x{i + 1}"],
+                domain="com.microsoft",
+                N=width,
+                K=width,
+                bits=bits,
+                block_size=BLOCK_SIZE,
+            )
+        )
+        initializers += [
+            helper.make_tensor(f"B{i}", TensorProto.UINT8, list(weights.shape), weights.tobytes(), raw=True),
+            helper.make_tensor(
+                f"scales{i}", TensorProto.BFLOAT16, list(scale_bits.shape), scale_bits.tobytes(), raw=True
+            ),
+        ]
+    nodes.append(helper.make_node("Cast", [f"x{len(layers)}"], ["Y"], to=TensorProto.FLOAT))
+    graph = helper.make_graph(
+        nodes,
+        "chain",
+        [helper.make_tensor_value_info("A", TensorProto.FLOAT, ["M", width])],
+        [helper.make_tensor_value_info("Y", TensorProto.FLOAT, ["M", width])],
+        initializers,
+    )
+    model = helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.microsoft", 1)]
+    )
+    model.ir_version = 10
+    so = ort.SessionOptions()
+    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    so.add_session_config_entry("ep.cuda.fpa_intb_gemm", "1")
+    so.add_session_config_entry("ep.cuda.fpa_intb_profile_m", "1")
+    so.add_session_config_entry(SHORT_GEMM, "1")
+    so.use_deterministic_compute = deterministic
+    if results_prefix is not None:
+        so.add_session_config_entry("ep.cuda.gemm_tactic_cache_tuning_results_prefix", results_prefix)
+    if isinstance(target, str):
+        return ort.InferenceSession(model.SerializeToString(), so, providers=[(target, provider_options)])
+    so.add_provider_for_devices([target], provider_options)
+    return ort.InferenceSession(model.SerializeToString(), so)
+
+
+# INT8 projections of this width and these row counts do not use a tuned tactic if they overlap the previous kernel.
+OVERLAP_WIDTH = 2048
+OVERLAP_ROWS = (1, 8)
+# K steps. The kernels limit the last value to the 32 steps of the projections.
+OVERLAP_PREFETCH = ("0", "4", "1000000000")
+INT8_OVERLAP_RECEIPT = "kernel=int8 tc GEMV"
+
+
+def _overlap_layers(rng, bits_of_layers):
+    layers = []
+    for bits in bits_of_layers:
+        scale = 3e-4 if bits == 8 else 5e-3
+        weights = rng.integers(
+            0, 256, (OVERLAP_WIDTH, OVERLAP_WIDTH // BLOCK_SIZE, BLOCK_SIZE * bits // 8), dtype=np.uint8
+        )
+        _, scale_bits = _bf16_values(
+            rng.uniform(0.5 * scale, 1.5 * scale, (OVERLAP_WIDTH, OVERLAP_WIDTH // BLOCK_SIZE))
+        )
+        layers.append((bits, weights, scale_bits))
+    return layers
+
+
+def _overlap_worker():
+    """Compares chains of projections with and without the overlap, and prints which launches a case is about.
+
+    Every projection lets its successor start early. Until the producer has finished, the successor may only read its
+    constant weights: activations read too soon would be those of the previous run. Deterministic compute picks the GEMV
+    of each projection without the tactic profiler, so that the launch mode is the only difference between the chains.
+    """
+    target = _cuda_target()
+    if target is None or not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9:
+        print("SKIP", flush=True)
+        return
+    if not isinstance(target, str):
+        print("DETERMINISTIC UNSUPPORTED", flush=True)
+        return
+    rng = np.random.default_rng(7)
+
+    def create(layers, overlap, prefetch="0", graph=False, deterministic=True):
+        env = {"ORT_MATMUL_NBITS_PDL": overlap, "ORT_MATMUL_NBITS_L2_PREFETCH": prefetch}
+        provider_options = {"enable_cuda_graph": "1"} if graph else {}
+        with unittest.mock.patch.dict(os.environ, env):
+            return _create_chain_session(target, OVERLAP_WIDTH, layers, provider_options, deterministic)
+
+    layers = _overlap_layers(rng, (8, 4, 4, 8, 8, 4))
+    int8_layers = [layer for layer in layers if layer[0] == 8]
+    plain = create(layers, "0")
+    plain_int8 = create(int8_layers, "0")
+    default_int8 = create(int8_layers, "1", deterministic=False)
+    chains = {prefetch: create(layers, "1", prefetch) for prefetch in OVERLAP_PREFETCH}
+    for m in OVERLAP_ROWS:
+        graphs = {}
+        for prefetch in OVERLAP_PREFETCH:
+            graph = create(layers, "1", prefetch, graph=True)
+            zeros = np.zeros((m, OVERLAP_WIDTH), dtype=np.float32)
+            device_a, device_y = (ort.OrtValue.ortvalue_from_numpy(zeros, "cuda", 0) for _ in range(2))
+            binding = graph.io_binding()
+            binding.bind_ortvalue_input("A", device_a)
+            binding.bind_ortvalue_output("Y", device_y)
+            graphs[prefetch] = (graph, binding, device_a, device_y)
+        # The first run of a session with CUDA graphs captures the graph. The later ones replay it with new activations.
+        for run in range(6):
+            a, _ = _bf16_values(rng.standard_normal((m, OVERLAP_WIDTH)))
+            print(f"CASE plain M={m} run={run}", flush=True)
+            expected = plain.run(None, {"A": a})[0]
+            assert np.abs(expected).max() > 0.1
+            for prefetch in OVERLAP_PREFETCH:
+                print(f"CASE overlap prefetch={prefetch} M={m} run={run}", flush=True)
+                actual = chains[prefetch].run(None, {"A": a})[0]
+                np.testing.assert_array_equal(actual, expected, f"prefetch={prefetch} M={m} run={run}")
+                graph, binding, device_a, device_y = graphs[prefetch]
+                device_a.update_inplace(a)
+                print(f"CASE graph prefetch={prefetch} M={m} run={run}", flush=True)
+                graph.run_with_iobinding(binding)
+                np.testing.assert_array_equal(
+                    device_y.numpy(), expected, f"CUDA graph, prefetch={prefetch} M={m} run={run}"
+                )
+            print(f"CASE int8 plain M={m} run={run}", flush=True)
+            expected = plain_int8.run(None, {"A": a})[0]
+            print(f"CASE int8 default M={m} run={run}", flush=True)
+            np.testing.assert_array_equal(default_int8.run(None, {"A": a})[0], expected, f"INT8 M={m} run={run}")
+    print("DONE", flush=True)
+
+
+def _int8_tactic_worker(results_prefix):
+    """Runs an INT8 projection with default options, and saves the tactics that its session timed."""
+    target = _cuda_target()
+    if target is None or not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9):
+        print("SKIP", flush=True)
+        return
+    rng = np.random.default_rng(8)
+    session = _create_chain_session(
+        target, OVERLAP_WIDTH, _overlap_layers(rng, (8,)), {}, results_prefix=results_prefix
+    )
+    for m in OVERLAP_ROWS:
+        print(f"CASE M={m}", flush=True)
+        session.run(None, {"A": np.ones((m, OVERLAP_WIDTH), dtype=np.float32)})
+    del session
+    print("DONE", flush=True)
+
+
+class TestMatMulNBitsOverlap(unittest.TestCase):
+    def _receipts(self, args, **env_changes):
+        """The debug lines (ORT_FPA_INTB_DEBUG) that each case of a worker printed."""
+        env = os.environ.copy()
+        env["ORT_FPA_INTB_DEBUG"] = "1"
+        for name in ("ORT_DENSE_PDL", "ORT_MATMUL_NBITS_PDL", "ORT_MATMUL_NBITS_L2_PREFETCH"):
+            env.pop(name, None)
+        env.update(env_changes)
+        package_root = str(Path(ort.__file__).resolve().parent.parent)
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, [package_root, env.get("PYTHONPATH")]))
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), *args],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout[-4000:] + result.stderr[-6000:])
+        lines = result.stdout.splitlines()
+        if "SKIP" in lines:
+            self.skipTest("the CUDA device has no tensor-core GEMV that can overlap the previous kernel")
+        if "DETERMINISTIC UNSUPPORTED" in lines:
+            self.skipTest("the plugin EP does not pass deterministic compute to kernels")
+        self.assertIn("DONE", lines)
+        receipts = {}
+        case = None
+        for line in lines:
+            if line.startswith("CASE "):
+                case = line[len("CASE ") :]
+                receipts[case] = []
+            elif case is not None and "[fpA_intB_debug]" in line:
+                receipts[case].append(line)
+        return receipts
+
+    @staticmethod
+    def _overlaps(lines):
+        """How each GEMV launch was made: 1 if it may overlap the previous kernel."""
+        return [int(match[1]) for line in lines if (match := re.search(r"GEMV launch: .* overlap=(\d)", line))]
+
+    def test_overlapping_projections_read_finished_activations(self):
+        for case, lines in self._receipts(["--overlap-worker"]).items():
+            with self.subTest(case=case):
+                overlaps = self._overlaps(lines)
+                if case.startswith("graph ") and not case.endswith("run=0"):
+                    self.assertEqual(overlaps, [])  # replays the captured launches
+                    continue
+                plain = case.startswith(("plain ", "int8 plain "))
+                self.assertEqual(set(overlaps), {0 if plain else 1})
+                if not case.startswith("graph "):  # that session launches the chain several times in its first run
+                    self.assertEqual(len(overlaps), 3 if case.startswith("int8 ") else 6)
+                # The INT8 GEMV reports its prefetch distance, which is limited to the K steps.
+                distances = {match[1] for line in lines if (match := re.search(r"prefetch_steps=(\d+)", line))}
+                if "prefetch=" in case:
+                    self.assertEqual(distances, {{"0": "0", "4": "4"}.get(case.split("=")[1].split()[0], "32")})
+                untuned = sum(INT8_OVERLAP_RECEIPT in line for line in lines)
+                self.assertEqual(untuned, 3 if case.startswith("int8 default ") else 0)
+
+    def test_projections_that_cannot_overlap_use_tuned_tactics(self):
+        # ORT_MATMUL_NBITS_PDL allows the overlap in both runs, but ORT_DENSE_PDL=0 turns it off for the whole process.
+        overlap = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 9
+        for dense_pdl, expected in (("0", 0), ("1", int(overlap))):
+            with self.subTest(dense_pdl=dense_pdl), tempfile.TemporaryDirectory() as directory:
+                prefix = os.path.join(directory, "selected")
+                receipts = self._receipts(["--int8-tactic-worker", prefix], ORT_DENSE_PDL=dense_pdl)
+                self.assertEqual(len(receipts), len(OVERLAP_ROWS))
+                for lines in receipts.values():
+                    self.assertEqual(sum("tactic=" in line for line in lines), 1 - expected)
+                    self.assertEqual(sum(INT8_OVERLAP_RECEIPT in line for line in lines), expected)
+                    self.assertNotIn(1 - expected, self._overlaps(lines))
+                # The tactics are saved for the launch mode that they were timed in.
+                with open(prefix + ".matmulnbits_fpa_intb.tsv", encoding="utf-8") as file:
+                    rows = [line.rstrip("\n").split("\t") for line in file if not line.startswith("#")]
+                column = rows[0].index("overlapped_gemv")
+                self.assertEqual({row[column] for row in rows[1:]}, {str(expected)})
 
 
 W8A8_OPTION = "ep.cuda.matmul_nbits_w8a8_prefill"
@@ -660,6 +889,10 @@ if __name__ == "__main__":
         _w8a8_worker(W8A8_CASES)
     elif sys.argv[1:] == ["--w8a8-worker-default-min-m"]:
         _w8a8_worker(W8A8_DEFAULT_MIN_M_CASES, default_min_m=True)
+    elif sys.argv[1:] == ["--overlap-worker"]:
+        _overlap_worker()
+    elif sys.argv[1:2] == ["--int8-tactic-worker"]:
+        _int8_tactic_worker(sys.argv[2])
     elif sys.argv[1:] == ["--w8a8-fused-worker"]:
         _w8a8_fused_worker()
     elif sys.argv[1:] == ["--w8a8-offset-worker"]:

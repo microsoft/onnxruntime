@@ -11,13 +11,17 @@
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/fpA_intB_gemv.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <iterator>
+#include <limits>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace wo = onnxruntime::llm::kernels::fpA_intB_gemv;
@@ -187,6 +191,44 @@ class Int8TensorCoreGemvTest : public ::testing::Test {
       *log = testing::internal::GetCapturedStdout();
     }
     return ReadOutput(p, rows);
+  }
+
+  // Whether the launches that ask for it must overlap the previous kernel here.
+  bool MustOverlap() const {
+#ifdef HAS_SM90_OR_LATER
+    return prop_.major >= 9;
+#else
+    return false;
+#endif
+  }
+
+  struct OverlapRequest {
+    bool programmatic_launch = true;
+    bool constant_weights = true;
+    int prefetch_steps = 0;
+    // Launch as MatMulNBits does without a tuned tactic, which requires the overlap.
+    bool overlap_only = false;
+  };
+
+  // Launches the tensor-core kernel for all rows. Returns their output and whether the launch overlapped the previous
+  // kernel, or nothing if there was no launch.
+  std::optional<std::pair<std::vector<bf16>, bool>> Launch(Problem& p, const OverlapRequest& request) {
+    wo::Params params(p.d_act.data(), nullptr, p.d_weight.data(), p.d_scales.data(), nullptr, nullptr, p.d_out.data(),
+                      1.f, p.m, p.n, p.k, p.group_size, wo::KernelType::BF16Int8Groupwise);
+    params.device_sm = DeviceSm();
+    params.device_sm_count = prop_.multiProcessorCount;
+    params.tensor_core = true;
+    params.programmatic_launch = request.programmatic_launch;
+    params.constant_weights = request.constant_weights;
+    params.prefetch_steps = request.prefetch_steps;
+    CheckCuda(cudaMemsetAsync(p.d_out.data(), 0xFF, p.d_out.bytes(), stream_));
+    if (!request.overlap_only) {
+      wo::kernel_launcher(kPackingArch, params, stream_);
+    } else if (!wo::LaunchBf16Int8TcGemvOverlapping(params, stream_)) {
+      return std::nullopt;
+    }
+    CheckCuda(cudaStreamSynchronize(stream_));
+    return std::pair{ReadOutput(p, p.m), params.overlapped};
   }
 
   std::vector<bf16> RunShortGemm(Problem& p, int rows) {
@@ -550,6 +592,50 @@ TEST_F(Int8TensorCoreGemvTest, UnsupportedLaunchesUseScalarKernel) {
   EXPECT_EQ(log.find("tensor_core=1"), std::string::npos) << "unreported SM count: " << log;
   Run(p, 8, 0, true, kSms, &log, DeviceSm(), 2.f);
   EXPECT_EQ(log.find("tensor_core=1"), std::string::npos) << "alpha = 2: " << log;
+}
+
+// The kernel overlaps the previous one if the caller asks for it and the weights are constant. MatMulNBits skips the
+// tactic profiler for launches that do, so the launcher it uses for them must not launch the kernel in any other way.
+TEST_F(Int8TensorCoreGemvTest, OverlapsOnlyWhenRequestedWithConstantWeights) {
+  ASSERT_EQ(wo::OverlapAvailable(), MustOverlap()) << "ORT_DENSE_PDL=0 or an old driver?";
+  for (int group_size : GroupSizes()) {
+    SCOPED_TRACE("group=" + std::to_string(group_size));
+    Problem p(8, 2048, 2048, group_size, 7);
+    const auto plain = Launch(p, {.programmatic_launch = false});
+    EXPECT_FALSE(plain->second);
+    EXPECT_FALSE(Launch(p, {.constant_weights = false})->second);
+    const auto overlapping = Launch(p, {});
+    EXPECT_EQ(overlapping->second, MustOverlap());
+    EXPECT_TRUE(BitwiseEqual(overlapping->first, plain->first.data()));
+
+    const auto required = Launch(p, {.overlap_only = true});
+    ASSERT_EQ(required.has_value(), MustOverlap());
+    if (required.has_value()) {
+      EXPECT_TRUE(required->second);
+      EXPECT_TRUE(BitwiseEqual(required->first, plain->first.data()));
+    }
+    EXPECT_FALSE(Launch(p, {.programmatic_launch = false, .overlap_only = true}).has_value());
+    EXPECT_FALSE(Launch(p, {.constant_weights = false, .overlap_only = true}).has_value());
+  }
+}
+
+// A prefetch distance beyond the K steps requests each remaining step once.
+TEST_F(Int8TensorCoreGemvTest, PrefetchDistanceIsBoundedByTheKSteps) {
+  if (!MustOverlap()) {
+    GTEST_SKIP() << "Only launches that overlap the previous kernel prefetch";
+  }
+  Problem p(8, 2048, 2048, 32, 8);
+  const auto expected = Launch(p, {});
+  for (int steps : {-1, 1, 4, 32, 1 << 30, std::numeric_limits<int>::max()}) {
+    SCOPED_TRACE("prefetch_steps=" + std::to_string(steps));
+    const auto start = std::chrono::steady_clock::now();
+    const auto prefetched = Launch(p, {.prefetch_steps = steps});
+    const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+    EXPECT_TRUE(prefetched->second);
+    EXPECT_TRUE(BitwiseEqual(prefetched->first, expected->first.data()));
+    // The launch takes microseconds, a loop over 2^30 steps more than a second.
+    EXPECT_LT(elapsed.count(), 0.5);
+  }
 }
 
 // The tensor-core epilogue has no alpha multiplier, so a launch with alpha != 1 has to run the scalar kernel, which

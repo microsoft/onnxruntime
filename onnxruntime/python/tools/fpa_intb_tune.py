@@ -60,6 +60,7 @@ _CACHE_KEY_COLUMNS = (
     "tensor_core_gemv",
     "swiglu",
     "short_scales",
+    "overlapped_gemv",
 )
 _CACHE_CONFIG_COLUMNS = (
     "valid_config",
@@ -223,7 +224,7 @@ def _summarize_cache(cache_path: str, signature: dict[str, str], *, display: boo
         **signature,
         "ort_cuda_gemm_tactic_cache": "v1",
         "table": "matmulnbits_fpa_intb",
-        "tactic_selection_version": "7",
+        "tactic_selection_version": "9",
     }
     for key, value in expected.items():
         if header.get(key) != value:

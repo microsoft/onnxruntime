@@ -1184,6 +1184,7 @@ void MatMulNBits<T>::InitGemmProfiler(int sm) {
   gemmProfiler_->setWaveAwareGemv(wave_aware_gemv_);
   gemmProfiler_->setTensorCoreGemv(tensor_core_gemv_);
   gemmProfiler_->setSwiGlu(swiglu_);
+  gemmProfiler_->setProgrammaticLaunch(programmatic_launch_);
   gemmProfiler_->setL2CacheBytes(static_cast<size_t>(this->GetDeviceProp().l2CacheSize));
   gemmProfiler_->setDeviceInfo(device_prop.major * 10 + device_prop.minor, device_prop.multiProcessorCount);
   gemmProfiler_->setQuant(static_cast<int>(nbits_), has_bias_, has_zero_points_);
@@ -1242,6 +1243,7 @@ void MatMulNBits<T>::RunGemmProfile(bool hasWeightOnlyCudaKernel, int min_m, int
   gemmId_.tensor_core = tensor_core_gemv_;
   gemmId_.swiglu = swiglu_;
   gemmId_.short_scales = short_scales_;
+  gemmId_.overlapped = programmatic_launch_;
   gemmProfiler_->setShortScales(short_scales_);
   gemmProfiler_->profileTactics(weightOnlyGemmRunner_, gemmId_.dtype, dims, gemmId_, hasWeightOnlyCudaKernel);
 }
@@ -1751,7 +1753,7 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
           onnxruntime::llm::kernels::fpA_intB_gemv::Params params(
               a_data, nullptr, fpA_intB_weight, fpA_intB_scale_buffer_.get(), nullptr, nullptr, out_data, 1.f, m, n, k,
               static_cast<int>(block_size_), cuda_kernel_type);
-          params.constant_weights = is_prepacked_weight_ || b_is_constant_;
+          SetOverlap(params);
           params.short_scales = short_scales_;
           params.device_sm = sm_;
           params.device_sm_count = GetDeviceProp().multiProcessorCount;
@@ -1759,7 +1761,8 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
             last_compute_workspace_bytes_.store(0, std::memory_order_relaxed);
             if (fpA_intB_debug) {
               std::cout << "[fpA_intB_debug] M=" << m << " N=" << n << " K=" << k << " nbits=" << nbits_
-                        << " block_size=" << block_size_ << " kernel=int4 tc GEMV (wide)" << std::endl;
+                        << " block_size=" << block_size_ << " kernel=int4 tc GEMV (wide)"
+                        << " overlap=" << params.overlapped << std::endl;
             }
             return Status::OK();
           }
@@ -1788,6 +1791,7 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
               1.f, m, n, k, static_cast<int>(block_size_), cuda_kernel_type);
           params.device_sm = sm_;
           params.device_sm_count = GetDeviceProp().multiProcessorCount;
+          SetOverlap(params);
           const int max_short_m = want_explicit_short ? 16 : 32;
           const bool launched = std::is_same_v<T, BFloat16>
                                     ? onnxruntime::llm::kernels::fpA_intB_gemv::LaunchBf16Int4ShortGemm(
@@ -1800,7 +1804,7 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
               std::cout << "[fpA_intB_debug] M=" << m << " N=" << n << " K=" << k << " nbits=" << nbits_
                         << " block_size=" << block_size_
                         << (want_explicit_short ? " kernel=short GEMM" : " kernel=int4 tc short GEMM")
-                        << std::endl;
+                        << " overlap=" << params.overlapped << std::endl;
             }
             return CUDA_CALL(cudaGetLastError());
           }
@@ -1808,6 +1812,27 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
       }
 
       if constexpr (std::is_same_v<T, BFloat16>) {
+        // The tactic profiler times a kernel alone, so it cannot see that this one overlaps its neighbors. Launches that
+        // cannot overlap them, or have activations bound at an element offset, use the tuned tactic below.
+        if (programmatic_launch_ && tensor_core_gemv_ && nbits_ == 8 && m <= 8 && k >= 2048 && !has_zero_points_ &&
+            !bias_data && FpAIntBPackingSmForKernel() == 80 && !ctx->GetUseDeterministicCompute()) {
+          onnxruntime::llm::kernels::fpA_intB_gemv::Params params(
+              a_data, nullptr, fpA_intB_weight, fpA_intB_scale_buffer_.get(), nullptr, nullptr, out_data,
+              1.f, m, n, k, static_cast<int>(block_size_), cuda_kernel_type);
+          params.device_sm = sm_;
+          params.device_sm_count = GetDeviceProp().multiProcessorCount;
+          params.tensor_core = true;
+          params.debug = fpA_intB_debug;
+          SetOverlap(params);
+          if (onnxruntime::llm::kernels::fpA_intB_gemv::LaunchBf16Int8TcGemvOverlapping(params, stream)) {
+            last_compute_workspace_bytes_.store(0, std::memory_order_relaxed);
+            if (fpA_intB_debug) {
+              std::cout << "[fpA_intB_debug] M=" << m << " N=" << n << " K=" << k << " nbits=" << nbits_
+                        << " block_size=" << block_size_ << " kernel=int8 tc GEMV" << std::endl;
+            }
+            return Status::OK();
+          }
+        }
         static const bool int8_short_gemm =
             ParseEnvironmentVariableWithDefault<int>("ORT_INT8_TC_SHORT_GEMM", 1) != 0;
         if (int8_short_gemm && tensor_core_gemv_ && nbits_ == 8 && m > 8 && m <= 32 &&
@@ -2111,9 +2136,7 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
           params.swiglu = swiglu_;
           params.wave_aware = wave_aware_gemv_;
           params.tensor_core = tensor_core_gemv_;
-          // Under PDL the tensor-core GEMVs read the weight before waiting for the previous kernel, which is only safe
-          // when nothing earlier in the stream writes it: the ORT-owned prepacked buffer or a constant B.
-          params.constant_weights = is_prepacked_weight_ || b_is_constant_;
+          SetOverlap(params);
           params.short_scales = short_scales_;
           const auto& device_prop = GetDeviceProp();
           params.device_sm = device_prop.major * 10 + device_prop.minor;
