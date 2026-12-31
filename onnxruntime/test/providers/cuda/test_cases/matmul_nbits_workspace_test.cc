@@ -575,33 +575,45 @@ TEST(MatMulNBitsWorkspace, EligibilitySm90PrepackedConstraints) {
 #endif
 
 // The kernel and both workspace estimates share ComputeMatMulNBitsW8A8MinM. The W8A8 route writes all N columns, so 4-bit
-// nodes with activation="swiglu", whose output has N / 2, must not take it.
+// nodes with activation="swiglu", whose output has N / 2, must not take it on either SM 12.0 or SM 8.9.
 TEST(MatMulNBitsWorkspace, W8A8RouteSkipsFusedSwiGlu) {
-  const auto min_m = [](int64_t nbits, bool swiglu) {
-    return ComputeMatMulNBitsW8A8MinM(/*min_m_env*/ -1, /*device_sm*/ 120, /*packing_sm*/ 80, /*n*/ 256, /*k*/ 1024, nbits,
-                                      /*accuracy_level*/ 0, /*w8a8_prefill*/ "2", /*fused*/ true,
-                                      /*has_zero_points*/ false, /*has_bias*/ false, swiglu);
+  const auto min_m = [](int device_sm, bool fused, int64_t nbits, const std::string& opt, bool swiglu,
+                        int min_m_env = -1) {
+    return ComputeMatMulNBitsW8A8MinM(min_m_env, device_sm, /*packing_sm*/ 80, /*n*/ 256, /*k*/ 1024, nbits,
+                                      /*accuracy_level*/ 0, opt, fused, /*has_zero_points*/ false, /*has_bias*/ false,
+                                      swiglu);
   };
-  EXPECT_EQ(min_m(4, /*swiglu*/ false), 512);
-  EXPECT_EQ(min_m(4, /*swiglu*/ true), 0);
+  EXPECT_EQ(min_m(120, true, 4, "2", /*swiglu*/ false), 512);
+  EXPECT_EQ(min_m(120, true, 4, "2", /*swiglu*/ true), 0);
+  EXPECT_EQ(min_m(89, false, 4, "2", /*swiglu*/ false), 1024);
+  EXPECT_EQ(min_m(89, false, 4, "2", /*swiglu*/ true), 0);
+  EXPECT_EQ(min_m(89, false, 4, "2", /*swiglu*/ false, 64), 64);
+  EXPECT_EQ(min_m(89, false, 4, "2", /*swiglu*/ true, 64), 0);
+  EXPECT_EQ(min_m(89, false, 4, "1", /*swiglu*/ false), 0);
 }
 
-// The route starts at 512 rows on SM 12.0 and SM 8.9 and is off on the others. ORT_FPA_INTB_W8A8_MIN_M replaces both.
+// The route starts at 512 rows on SM 12.0 and SM 8.9 (1024 for 4-bit weights on SM 8.9) and is off on the others.
+// ORT_FPA_INTB_W8A8_MIN_M replaces the default.
 TEST(MatMulNBitsWorkspace, W8A8MinimumRowsByDevice) {
-  const auto min_m = [](int min_m_env, int device_sm) {
-    return ComputeMatMulNBitsW8A8MinM(min_m_env, device_sm, /*packing_sm*/ 80, /*n*/ 256, /*k*/ 1024, /*nbits*/ 8,
-                                      /*accuracy_level*/ 4, /*w8a8_prefill*/ "", /*fused*/ false,
-                                      /*has_zero_points*/ false, /*has_bias*/ false, /*swiglu*/ false);
+  const auto min_m = [](int min_m_env, int device_sm, int64_t nbits, const std::string& w8a8_prefill) {
+    return ComputeMatMulNBitsW8A8MinM(min_m_env, device_sm, /*packing_sm*/ 80, /*n*/ 256, /*k*/ 1024, nbits,
+                                      /*accuracy_level*/ 4, w8a8_prefill, /*fused*/ false, /*has_zero_points*/ false,
+                                      /*has_bias*/ false, /*swiglu*/ false);
   };
   for (const int device_sm : {80, 86, 89, 90, 100, 120, 121}) {
     SCOPED_TRACE(device_sm);
-    EXPECT_EQ(min_m(/*min_m_env*/ -1, device_sm), device_sm == 120 || device_sm == 89 ? 512 : 0);
-    EXPECT_EQ(min_m(/*min_m_env*/ 100, device_sm), 100);
-    EXPECT_EQ(min_m(/*min_m_env*/ 0, device_sm), 0);
+    EXPECT_EQ(min_m(/*min_m_env*/ -1, device_sm, 8, ""), device_sm == 120 || device_sm == 89 ? 512 : 0);
+    EXPECT_EQ(min_m(/*min_m_env*/ 100, device_sm, 8, ""), 100);
+    EXPECT_EQ(min_m(/*min_m_env*/ 0, device_sm, 8, ""), 0);
+    EXPECT_EQ(min_m(/*min_m_env*/ -1, device_sm, 4, "2"), device_sm == 89 ? 1024 : 0);
+    EXPECT_EQ(min_m(/*min_m_env*/ 100, device_sm, 4, "2"), device_sm == 89 ? 100 : 0);
+    EXPECT_EQ(min_m(/*min_m_env*/ 0, device_sm, 4, "2"), 0);
   }
 }
 
-// Tensors that are not aligned enough for the fused kernel take the cuBLAS route, which is for 8-bit weights only.
+// Tensors that are not aligned enough for the fused kernel take the cuBLAS route for 8-bit weights; on SM 12.x
+// (fused == true), 4-bit weights use the fused kernel only, while on SM 8.9 (fused == false) they take the cuBLAS
+// route.
 TEST(MatMulNBitsWorkspace, W8A8KernelFollowsTensorAlignment) {
   const auto select = [](bool fused, int64_t nbits, uintptr_t a_offset, uintptr_t y_offset) {
     constexpr uintptr_t kAligned = 4096;
@@ -616,7 +628,19 @@ TEST(MatMulNBitsWorkspace, W8A8KernelFollowsTensorAlignment) {
   EXPECT_EQ(select(true, 8, 8, 0), W8A8Kernel::kNone);
   EXPECT_EQ(select(true, 8, 0, 2), W8A8Kernel::kNone);
   EXPECT_EQ(select(true, 4, 16, 0), W8A8Kernel::kNone);
-  EXPECT_EQ(select(false, 4, 0, 0), W8A8Kernel::kNone);
+  EXPECT_EQ(select(false, 4, 0, 0), W8A8Kernel::kCublas);
+  EXPECT_EQ(select(false, 4, 16, 8), W8A8Kernel::kCublas);
+  EXPECT_EQ(select(false, 4, 8, 0), W8A8Kernel::kNone);
+  EXPECT_EQ(select(false, 4, 0, 2), W8A8Kernel::kNone);
+  EXPECT_EQ(select(false, 2, 0, 0), W8A8Kernel::kNone);
+
+  cudaDeviceProp sm89_prop{};
+  sm89_prop.major = 8;
+  sm89_prop.minor = 9;
+  sm89_prop.multiProcessorCount = 128;
+  EXPECT_EQ(onnxruntime::contrib::cuda::MatMulNBitsW8A8ScratchBytes(1024, 256, 1024, /*nbits*/ 4, /*fused*/ false,
+                                                                    sm89_prop),
+            onnxruntime::contrib::cuda::MatMulNBitsW8A8CublasScratchBytes(1024, 256, 1024));
 }
 
 // ---------------------------------------------------------------------------

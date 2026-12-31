@@ -358,9 +358,14 @@ inline LaunchConfig LaunchInt8TcGemv(const __nv_bfloat16* act, const uint8_t* we
 // configurations; the legacy scalar kernel is 1.3 - 2.0x slower.
 template <int GroupSize>
 inline LaunchConfig LaunchInt8TcGemvAuto(const __nv_bfloat16* act, const uint8_t* weight, const __nv_bfloat16* scales,
-                                         __nv_bfloat16* out, int m, int n, int k, int sm_count, cudaStream_t stream,
-                                         Overlap overlap, int prefetch) {
+                                         __nv_bfloat16* out, int m, int n, int k, int device_sm, int sm_count,
+                                         cudaStream_t stream, Overlap overlap, int prefetch) {
   const int64_t blocks = n / kMmaColumns;
+  // RTX 4090: deeper loads only delay the first ones (N = 2048, K = 4096, 8 rows: 10.3 us, against 12.3 us with deeper
+  // loads).
+  if (device_sm == 89 && blocks <= 2 * sm_count) {
+    return LaunchInt8TcGemv<8, 1, GroupSize, 1, 2>(act, weight, scales, out, m, n, k, stream, overlap, prefetch);
+  }
   if (blocks <= 2 * sm_count) {
     return LaunchInt8TcGemv<8, 1, GroupSize, 4, 2>(act, weight, scales, out, m, n, k, stream, overlap, prefetch);
   }

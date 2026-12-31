@@ -697,8 +697,70 @@ TEST_F(Int4TensorCoreGemvTest, FusedSwiGluMatchesUnfusedOutputs) {
   }
 }
 
-// The tensor-core kernel serves 2..16 rows on SM 9.x only when allowed; single-row decode, other architectures and
-// tensor_core = false keep the scalar kernel.
+// On SM 8.9 the tensor-core kernel serves 1..8 rows (BF16 and FP16, with or without fused SwiGLU and short scales),
+// using eight K-split warps and one 16-column tile per block.
+TEST_F(Int4TensorCoreGemvTest, Sm89RowsAndActivationTypesMatchReference) {
+  constexpr int kSm89 = 89;
+  for (int n : {496, 512}) {
+    for (int k : {128, 384, 640}) {
+      SCOPED_TRACE(testing::Message() << "n=" << n << " k=" << k);
+      for (bool short_scales : {false, true}) {
+        Problem p(8, n, k, 20 + short_scales, short_scales);
+        const std::vector<float> w = ProbeWeights(p);
+        ProblemT<f16> p16(8, n, k, 20 + short_scales, short_scales);
+        const std::vector<float> w16 = ProbeWeights(p16);
+        for (int rows : {1, 2, 4, 8}) {
+          std::string log;
+          const std::vector<bf16> out = Run(p, rows, 0, true, kSm89, &log);
+          ASSERT_TRUE(UsedTensorCore(log)) << log;
+          ASSERT_NO_FATAL_FAILURE(ExpectOutputMatchesReference(p, w, rows, out));
+
+          std::string log16;
+          const std::vector<f16> out16 = Run(p16, rows, 0, true, kSm89, &log16);
+          ASSERT_TRUE(UsedTensorCore(log16)) << log16;
+          ASSERT_NO_FATAL_FAILURE(ExpectOutputMatchesReference(p16, w16, rows, out16));
+        }
+      }
+    }
+  }
+  // Fused SwiGLU on SM 8.9 at 1..8 rows (BF16 and FP16) matches the unfused outputs.
+  for (int n : {480, 512}) {
+    Problem p(8, n, 512, 23);
+    for (int rows : {1, 4, 8}) {
+      SCOPED_TRACE(testing::Message() << "swiglu n=" << n << " rows=" << rows);
+      const std::vector<bf16> plain = Run(p, rows, 0, true, kSm89);
+      std::string log;
+      const std::vector<bf16> fused = Run(p, rows, 0, true, kSm89, &log, /*swiglu=*/true);
+      EXPECT_TRUE(UsedTensorCore(log)) << log;
+      int bad = 0;
+      for (int t = 0; t < rows; ++t) {
+        for (int j = 0; j < n / 8; ++j) {
+          for (int i = 0; i < 4; ++i) {
+            const float gate = __bfloat162float(plain[static_cast<size_t>(t) * n + 8 * j + i]);
+            const float up = __bfloat162float(plain[static_cast<size_t>(t) * n + 8 * j + 4 + i]);
+            const float expected = __bfloat162float(__float2bfloat16(gate / (1.0f + std::exp(-gate)) * up));
+            const float got = __bfloat162float(fused[static_cast<size_t>(t) * (n / 2) + 4 * j + i]);
+            if (!(std::abs(got - expected) <= 0.008f * std::abs(expected) + 1e-6f) && bad++ < 5) {
+              ADD_FAILURE() << "row " << t << ", output column " << 4 * j + i << ": got " << got << ", expected "
+                            << expected;
+            }
+          }
+        }
+      }
+      ASSERT_EQ(bad, 0);
+    }
+  }
+  // K not divisible by 128 cleanly falls back to the scalar kernel on SM 8.9.
+  {
+    Problem p(8, 512, 64, 24);
+    std::string log;
+    Run(p, 4, 0, true, kSm89, &log);
+    EXPECT_FALSE(UsedTensorCore(log)) << log;
+  }
+}
+
+// The tensor-core kernel serves 2..16 rows on SM 9.x and 1..8 rows on SM 8.9 when allowed; other row counts,
+// architectures and tensor_core = false keep the scalar kernel.
 TEST_F(Int4TensorCoreGemvTest, DispatchFollowsRowsArchitectureAndOption) {
   Problem p(16, 512, 512, 4);
   struct Case {
@@ -708,8 +770,9 @@ TEST_F(Int4TensorCoreGemvTest, DispatchFollowsRowsArchitectureAndOption) {
     bool expect_tc;
   };
   for (const Case& c : {Case{2, true, 90, true}, Case{16, true, 90, true}, Case{1, true, 90, false},
-                        Case{8, false, 90, false}, Case{8, true, 89, false}, Case{8, true, 100, false},
-                        Case{8, true, 120, false}}) {
+                        Case{8, false, 90, false}, Case{1, true, 89, true}, Case{8, true, 89, true},
+                        Case{9, true, 89, false}, Case{8, false, 89, false}, Case{8, true, 80, false},
+                        Case{8, true, 86, false}, Case{8, true, 100, false}, Case{8, true, 120, false}}) {
     SCOPED_TRACE(testing::Message() << "rows=" << c.rows << " tensor_core=" << c.tensor_core
                                     << " sm=" << c.reported_sm);
     std::string log;

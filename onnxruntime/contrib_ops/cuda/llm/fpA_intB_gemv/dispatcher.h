@@ -697,7 +697,7 @@ bool exec_kernel_tc(Params& params, cudaStream_t s, dense_tc::Overlap overlap) {
   const dense_tc::LaunchConfig config = dense_tc::LaunchInt8TcGemvAuto<GroupSize>(
       reinterpret_cast<const __nv_bfloat16*>(params.act), reinterpret_cast<const uint8_t*>(params.weight),
       reinterpret_cast<const __nv_bfloat16*>(params.scales), reinterpret_cast<__nv_bfloat16*>(params.out), params.m,
-      params.n, params.k, params.device_sm_count, s, overlap, params.prefetch_steps);
+      params.n, params.k, params.device_sm, params.device_sm_count, s, overlap, params.prefetch_steps);
   if (config.k_warps == 0) return false;
   params.overlapped = config.overlap;
   if (params.debug) {
@@ -814,8 +814,9 @@ void dispatcher(Params& params, cudaStream_t s) {
   }
 
   // Tensor-core kernel for BF16 / FP16 activations with symmetric group-32 INT4 weights in the SM80-interleaved layout
-  // at 2..16 rows on SM 9.x (int4_tc_gemv.cuh). The scalar kernel converts and multiplies every weight once per row,
-  // so it is issue bound from M = 2 on, while the single-row decode keeps the scalar kernel's tuned variants.
+  // at 2..16 rows on SM 9.x and 1..8 rows on SM 8.9 (int4_tc_gemv.cuh). The scalar kernel converts and multiplies every
+  // weight once per row, so it is issue bound from M = 2 on. On SM 9.x the single-row decode keeps the scalar kernel's
+  // tuned variants; on an RTX 4090 the tensor-core kernel is faster there as well.
   if constexpr ((std::is_same_v<typename Details::TypeDetailsA, BF16DetailsA> ||
                  std::is_same_v<typename Details::TypeDetailsA, FP16DetailsA>) &&
                 std::is_same_v<typename Details::TypeDetailsW, Int4DetailsW> && Details::kInterleave == 4 &&
@@ -823,7 +824,10 @@ void dispatcher(Params& params, cudaStream_t s) {
                 Details::LayoutDetails::kTileSize == 64 && GroupSize == 32 && !EnableZero && !EnableBias &&
                 !EnableActScale && !ApplyAlphaInAdvance) {
     constexpr bool kBf16 = std::is_same_v<typename Details::TypeDetailsA, BF16DetailsA>;
-    if (params.tensor_core && params.m >= 2 && params.device_sm >= 90 && params.device_sm < 100 &&
+    const bool tensor_core_rows = params.device_sm == 89
+                                      ? (params.m >= 1 && params.m <= 8)
+                                      : (params.device_sm >= 90 && params.device_sm < 100 && params.m >= 2);
+    if (params.tensor_core && tensor_core_rows &&
         (kBf16 ? LaunchBf16Int4TcGemv(params, s) : LaunchFp16Int4TcGemv(params, s))) {
       if (params.debug) {
         std::printf("[fpA_intB_debug] GEMV launch: int4 tensor_core=1 M=%d overlap=%d\n", params.m,

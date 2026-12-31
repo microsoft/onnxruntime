@@ -226,9 +226,9 @@ struct Params {
   bool paired_k = false;
   bool wave_aware = false;
   bool debug = false;
-  // Allows the tensor-core kernels for BF16 activations with symmetric group-wise weights: INT8 at M = 1..8 on SM 8.9+
-  // and group-32 INT4 at M = 2..16 on SM 9.x (device_sm and device_sm_count must be reported). Other launches ignore
-  // it.
+  // Allows the tensor-core kernels for symmetric group-wise weights: BF16 INT8 at M = 1..8 on SM 8.9+, and
+  // BF16 / FP16 group-32 INT4 at M = 2..16 on SM 9.x and M = 1..8 on SM 8.9 (device_sm and device_sm_count must be
+  // reported). Other launches ignore it.
   bool tensor_core = false;
   int decode_variant = 0;
   // Device that runs the launch, reported by the caller (0 = unknown, which selects the device-independent
