@@ -21,6 +21,8 @@ class SandwichNorm final : public onnxruntime::cuda::CudaKernel {
   // launch), which is only safe for initializers; other scales get a plain launch.
   bool scale_is_constant_{false};
   bool post_scale_is_constant_{false};
+  int terms_{0};
+  bool encoding_scale_is_constant_{false};
 };
 
 }  // namespace onnxruntime::contrib::cuda
