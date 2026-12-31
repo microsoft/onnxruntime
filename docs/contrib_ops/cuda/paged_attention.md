@@ -1274,6 +1274,7 @@ Invalid values fail session initialization rather than silently selecting a diff
 | `ep.cuda.qmoe_disable_int3_tensorcore_prefill` | `ORT_DISABLE_INT3_TENSORCORE_PREFILL` | `"0"` |
 | `ep.cuda.paged_attention_enable_xqa` | `ORT_ENABLE_XQA` | `"1"` |
 | `ep.cuda.paged_attention_enable_xqa_native_kv` | `ORT_ENABLE_XQA_NATIVE_KV` | `"0"` |
+| `ep.cuda.paged_attention_int8_prefill` (§8.14) | `ORT_PAGED_ATTENTION_INT8_PREFILL` | `"0"` |
 
 For GenAI, merge these entries directly into `model.decoder.session_options` in `genai_config.json`,
 and into `model.dflash2.session_options` for an explicitly configured draft session, not into
@@ -1305,7 +1306,7 @@ disabled. This fragment enables the eligible QMoE INT3 grouped/compatibility pat
 These entries require an ORT build containing the controls. They do not bypass dtype/shape/provider
 eligibility or enable quantization in an existing model. Grouped QMoE compatibility remains opt-in
 and requires separate application-quality and performance validation.
-The two `ep.cuda.paged_attention_*` entries apply only to PagedAttention, not GroupQueryAttention.
+The `ep.cuda.paged_attention_*` entries apply only to PagedAttention, not GroupQueryAttention.
 Native-cache XQA requires the main XQA switch to be enabled; setting either switch explicitly
 overrides its environment fallback even if another model in the same process uses a different value.
 For backward compatibility, the two XQA environment fallbacks still accept nonzero integers as
@@ -1379,6 +1380,38 @@ first chunk without cached context, key counts that are not multiples of the key
 tests first observe whether the GPU, the cuDNN version and its graph planning support this route, and
 expect FlashAttention if not; `ORT_TEST_REQUIRE_CUDNN_SDPA=1` makes that a failure on SM 9.x.
 `test_bf16_prefill_without_cudnn` checks the fallback on every GPU.
+
+### 8.14 INT8 tensor core prefill
+
+The INT8 tensor cores of an RTX 5090 multiply at four times the rate of the BF16 ones. With
+`ep.cuda.paged_attention_int8_prefill` = `1`, `paged_gqa_prefill.cu` runs causal prompts of one sequence
+on them, straight from the paged cache: at least 65 tokens, BF16 queries, an INT8 cache with
+per-channel scales, 16 query heads of 128 channels per KV head, block size a multiple of 128, no tree,
+softcap or attention sink (sliding window and sigmoid `output_gate` are supported), SM 12.0. Dispatch
+telemetry reports `GqaMma=int8-prefill`.
+
+- A block serves four consecutive tokens and one KV head, a warp the 16 query heads of a token. All
+  warps read the same keys and values, which arrive in shared memory while the 128 keys before them
+  are computed.
+- Queries are rounded to INT8 with a scale per row. Keys and values are the codes of the cache: the
+  scale of K is folded into Q, and that of V is applied to the result.
+- The probabilities of 128 keys are rounded to 8 bits relative to their maximum, and a row is
+  normalized by the sum of the rounded ones. The maximum, the sums and the result are kept in FP32
+  between units. A unit in which no row has a probability above 2^-24 of its maximum is skipped.
+
+4096 tokens of one global layer over 64K keys: 10.2 ms (210 T multiply-adds per second). Prompts of
+Muse Glimmer 1.5 30B with the option off and on:
+
+| Package | 32K tokens | 100K tokens |
+|---|---:|---:|
+| NVFP4 | 2.69 -> 2.34 s | 12.2 -> 9.1 s |
+| INT4 | 3.91 -> 3.57 s | 16.0 -> 12.9 s |
+
+KL divergence from the BF16 model on 316K tokens: 0.0495 -> 0.0497 for replies after such a prompt,
+0.0767 -> 0.0768 when the replies themselves are fed as a prompt. The option is off by default because
+the result is not that of the BF16 kernels. `PagedAttention.Cuda_GqaInt8Prefill` compares it with an
+FP32 reference, and `PagedAttention.Cuda_GqaInt8PrefillGuardsAndOption` checks option validation,
+default-off dispatch, and fallback guards.
 
 ## 9. Feature: Sliding Window Attention
 

@@ -116,6 +116,7 @@ struct IoBindingCase {
   // tree_parent_ids of each run; runs past the end reuse the last entry. Empty omits the input.
   std::vector<std::vector<int32_t>> replay_tree_parent_ids;
   std::string skip_input_sanitizer;
+  std::string int8_prefill;
   std::string expected_error;
   bool allow_malformed_sequence_metadata = false;
   bool skip_reference_check = false;
@@ -579,6 +580,10 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
   if (!c.skip_input_sanitizer.empty()) {
     ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(
         kOrtSessionOptionsPagedAttentionSkipInputSanitizer, c.skip_input_sanitizer.c_str()));
+  }
+  if (!c.int8_prefill.empty()) {
+    ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(
+        kOrtSessionOptionsCudaPagedAttentionInt8Prefill, c.int8_prefill.c_str()));
   }
   InferenceSession session(session_options, GetEnvironment());
   ASSERT_NE(execution_provider, nullptr);
@@ -2148,6 +2153,87 @@ TEST_P(PagedAttentionGqaDecodeH128Bf16Int8Test, FragmentedUnevenCausal) {
   c.attention_metadata = {query_width, 382, 382};
 
   RunGqaDecodeCase(c, wgmma ? "0" : "-1", wgmma);
+}
+
+// Prompts of one sequence over an INT8 cache on the INT8 tensor cores (SM 12.0, an option). 65 tokens are its minimum and
+// not a multiple of the tokens of a block; the contexts start and end inside, at and across units of 128 keys. A page
+// without a block and a window that starts in the middle of a unit mask keys.
+TEST(PagedAttention, Cuda_GqaInt8Prefill) {
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{onnxruntime::contrib::attention::kEnableAttentionKernelDebugInfo, "1"},
+                {"ORT_ENABLE_XQA", "1"},
+                {"ORT_PAGED_GQA_DECODE", "1"}}};
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP not available.";
+  }
+  if (GetCudaArchitecture() != 1200) {
+    GTEST_SKIP() << "The INT8 prompt kernel runs on compute capability 12.0.";
+  }
+
+  struct Case {
+    int tokens;
+    int past;
+    int local_window;
+    int block_size;
+    bool rising_scores;
+    bool unmapped_page;
+  };
+  for (const Case& t : {Case{65, 0, -1, 128, false, false}, Case{128, 0, -1, 128, true, false},
+                        Case{67, 300, -1, 128, false, false}, Case{200, 184, -1, 256, true, false},
+                        Case{130, 259, 100, 128, false, false}, Case{66, 200, 2048, 256, false, false},
+                        Case{70, 390, -1, 128, false, true}}) {
+    SCOPED_TRACE(testing::Message() << "tokens=" << t.tokens << " past=" << t.past << " window=" << t.local_window
+                                    << " block_size=" << t.block_size << " rising=" << t.rising_scores
+                                    << " unmapped=" << t.unmapped_page);
+    IoBindingCase c;
+    c.token_count = t.tokens;
+    c.cumulative_seqlens_q = {0, t.tokens};
+    c.num_heads = 32;
+    c.kv_num_heads = 2;
+    c.head_size = 128;
+    c.block_size = t.block_size;
+    c.num_blocks = 8;
+    c.max_num_blocks_per_seq = 4;
+    c.past_seqlens = {t.past};
+    c.local_window_size = t.local_window;
+    c.bf16_query = true;
+    c.int8_cache = true;
+    c.per_channel_scales = true;
+    c.rising_scores = t.rising_scores;
+    c.irregular_layout = !t.rising_scores;
+    c.discriminating_attention = !t.rising_scores;
+    c.block_table = {7, t.unmapped_page ? -1 : 2, 5, 4};
+    c.attention_metadata = {t.tokens, t.past + t.tokens, t.past + t.tokens};
+    c.int8_prefill = "1";
+
+    testing::internal::CaptureStdout();
+    RunIoBindingCase(DefaultCudaExecutionProvider(), kCudaExecutionProvider, true, false, c);
+    const std::string debug_output = testing::internal::GetCapturedStdout();
+    EXPECT_NE(debug_output.find("GqaMma=int8-prefill"), std::string::npos) << debug_output;
+  }
+}
+
+TEST(PagedAttention, Cuda_GqaInt8PrefillInvalidOption) {
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP not available.";
+  }
+  IoBindingCase c;
+  c.token_count = 4;
+  c.cumulative_seqlens_q = {0, 4};
+  c.num_heads = 32;
+  c.kv_num_heads = 2;
+  c.head_size = 128;
+  c.block_size = 128;
+  c.num_blocks = 2;
+  c.max_num_blocks_per_seq = 1;
+  c.past_seqlens = {0};
+  c.bf16_query = true;
+  c.int8_cache = true;
+  c.per_channel_scales = true;
+  c.block_table = {0};
+  c.int8_prefill = "2";
+  c.expected_error = "Invalid INT8 prefill option";
+  RunIoBindingCase(DefaultCudaExecutionProvider(), kCudaExecutionProvider, true, false, c);
 }
 
 INSTANTIATE_TEST_SUITE_P(
