@@ -132,6 +132,16 @@ bool operator!=(const ONNX_NAMESPACE::TensorShapeProto_Dimension& l,
 }  // namespace ONNX_NAMESPACE
 
 namespace onnxruntime {
+namespace utils {
+static Status OpenValidatedExternalDataFile(const Env& env, const std::filesystem::path& model_path,
+                                            const PathString* external_data_rel_path,
+                                            const PathString& external_data_file_path,
+                                            std::unique_ptr<RandomAccessFile>& external_data_file);
+static Status OpenValidatedExternalDataFileFromDir(const Env& env, const std::filesystem::path& model_dir,
+                                                   const PathString& external_data_file_path,
+                                                   std::unique_ptr<RandomAccessFile>& external_data_file);
+}  // namespace utils
+
 namespace {
 
 // This function doesn't support string tensors
@@ -233,20 +243,40 @@ Status ReadExternalDataForTensor(const ONNX_NAMESPACE::TensorProto& tensor_proto
     return onnxruntime::utils::ReadLittleEndian(element_size, src_span, dst_span);
   }
 
-  {
-    std::unique_ptr<onnxruntime::ExternalDataInfo> external_data_info;
-    ORT_RETURN_IF_ERROR(onnxruntime::ExternalDataInfo::Create(tensor_proto.external_data(), external_data_info));
-    const auto& location = external_data_info->GetRelPath();
-    ORT_RETURN_IF_ERROR(model_path != nullptr ? utils::ValidateExternalDataPath(*model_path, location)
-                                              : utils::ValidateExternalDataPathFromDir(tensor_proto_dir, location));
-  }
+  std::unique_ptr<onnxruntime::ExternalDataInfo> external_data_info;
+  ORT_RETURN_IF_ERROR(onnxruntime::ExternalDataInfo::Create(tensor_proto.external_data(), external_data_info));
+  const auto& location = external_data_info->GetRelPath();
+  ORT_RETURN_IF_ERROR(model_path != nullptr ? utils::ValidateExternalDataPath(*model_path, location)
+                                            : utils::ValidateExternalDataPathFromDir(tensor_proto_dir, location));
 
+#if defined(__wasm__)
   // Validate that the external file is large enough before allocating.
   // This protects against a model with a huge declared shape but a missing/short external file.
   std::error_code fs_error_code{};
   std::uintmax_t file_length = std::filesystem::file_size(external_file_path, fs_error_code);
   ORT_RETURN_IF(fs_error_code, "Failed to get file size for external initializer ", tensor_proto.name(),
                 ". std::filesystem error: ", fs_error_code.message(), " (value: ", fs_error_code.value(), ")");
+#else
+  // Open the file once and check where the opened handle actually points, then size-check and read through the
+  // same handle, so the path cannot be swapped between validation and the read.
+  std::unique_ptr<RandomAccessFile> external_data_file;
+  if (model_path != nullptr) {
+#if !defined(ORT_MINIMAL_BUILD)
+    const PathString* rel_path_ptr = &location;
+#else
+    const PathString* rel_path_ptr = nullptr;
+#endif
+    ORT_RETURN_IF_ERROR(utils::OpenValidatedExternalDataFile(onnxruntime::Env::Default(), *model_path, rel_path_ptr,
+                                                             external_file_path, external_data_file));
+  } else {
+    ORT_RETURN_IF_ERROR(utils::OpenValidatedExternalDataFileFromDir(onnxruntime::Env::Default(), tensor_proto_dir,
+                                                                    external_file_path, external_data_file));
+  }
+  // Validate that the external file is large enough before allocating.
+  // This protects against a model with a huge declared shape but a missing/short external file.
+  uint64_t file_length = 0;
+  ORT_RETURN_IF_ERROR(external_data_file->GetLength(file_length));
+#endif
   SafeInt<onnxruntime::FileOffsetType> end_of_read(file_offset);
   end_of_read += tensor_byte_size;
   ORT_RETURN_IF(file_offset < 0 || static_cast<std::uintmax_t>(end_of_read) > file_length,
@@ -256,11 +286,16 @@ Status ReadExternalDataForTensor(const ONNX_NAMESPACE::TensorProto& tensor_proto
 
   unpacked_tensor.resize(tensor_byte_size);
 
+#if defined(__wasm__)
   ORT_RETURN_IF_ERROR(onnxruntime::Env::Default().ReadFileIntoBuffer(
       external_file_path.c_str(),
       file_offset,
       tensor_byte_size,
       gsl::make_span(reinterpret_cast<char*>(unpacked_tensor.data()), tensor_byte_size)));
+#else
+  ORT_RETURN_IF_ERROR(external_data_file->Read(
+      file_offset, gsl::make_span(reinterpret_cast<char*>(unpacked_tensor.data()), tensor_byte_size)));
+#endif
 
   if constexpr (endian::native != endian::little) {
     size_t element_size = onnxruntime::utils::GetElementSizeOfTensor(static_cast<ONNX_NAMESPACE::TensorProto_DataType>(tensor_proto.data_type()));
@@ -939,6 +974,25 @@ Status ValidateExternalDataPath(const std::filesystem::path& model_path,
   PathString opened_path;
   ORT_RETURN_IF_ERROR(external_data_file->GetCanonicalPath(opened_path));
   return ValidateOpenedExternalDataPath(model_path, external_data_rel_path, std::filesystem::path{opened_path});
+}
+
+// Same as OpenValidatedExternalDataFile, but confines the opened file to model_dir directly. Used when only the
+// tensor's directory (not the model file path) is known.
+[[maybe_unused]] static Status OpenValidatedExternalDataFileFromDir(
+    const Env& env,
+    const std::filesystem::path& model_dir,
+    const PathString& external_data_file_path,
+    std::unique_ptr<RandomAccessFile>& external_data_file) {
+  ORT_RETURN_IF_ERROR(env.OpenRandomAccessFile(external_data_file_path.c_str(), external_data_file));
+  PathString opened_path;
+  ORT_RETURN_IF_ERROR(external_data_file->GetCanonicalPath(opened_path));
+  std::filesystem::path model_dir_canonical;
+  ORT_RETURN_IF_ERROR(WeaklyCanonicalPath(model_dir.empty() ? std::filesystem::path{"."} : model_dir,
+                                          model_dir_canonical));
+  ORT_RETURN_IF_NOT(HasPathComponentPrefix(model_dir_canonical, std::filesystem::path{opened_path}),
+                    "Opened external data file escapes model directory. Opened path: ",
+                    std::filesystem::path{opened_path}, " allowed directory: ", model_dir_canonical);
+  return Status::OK();
 }
 
 Status GetExternalDataInfo(const ONNX_NAMESPACE::TensorProto& tensor_proto,
