@@ -55,9 +55,9 @@ existing ones, so they go to the WebGPU EP repository with the rest of the stagi
 | `onnxruntime-node` | Windows x64 and arm64, Linux x64, macOS arm64 | Not available | Replace with an npm plugin package; see [Node](#node) |
 | Java | macOS arm64 native library in the JAR | `OrtEnvironment.registerExecutionProviderLibrary` | Not yet decided; see [Java and Android](#java-and-android) |
 | Android full AAR | Included by the default full AAR build | Java API | Not yet decided; see [Java and Android](#java-and-android) |
-| `Microsoft.ML.OnnxRuntime` NuGet on Android | Included unintentionally, through the full AAR it packages | C# API | Drop the built-in EP. A replacement needs Android support in the NuGet plugin EP package, which is outstanding work |
+| `Microsoft.ML.OnnxRuntime` NuGet on Android | Included unintentionally, through the full AAR it packages | C# API | Drop the built-in EP. The NuGet package uses the same full AAR as the Android full AAR row, so this needs either that AAR to drop the built-in EP too or a separate AAR for NuGet. A replacement needs Android support in the NuGet plugin EP package, which is outstanding work |
 | macOS native package | `onnxruntime-osx-arm64` archive | C API | Not yet decided; see [macOS native package](#macos-native-package) |
-| macOS native NuGet binaries | No | C# API | Done; the WebGPU EP comes from the NuGet plugin package |
+| macOS native NuGet binaries | Through 1.32 | C# API | Dropped starting with 1.33; the WebGPU EP comes from the NuGet plugin package |
 | Python `onnxruntime-webgpu` | Publication has stopped | — | Retired; do not resurrect it or convert it into a plugin-dependent package |
 
 Hosts that do not ship the WebGPU EP today, such as the Apple `.framework` build, are outside this inventory. Adding one
@@ -106,6 +106,8 @@ The API should define:
 - Error handling for incompatible plugin and ORT versions.
 - How provider names and options become visible to session creation.
 - How a package safely resolves its platform-specific native library.
+- How GPU-buffer inputs and outputs get the EP's memory info without the binding's current hard-coded WebGPU memory
+  name and device ID.
 
 ### WebGPU EP npm package
 
@@ -137,13 +139,11 @@ policy, download size, other built-in EPs, and maintenance cost.
 
 The migration must preserve:
 
-- Session creation on the WebGPU plugin EP after the application registers it, with the change from the `"webgpu"`
-  provider name documented.
+- Using the WebGPU EP in a session.
 - Existing provider options.
 - GPU-buffer input and output behavior on supported platforms.
 - Node worker behavior and native library lifetime safety.
 - Current supported platform coverage unless a reduction is explicitly approved.
-- Clear detection of ORT/plugin version incompatibility.
 
 ### Tests
 
@@ -168,8 +168,8 @@ Required coverage includes:
   device selection. Once the built-in EP is removed, it returns an error.
 - A replacement needs a plugin package for each ecosystem, for example a Maven artifact with the native plugin
   libraries for Java and an AAR for Android.
-- On Android, the application must be able to obtain a file system path to the plugin library for registration,
-  including when native libraries are not extracted from the APK.
+- On Android, the application must be able to pass a library path that ORT's loader can resolve, including when
+  native libraries are not extracted from the APK.
 
 ## macOS native package
 

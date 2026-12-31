@@ -58,7 +58,7 @@ limitations, and validation results are in [Static Plugin EP Registration](stati
 Static linking removes the dynamic-library unload boundary. In the shared plugin, `ReleaseEpFactory` cleans up
 process-global state: it clears the WebGPU EP's global contexts and kernel-registry caches, destroys the global logger
 wrapper, and shuts down protobuf. In a statically linked process, state the host owns must survive that call, so
-`ReleaseEpFactory` must release only state the factory owns. A prototype that executes correctly but retains unsafe
+`ReleaseEpFactory` must release only state the EP library owns. A prototype that executes correctly but retains unsafe
 dynamic cleanup behavior does not satisfy static parity.
 
 There is one WebGPU EP factory per environment. Because `onnxruntime-web` never releases its environment, its factory is
@@ -69,11 +69,11 @@ Current state of each subsystem:
 - **Protobuf** is host-owned. Its shutdown is compiled out of static builds.
 - **The logger** is host-owned. The provider keeps only a non-owning wrapper around the `OrtLogger` that ORT passes to
   `CreateEpFactories`, and destroys the wrapper in `ReleaseEpFactory` without affecting the host logger.
-- **The kernel-registry caches** are factory-owned. The built-in EP is compiled out of the static build, so only the
-  plugin uses them.
+- **The kernel-registry caches** are globals in the EP library that `ReleaseEpFactory` clears. The built-in EP is
+  compiled out of the static build, so only the plugin uses them.
 - **The WebGPU EP's contexts** are not yet settled. `ReleaseEpFactory` releases them, but `onnxruntime-web` also reads
-  them through a private call, `OrtGetWebGpuDevice`. That is safe today only because the factory is never released.
-  Their ownership depends on the [browser bridge](#browserwasm-bridge) replacing that call.
+  them through a private call, `OrtGetWebGpuDevice`. That is safe only because `onnxruntime-web` never releases the
+  factory. Their ownership depends on the [browser bridge](#browserwasm-bridge) replacing that call.
 
 Partial initialization failure must also be handled: state the provider creates before a failure must be released
 without affecting a later attempt. On the ORT side, failed static registration already rolls back and unpublishes the
@@ -123,9 +123,9 @@ Known gaps:
 - **Host access to WebGPU devices:** `onnxruntime-web` obtains device handles through a private call into the provider;
   see [Browser/Wasm bridge](#browserwasm-bridge).
 
-The Windows native static plugin runs the full test suite in CI, but `onnxruntime-web` has run on the static plugin
-only in a local prototype. Moving its shipping builds onto the static plugin, and the provider-isolation dependency
-inventory, may find further gaps.
+CI exercises the WebGPU EP's kernels through the native shared and static plugins. That does not cover `onnxruntime-web`
+integration, which has run on the static plugin only in a local prototype. Moving its shipping builds onto the static
+plugin, and the provider-isolation dependency inventory, may find further gaps.
 
 ## Browser/Wasm bridge
 

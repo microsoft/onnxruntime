@@ -124,8 +124,9 @@ removal rather than this extraction.
 
 The EP op conformance
 [migration guide](../../../../onnxruntime/test/ep_op_conformance/docs/MIGRATING_TESTS.md)
-describes how to migrate a generic C++ test and what a reviewer checks. A migration pull request adds the JSON definitions and
-deletes the C++ test in the same change, under the [coverage continuity rules](#coverage-continuity-rules).
+describes how to migrate a generic C++ test and what a reviewer checks. A migration pull request adds the JSON
+definitions and deletes the C++ test in the same change, under the
+[coverage continuity rules](#coverage-continuity-rules).
 
 ## Coverage continuity rules
 

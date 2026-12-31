@@ -93,8 +93,9 @@ shared module owns the state it initializes; a static plugin shares that state w
 The existing WebGPU EP cleanup in `ort_env.cc` remains for the built-in EP build. It already compiles out for the static
 plugin configuration because that configuration defines `ORT_USE_EP_API_ADAPTERS`.
 
-Static linking has no library unload, so process-global state survives unregistration. Environment recreation and
-unregistration are unsupported for static plugins; see [Limitations and follow-ups](#limitations-and-follow-ups).
+Static linking has no library unload. `ReleaseEpFactory` still clears the EP library's own global state; only the
+host-owned protobuf shutdown is skipped. Environment recreation and unregistration are unsupported for static plugins;
+see [Limitations and follow-ups](#limitations-and-follow-ups).
 
 ### D4: One new durable build option
 
@@ -209,14 +210,14 @@ even where native static-plugin test builds can reach them.
 
 | Configuration | Result | Evidence and remaining gap |
 | --- | --- | --- |
-| Windows static plugin, real GPU | Build and tests pass | The static-plugin and built-in EP builds have matching results for their common provider tests. |
+| Windows static plugin, real GPU | Build and tests pass | The tests configured for plugin EP builds pass on a real GPU. |
 | Windows shared plugin | Build and tests pass | The DLL continues to export the unprefixed entry points required by `EpLibraryPlugin`. |
 | Linux static plugin, GCC | Build passes | Build-only CI covers GCC and Python wheel linkage; GPU execution is not exercised. |
 | Emscripten static plugin | Build passes | Build-only CI and symbol inspection verify linked entry points. A local prototype passed the browser WebGPU EP test suite, but shipping artifacts and browser tests in CI still use the built-in EP. |
 | Minimal build | Rejected at configure time | Prevents a provider from being linked into a binary that omits its registration infrastructure. |
 
-The adapter configuration excludes operator cases that depend on internal WebGPU EP test infrastructure, in addition
-to white-box and disabled tests.
+Plugin EP builds exclude operator cases that depend on internal WebGPU EP test infrastructure, in addition to
+white-box and disabled tests.
 
 ## Appendix: implementation map
 

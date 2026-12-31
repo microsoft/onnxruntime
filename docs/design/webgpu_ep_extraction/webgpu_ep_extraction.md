@@ -138,10 +138,10 @@ Last reviewed: 2026-12-29. Each workstream document has the details.
 
 | Workstream | Status |
 | --- | --- |
-| `plugin-boundary` | In progress. Static plugin registration is implemented, and moving `onnxruntime-web` onto it has started; shipping builds still use the built-in EP. |
+| `plugin-boundary` | In progress. Static plugin registration is implemented. `onnxruntime-web` still ships the built-in EP. Browser runs on the static plugin have only been local prototypes. |
 | `provider-isolation` | Not started. |
 | `test-conformance` | In progress. The conformance infrastructure runs in CI, and generic test migration has begun. |
-| `builtin-ep-consumer-migration` | Not started, apart from the macOS NuGet binaries, which no longer include the built-in EP. `onnxruntime-web` is tracked under `plugin-boundary`. |
+| `builtin-ep-consumer-migration` | Not started, apart from the macOS NuGet binaries, which drop the built-in EP starting with 1.33. `onnxruntime-web` is tracked under `plugin-boundary`. |
 
 ## Success criteria
 

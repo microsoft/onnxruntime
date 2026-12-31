@@ -350,11 +350,13 @@ Sequencing:
   working from the new location.
 - Built-in EP removal depends on every consumer having moved off the built-in EP: `onnxruntime-web` through static
   plugin registration in the `plugin-boundary` workstream, and the other consumers through the
-  `builtin-ep-consumer-migration` workstream.
+  `builtin-ep-consumer-migration` workstream. It also depends on blocking plugin lanes covering the behavior and
+  platforms of each built-in EP CI lane it retires, unless a lane is deliberately dropped. That coverage need not wait
+  for the `test-conformance` WebGPU parity gate.
 - Code isolation and standalone build depends on the dependency inventory, the staging-root move, and built-in EP
   removal, since the framework surface it replaces is what the built-in EP is built on.
-- Minimum-version validation depends on code isolation and standalone build for its final form, but can be
-  prototyped against current in-tree artifacts.
+- Minimum-version validation already runs in the plugin packaging pipelines, which smoke-test the packages against the
+  floor runtime. It moves with plugin packaging onto the standalone build.
 - Source transfer is the final package and depends on all of the others.
 
 ## Interfaces with other workstreams
