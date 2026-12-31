@@ -365,6 +365,14 @@ Status LayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_level,
       continue;
     }
 
+    // Mean - X has the opposite sign of LayerNormalization.
+    const auto subtracts_mean = [&reduce_mean_node](const Node& sub) {
+      return sub.InputDefs()[1] == reduce_mean_node.OutputDefs()[0];
+    };
+    if (!subtracts_mean(sub_node) || (p_sub_node_dup && !subtracts_mean(*p_sub_node_dup))) {
+      continue;
+    }
+
     if (p_sub_node_dup) {
       const NodeArg* p_sub_dup_input = nullptr;
       for (NodeArg* node_arg : graph.GetNode(p_sub_node_dup->Index())->MutableInputDefs()) {
