@@ -174,13 +174,14 @@ bool PadFusion::SatisfyCondition(const Graph& graph, const Node& node, const log
   // Since opset 11, <pads> and <constant_value> moved to inputs.
   // Both of these should be initializer because we have to verify the values.
   if (node.SinceVersion() >= 11) {
+    const bool has_constant_value = node.InputDefs().size() > 2 && node.InputDefs()[2]->Exists();
     if (!graph_utils::NodeArgIsConstant(graph, *node.InputDefs()[1]) ||
-        (node.InputDefs().size() > 2 && !graph_utils::NodeArgIsConstant(graph, *node.InputDefs()[2]))) {
+        (has_constant_value && !graph_utils::NodeArgIsConstant(graph, *node.InputDefs()[2]))) {
       return false;
     }
 
     // Only constant zero padding is supported.
-    if (node.InputDefs().size() > 2) {
+    if (has_constant_value) {
       const auto* pad_constant_value_proto = graph_utils::GetConstantInitializer(graph, node.InputDefs()[2]->Name());
       Initializer pad_constant_value{graph, *pad_constant_value_proto, graph.ModelPath()};
       if (std::any_of(pad_constant_value.DataAsByteSpan().begin(), pad_constant_value.DataAsByteSpan().end(), [](const uint8_t byte) { return byte != 0; })) {
