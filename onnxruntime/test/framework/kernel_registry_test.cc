@@ -5,6 +5,8 @@
 
 #include <gtest/gtest.h>
 
+#include <optional>
+
 #include "asserts.h"
 #include "core/framework/op_kernel.h"
 
@@ -45,6 +47,35 @@ TEST(KernelRegistryTests, dup_simple) {
   function_table.emplace_back(KernelDefBuilder().MayInplace(0, 0).TypeConstraint("T", DataTypeImpl::GetTensorType<float>()).SetName("Elu").SetDomain("").SinceVersion(6).Provider(kCpuExecutionProvider).Build());
   function_table.emplace_back(KernelDefBuilder().MayInplace(0, 0).TypeConstraint("T", DataTypeImpl::GetTensorType<float>()).SetName("Elu").SetDomain("").SinceVersion(6).Provider(kCpuExecutionProvider).Build());
   ASSERT_STATUS_NOT_OK(RegKernels(r, function_table, CreateFakeKernel));
+}
+
+// Kernel lookup cannot distinguish MustInplace declarations, so they must not disambiguate registrations.
+TEST(KernelRegistryTests, dup_must_inplace_differs) {
+  auto build_def = [](std::optional<std::pair<int, int>> must_inplace) {
+    KernelDefBuilder builder;
+    builder.TypeConstraint("T", DataTypeImpl::GetTensorType<float>())
+        .SetName("Elu")
+        .SetDomain("")
+        .SinceVersion(6)
+        .Provider(kCpuExecutionProvider);
+    if (must_inplace) builder.MustInplace(must_inplace->first, must_inplace->second);
+    return builder.Build();
+  };
+
+  {
+    KernelRegistry r;
+    std::vector<std::unique_ptr<KernelDef>> function_table;
+    function_table.emplace_back(build_def(std::nullopt));
+    function_table.emplace_back(build_def(std::make_pair(0, 0)));
+    ASSERT_STATUS_NOT_OK(RegKernels(r, function_table, CreateFakeKernel));
+  }
+  {
+    KernelRegistry r;
+    std::vector<std::unique_ptr<KernelDef>> function_table;
+    function_table.emplace_back(build_def(std::make_pair(0, 0)));
+    function_table.emplace_back(build_def(std::nullopt));
+    ASSERT_STATUS_NOT_OK(RegKernels(r, function_table, CreateFakeKernel));
+  }
 }
 
 // duplicated registration. One in default("") domain, another in "ai.onnx" domain

@@ -73,13 +73,8 @@ bool KernelDef::IsConflict(const KernelDef& other) const {
       return false;
   }
 
-  // check required in-place
-  if (must_inplace_map_.empty() && !other.MustInplace().empty())
-    return false;
-  for (auto& it : must_inplace_map_) {
-    if (std::find(other.MustInplace().begin(), other.MustInplace().end(), it) == other.MustInplace().end())
-      return false;
-  }
+  // MustInplace differences intentionally do not make kernels non-conflicting: kernel lookup
+  // cannot select between them, so registry order would decide the enforced reuse contract.
 
   // check alias
   for (auto& it : alias_map_) {
