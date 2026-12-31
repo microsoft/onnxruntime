@@ -24,6 +24,7 @@
 #include <cmath>
 #include <type_traits>
 #include "core/common/narrow.h"
+#include "core/common/safeint.h"
 #include "core/mlas/inc/mlas.h"
 #if defined(__GNUC__)
 #pragma GCC diagnostic push
@@ -947,12 +948,12 @@ void Col2im<float, CPUMathUtil, StorageOrder::NCHW>(const float* data_col, int64
                                                     int64_t pad_l, int64_t pad_b, int64_t pad_r, int64_t stride_h,
                                                     int64_t stride_w, float* data_im, CPUMathUtil* context) {
   const int64_t output_h =
-      (height + pad_b + pad_t - (dilation_h * (kernel_h - 1) + 1)) / stride_h + 1;
+      (SafeInt<int64_t>(height) + pad_b + pad_t - (SafeInt<int64_t>(dilation_h) * (kernel_h - 1) + 1)) / stride_h + 1;
   const int64_t output_w =
-      (width + pad_l + pad_r - (dilation_w * (kernel_w - 1) + 1)) / stride_w + 1;
-  const int64_t output_hw = output_h * output_w;
-  const int64_t hw = height * width;
-  const int64_t hwc = hw * channels;
+      (SafeInt<int64_t>(width) + pad_l + pad_r - (SafeInt<int64_t>(dilation_w) * (kernel_w - 1) + 1)) / stride_w + 1;
+  const int64_t output_hw = SafeInt<int64_t>(output_h) * output_w;
+  const int64_t hw = SafeInt<int64_t>(height) * width;
+  const int64_t hwc = SafeInt<int64_t>(hw) * channels;
 
   // Fast path for zero padding and no dilation
   // From Torch, modified THNN_(unfolded_acc)
@@ -983,7 +984,7 @@ void Col2im<float, CPUMathUtil, StorageOrder::NCHW>(const float* data_col, int64
     // End of dst (image) data
     auto* dst_end = data_im + hwc;
     // Dst cursor step at end of row
-    auto dst_row_step = stride_h * width - stride_w * output_w;
+    const int64_t dst_row_step = SafeInt<int64_t>(stride_h) * width - SafeInt<int64_t>(stride_w) * output_w;
     // Dst channel data
     for (auto* dst_cb = data_im; dst_cb < dst_end; dst_cb += hw) {
       // First dst row for current kernel row
@@ -1023,38 +1024,35 @@ void Col2im<float, CPUMathUtil, StorageOrder::NCHW>(const float* data_col, int64
   auto* dst_end = data_im + hwc;
   // Begin of src channel data
   for (auto* dst = data_im; dst < dst_end; dst += hw) {
-    // Current kernel element starting vertical offset in dst data
-    int64_t h_offset = -pad_t * width;
-    int64_t h_offset_end = h_offset + kernel_h * dilation_h * width;
-    for (; h_offset < h_offset_end; h_offset += dilation_h * width) {
-      // Current kernel element starting horizontal offset in dst data
-      int64_t w_offset = -pad_l;
-      int64_t w_offset_end = w_offset + kernel_w * dilation_w;
-      for (; w_offset < w_offset_end; w_offset += dilation_w) {
+    for (int64_t kh = 0; kh < kernel_h; ++kh) {
+      // Image row for the first output row of this kernel row. Rows are tracked as indices and only
+      // multiplied by width once they are known to be inside [0, height).
+      const int64_t h_start = SafeInt<int64_t>(kh) * dilation_h - pad_t;
+      for (int64_t kw = 0; kw < kernel_w; ++kw) {
+        // Image column for the first output column of this kernel element.
+        const int64_t w_offset = SafeInt<int64_t>(kw) * dilation_w - pad_l;
         // The valid source columns are the same for each row of this kernel element.
         const int64_t first_col = w_offset < 0 ? std::min(output_w, -(w_offset + 1) / stride_w + 1) : 0;
         if (first_col == output_w) {
           src += output_hw;
           continue;
         }
-        const int64_t first_w = w_offset + first_col * stride_w;
+        // Equivalent to w_offset + first_col * stride_w without forming the product.
+        const int64_t first_w = w_offset < 0 ? stride_w - 1 - (-(w_offset + 1) % stride_w) : w_offset;
         if (first_w >= width) {
           src += output_hw;
           continue;
         }
         const int64_t count = std::min(output_w - first_col, (width - 1 - first_w) / stride_w + 1);
-        // End of src channel data
-        auto* src_ce = src + output_hw;
-        // Dst row offset
-        for (int64_t h = h_offset; src < src_ce; h += stride_h * width) {
-          // End of src row data
-          auto* src_we = src + output_w;
-          if (is_a_ge_zero_and_a_lt_b(h, hw)) {
+        for (int64_t oh = 0; oh < output_h; ++oh, src += output_w) {
+          // oh * stride_h is bounded by the padded height used to compute output_h, so it cannot overflow.
+          const int64_t h = h_start + oh * stride_h;
+          if (is_a_ge_zero_and_a_lt_b(h, height)) {
+            float* dst_row = dst + h * width + first_w;
             for (int64_t col = 0; col < count; ++col) {
-              dst[h + first_w + col * stride_w] += src[first_col + col];
+              dst_row[col * stride_w] += src[first_col + col];
             }
           }
-          src = src_we;
         }
       }
     }

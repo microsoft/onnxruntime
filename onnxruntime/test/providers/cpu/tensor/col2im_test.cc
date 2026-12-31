@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include "gtest/gtest.h"
 #include "test/providers/provider_test_utils.h"
+#include "test/util/include/default_providers.h"
 
 #include "core/util/math.h"
 
@@ -275,6 +276,27 @@ TEST(Col2ImOpTest, ColumnChannelsNotMultipleOfBlock) {
   test.AddOutput<float>("output", {1, 1, 2, 2}, std::vector<float>(4, 0.0f));
   test.Run(OpTester::ExpectResult::kExpectFailure, "must be a positive multiple of prod(block_shape)",
            {kDmlExecutionProvider});
+}
+
+// A very large top pad puts every source row above the image. The single row must be skipped
+// without its offset (row * width) being formed, so the output stays all zeros.
+TEST(Col2ImOpTest, LargeTopPadAllRowsOutsideImage) {
+  OpTester test("Col2Im", 18);
+
+  constexpr int64_t kPadTop = 2303539469743950001LL;
+  test.AddAttribute("strides", std::vector<int64_t>{kPadTop + 1, 1});
+  test.AddAttribute("dilations", std::vector<int64_t>{1, 1});
+  test.AddAttribute("pads", std::vector<int64_t>{kPadTop, 0, 0, 0});
+
+  constexpr int64_t kWidth = 1001;
+  test.AddInput<float>("input", {1, 1, kWidth}, std::vector<float>(kWidth, 1.0f));
+  test.AddInput<int64_t>("image_shape", {2}, std::vector<int64_t>{1, kWidth});
+  test.AddInput<int64_t>("block_shape", {2}, std::vector<int64_t>{1, 1});
+  test.AddOutput<float>("output", {1, 1, 1, kWidth}, std::vector<float>(kWidth, 0.0f));
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
 }
 
 }  // namespace test
