@@ -3149,16 +3149,28 @@ TEST(CApiTest, Float16ComparisonOperators) {
 }
 
 TEST(CApiTest, BFloat16ComparisonOperators) {
+  const Ort::BFloat16_t one(1.f);
+  const Ort::BFloat16_t two(2.f);
   const Ort::BFloat16_t positive_zero(0.f);
   const Ort::BFloat16_t negative_zero(-0.f);
   const Ort::BFloat16_t nan(std::numeric_limits<float>::quiet_NaN());
 
+  EXPECT_TRUE(one == Ort::BFloat16_t(1.f));
+  EXPECT_FALSE(one != Ort::BFloat16_t(1.f));
+  EXPECT_TRUE(one != two);
+  EXPECT_TRUE(one < two);
+  EXPECT_FALSE(two < one);
+
+  // Zeros of either sign are equal and not ordered relative to each other, and NaN is unequal to and unordered
+  // with everything.
   EXPECT_TRUE(positive_zero == negative_zero);
   EXPECT_FALSE(positive_zero != negative_zero);
   EXPECT_FALSE(negative_zero < positive_zero);
   EXPECT_FALSE(positive_zero < negative_zero);
   EXPECT_FALSE(nan == nan);
   EXPECT_TRUE(nan != nan);
+  EXPECT_FALSE(nan < one);
+  EXPECT_FALSE(one < nan);
 }
 
 TEST(CApiTest, create_tensor_with_data_bfloat16) {
