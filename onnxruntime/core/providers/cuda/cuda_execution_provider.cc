@@ -3882,8 +3882,10 @@ std::unique_ptr<onnxruntime::IExternalDataLoader> CUDAExecutionProvider::GetExte
 #endif
 }
 
+// Records what kernels need to know about the graph around them.
 // A MoE node may defer its merge/finalize to the GatedAdd consumer (see moe_shared_expert_bridge.h) only when that
-// GatedAdd, also on this EP, is the sole reader of the routed output.
+// GatedAdd, also on this EP, is the sole reader of the routed output. A HyperConnectionLowRankMix node can load the
+// outputs of an earlier one before its wait.
 void CUDAExecutionProvider::RegisterSharedExpertBridgeOutputs(
     const onnxruntime::GraphViewer& graph,
     const std::vector<std::unique_ptr<ComputeCapability>>& capabilities) const {
@@ -3895,6 +3897,12 @@ void CUDAExecutionProvider::RegisterSharedExpertBridgeOutputs(
   for (const NodeArg* output : graph.GetOutputs()) graph_outputs.insert(output);
   for (NodeIndex index : assigned) {
     const Node* node = graph.GetNode(index);
+    if (node != nullptr && node->Domain() == kMSDomain && node->OpType() == "HyperConnectionLowRankMix") {
+      for (const NodeArg* output : node->OutputDefs()) {
+        if (output != nullptr && output->Exists()) qmoe_controller_->AddHyperConnectionOutput(output->Name());
+      }
+      continue;
+    }
     if (node == nullptr || node->Domain() != kMSDomain ||
         (node->OpType() != "MoE" && node->OpType() != "QMoE" && node->OpType() != "MoEPacked")) {
       continue;

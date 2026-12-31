@@ -366,6 +366,13 @@ OrtStatus* ORT_API_CALL CudaEp::GetCapabilityImpl(
       for (const auto& node : all_nodes) {
         if (node.GetDomain() != kMSDomain) continue;
         const std::string op_type = node.GetOperatorType();
+        if (op_type == "HyperConnectionLowRankMix" && assigned_nodes.count(node) != 0) {
+          for (const Ort::ConstValueInfo& output : node.GetOutputs()) {
+            if (static_cast<const OrtValueInfo*>(output) == nullptr) continue;
+            runtime_cfg->qmoe_controller->AddHyperConnectionOutput(output.GetName());
+          }
+          continue;
+        }
         if (op_type != "MoE" && op_type != "QMoE" && op_type != "MoEPacked") continue;
         const std::vector<Ort::ConstValueInfo> outputs = node.GetOutputs();
         if (outputs.empty() || static_cast<const OrtValueInfo*>(outputs[0]) == nullptr) continue;
