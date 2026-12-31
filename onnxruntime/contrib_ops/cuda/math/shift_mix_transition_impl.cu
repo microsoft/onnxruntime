@@ -9,6 +9,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include <cfloat>
 #include <type_traits>
 
 #include "core/providers/cuda/cu_inc/programmatic_launch.cuh"
@@ -104,6 +105,21 @@ __device__ __forceinline__ T Mix(T x, T c0, T shifted, T c1) {
   return static_cast<T>(F(static_cast<T>(F(x) * F(c0))) + F(static_cast<T>(F(shifted) * F(c1))));
 }
 
+// The sum of v over the threads of the block, with the same bits in every thread. One call per type: a second one would
+// overwrite `partial` while other warps still read it.
+template <typename Real>
+__device__ __forceinline__ Real SumOverBlock(Real v) {
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) v += __shfl_xor_sync(0xffffffffu, v, offset);
+  __shared__ Real partial[kThreads / 32];
+  if ((threadIdx.x & 31) == 0) partial[threadIdx.x >> 5] = v;
+  __syncthreads();
+  Real sum{};
+#pragma unroll
+  for (int w = 0; w < kThreads / 32; ++w) sum += partial[w];
+  return sum;
+}
+
 template <typename T, bool kAligned>
 __global__ void __launch_bounds__(kThreads)
     FinishNormKernel(const T* __restrict__ block_output, const T* __restrict__ finish_mix,
@@ -145,26 +161,40 @@ __global__ void __launch_bounds__(kThreads)
     for (int e = 0; e < kVector; ++e) square += (inverse_width * F(sum[i].Get(e))) * F(sum[i].Get(e));
     if (residual_out != nullptr) Store<kAligned>(residual_out + base + column, sum[i]);
   }
+  const float mean = SumOverBlock(square) + epsilon;
+  const auto store = [&](auto inverse_rms) {
 #pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) square += __shfl_xor_sync(0xffffffffu, square, offset);
-  __shared__ float partial[kThreads / 32];
-  if ((tid & 31) == 0) partial[tid >> 5] = square;
-  __syncthreads();
-  float mean = 0.0f;
+    for (int i = 0; i < kMaxVectors; ++i) {
+      const int q = tid + i * kThreads;
+      if (q >= vectors) continue;
+      Vec<T> n{};
 #pragma unroll
-  for (int w = 0; w < kThreads / 32; ++w) mean += partial[w];
-  const float inverse_rms = rsqrtf(mean + epsilon);
-#pragma unroll
-  for (int i = 0; i < kMaxVectors; ++i) {
-    const int q = tid + i * kThreads;
-    if (q >= vectors) continue;
-    Vec<T> n{};
-#pragma unroll
-    for (int e = 0; e < kVector; ++e) {
-      n.Set(e, static_cast<T>(F(weight[i].Get(e)) * (F(sum[i].Get(e)) * inverse_rms)));
+      for (int e = 0; e < kVector; ++e) {
+        n.Set(e, static_cast<T>(static_cast<float>(F(weight[i].Get(e)) * (F(sum[i].Get(e)) * inverse_rms))));
+      }
+      Store<kAligned>(normed + base + q * kVector, n);
     }
-    Store<kAligned>(normed + base + q * kVector, n);
+  };
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    // bf16 has the exponent range of float, so the squares of a row can overflow or, if epsilon is tiny, underflow.
+    // Double holds them all. From 2^-114 on, what underflows is less than the rounding error of float. Every thread has
+    // the same mean, so the whole block takes this branch.
+    if (!(mean >= 0x1p-114f && mean <= FLT_MAX)) {
+      double wide = 0.0;
+#pragma unroll
+      for (int i = 0; i < kMaxVectors; ++i) {
+        if (tid + i * kThreads >= vectors) continue;
+#pragma unroll
+        for (int e = 0; e < kVector; ++e) {
+          const double x = F(sum[i].Get(e));
+          wide += x * x;
+        }
+      }
+      store(rsqrt(SumOverBlock(wide) * inverse_width + epsilon));
+      return;
+    }
   }
+  store(rsqrtf(mean));
 }
 
 template <typename T, bool kAligned>
