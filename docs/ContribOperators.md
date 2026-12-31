@@ -29,6 +29,7 @@ Do not modify directly.*
   * <a href="#com.microsoft.DequantizeBFP">com.microsoft.DequantizeBFP</a>
   * <a href="#com.microsoft.DequantizeLinear">com.microsoft.DequantizeLinear</a>
   * <a href="#com.microsoft.DequantizeWithOrder">com.microsoft.DequantizeWithOrder</a>
+  * <a href="#com.microsoft.DraftCandidateScores">com.microsoft.DraftCandidateScores</a>
   * <a href="#com.microsoft.DynamicQuantizeLSTM">com.microsoft.DynamicQuantizeLSTM</a>
   * <a href="#com.microsoft.DynamicQuantizeMatMul">com.microsoft.DynamicQuantizeMatMul</a>
   * <a href="#com.microsoft.DynamicSparseAttention">com.microsoft.DynamicSparseAttention</a>
@@ -1761,6 +1762,67 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Constrain to float types</dd>
 <dt><tt>S</tt> : tensor(float)</dt>
 <dd>Constrain Scale to float32 types</dd>
+</dl>
+
+
+### <a name="com.microsoft.DraftCandidateScores"></a><a name="com.microsoft.draftcandidatescores">**com.microsoft.DraftCandidateScores**</a>
+
+  The draft candidates of a DFlash2 drafter and the scores of all pairs of consecutive ones. Every batch has D drafts, one
+  row of logits and of hidden each. K is top_k, R the rank of the codebooks.
+  
+    values, rows            = TopK(logits, K), largest first, the lower index first among equal values
+    candidate_ids[b, d, k]  = token_ids[rows[b, d, k]]                                          (rows without token_ids)
+    previous[b, d, i]       = candidate_ids[b, d - 1, i], or for d = 0 the first token of batch b in input_ids
+    pair[b, d, i, j]        = round_T(sum over r of
+                                round_T(predecessors[previous[b, d, i], r] * hidden[b, d, r]) * successors[candidate_ids[b, d, j], r])
+    scores[b, d, i, j]      = pair[b, d, i, j] * pair_scale[d] + values[b, d, j] * unary_scale[d]
+
+#### Version
+
+This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
+
+#### Attributes
+
+<dl>
+<dt><tt>top_k</tt> : int (required)</dt>
+<dd>Candidates per draft, K.</dd>
+</dl>
+
+#### Inputs (7 - 8)
+
+<dl>
+<dt><tt>logits</tt> : T</dt>
+<dd>Shape (batch * D, V).</dd>
+<dt><tt>hidden</tt> : T</dt>
+<dd>Projected hidden states of the drafts, shape (batch * D, R).</dd>
+<dt><tt>input_ids</tt> : tensor(int64)</dt>
+<dd>The tokens of the draft blocks, (batch * block_length) values.</dd>
+<dt><tt>predecessors</tt> : T</dt>
+<dd>Codebook of the first token of a pair, shape (N, R).</dd>
+<dt><tt>successors</tt> : T</dt>
+<dd>Codebook of the second token of a pair, shape (N, R).</dd>
+<dt><tt>unary_scale</tt> : tensor(float)</dt>
+<dd>D values.</dd>
+<dt><tt>pair_scale</tt> : tensor(float)</dt>
+<dd>D values.</dd>
+<dt><tt>token_ids</tt> (optional) : tensor(int64)</dt>
+<dd>The token of every column of logits, V values. Absent when they are the columns.</dd>
+</dl>
+
+#### Outputs
+
+<dl>
+<dt><tt>candidate_ids</tt> : tensor(int32)</dt>
+<dd>Shape (batch, D, K).</dd>
+<dt><tt>scores</tt> : tensor(float)</dt>
+<dd>Shape (batch, D, K, K).</dd>
+</dl>
+
+#### Type Constraints
+
+<dl>
+<dt><tt>T</tt> : tensor(bfloat16), tensor(float16)</dt>
+<dd>Constrain the data type to 16-bit floats.</dd>
 </dl>
 
 
