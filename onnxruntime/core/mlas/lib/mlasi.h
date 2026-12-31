@@ -1272,6 +1272,11 @@ extern "C" {
     MLAS_REDUCE_MAXIMUM_FLOAT_KERNEL MlasReduceMaximumF32KernelLasx;
     MLAS_COMPUTE_SOFTMAX_OUTPUT_FLOAT_KERNEL MlasComputeSoftmaxOutputF32KernelLasx;
     MLAS_COMPUTE_LOGSOFTMAX_OUTPUT_FLOAT_KERNEL MlasComputeLogSoftmaxOutputF32KernelLasx;
+
+#ifdef FORCE_GENERIC_ALGORITHMS
+    MLAS_GEMM_FLOAT_KERNEL_GENERIC MlasSgemmKernelZero;
+    MLAS_GEMM_FLOAT_KERNEL_GENERIC MlasSgemmKernelAdd;
+#endif
 #elif defined(MLAS_TARGET_RISCV64)
 #if defined(MLAS_USE_RVV)
     MLAS_GEMM_FLOAT_KERNEL MlasGemmFloatKernelRvv;
@@ -1511,6 +1516,11 @@ MlasReorderOutputNchwBlock16Avx512F(
     MLAS_CAST_F32_TO_F16_KERNEL MlasCastF32ToF16KernelAvx2;
 #endif
 
+#if defined(MLAS_TARGET_LARCH64)
+    MLAS_CAST_F16_TO_F32_KERNEL MlasCastF16ToF32KernelLasx;
+    MLAS_CAST_F32_TO_F16_KERNEL MlasCastF32ToF16KernelLasx;
+#endif
+
 #if defined(MLAS_F16VEC_INTRINSICS_SUPPORTED) && defined(MLAS_TARGET_ARM64)
     MLAS_CAST_F16_TO_F32_KERNEL MlasCastF16ToF32KernelNeon;
     MLAS_CAST_F32_TO_F16_KERNEL MlasCastF32ToF16KernelNeon;
@@ -1591,8 +1601,7 @@ struct MLAS_GEMM_QUANT_DISPATCH;
 
 extern const MLAS_GEMM_QUANT_DISPATCH MlasGemmU8X8DispatchSse;
 extern const MLAS_GEMM_QUANT_DISPATCH MlasGemmU8X8DispatchLSX;
-extern const MLAS_GEMM_QUANT_DISPATCH MlasGemmS8S8DispatchLSX;
-extern const MLAS_GEMM_QUANT_DISPATCH MlasGemmS8U8DispatchLSX;
+extern const MLAS_GEMM_QUANT_DISPATCH MlasGemmS8X8DispatchLSX;
 extern const MLAS_GEMM_QUANT_DISPATCH MlasGemmU8S8DispatchSse41;
 extern const MLAS_GEMM_QUANT_DISPATCH MlasGemmU8S8DispatchAvx2;
 extern const MLAS_GEMM_QUANT_DISPATCH MlasGemmU8U8DispatchAvx2;
@@ -3179,7 +3188,8 @@ MlasMaximumFloat32x4(MLAS_FLOAT32X4 Vector1, MLAS_FLOAT32X4 Vector2)
 #elif defined(MLAS_WASM_SIMD_INTRINSICS)
     return wasm_f32x4_max(Vector1, Vector2);
 #elif defined(MLAS_LSX_INTRINSICS)
-    return __lsx_vfmax_s(Vector1, Vector2);
+    // Don't use __lsx_vfmax_s preserve _mm_min_ps behavior if NAN
+    return (MLAS_FLOAT32X4)__lsx_vbitsel_v((__m128i)Vector2, (__m128i)Vector1, __lsx_vfcmp_clt_s(Vector2, Vector1));
 #else
     return MlasBlendFloat32x4(Vector2, Vector1, Vector1 > Vector2);
 #endif
@@ -3201,7 +3211,8 @@ MlasMinimumFloat32x4(MLAS_FLOAT32X4 Vector1, MLAS_FLOAT32X4 Vector2)
 #elif defined(MLAS_WASM_SIMD_INTRINSICS)
     return wasm_f32x4_min(Vector1, Vector2);
 #elif defined(MLAS_LSX_INTRINSICS)
-    return __lsx_vfmin_s(Vector1, Vector2);
+    // Don't use __lsx_vfmin_s preserve _mm_min_ps behavior if NAN
+    return (MLAS_FLOAT32X4)__lsx_vbitsel_v((__m128i)Vector2, (__m128i)Vector1, __lsx_vfcmp_clt_s(Vector1, Vector2));
 #else
     return MlasBlendFloat32x4(Vector2, Vector1, Vector2 > Vector1);
 #endif

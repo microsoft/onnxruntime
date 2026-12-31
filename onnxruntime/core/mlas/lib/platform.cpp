@@ -382,20 +382,6 @@ MlasInitAMX()
 #include <sys/auxv.h>
 #include <asm/hwcap.h>
 #endif
-//
-// Stores a vector to build a conditional load/store mask for vmaskmovps.
-//
-
-MLAS_INTERNAL_DATA MLAS_DECLSPEC_ALIGN(const uint32_t MlasMaskMoveLasx[8], 32) = { 0, 1, 2, 3, 4, 5, 6, 7 };
-
-//
-// Stores a table of AVX vmaskmovps/vmaskmovpd load/store masks.
-//
-
-MLAS_INTERNAL_DATA MLAS_DECLSPEC_ALIGN(const uint32_t MlasMaskMoveTableLasx[16], 32) = {
-    0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF,
-    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
-};
 
 #endif
 
@@ -1186,16 +1172,21 @@ Return Value:
         // add new sqn-lasx kernel
         this->QNBitGemmDispatch = &MlasSQNBitGemmDispatchLasx;
 
+        this->CastF16ToF32Kernel = &MlasCastF16ToF32KernelLasx;
+        this->CastF32ToF16Kernel = &MlasCastF32ToF16KernelLasx;
+
         this->GemmU8S8Dispatch = &MlasGemmU8X8DispatchLSX;
         this->GemmU8U8Dispatch = &MlasGemmU8X8DispatchLSX;
-        this->GemmS8S8Dispatch = &MlasGemmS8S8DispatchLSX;
-        this->GemmS8U8Dispatch = &MlasGemmS8U8DispatchLSX;
+        this->GemmS8S8Dispatch = &MlasGemmS8X8DispatchLSX;
+        this->GemmS8U8Dispatch = &MlasGemmS8X8DispatchLSX;
     }else if( cap_lsx ){
         this->GemmFloatKernel = MlasGemmFloatKernelLSX;
+
         this->GemmU8S8Dispatch = &MlasGemmU8X8DispatchLSX;
         this->GemmU8U8Dispatch = &MlasGemmU8X8DispatchLSX;
-        this->GemmS8S8Dispatch = &MlasGemmS8S8DispatchLSX;
-        this->GemmS8U8Dispatch = &MlasGemmS8U8DispatchLSX;
+        this->GemmS8S8Dispatch = &MlasGemmS8X8DispatchLSX;
+        this->GemmS8U8Dispatch = &MlasGemmS8X8DispatchLSX;
+
         this->TransposePackB16x4Routine = MlasSgemmTransposePackB16x4LSX;
         this->GemmDoubleKernel = MlasGemmDoubleKernelLSX;
         this->ConvNchwFloatKernel = MlasConvNchwFloatKernelLSX;
