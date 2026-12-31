@@ -113,6 +113,9 @@ __device__ __forceinline__ float FastEx2(float x) {
   return y;
 }
 
+// 2^n, which has to be a normal number.
+__device__ __forceinline__ float Exp2(int n) { return __int_as_float((n + 127) << 23); }
+
 __device__ __forceinline__ uint32_t PackBf16x2(float lo, float hi) {
   uint32_t out;
   asm("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(out) : "r"(__float_as_uint(hi)), "r"(__float_as_uint(lo)));
@@ -276,19 +279,19 @@ __device__ __forceinline__ void ScanDeltas(float (&st)[kS / 16][4], const ScanSt
   const float decay_mantissa = frexpf(head_decay, &decay_exp);
   const int pack_shift = -state_exp - 8;
   const int pack_shift_a = pack_shift / 2;
-  const float pack_a = ldexpf(1.0f, pack_shift_a);
-  const float pack_b = ldexpf(decay_mantissa, pack_shift - pack_shift_a);
+  const float pack_a = Exp2(pack_shift_a);
+  const float pack_b = decay_mantissa * Exp2(pack_shift - pack_shift_a);
   const int unpack_exp = decay_exp - pack_shift;
   const int unpack_a = unpack_exp / 3;
   const int unpack_b = (unpack_exp - unpack_a) / 2;
-  const float unpack0 = ldexpf(1.0f, unpack_a);
-  const float unpack1 = ldexpf(1.0f, unpack_b);
-  const float unpack2 = ldexpf(1.0f, unpack_exp - unpack_a - unpack_b);
+  const float unpack0 = Exp2(unpack_a);
+  const float unpack1 = Exp2(unpack_b);
+  const float unpack2 = Exp2(unpack_exp - unpack_a - unpack_b);
   const auto unpack = [&](float x) { return x * unpack0 * unpack1 * unpack2; };
 
   float hist[4] = {};
   float pred[4] = {};
-  bool loses_range = false;
+  uint32_t smallest = UINT32_MAX;  // the bits of the smallest |st| that is not zero, minus one
 #pragma unroll
   for (int m = 0; m < kMT; ++m) {
     uint32_t ka[4];
@@ -299,13 +302,14 @@ __device__ __forceinline__ void ScanDeltas(float (&st)[kS / 16][4], const ScanSt
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       scaled[j] = st[m][j] * pack_a * pack_b;
-      loses_range |= st[m][j] != 0.0f && fabsf(scaled[j]) < 0x1p-126f;
+      smallest = min(smallest, __float_as_uint(fabsf(st[m][j])) - 1);
     }
     const uint32_t b0 = MovmatrixTrans(PackBf16x2(scaled[0], scaled[1]));
     const uint32_t b1 = MovmatrixTrans(PackBf16x2(scaled[2], scaled[3]));
     MmaBf16(pred, ka[0], ka[1], ka[2], ka[3], b0, b1);
     MmaBf16(hist, qa[0], qa[1], qa[2], qa[3], b0, b1);
   }
+  const bool loses_range = smallest != UINT32_MAX && __uint_as_float(smallest + 1) * pack_a * pack_b < 0x1p-126f;
 
   const float2 v0p = __bfloat1622float2(
       *reinterpret_cast<const __nv_bfloat162*>(stage.value + ValueIndex<kDV>(g, col)));
@@ -314,18 +318,14 @@ __device__ __forceinline__ void ScanDeltas(float (&st)[kS / 16][4], const ScanSt
   const float values[4] = {v0p.x, v0p.y, v1p.x, v1p.y};
   float r[4];
   bool needs_wide = loses_range && head_decay != 0.0f;
-  float p_scaled[4];
-  float h_scaled[4];
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     const float prefix = ctl.prefix[g + (j >= 2 ? 8 : 0)];
-    p_scaled[j] = prefix * pred[j];
-    h_scaled[j] = prefix * hist[j];
     // A large restoration exponent can make a flushed MMA result significant.
     needs_wide |= prefix != 0.0f && head_decay != 0.0f && unpack_exp > 32 &&
                   (fabsf(pred[j]) < 0x1p-126f || fabsf(hist[j]) < 0x1p-126f);
-    r[j] = values[j] - unpack(p_scaled[j]);
-    out[j] = unpack(h_scaled[j]);
+    r[j] = values[j] - unpack(prefix * pred[j]);
+    out[j] = unpack(prefix * hist[j]);
     needs_wide |= !isfinite(r[j]) || !isfinite(out[j]);
   }
 
@@ -350,9 +350,10 @@ __device__ __forceinline__ void ScanDeltas(float (&st)[kS / 16][4], const ScanSt
       bool history_underflows[4];
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        const bool has_decay = ctl.prefix[g + (j >= 2 ? 8 : 0)] != 0.0f;
-        prediction_underflows[j] = has_decay && pred[j] != 0.0f && fabsf(p_scaled[j]) < 0x1p-126f;
-        history_underflows[j] = has_decay && hist[j] != 0.0f && fabsf(h_scaled[j]) < 0x1p-126f;
+        // Read it again instead of keeping the scaled products in registers for this check.
+        const float prefix = *const_cast<const volatile float*>(&ctl.prefix[g + (j >= 2 ? 8 : 0)]);
+        prediction_underflows[j] = prefix != 0.0f && pred[j] != 0.0f && fabsf(prefix * pred[j]) < 0x1p-126f;
+        history_underflows[j] = prefix != 0.0f && hist[j] != 0.0f && fabsf(prefix * hist[j]) < 0x1p-126f;
       }
       // The rows of a column of Delta depend on the residuals of all of its rows.
       const uint32_t column_lanes = 0x11111111u << t;
