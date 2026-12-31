@@ -13,6 +13,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -114,6 +115,22 @@ void RunOnDml(OpTester& test) {
   }
 }
 
+// For what the DML kernel leaves to the CPU kernel: a DML session computes it on the CPU, and does not load when CPU
+// fallback is disabled.
+void RunCpuFallbackFromDml(OpTester& test) {
+  for (const char* disable_fallback : {"0", "1"}) {
+    SCOPED_TRACE(testing::Message() << "disable_cpu_ep_fallback=" << disable_fallback);
+    if (auto dml_ep = DefaultDmlExecutionProvider()) {
+      SessionOptions options;
+      ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, disable_fallback));
+      if (std::string_view(disable_fallback) == "1") {
+        test.Config(OpTester::ExpectResult::kExpectFailure, "fallback to CPU EP has been explicitly disabled");
+      }
+      test.Config(options).ConfigEp(std::move(dml_ep)).RunWithConfig();
+    }
+  }
+}
+
 template <typename T>
 struct GroupNormTolerance {
   static constexpr float value = 2e-5f;
@@ -182,10 +199,10 @@ void RunGroupNormCase(const GroupNormCase& c) {
   test.SetOutputAbsErr("Y", tolerance);
   test.SetOutputRelErr("Y", tolerance);
   RunOnCpuAndCuda(test);
-  if constexpr (kGroupNormRunsOnDml<T>) {
-    if (c.stash_type != 11) {
-      RunOnDml(test);
-    }
+  if (kGroupNormRunsOnDml<T> && c.stash_type != 11) {
+    RunOnDml(test);
+  } else {
+    RunCpuFallbackFromDml(test);
   }
 }
 
@@ -289,10 +306,6 @@ TEST(GroupNormalizationNativeOpTest, EmptyBatch) {
 
 // DML tensors have at most 8 dimensions, so a rank 9 input has to fall back to the CPU kernel.
 TEST(GroupNormalizationNativeOpTest, Rank9FallsBackFromDml) {
-  auto dml_ep = DefaultDmlExecutionProvider();
-  if (!dml_ep) {
-    GTEST_SKIP() << "DML is not available";
-  }
   const std::vector<int64_t> dims{1, 4, 1, 1, 1, 1, 1, 1, 2};
   OpTester test("GroupNormalization", 21);
   test.AddAttribute<float>("epsilon", 0.0f);
@@ -301,7 +314,7 @@ TEST(GroupNormalizationNativeOpTest, Rank9FallsBackFromDml) {
   test.AddInput<float>("scale", {4}, {1.f, 2.f, 3.f, 4.f});
   test.AddInput<float>("bias", {4}, {0.f, 1.f, 0.f, 1.f});
   test.AddOutput<float>("Y", dims, {-1.f, -1.f, 3.f, 3.f, -3.f, -3.f, 5.f, 5.f});
-  test.ConfigEp(std::move(dml_ep)).RunWithConfig();
+  RunCpuFallbackFromDml(test);
 }
 
 TEST(GroupNormalizationNativeOpTest, LargeConstantGroup) {
