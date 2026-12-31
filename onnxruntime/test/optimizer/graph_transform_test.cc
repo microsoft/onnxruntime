@@ -510,6 +510,54 @@ TEST_F(GraphTransformationTests, ConstantSharingSkipsSubgraphCapturedExternalCon
 }
 #endif  // !defined(__EMSCRIPTEN__)
 
+TEST_F(GraphTransformationTests, ConstantFoldingSkipsUnreachableIfBranchWithFoldedCapture) {
+  // The target folds to [4, -1], which is valid for the guarded length 8 but not for X[6].
+  const char* code = R"(
+    <ir_version: 11, opset_import: ["" : 23]>
+    guarded_reshape (float[6] X) => (float[6] Y) {
+      eight = Constant <value = int64[1] {8}> ()
+      a = Constant <value = int64[2] {2, 0}> ()
+      b = Constant <value = int64[2] {2, -1}> ()
+      shape = Shape (X)
+      cond = Equal (shape, eight)
+      target = Add (a, b)
+      Y = If (cond) <
+        then_branch = reshape_branch () => (float[M,N] reshaped) {
+          reshaped = Reshape (X, target)
+        },
+        else_branch = abs_branch () => (float[6] result) {
+          result = Abs (X)
+        }
+      >
+    }
+  )";
+  OnnxParser parser(code);
+  ModelProto model;
+  const auto status = parser.Parse(model);
+  ASSERT_TRUE(status.IsOK()) << status.ErrorMessage();
+  ASSERT_TRUE(parser.EndOfInput());
+
+  SessionOptions options;
+  options.graph_optimization_level = TransformerLevel::Level1;
+  InferenceSessionWrapper session{options, GetEnvironment()};
+  std::stringstream stream(model.SerializeAsString());
+  ASSERT_STATUS_OK(session.Load(stream));
+  ASSERT_STATUS_OK(session.Initialize());
+  ASSERT_EQ(session.GetGraph().NumberOfNodes(), 1);
+  EXPECT_EQ(session.GetGraph().Nodes().begin()->OpType(), "Abs");
+
+  OrtValue input;
+  CreateMLValue<float>(TestCPUExecutionProvider()->CreatePreferredAllocators()[0],
+                       {6}, {-3.f, 2.f, -1.f, 0.f, 4.f, -5.f}, &input);
+  std::vector<OrtValue> outputs;
+  const std::string output_names[] = {"Y"};
+  ASSERT_STATUS_OK(session.Run(RunOptions{}, NameMLValMap{{"X", input}}, output_names, &outputs));
+  ASSERT_EQ(outputs.size(), 1u);
+  const auto& result = outputs[0].Get<Tensor>();
+  EXPECT_EQ(result.Shape(), TensorShape({6}));
+  EXPECT_THAT(result.DataAsSpan<float>(), ::testing::ElementsAre(3.f, 2.f, 1.f, 0.f, 4.f, 5.f));
+}
+
 TEST_F(GraphTransformationTests, ConstantFoldingRestoresSiblingShapeValuesInOneStep) {
   Model model("sibling_shape_values", false, ModelMetaData(), PathString(),
               IOnnxRuntimeOpSchemaRegistryList(), {{kOnnxDomain, 23}}, {}, *logger_);
