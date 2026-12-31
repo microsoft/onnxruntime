@@ -42,6 +42,9 @@ Status ConfigOptions::AddConfigEntry(const char* config_key, const char* config_
 
   auto iter = configurations.find(config_key);
   if (iter != configurations.cend()) {
+    if (iter->second == val) {
+      return Status::OK();
+    }
     LOGS_DEFAULT(WARNING) << "Config with key [" << key << "] already exists with value ["
                           << iter->second << "]. It will be overwritten";
     iter->second = std::move(val);
