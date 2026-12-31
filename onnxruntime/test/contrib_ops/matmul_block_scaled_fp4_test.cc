@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/common/cuda_op_test_utils.h"
 #include "test/common/tensor_op_test_utils.h"
 #include "test/providers/provider_test_utils.h"
@@ -1164,6 +1165,93 @@ TEST(MatMulBlockQuantizedFp4WeightOpTest, PrefillDequantKNotMultipleOf8Bf16) {
   std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
   execution_providers.push_back(DefaultCudaExecutionProvider());
   test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
+// Constant weights large enough to stream from memory take the TMA kernels of SM 12.0: up to 16 rows in the type of the
+// activations, 17 to 64 rows with three NVFP4 terms per activation, and prompts with one or two (`input_terms`). Other
+// devices compute the same product on their own routes.
+TEST(MatMulBlockQuantizedFp4WeightOpTest, LargeConstantWeights) {
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "CUDA device is required for MatMulBlockQuantizedFp4Weight.";
+  }
+
+  constexpr int64_t n = 4096;
+  constexpr int64_t k = 6144;
+  constexpr float kMagnitudes[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+  constexpr float kTensorScale = 0.001f;
+  std::mt19937 rng(20261227u);
+  std::vector<uint8_t> b(n * k / 2);
+  for (auto& byte : b) byte = static_cast<uint8_t>(rng() & 0xFFu);
+  std::vector<uint8_t> weight_scale(n * k / 16);
+  for (auto& s : weight_scale) s = static_cast<uint8_t>(0x30 + rng() % 0x10);  // E4M3: 0.5 to 1.875
+  const auto weight = [&](int64_t row, int64_t col) {
+    const uint8_t byte = b[row * (k / 2) + col / 2];
+    const int code = (col & 1) != 0 ? byte >> 4 : byte & 15;
+    const uint8_t s = weight_scale[row * (k / 16) + col / 16];
+    const float scale = std::ldexp(1.0f + static_cast<float>(s & 7) / 8.0f, (s >> 3) - 7);
+    return ((code & 8) != 0 ? -kMagnitudes[code & 7] : kMagnitudes[code & 7]) * scale * kTensorScale;
+  };
+  std::vector<float> dequantized(n * k);
+  for (int64_t row = 0; row < n; ++row) {
+    for (int64_t col = 0; col < k; ++col) dequantized[row * k + col] = weight(row, col);
+  }
+
+  std::normal_distribution<float> normal;
+  const auto run = [&](int64_t m, bool swiglu, int64_t terms, double max_error) {
+    SCOPED_TRACE(MakeString("M=", m, " swiglu=", swiglu, " input_terms=", terms));
+    std::vector<float> values(m * k);
+    for (auto& v : values) v = normal(rng);
+    const std::vector<BFloat16> a = FloatsToBFloat16s(values);
+    const int64_t n_out = swiglu ? n / 2 : n;
+    OpTester test("MatMulBlockQuantizedFp4Weight", 1, onnxruntime::kMSDomain);
+    test.AddAttribute<int64_t>("block_size", 16);
+    test.AddAttribute<int64_t>("input_terms", terms);
+    if (swiglu) test.AddAttribute<std::string>("activation", "swiglu");
+    test.AddInput<BFloat16>("A", {m, k}, a);
+    test.AddInput<uint8_t>("B", {n, k / 2}, b, /*is_initializer=*/true);
+    test.AddInput<uint8_t>("weight_scale", {n, k / 16}, weight_scale, /*is_initializer=*/true);
+    test.AddInput<float>("weight_scale_2", {1}, {kTensorScale}, /*is_initializer=*/true);
+    test.AddInput<float>("input_scale", {1}, {6.0f / 2688.0f}, /*is_initializer=*/true);
+    test.AddOutput<BFloat16>("Y", {m, n_out}, std::vector<BFloat16>(m * n_out));
+    test.SetCustomOutputVerifier([&](const std::vector<OrtValue>& fetches, const std::string&) {
+      const auto& out = fetches[0].Get<Tensor>();
+      ASSERT_EQ(out.Shape(), TensorShape({m, n_out}));
+      const auto product = [&](int64_t row, int64_t col) {
+        float sum = 0.0f;
+        for (int64_t i = 0; i < k; ++i) sum += a[row * k + i].ToFloat() * dequantized[col * k + i];
+        return sum;
+      };
+      // Every row and a stride of the columns that visits each position of a tile.
+      double error = 0.0;
+      double reference = 0.0;
+      for (int64_t row = 0; row < m; ++row) {
+        for (int64_t col = (row * 7) % 33; col < n_out; col += 33) {
+          float want;
+          if (swiglu) {
+            const float gate = BFloat16(product(row, col / 4 * 8 + col % 4)).ToFloat();
+            want = gate / (1.0f + std::exp(-gate)) * BFloat16(product(row, col / 4 * 8 + 4 + col % 4)).ToFloat();
+          } else {
+            want = product(row, col);
+          }
+          const double difference = out.Data<BFloat16>()[row * n_out + col].ToFloat() - want;
+          error += difference * difference;
+          reference += static_cast<double>(want) * want;
+        }
+      }
+      EXPECT_LT(std::sqrt(error / reference), max_error);
+    });
+    SessionOptions options;
+    ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsCudaMatMulFp4W4A4Prefill, "1"));
+    std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+    execution_providers.push_back(DefaultCudaExecutionProvider());
+    test.Run(options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+  };
+
+  for (const bool swiglu : {false, true}) {
+    for (const int64_t m : {1, 7, 16, 17, 32, 45, 64}) run(m, swiglu, 1, 0.008);
+    run(300, swiglu, 1, 0.2);
+    run(300, swiglu, 2, 0.02);
+  }
 }
 
 #endif  // USE_CUDA && defined(CUDA_VERSION) && CUDA_VERSION >= 12080

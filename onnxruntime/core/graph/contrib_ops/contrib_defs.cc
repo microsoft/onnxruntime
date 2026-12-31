@@ -4072,6 +4072,10 @@ The output columns `N` and the contraction dimension `K` are derived from the we
               "Activation applied to the product. \"swiglu\": the N rows of B alternate blocks of 4 gate and 4 up projections "
               "and the output is SiLU(gate) * up with shape [..., N / 2] (no bias; N a multiple of 8). Empty (default): none.",
               AttributeProto::STRING, std::string())
+        .Attr("input_terms",
+              "NVFP4 values per activation where prompts round the activations to NVFP4 (an option on CUDA SM 12.x): 1 "
+              "(default) or 2. The second one holds what the first leaves, for nodes not trained with 4-bit activations.",
+              AttributeProto::INT, static_cast<int64_t>(1))
         .Attr("weight_prepacked",
               "Order of the codes in B. 0 (default): row by row, low nibble first. 1: the order that the CUDA decode kernels read "
               "fastest; needs block_size 16, N a multiple of 16 and K of 128. B then is a [N / 4, K / 128, 4, 64] byte array "
@@ -4088,8 +4092,9 @@ The output columns `N` and the contraction dimension `K` are derived from the we
                "Per-block E4M3 weight scales of shape [N, ceil(K / block_size)] stored as raw uint8 bytes.", "T2")
         .Input(3, "weight_scale_2", "Global fp32 weight scale (scalar).", "T3")
         .Input(4, "input_scale",
-               "Optional global fp32 activation scale (scalar). Accepted for parity with quantized checkpoints; "
-               "it is a no-op on the weight-only FP16/BF16 path and is reserved for the native NVFP4 path on Blackwell.",
+               "Optional global fp32 activation scale (scalar), amax / 2688 as in quantized checkpoints. Where SM 12.x "
+               "encodes the activations in NVFP4, every 16 values share an E4M3 scale in units of it. It has no effect on "
+               "the FP16/BF16 activation paths.",
                "T3", OpSchema::Optional)
         .Input(5, "bias", "Optional bias of shape [N].", "T", OpSchema::Optional)
         .Output(0, "Y", "Output of shape [..., N], or [..., N / 2] with activation, in the activation type.", "T")
@@ -4119,7 +4124,7 @@ The output columns `N` and the contraction dimension `K` are derived from the we
             *output_shape.add_dim() = a_shape.dim(i);
           }
           auto* columns = output_shape.add_dim();
-          if (getAttribute(ctx, "activation", "").empty()) {
+          if (getAttribute(ctx, "activation", std::string()) != "swiglu") {
             *columns = b_shape.dim(0);
           } else if (b_shape.dim(0).has_dim_value()) {
             columns->set_dim_value(b_shape.dim(0).dim_value() / 2);

@@ -2,21 +2,21 @@
 
 This document describes the CUDA execution-provider implementation of
 **MatMulBlockQuantizedFp4Weight** (`com.microsoft::MatMulBlockQuantizedFp4Weight`): its tensor
-format, dispatch chain, native Blackwell path, prepacking behavior, and test /
-benchmark workflow.
+format, dispatch chain, Blackwell kernels, and test / benchmark workflow.
 
 MatMulBlockQuantizedFp4Weight computes `Y = A * dequant(B)^T (+ bias)` where `A` is
 FP16 or BF16 and `B` is an `N x K` weight matrix stored as packed NVIDIA FP4
-E2M1 values with block-wise E4M3 scales. The default semantics are
-weight-only FP4: activations stay FP16/BF16. An opt-in SM120 path quantizes
-activations to NVFP4 internally and uses native block-scaled tensor cores.
+E2M1 values with block-wise E4M3 scales. The default semantics are weight-only
+FP4: activations stay FP16/BF16. On SM 12.x, prompts can opt in to activations
+rounded to NVFP4, which run on the FP4 tensor cores (section 6).
 
 Source files:
 
-- [onnxruntime/contrib_ops/cuda/math/matmul_block_scaled_fp4.cc](../../../onnxruntime/contrib_ops/cuda/math/matmul_block_scaled_fp4.cc) - operator, validation, dispatch, and `PrePack`.
+- [onnxruntime/contrib_ops/cuda/math/matmul_block_scaled_fp4.cc](../../../onnxruntime/contrib_ops/cuda/math/matmul_block_scaled_fp4.cc) - operator, validation and dispatch.
 - [onnxruntime/contrib_ops/cuda/math/matmul_block_scaled_fp4.h](../../../onnxruntime/contrib_ops/cuda/math/matmul_block_scaled_fp4.h) - kernel class and CUDA launcher declarations.
 - [onnxruntime/contrib_ops/cuda/math/matmul_block_scaled_fp4.cu](../../../onnxruntime/contrib_ops/cuda/math/matmul_block_scaled_fp4.cu) - dequantization, bias add, and decode GEMV kernels.
-- [onnxruntime/contrib_ops/cuda/math/matmul_block_scaled_fp4_sm120.cu](../../../onnxruntime/contrib_ops/cuda/math/matmul_block_scaled_fp4_sm120.cu) - native SM120 NVFP4 x NVFP4 CUTLASS path.
+- [onnxruntime/contrib_ops/cuda/math/matmul_block_scaled_fp4_sm120.cu](../../../onnxruntime/contrib_ops/cuda/math/matmul_block_scaled_fp4_sm120.cu) - SM 12.x products on the FP4 tensor cores: prompts, and 17 to 64 rows.
+- [onnxruntime/contrib_ops/cuda/llm/common/tma_gemv_sm120.cu](../../../onnxruntime/contrib_ops/cuda/llm/common/tma_gemv_sm120.cu) - SM 12.0 decode kernel for large constant weights, shared with `MatMulNBits`.
 - [onnxruntime/test/python/contrib_ops/profile_matmul_block_scaled.py](../../../onnxruntime/test/python/contrib_ops/profile_matmul_block_scaled.py) - opt-in accuracy and latency harness.
 
 ---
@@ -27,12 +27,12 @@ Source files:
 2. [Weight Format](#2-weight-format)
 3. [Dispatch Chain](#3-dispatch-chain)
 4. [Decode Path - Fused GEMV](#4-decode-path---fused-gemv)
+   - [4.1 Large weights on SM 12.0](#41-large-weights-on-sm-120)
 5. [Default Path - Dequantize + cuBLAS](#5-default-path---dequantize--cublas)
    - [5.1 Vectorized dequantization](#51-vectorized-dequantization)
-6. [Native SM120 FP4 x FP4 Path](#6-native-sm120-fp4-x-fp4-path)
-7. [PrePack](#7-prepack)
-8. [Environment Variables](#8-environment-variables)
-9. [Testing and Benchmarking](#9-testing-and-benchmarking)
+6. [Prompts on the FP4 Tensor Cores](#6-prompts-on-the-fp4-tensor-cores)
+7. [Options](#7-options)
+8. [Testing and Benchmarking](#8-testing-and-benchmarking)
 
 ---
 
@@ -41,7 +41,8 @@ Source files:
 | Attribute | Meaning |
 |-----------|---------|
 | `block_size` | Quantization group size along `K`. Current CUDA paths are optimized for `16`; default is `16`. |
-| `activation` | `"swiglu"` applies the SwiGLU of interleaved gate and up columns to the product; default is none. |
+| `activation` | `""` (default) or `"swiglu"`: the rows of `B` alternate blocks of 4 gate and 4 up rows, and `Y = SiLU(gate) * up` has `N / 2` columns. Not combined with `bias`. |
+| `input_terms` | NVFP4 values per activation where prompts round the activations to NVFP4 (section 6): 1 (default) or 2. The second holds what the first leaves. |
 | `weight_prepacked` | `1`: the codes of `B` are in the order of [2.1](#21-prepacked-weights); default is `0`. |
 
 `N` and `K` are not attributes. They are derived from the weight shape:
@@ -53,7 +54,7 @@ Source files:
 | `B` | 1 | UINT8 | Packed NVFP4 E2M1 weight, shape `[N, K / 2]`. Two FP4 values per byte, low nibble first. |
 | `weight_scale` | 2 | UINT8 | Raw E4M3 per-block scales, shape `[N, ceil(K / block_size)]`. |
 | `weight_scale_2` | 3 | FP32 scalar | Global weight scale. |
-| `input_scale` | 4 | Optional FP32 scalar | Used only by the opt-in native SM120 FP4 x FP4 path. |
+| `input_scale` | 4 | Optional FP32 scalar | Unit of the NVFP4 block scales of the activations: their calibrated largest magnitude over 2688 (448 x 6). Needed wherever activations are encoded in NVFP4 (sections 4.1 and 6); other paths ignore it. |
 | `bias` | 5 | Optional FP16/BF16 | Bias of shape `[N]`, same type as `A`. |
 
 Output `Y` has the same leading dimensions as `A` and last dimension `N`. Its
@@ -77,7 +78,7 @@ B_dequant[n, k] = fp4_e2m1(B[n, k]) * e4m3(weight_scale[n, k / block_size]) * we
 ```
 
 `K` must be even because two FP4 values are packed per byte. The decode and
-native SM120 paths additionally require `block_size == 16` and `K % 32 == 0`.
+SM 12.x paths additionally require `block_size == 16` and `K % 32 == 0`.
 
 ### 2.1 Prepacked weights
 
@@ -121,25 +122,27 @@ the gain is smaller on GPUs that wait for their memory. Prepacked weights with F
 
 ## 3. Dispatch Chain
 
-`MatMulBlockQuantizedFp4Weight::ComputeImpl` tries the cheapest applicable path first. Before all of them comes the
-tensor-core decode kernel (matmul_block_scaled_fp4_decode.cuh) for `M <= 16`, or with prepacked weights and BF16 activations
-for `M <= 128` in passes of up to 32 rows, on SM80 and later with `K % 128 == 0`, `N % 16 == 0` and no bias;
-`ORT_FP4_DECODE_GEMV=0` turns it off for weights in the default order. Then:
+`MatMulBlockQuantizedFp4Weight::ComputeImpl` tries the cheapest applicable path first. For standard (`weight_prepacked == 0`)
+large constant weights on SM 12.0, the TMA GEMV / three-term verify kernels (section 4.1) run first. Next, the
+tensor-core decode kernel (`matmul_block_scaled_fp4_decode.cuh`) handles `M <= 16` (or `M <= 128` in passes of up to 32 rows
+for `weight_prepacked == 1` with BF16 activations) on SM80+ with `K % 128 == 0`, `N % 16 == 0`, and no bias
+(`ORT_FP4_DECODE_GEMV=0` turns it off for default-order weights). Then:
 
 ```mermaid
 flowchart TD
-  A[ComputeImpl] --> Z{empty output?}
-  Z -- yes --> R[return]
-  Z -- no --> G{M <= 8<br/>block_size == 16<br/>K % 32 == 0}
-  G -- yes --> GEMV[fused FP4 weight-only GEMV] --> R
-  G -- no --> N{native SM120 env enabled<br/>SM120 device<br/>block_size == 16<br/>K % 32 == 0<br/>N % 32 == 0}
-  N -- yes --> P[native NVFP4 x NVFP4 GEMM] --> BIAS[optional bias add] --> R
-  N -- no --> DQ[dequantize B to FP16/BF16 scratch] --> CUBLAS[cuBLAS GEMM] --> BIAS2[optional bias add] --> R
+  A[ComputeImpl] --> T{SM 12.0, constant weights,<br/>block_size == 16, no bias}
+  T -- "M <= 32, no input_scale,<br/>or M <= 16" --> TMA[TMA GEMV, 4.1]
+  T -- "17 <= M <= 64<br/>and constant input_scale" --> V[three NVFP4 terms, 4.1]
+  T -- no --> W{SM 12.x, prompt option,<br/>input_scale, M >= 65}
+  W -- yes --> P[NVFP4 x NVFP4 product, 6]
+  W -- no --> G{small M<br/>block_size == 16<br/>K % 32 == 0}
+  G -- yes --> GEMV[fused FP4 weight-only GEMV, 4]
+  G -- no --> DQ[dequantize B, then cuBLAS GEMM, 5]
 ```
 
-The decode GEMV path intentionally has priority over native SM120 GEMM. For
-small `M`, the warp-per-column GEMV is memory-bound and avoids activation
-quantization, CUTLASS setup, and underutilized tensor-core GEMM work.
+Sections 4.1 and 6 apply SwiGLU to the sums of a tile before they write it. The
+other paths compute the plain product into a staging buffer, from which a second
+kernel computes the SwiGLU.
 
 ---
 
@@ -258,11 +261,38 @@ This kernel reads the original unswizzled `[N, K / 16]` scale layout. Experiment
 with the native SM120 swizzled scale layout for GEMV were slower; see
 [matmul_block_scaled_fp4_experiments.md](matmul_block_scaled_fp4_experiments.md).
 
+### 4.1 Large weights on SM 12.0
+
+Products that stream at least 14 MB of constant weights take a kernel that is
+limited by the memory of the device (`tma_gemv_sm120.cu`). A block computes 128
+columns: TMA copies bring their weights in pieces of 256 K values, a second set of
+copies the activations once for all columns, and the first pieces are requested
+before the kernel in front has finished. Where fewer than half of the SMs would
+have a column tile, two blocks of a cluster share the K range.
+
+- **1 to 16 rows** (up to 32 without `input_scale`): weights are dequantized to
+  the type of the activations and multiplied on the FP16/BF16 tensor cores.
+- **17 to 64 rows** with a constant `input_scale`: the FP16/BF16 tensor cores of
+  an RTX 5090 run at an eighth of the FP4 rate and would limit the product. One
+  kernel encodes every activation as three NVFP4 terms, which together are as
+  exact as BF16, and the FP4 tensor cores multiply the stored weights with them.
+
+RTX 5090, times in us, BF16 (one graph of 16 products; with the encoding):
+
+| N x K | 16 rows | 32 rows, BF16 | 32 rows, three terms |
+|---|---:|---:|---:|
+| 39936 x 6656, SwiGLU | 96 | 118 | 98 |
+| 6656 x 19968 | 53 | about 88 | 54 |
+| 8704 x 6656 | 23 | 32 | 26 |
+
+Verifying a draft tree of 32 rows therefore takes 1.06x the step of 16 rows.
+`ORT_TMA_GEMV=0` turns these kernels off.
+
 ---
 
 ## 5. Default Path - Dequantize + cuBLAS
 
-When decode GEMV and native SM120 GEMM do not apply, the operator uses a
+When none of the other paths applies, the operator uses a
 portable weight-only fallback:
 
 1. `LaunchDequantizeNvFp4` expands `B` into a scratch `[N, K]` buffer of the
@@ -272,7 +302,7 @@ portable weight-only fallback:
 
 This path keeps full-precision activations and runs on CUDA devices with NVFP4
 conversion intrinsic support in the configured CUDA toolkit. It is the default
-prefill path when the SM120 native environment variable is not enabled.
+prefill path unless the option of section 6 is set.
 
 ### 5.1 Vectorized dequantization
 
@@ -301,62 +331,35 @@ The scalar kernel remains for odd `block_size` or `K % 8 != 0`.
 
 ---
 
-## 6. Native SM120 FP4 x FP4 Path
+## 6. Prompts on the FP4 Tensor Cores
 
-The native Blackwell path is compiled when the build defines
-`ORT_ENABLE_BLOCKQUANT_SM120` and is enabled at runtime with:
+`ep.cuda.matmul_fp4_w4a4_prefill` = `1` lets products of at least 65 rows round
+their activations to NVFP4 on SM 12.x. They need `input_scale`, `block_size == 16`,
+`K % 128 == 0`, `N % 64 == 0` and no bias; captured CUDA graphs keep the other
+paths. The kernels, three per product:
 
-```bash
-ORT_MATMUL_BLOCK_SCALED_FP4_NATIVE_SM120=1
-```
+1. `RepackWeightScalesKernel` writes the weight scales in the order in which the
+   MMAs read them, into scratch (1% of the time; keeping them would cost a ninth of
+   the weights).
+2. `QuantizeRowsKernel` encodes the activations, `input_terms` NVFP4 values each.
+3. `MultiplyKernel`: a block computes 256 rows x 128 columns. TMA copies stream the
+   weights in their stored layout, and a second term is multiplied in the same pass.
 
-Runtime guards:
+RTX 5090 at 4096 rows, one term: 1.28 to 1.43 PFLOPS (a 4-bit multiply-add counted
+as two), e.g. 1.7 ms for 39936 x 6656 with SwiGLU.
 
-- device compute capability is SM120 (`sm_ >= 120 && sm_ < 130`),
-- `block_size == 16`,
-- `K % 32 == 0`,
-- `N % 32 == 0`,
-- `M > 8` because decode GEMV has priority.
-
-The native path performs three steps:
-
-1. Quantize activation `A` to packed NVFP4 E2M1 with per-16-block E4M3 scales.
-2. Provide `B` scales in the SM120 block-scaled swizzled layout required by
-   CUTLASS. If `PrePack` cached this layout, the cached buffer is reused;
-   otherwise it is repacked into scratch for this run.
-3. Run CUTLASS block-scaled NVFP4 x NVFP4 GEMM and optionally add bias.
-
-Accuracy note: this path changes internal arithmetic from weight-only FP4 to
-activation-and-weight FP4. The profiling harness therefore compares native SM120
-results against an activation-quantized FP4 reference when the env var and shape
-select this path.
+Rounding changes the result: with random activations, the relative error of the
+product is about 0.1 with one term and 0.01 with two. Checkpoints released in NVFP4
+are calibrated for one term in the projections they carry an `input_scale` for.
 
 ---
 
-## 7. PrePack
+## 7. Options
 
-`PrePack` handles input index `2` (`weight_scale`) only for the eligible native
-SM120 path. It converts the original `[N, K / 16]` E4M3 scale tensor into the
-SM120 swizzled scale layout once and stores it in `b_scale_prepacked_`. Because
-the weight tensor is not visible in `PrePack`, `N` and `K` are recovered from the
-scale shape itself (`N = scale.shape[0]`, `K = scale.shape[1] * block_size`),
-which is exact for the `K % block_size == 0` shapes this path requires.
-
-`is_packed` deliberately remains `false`: the original `weight_scale` input must
-stay available because the decode GEMV and default dequant+cuBLAS paths still
-consume the unswizzled layout.
-
-If `weight_scale` is not an initializer, or the native SM120 path is not enabled
-or supported, the operator falls back to per-run scratch repacking for native
-GEMM and the original scale tensor for the other paths.
-
----
-
-## 8. Environment Variables
-
-| Variable | Default | Meaning |
+| Session option / variable | Default | Meaning |
 |----------|---------|---------|
-| `ORT_MATMUL_BLOCK_SCALED_FP4_NATIVE_SM120` | `0` | Enables the opt-in native SM120 NVFP4 x NVFP4 GEMM path when the shape and device guards pass. |
+| `ep.cuda.matmul_fp4_w4a4_prefill`, `ORT_MATMUL_FP4_W4A4_PREFILL` | `0` | `1` rounds the activations of prompts to NVFP4 (section 6). The session option overrides the variable. |
+| `ORT_TMA_GEMV` | `1` | `0` turns off the kernels of section 4.1, also for `MatMulNBits`. |
 | `ORT_FP4_DECODE_GEMV` | `1` | Set to `0` to skip the tensor-core decode kernel for up to 16 rows (weights in the default order only). |
 | `ORT_FP4_GEMV_MMA` | `1` | Set to `0` to disable the decode GEMV tensor-core sub-path (`mma.m16n8k16`, SM80+, `K % 128 == 0`) and use the scalar warp-reduction path. |
 | `ORT_FP4_GEMV_ROW_TILING` | `1` | Set to `0` to force `RowsPerBlock == 1` in the scalar decode GEMV. |
@@ -364,12 +367,9 @@ GEMM and the original scale tensor for the other paths.
 | `ORT_FP4_GEMV_COL_TILES` | `0` | Benchmark override for tensor-core GEMV column tiles (`1` or `4`). |
 | `ORT_FP4_GEMV_MATCH_N` / `ORT_FP4_GEMV_MATCH_K` | `0` | Restrict the two benchmark overrides to one `N`/`K` shape; zero means any shape. |
 
-The default remains the existing weight-only semantics: decode GEMV for small
-`M`, otherwise dequantize `B` and call cuBLAS.
-
 ---
 
-## 9. Testing and Benchmarking
+## 8. Testing and Benchmarking
 
 The commands below use two environment variables so they can be copied without
 editing developer-specific paths. Set them once to your repo root and build
@@ -390,7 +390,8 @@ CUDA_VISIBLE_DEVICES=0 "$ORT_BUILD/onnxruntime_provider_test" \
 The `Gemv*` cases cover the decode path and the `PrefillDequant*` cases cover the
 dequantize + cuBLAS path, with `M > 8` so the GEMV is skipped: `*Vectorized*` for
 `DequantizeNvFp4Vec8Kernel` and `OddBlockSize` / `KNotMultipleOf8` for the scalar
-fallback, each in both FP16 and BF16.
+fallback, each in both FP16 and BF16. `LargeConstantWeights` covers sections 4.1
+and 6.
 
 Python harness examples:
 
@@ -405,11 +406,11 @@ cd /tmp && PYTHONPATH="$ORT_BUILD" CUDA_VISIBLE_DEVICES=0 \
   python "$ORT_REPO/onnxruntime/test/python/contrib_ops/profile_matmul_block_scaled.py" \
   --op fp4 --activation-dtype fp16 --m 16 --n 11008 --k 4096 --warmup 50 --repeat 200
 
-# Native SM120 prefill
+# Prompt with NVFP4 activations (SM 12.x)
 cd /tmp && PYTHONPATH="$ORT_BUILD" CUDA_VISIBLE_DEVICES=0 \
-  ORT_MATMUL_BLOCK_SCALED_FP4_NATIVE_SM120=1 \
+  ORT_MATMUL_FP4_W4A4_PREFILL=1 \
   python "$ORT_REPO/onnxruntime/test/python/contrib_ops/profile_matmul_block_scaled.py" \
-  --op fp4 --activation-dtype fp16 --m 16 --n 11008 --k 4096 --warmup 50 --repeat 200
+  --op fp4 --activation-dtype fp16 --m 1024 --n 11008 --k 4096 --warmup 50 --repeat 200
 ```
 
 After rebuilding `libonnxruntime_providers_cuda.so`, sync the provider into the

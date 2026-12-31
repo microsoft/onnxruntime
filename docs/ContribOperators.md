@@ -4592,6 +4592,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Activation applied to the product. "swiglu": the N rows of B alternate blocks of 4 gate and 4 up projections and the output is SiLU(gate) * up with shape [..., N / 2] (no bias; N a multiple of 8). Empty (default): none.</dd>
 <dt><tt>block_size</tt> : int</dt>
 <dd>Number of consecutive K values that share one E4M3 weight scale. Default 16.</dd>
+<dt><tt>input_terms</tt> : int</dt>
+<dd>NVFP4 values per activation where prompts round the activations to NVFP4 (an option on CUDA SM 12.x): 1 (default) or 2. The second one holds what the first leaves, for nodes not trained with 4-bit activations.</dd>
 <dt><tt>weight_prepacked</tt> : int</dt>
 <dd>Order of the codes in B. 0 (default): row by row, low nibble first. 1: the order that the CUDA decode kernels read fastest; needs block_size 16, N a multiple of 16 and K of 128. B then is a [N / 4, K / 128, 4, 64] byte array reshaped to [N, K / 2]: for 4 rows and 128 K values the 64 bytes of each row. In each of their little-endian 32-bit words the 2-bit fields of the two halves alternate: fields 2 i and 2 i + 1 are fields i and i + 8 of the word in the default order. weight_scale keeps its order and must not have negative values.</dd>
 </dl>
@@ -4608,7 +4610,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>weight_scale_2</tt> : T3</dt>
 <dd>Global fp32 weight scale (scalar).</dd>
 <dt><tt>input_scale</tt> (optional) : T3</dt>
-<dd>Optional global fp32 activation scale (scalar). Accepted for parity with quantized checkpoints; it is a no-op on the weight-only FP16/BF16 path and is reserved for the native NVFP4 path on Blackwell.</dd>
+<dd>Optional global fp32 activation scale (scalar), amax / 2688 as in quantized checkpoints. Where SM 12.x encodes the activations in NVFP4, every 16 values share an E4M3 scale in units of it. It has no effect on the FP16/BF16 activation paths.</dd>
 <dt><tt>bias</tt> (optional) : T</dt>
 <dd>Optional bias of shape [N].</dd>
 </dl>
