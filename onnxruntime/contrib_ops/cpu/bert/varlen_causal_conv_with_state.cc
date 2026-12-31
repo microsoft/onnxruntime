@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <vector>
@@ -153,11 +154,21 @@ Status VarlenCausalConvWithState<T>::Compute(OpKernelContext* context) const {
       context->Output(2, state_update_shape);
   if (pending_tensor != nullptr && state_update_tensor != nullptr) {
     // state_update is cleared before the pending values are read, so the two must not share memory.
-    const auto* pending_begin = static_cast<const char*>(pending_tensor->DataRaw());
-    const auto* update_begin = static_cast<const char*>(state_update_tensor->DataRaw());
-    ORT_RETURN_IF(pending_begin < update_begin + state_update_tensor->SizeInBytes() &&
-                      update_begin < pending_begin + pending_tensor->SizeInBytes(),
+    const auto pending_begin = reinterpret_cast<uintptr_t>(pending_tensor->DataRaw());
+    const auto pending_end = pending_begin + pending_tensor->SizeInBytes();
+    const auto update_begin = reinterpret_cast<uintptr_t>(state_update_tensor->DataRaw());
+    const auto update_end = update_begin + state_update_tensor->SizeInBytes();
+    ORT_RETURN_IF(std::max(pending_begin, update_begin) < std::min(pending_end, update_end),
                   "VarlenCausalConvWithState: pending_state_update must not share memory with state_update");
+  }
+  if (pending_tensor != nullptr && final_state_tensor != nullptr) {
+    // Channels run in parallel and write final_state while other channels still read pending values.
+    const auto pending_begin = reinterpret_cast<uintptr_t>(pending_tensor->DataRaw());
+    const auto pending_end = pending_begin + pending_tensor->SizeInBytes();
+    const auto state_begin = reinterpret_cast<uintptr_t>(final_state_tensor->DataRaw());
+    const auto state_end = state_begin + final_state_tensor->SizeInBytes();
+    ORT_RETURN_IF(std::max(pending_begin, state_begin) < std::min(pending_end, state_end),
+                  "VarlenCausalConvWithState: pending_state_update must not share memory with final_state");
   }
   if (state_update_tensor != nullptr && state_update_tensor->SizeInBytes() > 0) {
     std::memset(state_update_tensor->MutableDataRaw(), 0, state_update_tensor->SizeInBytes());
