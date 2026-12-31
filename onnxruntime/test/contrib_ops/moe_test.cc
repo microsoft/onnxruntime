@@ -2214,6 +2214,84 @@ TEST(MoETest, QMoETest_CUDA_SharedExpertRejectsInvalidShapes) {
     RunCudaSharedExpertTest(1, false, {64, 2, 32}, {64, 2}, gate_dims, "shared_expert_gate_weight must have the shape");
   }
 }
+
+// INT4 block-wise (group 32) QMoE with shared expert at decode rows (rows * k >= 33): exercises the INT4 fused
+// shared-expert decode path on SM90+ as well as its opt-out via ORT_QMOE_INT4_FUSED_DECODE=0.
+TEST(MoETest, QMoETest_CUDA_SharedExpertInt4Decode) {
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "CUDA device with compute capability 8.0 or newer is required.";
+  }
+  constexpr int64_t kRows = 5;
+  constexpr int64_t kHidden = 512;
+  constexpr int64_t kInter = 512;
+  constexpr int64_t kExperts = 16;
+  constexpr int64_t kTopK = 8;
+  constexpr int64_t kBlock = 32;
+  constexpr int64_t kBlocks = kInter / kBlock;
+  const auto filled = [](const std::vector<int64_t>& dims, auto value) {
+    return std::vector<decltype(value)>(static_cast<size_t>(TensorShape(dims).Size()), value);
+  };
+  // Every INT8 shared weight is 1 (stored as 129) and input is 0, so routed output is 0 and gate is 0.5.
+  // Each column sums kBlocks blocks of 32 activations (value a) with per-column scale ((n % 64) + 1) / kInter,
+  // yielding exact BF16 output 0.5 * a * ((n % 64) + 1).
+  std::vector<BFloat16> shared_scales(static_cast<size_t>(kHidden * kBlocks), BFloat16(0.0f));
+  for (int64_t n = 0; n < kHidden; ++n) {
+    const BFloat16 s(static_cast<float>((n % 64) + 1) / static_cast<float>(kInter));
+    for (int64_t b = 0; b < kBlocks; ++b) {
+      shared_scales[static_cast<size_t>(n * kBlocks + b)] = s;
+    }
+  }
+  std::vector<BFloat16> activation;
+  std::vector<BFloat16> expected;
+  activation.reserve(static_cast<size_t>(kRows * kInter));
+  expected.reserve(static_cast<size_t>(kRows * kHidden));
+  for (int64_t row = 0; row < kRows; ++row) {
+    const float a = (row % 2 == 0) ? 1.0f : 2.0f;
+    for (int64_t k = 0; k < kInter; ++k) activation.push_back(BFloat16(a));
+    for (int64_t n = 0; n < kHidden; ++n) expected.push_back(BFloat16(0.5f * a * static_cast<float>((n % 64) + 1)));
+  }
+
+  for (const char* fused_decode : {"1", "0"}) {
+    SCOPED_TRACE(testing::Message() << "ORT_QMOE_INT4_FUSED_DECODE=" << fused_decode);
+    ScopedEnvironmentVariables env{EnvVarMap{{"ORT_QMOE_INT4_FUSED_DECODE", fused_decode}}};
+    OpTester test("QMoE", 1, onnxruntime::kMSDomain);
+    test.AddAttribute<int64_t>("k", kTopK);
+    test.AddAttribute<int64_t>("normalize_routing_weights", 1);
+    test.AddAttribute<std::string>("activation_type", "swiglu");
+    test.AddAttribute<int64_t>("swiglu_fusion", 1);
+    test.AddAttribute<float>("activation_alpha", 1.0f);
+    test.AddAttribute<float>("activation_beta", 0.0f);
+    test.AddAttribute<int64_t>("expert_weight_bits", 4);
+    test.AddAttribute<std::string>("quant_type", "int");
+    test.AddAttribute<int64_t>("block_size", kBlock);
+    test.AddAttribute<int64_t>("weights_prepacked", 0);
+    test.AddAttribute<int64_t>("shared_expert_weight_bits", 8);
+    test.AddAttribute<int64_t>("shared_expert_block_size", kBlock);
+    test.AddAttribute<int64_t>("shared_expert_weight_prepacked", 1);
+    const std::vector<int64_t> fc1_dims{kExperts, 2 * kInter, kHidden / 2};
+    const std::vector<int64_t> fc1_scales_dims{kExperts, 2 * kInter, kHidden / kBlock};
+    const std::vector<int64_t> fc2_dims{kExperts, kHidden, kInter / 2};
+    const std::vector<int64_t> fc2_scales_dims{kExperts, kHidden, kInter / kBlock};
+    test.AddInput<BFloat16>("input", {kRows, kHidden}, filled({kRows, kHidden}, BFloat16(0.0f)));
+    test.AddInput<BFloat16>("router_probs", {kRows, kExperts}, filled({kRows, kExperts}, BFloat16(0.0f)));
+    test.AddInput<uint8_t>("fc1_experts_weights", fc1_dims, filled(fc1_dims, uint8_t{0x88}), true);
+    test.AddInput<BFloat16>("fc1_scales", fc1_scales_dims, filled(fc1_scales_dims, BFloat16(1.0f)), true);
+    test.AddOptionalInputEdge<BFloat16>();
+    test.AddInput<uint8_t>("fc2_experts_weights", fc2_dims, filled(fc2_dims, uint8_t{0x88}), true);
+    test.AddInput<BFloat16>("fc2_scales", fc2_scales_dims, filled(fc2_scales_dims, BFloat16(1.0f)), true);
+    for (int index = 7; index < 21; ++index) test.AddOptionalInputEdge<BFloat16>();
+    test.AddInput<BFloat16>("shared_expert_activation", {kRows, kInter}, activation);
+    test.AddInput<uint8_t>("shared_expert_weight", {kHidden, kBlocks, kBlock},
+                           filled({kHidden, kBlocks, kBlock}, uint8_t{129}), true);
+    test.AddInput<BFloat16>("shared_expert_scales", {kHidden, kBlocks}, shared_scales, true);
+    test.AddInput<BFloat16>("shared_expert_gate_weight", {kHidden, 1}, filled({kHidden, 1}, BFloat16(1.0f)), true);
+    test.AddOutput<BFloat16>("output", {kRows, kHidden}, expected);
+    test.SetOutputTolerance(0.0f, 0.0f);
+    std::vector<std::unique_ptr<IExecutionProvider>> providers;
+    providers.push_back(DefaultCudaExecutionProvider());
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+  }
+}
 #endif
 
 // CPU-specific QMoE tests

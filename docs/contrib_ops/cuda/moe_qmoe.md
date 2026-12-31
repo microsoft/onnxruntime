@@ -188,14 +188,15 @@ also runs with `session.disable_prepacking=1`. There are two ways to compute the
 
 | Way | When |
 |-----|------|
-| Fused: in the kernel that merges the routed experts ([qmoe_shared_expert.cu](onnxruntime/contrib_ops/cuda/moe/qmoe_shared_expert.cu)) | 1 to 8 rows on SM90+ with a kernel image for SM90+. The routed experts must be `nvfp4` with `weights_prepacked=1`, take the fused decode routing (`ORT_FP4_GEMV_FUSED_ROUTE`, `ORT_FP4_GEMV_PDL`) and run FC2 in a decode kernel. For fewer than 16 expanded rows, such as one row with `k = 8`, that is `MoeGemvFp4DecodeKernel`, which by default needs SM90 and small global scales ([§9b.2](#9b2-fused-gemv-decode-group-16)). Also needs `k <= 8`, `hidden % 32 == 0`, `shared_inter % 64 == 0`, `shared_inter <= 512`, and an input, activation, gate weight and output that start at a multiple of 16 bytes. |
-| Separate: after the routed experts | Everything else. On SM89+ up to 32 rows use the INT8 tensor core kernels of `MatMulNBits`. More rows, older devices, and an activation that does not start at a multiple of 16 bytes dequantize the weights to scratch memory and call cuBLAS. |
+| Fused: in the kernel that merges the routed experts ([qmoe_shared_expert.cu](onnxruntime/contrib_ops/cuda/moe/qmoe_shared_expert.cu)) | 1 to 8 rows on SM90+ with a kernel image for SM90+. Applies to two decode paths: (1) `nvfp4` routed experts with `weights_prepacked=1` taking the fused decode routing (`ORT_FP4_GEMV_FUSED_ROUTE`, `ORT_FP4_GEMV_PDL`) and running FC2 in a decode kernel (for fewer than 16 expanded rows, such as one row with `k = 8`, that is `MoeGemvFp4DecodeKernel`, which by default needs SM90 and small global scales ([§9b.2](#9b2-fused-gemv-decode-group-16))), and (2) `int` 4-bit block-wise (`block_size=32`) routed experts with `swiglu_fusion=1`, `routing_type=0`, no zero points or biases, no offload, and `rows * k >= moe_tc_min_rows` (default 33, configurable via `ORT_MOE_GEMV_TC_MIN_ROWS` / `ep.cuda.moe_gemv_tc_min_rows`), where FC2 also overlaps FC1 via programmatic dependent launch (`ORT_QMOE_INT4_FUSED_DECODE=0` disables this path and restores the generic runner). Both require `k <= 8`, `hidden % 32 == 0`, `shared_inter % 64 == 0`, `shared_inter <= 512`, and an input, activation, gate weight and output that start at a multiple of 16 bytes. |
+| Separate: after the routed experts | Everything else. On SM89+ up to 32 rows use the INT8 tensor core kernels of `MatMulNBits`; on SM12x long prompts can opt in to its fused W8A8 INT8 kernel via `ep.cuda.matmul_nbits_w8a8_prefill` (`ORT_MATMUL_NBITS_W8A8_PREFILL`). More rows, older devices, and an activation that does not start at a multiple of 16 bytes dequantize the weights to scratch memory and call cuBLAS. |
 
 The kernels of the routed experts have requirements of their own, with or without a shared expert. For example,
 the NVFP4 decode kernels need an `input` that starts at a multiple of 16 bytes and an `output` at a multiple of 4.
 
 `ORT_ENABLE_QMOE_KERNEL_DEBUG_INFO=1` prints `QMoE SharedExpert=fused` or `QMoE SharedExpert=separate` for
-each run.
+each run. `ORT_QMOE_INT4_FUSED_DECODE=0` disables the INT4 fused shared-expert decode path (read at QMoE
+kernel construction).
 
 ---
 

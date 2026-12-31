@@ -23,6 +23,7 @@
 #include "core/providers/cuda/qmoe_session_controller.h"
 #include "contrib_ops/cuda/bert/gated_add_impl.h"
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/fpA_intB_gemv.h"
+#include "contrib_ops/cuda/llm/fpA_intB_gemv/w8a8_prefill.h"
 #include "contrib_ops/cuda/moe/qmoe_shared_expert.h"
 #include "core/providers/cuda/shared_inc/fpgeneric.h"
 #include "contrib_ops/cuda/moe/qmoe_kernels.h"
@@ -404,6 +405,8 @@ bool AreNvfp4DecodeFastScales(const Tensor& global_scales, int device) {
 QMoE::QMoE(const OpKernelInfo& op_kernel_info) : CudaKernel(op_kernel_info), MoEBase(op_kernel_info, GetDeviceProp()) {
   enable_kernel_debug_info_ =
       onnxruntime::ParseEnvironmentVariableWithDefault<int>(kEnableQMoEKernelDebugInfo, 0) != 0;
+  int4_fused_decode_enabled_ =
+      onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_QMOE_INT4_FUSED_DECODE", 1) != 0;
   // An absent optional input can still have a slot, so the number of inputs does not tell.
   const auto has_input = [&op_kernel_info](size_t slot) { return !GetOffloadInputName(op_kernel_info, slot).empty(); };
   has_shared_expert_ = has_input(21) || has_input(22) || has_input(23) || has_input(24);
@@ -439,6 +442,9 @@ QMoE::QMoE(const OpKernelInfo& op_kernel_info) : CudaKernel(op_kernel_info), MoE
                 "QMoE: shared_expert_gate_weight must have the shape [hidden_size, 1] for shared_expert_weight ",
                 weight_shape, ", but has ", gate_weight->Shape());
     PackSharedExpert(*weight, *scales, narrow<int>(hidden), narrow<int>(blocks));
+    shared_expert_w8a8_min_rows_ = SharedExpertW8A8MinRows(
+        op_kernel_info.GetConfigOptions().GetConfigEntry(kOrtSessionOptionsCudaMatMulNBitsW8A8Prefill), GetDeviceId(),
+        sm_, hidden, blocks * 32);
 #else
     ORT_THROW("QMoE: the shared expert inputs require an ONNX Runtime build with onnxruntime_USE_FPA_INTB_GEMM=ON");
 #endif
@@ -1740,17 +1746,48 @@ Status QMoE::AddSharedExpert([[maybe_unused]] OpKernelContext* context) const {
   const void* weight = SharedExpertWeight(context);
   auto shared = GetScratchBuffer<BFloat16>(static_cast<size_t>(rows * hidden), GetComputeStream(context));
   // From SM 8.9, up to 32 rows read the INT8 weights with the tensor core kernels of MatMulNBits, which sum in 32 bits
-  // like cuBLAS. Other rows and devices, and activations that are not aligned, multiply a dequantized copy in scratch
-  // memory.
+  // like cuBLAS. When opted in on SM 12.x, long prompts take its fused W8A8 kernel. Other rows and devices, and
+  // activations that are not aligned, multiply a dequantized copy in scratch memory.
   gemv::Params params(activation->DataRaw(), nullptr, weight, shared_expert_scales_.get(), nullptr, nullptr,
-                      shared.get(), 1.f, static_cast<int>(rows), static_cast<int>(hidden), static_cast<int>(inter), 32,
+                      shared.get(), 1.f, narrow<int>(rows), static_cast<int>(hidden), static_cast<int>(inter), 32,
                       gemv::KernelType::BF16Int8Groupwise);
   params.tensor_core = true;
   params.device_sm = sm_;
   params.device_sm_count = GetDeviceProp().multiProcessorCount;
+  bool multiplied = false;
   if (sm_ >= 89 && rows <= 8 && reinterpret_cast<uintptr_t>(activation->DataRaw()) % 16 == 0) {
     gemv::kernel_launcher(80, params, stream);
-  } else if (!gemv::LaunchBf16Int8ShortGemm(params, stream)) {
+    multiplied = true;
+  } else if (gemv::LaunchBf16Int8ShortGemm(params, stream)) {
+    multiplied = true;
+  }
+#if defined(ORT_ENABLE_SM120_KERNELS)
+  namespace w8a8 = onnxruntime::llm::kernels::w8a8_prefill;
+  if (!multiplied && shared_expert_w8a8_min_rows_ > 0 && rows >= shared_expert_w8a8_min_rows_ &&
+      !context->GetUseDeterministicCompute() && !onnxruntime::llm::common::isCapturing(stream) &&
+      (reinterpret_cast<uintptr_t>(activation->DataRaw()) | reinterpret_cast<uintptr_t>(shared.get())) %
+              w8a8::kAlignment ==
+          0) {
+    const cudaDeviceProp& device = GetDeviceProp();
+    auto workspace = GetScratchBuffer<uint8_t>(
+        w8a8::GetWorkspaceSize(rows, params.n, params.k, device.multiProcessorCount, device.integrated != 0),
+        GetComputeStream(context));
+    w8a8::Params w8a8_params{};
+    w8a8_params.input = activation->DataRaw();
+    w8a8_params.weights = static_cast<const uint8_t*>(weight);
+    w8a8_params.weight_scales = shared_expert_scales_.get();
+    w8a8_params.output = shared.get();
+    w8a8_params.num_rows = params.m;
+    w8a8_params.n = params.n;
+    w8a8_params.k = params.k;
+    w8a8_params.block_size = 32;
+    w8a8_params.weight_bits = 8;
+    w8a8_params.is_bf16 = true;
+    w8a8::Launch(w8a8_params, workspace.get(), device.multiProcessorCount, device.integrated != 0, stream);
+    multiplied = true;
+  }
+#endif
+  if (!multiplied) {
     auto dense_weight = GetScratchBuffer<BFloat16>(static_cast<size_t>(hidden * inter), GetComputeStream(context));
     ORT_RETURN_IF_NOT(gemv::dequantize_int8_interleaved(gemv::KernelType::BF16Int8Groupwise, weight,
                                                         shared_expert_scales_.get(), dense_weight.get(),
@@ -1769,6 +1806,40 @@ Status QMoE::AddSharedExpert([[maybe_unused]] OpKernelContext* context) const {
       reinterpret_cast<uint16_t*>(output->MutableDataRaw()), rows, hidden, hidden, true);
 #else
   return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED, "QMoE: this build has no shared expert");
+#endif
+}
+
+bool QMoE::TryLaunchSharedExpertTail([[maybe_unused]] OpKernelContext* context, [[maybe_unused]] const void* fc2_output,
+                                     [[maybe_unused]] const int* unpermuted_row_to_permuted_row,
+                                     [[maybe_unused]] const int* expert_indices,
+                                     [[maybe_unused]] const float* expert_scales,
+                                     [[maybe_unused]] int num_experts) const {
+#if USE_FPA_INTB_GEMM
+  if (!has_shared_expert_ || shared_expert_scales_ == nullptr) return false;
+  const Tensor* input = context->Input<Tensor>(0);
+  const Tensor* weight = context->Input<Tensor>(22);
+  const int64_t hidden = weight->Shape()[0];
+  SharedExpertTailParams tail;
+  tail.activation = static_cast<const uint16_t*>(context->Input<Tensor>(21)->DataRaw());
+  tail.weight = static_cast<const uint8_t*>(SharedExpertWeight(context));
+  tail.input = static_cast<const uint16_t*>(input->DataRaw());
+  tail.scales = static_cast<const uint16_t*>(shared_expert_scales_.get());
+  tail.gate_weight = static_cast<const uint16_t*>(context->Input<Tensor>(24)->DataRaw());
+  tail.expert_output = static_cast<const uint16_t*>(fc2_output);
+  tail.unpermuted_row_to_permuted_row = unpermuted_row_to_permuted_row;
+  tail.expert_indices = expert_indices;
+  tail.expert_scales = expert_scales;
+  tail.output = static_cast<uint16_t*>(context->Output(0, input->Shape())->MutableDataRaw());
+  tail.rows = narrow<int>(input->Shape().Size() / hidden);
+  tail.k = static_cast<int>(k_);
+  tail.num_experts = num_experts;
+  tail.hidden = narrow<int>(hidden);
+  tail.inter = narrow<int>(weight->Shape().Size() / hidden);
+  if (!SupportsSharedExpertTail(tail)) return false;
+  ORT_THROW_IF_ERROR(LaunchSharedExpertTail(tail, Stream(context)));
+  return true;
+#else
+  return false;
 #endif
 }
 
@@ -2322,8 +2393,19 @@ Status QMoE::ComputeExperts(OpKernelContext* context, bool* shared_expert_done) 
   }
 
   bool use_packed_int_gemv = false;
-  const void* packed_int_fc1 = preloaded_int2_or_mixed ? fc1_experts_weights->DataRaw() : packed_fc1_weights_.get();
-  const void* packed_int_fc2 = preloaded_int2_or_mixed ? fc2_experts_weights->DataRaw() : packed_fc2_weights_.get();
+  // Decode steps of INT4 experts with a shared expert: one kernel sums the routed experts and adds the shared one, and
+  // FC2 starts while FC1 still runs. The generic runner needs three kernels for the sum, and none of these overlap.
+  const bool use_int4_decode =
+      int4_fused_decode_enabled_ && quant_type_ == "int" && !has_int3_ && !is_mixed_width &&
+      expert_weight_bits_ == 4 && block_size_ == 32 && input->IsDataType<BFloat16>() &&
+      router_probs->IsDataType<BFloat16>() && sm_ >= 90 && has_shared_expert_ && shared_expert_scales_ != nullptr &&
+      offload_backend_ == nullptr && routing_type_ == 0 && is_fused_swiglu && swiglu_fusion == 1 &&
+      !has_any_zero_point && fc1_experts_bias_optional == nullptr && fc2_experts_bias_optional == nullptr &&
+      moe_tc_min_rows_ > 0 && moe_params.num_rows >= 1 && moe_params.num_rows <= 8 &&
+      moe_params.num_rows * k_ >= moe_tc_min_rows_;
+  const bool weights_from_input = preloaded_int2_or_mixed || (use_int4_decode && packed_fc1_weights_ == nullptr);
+  const void* packed_int_fc1 = weights_from_input ? fc1_experts_weights->DataRaw() : packed_fc1_weights_.get();
+  const void* packed_int_fc2 = weights_from_input ? fc2_experts_weights->DataRaw() : packed_fc2_weights_.get();
   const int64_t packed_int_expanded = moe_params.num_rows * static_cast<int64_t>(k_);
   const bool packed_int_fc1_shape_supported = onnxruntime::llm::kernels::moe_gemv::is_moe_gemv_supported(
       sm_, packed_int_expanded, moe_params.inter_size * 2, moe_params.hidden_size,
@@ -2334,7 +2416,7 @@ Status QMoE::ComputeExperts(OpKernelContext* context, bool* shared_expert_done) 
   const bool packed_int_routing_supported =
       moe_params.num_rows <= 256 && moe_params.num_experts <= 512 &&
       (k_ == 1 || k_ == 2 || k_ == 4 || k_ == 6 || k_ == 8 || k_ == 10);
-  if (enable_int2_gemv_ && !has_any_zero_point && is_fused_swiglu && swiglu_fusion == 1 &&
+  if ((enable_int2_gemv_ || use_int4_decode) && !has_any_zero_point && is_fused_swiglu && swiglu_fusion == 1 &&
       (block_size_ == 32 || block_size_ == 64 || block_size_ == 128) &&
       packed_int_fc1 != nullptr && packed_int_fc2 != nullptr) {
     use_packed_int_gemv = packed_int_fc1_shape_supported && packed_int_fc2_shape_supported &&
@@ -3118,8 +3200,9 @@ Status QMoE::ComputeExperts(OpKernelContext* context, bool* shared_expert_done) 
   };
 
   if (!use_int_dequant_fallback || use_packed_int) {
-    const auto& fc1_prepared_scales = use_packed_int ? gemv_int_fc1_scales_ : packed_fc1_scales_;
-    const auto& fc2_prepared_scales = use_packed_int ? gemv_int_fc2_scales_ : packed_fc2_scales_;
+    const bool gemv_scales = use_packed_int && !use_int4_decode;
+    const auto& fc1_prepared_scales = gemv_scales ? gemv_int_fc1_scales_ : packed_fc1_scales_;
+    const auto& fc2_prepared_scales = gemv_scales ? gemv_int_fc2_scales_ : packed_fc2_scales_;
     prepare_scale_zp(fc1_scales, fc1_zeros, fc1_prepared_scales, packed_fc1_bias_,
                      transposed_fc1_scales_holder, transposed_fc1_zp_holder, transient_fc1_bias, p_fc1_scales, p_fc1_zp,
                      fc1_expert_weight_bits_);
@@ -3361,18 +3444,33 @@ Status QMoE::ComputeExperts(OpKernelContext* context, bool* shared_expert_done) 
     int* p_exp = p_exp_buf.get();
     int64_t* p_efto = p_efto_buf.get();
 
-    const auto fused_routing = route_tile(0, num_rows);
-    ORT_ENFORCE(fused_routing.router_logits == nullptr,
-                "QMoE packed INT GEMV requires materialized routing outputs.");
+    bool routed = false;
+#if !defined(BUILD_CUDA_EP_AS_PLUGIN) && !defined(ORT_MINIMAL_BUILD)
+    const bool capture_routes = routing_snapshot_.has_value();
+#else
+    constexpr bool capture_routes = false;
+#endif
+    if (use_int4_decode && !capture_routes) {
+      routed = LaunchFusedRouteMaps(static_cast<const __nv_bfloat16*>(router_probs->DataRaw()), expert_scales,
+                                    expert_indices, p_r2u, unpermuted_row_to_permuted_row, p_exp, p_efto,
+                                    static_cast<int>(num_rows), num_experts, static_cast<int>(k_),
+                                    normalize_routing_weights_, /*pdl=*/true, stream,
+                                    onnxruntime::cuda::CapturedDecodeActiveRows(stream));
+    }
+    if (!routed) {
+      const auto fused_routing = route_tile(0, num_rows);
+      ORT_ENFORCE(fused_routing.router_logits == nullptr,
+                  "QMoE packed INT GEMV requires materialized routing outputs.");
+    }
 #if !defined(BUILD_CUDA_EP_AS_PLUGIN) && !defined(ORT_MINIMAL_BUILD)
     if (routing_snapshot_) {
       ORT_RETURN_IF_ERROR(routing_snapshot_->Capture(
           expert_indices, SafeInt<size_t>(num_rows) * SafeInt<size_t>(k_), stream));
     }
 #endif
-    const bool expert_maps_built = ck::fusedBuildExpertMapsSortFirstToken(
-        expert_indices, p_r2u, unpermuted_row_to_permuted_row, p_exp, p_efto,
-        num_rows, num_experts, static_cast<int>(k_), 0, num_experts, stream);
+    const bool expert_maps_built = routed || ck::fusedBuildExpertMapsSortFirstToken(
+                                                 expert_indices, p_r2u, unpermuted_row_to_permuted_row, p_exp, p_efto,
+                                                 num_rows, num_experts, static_cast<int>(k_), 0, num_experts, stream);
     ORT_ENFORCE(expert_maps_built,
                 "QMoE packed INT GEMV failed to build fused expert maps for a supported routing configuration.");
 
@@ -3409,7 +3507,7 @@ Status QMoE::ComputeExperts(OpKernelContext* context, bool* shared_expert_done) 
             fc1_output, static_cast<const WeightType*>(packed_int_fc2),
             static_cast<const T*>(p_fc2_scales), fc2_bias, fc2_output,
             p_efto, p_exp, num_experts, expanded, hidden, inter, static_cast<int>(block_size_), sm_, stream,
-            moe_tc_min_rows_);
+            moe_tc_min_rows_, /*overlap=*/use_int4_decode);
       };
       if (fc1_expert_weight_bits_ == 2) {
         launch_fc1(static_cast<cutlass::uint2b_t*>(nullptr));
@@ -3420,6 +3518,14 @@ Status QMoE::ComputeExperts(OpKernelContext* context, bool* shared_expert_done) 
         launch_fc2(static_cast<cutlass::uint2b_t*>(nullptr));
       } else {
         launch_fc2(static_cast<cutlass::uint4b_t*>(nullptr));
+      }
+      if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+        // FC1 started after everything before it had finished, so the inputs of the tail are complete.
+        if (TryLaunchSharedExpertTail(context, fc2_output, unpermuted_row_to_permuted_row, expert_indices,
+                                      expert_scales, num_experts)) {
+          *shared_expert_done = true;
+          return;
+        }
       }
       ck::finalizeMoeRoutingKernelLauncher<T, T, T>(
           fc2_output, reinterpret_cast<T*>(output->MutableDataRaw()),
@@ -3765,28 +3871,11 @@ Status QMoE::ComputeExperts(OpKernelContext* context, bool* shared_expert_done) 
       launch_fc1(fc1_config, !do_tune && fused_route_launched && skip_expand && fp4_gemv_fc1_pdl);
       launch_fc2(fc2_config, fc2_finalize_pdl && fc1_used_decode);
       if constexpr (std::is_same_v<T, __nv_bfloat16>) {
-        if (has_shared_expert_ && fused_route_launched && fc2_finalize_pdl && fc2_used_decode) {
-          SharedExpertTailParams tail;
-          tail.activation = static_cast<const uint16_t*>(context->Input<Tensor>(21)->DataRaw());
-          tail.weight = static_cast<const uint8_t*>(SharedExpertWeight(context));
-          tail.input = static_cast<const uint16_t*>(input->DataRaw());
-          tail.scales = static_cast<const uint16_t*>(shared_expert_scales_.get());
-          tail.gate_weight = static_cast<const uint16_t*>(context->Input<Tensor>(24)->DataRaw());
-          tail.expert_output = static_cast<const uint16_t*>(p_fc2_buf.get());
-          tail.unpermuted_row_to_permuted_row = unpermuted_row_to_permuted_row;
-          tail.expert_indices = expert_indices;
-          tail.expert_scales = expert_scales;
-          tail.output = static_cast<uint16_t*>(output->MutableDataRaw());
-          tail.rows = static_cast<int>(num_rows);
-          tail.k = static_cast<int>(k_);
-          tail.num_experts = num_experts;
-          tail.hidden = static_cast<int>(hidden);
-          tail.inter = static_cast<int>(context->Input<Tensor>(22)->Shape().Size() / hidden);
-          if (SupportsSharedExpertTail(tail)) {
-            ORT_THROW_IF_ERROR(LaunchSharedExpertTail(tail, stream));
-            *shared_expert_done = true;
-            return;
-          }
+        if (fused_route_launched && fc2_finalize_pdl && fc2_used_decode &&
+            TryLaunchSharedExpertTail(context, p_fc2_buf.get(), unpermuted_row_to_permuted_row, expert_indices,
+                                      expert_scales, num_experts)) {
+          *shared_expert_done = true;
+          return;
         }
       }
       ck::finalizeMoeRoutingKernelLauncher<T, T, T>(

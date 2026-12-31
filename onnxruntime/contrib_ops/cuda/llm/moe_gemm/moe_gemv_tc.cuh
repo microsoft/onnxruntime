@@ -37,6 +37,8 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "core/providers/cuda/cu_inc/programmatic_launch.cuh"
+
 namespace onnxruntime::llm::kernels::fpA_intB_gemv {
 namespace moe_tc {
 
@@ -186,6 +188,8 @@ template <bool kSwiglu, int kWarpsK, int kM, bool kCompact80 = false, int kRoute
 __global__ void __launch_bounds__(kThreads, MinCtasPerSm(kM)) MoeGemvTcInt4Kernel(const Params p) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
   static_assert(kWarps % kWarpsK == 0, "warps must split evenly over K");
+  // FC2 and the kernel behind it have work that does not need the output of the kernel in front of them.
+  onnxruntime::cuda::GridLaunchDependents();
   constexpr int kWarpsN = kWarps / kWarpsK;
   constexpr int kTileN = kWarpsN * kM * kMmaM;
 
@@ -368,6 +372,7 @@ __global__ void __launch_bounds__(kThreads, MinCtasPerSm(kM)) MoeGemvTcInt4Kerne
   for (int mb = 0; mb < kM; ++mb) {
     load_weights(wptr, sptr, mb, we[mb], wo[mb], sc[mb]);
   }
+  if constexpr (!kSwiglu) onnxruntime::cuda::GridWait();  // the activations are the output of FC1
   load_acts(aptr, b);
   if constexpr (kM != 2) {
 #pragma unroll 1
@@ -409,12 +414,6 @@ __global__ void __launch_bounds__(kThreads, MinCtasPerSm(kM)) MoeGemvTcInt4Kerne
       aptr += kStepK;
     }
   }
-
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-  if constexpr (!kSwiglu) {
-    asm volatile("griddepcontrol.launch_dependents;");
-  }
-#endif
 
   const __nv_bfloat16* bias = p.bias != nullptr ? p.bias + static_cast<int64_t>(expert) * n : nullptr;
   float alpha = p.alpha;
@@ -529,13 +528,28 @@ inline bool UsesCompact80(const Params& p, int64_t expanded_num_rows) {
          (p.num_rows == 0 || p.num_rows <= kMaxRoutes);
 }
 
+// `overlap`: FC2 only. It reads the expert maps and its first weights while FC1 still runs, so everything in front of FC1
+// must have finished when FC1 started.
 template <bool kSwiglu, int kWarpsK, int kM>
-inline void Launch(const Params& p, int64_t expanded_num_rows, cudaStream_t stream) {
+inline void Launch(const Params& p, int64_t expanded_num_rows, cudaStream_t stream, bool overlap = false) {
   constexpr int kTileN = (kWarps / kWarpsK) * kM * kMmaM;
   const unsigned n_tiles = static_cast<unsigned>(p.n / kTileN);
   if constexpr ((!kSwiglu && kM == 2 && kWarpsK == 1) || (kSwiglu && kM == 4 && kWarpsK == 4)) {
     if (UsesCompact80(p, expanded_num_rows)) {
       const dim3 grid(n_tiles, static_cast<unsigned>(expanded_num_rows));
+      if constexpr (!kSwiglu) {
+        if (overlap) {
+          static onnxruntime::cuda::CudaPerDeviceFlag sm90_image;
+          if (sm90_image.Get([](int device) {
+                return onnxruntime::cuda::DeviceRunsSm90Kernels(device,
+                                                                MoeGemvTcInt4Kernel<kSwiglu, kWarpsK, kM, true>);
+              })) {
+            static_cast<void>(onnxruntime::cuda::LaunchKernel(MoeGemvTcInt4Kernel<kSwiglu, kWarpsK, kM, true>, grid,
+                                                              dim3(kThreads), stream, true, p));
+            return;
+          }
+        }
+      }
       MoeGemvTcInt4Kernel<kSwiglu, kWarpsK, kM, true><<<grid, kThreads, 0, stream>>>(p);
       return;
     }
@@ -557,7 +571,8 @@ inline bool TryLaunchInt4Bf16(bool swiglu, const __nv_bfloat16* act, const uint8
                               const float* swiglu_alpha, const float* swiglu_beta, const float* swiglu_limit,
                               float alpha, float beta, float limit, const int* permuted_row_to_source_row,
                               int64_t num_rows, cudaStream_t stream, int tensor_core_min_rows,
-                              bool swiglu_limit_after_activation = false, bool is_situ = false) {
+                              bool swiglu_limit_after_activation = false, bool is_situ = false,
+                              bool overlap = false) {
   if (group_size != 32 || permuted_row_to_expert == nullptr ||
       (expert_first_token_offset == nullptr && expanded_num_rows > 256) ||
       expanded_num_rows < tensor_core_min_rows || tensor_core_min_rows == 0 || !DeviceSupportsBf16Mma()) {
@@ -606,18 +621,18 @@ inline bool TryLaunchInt4Bf16(bool swiglu, const __nv_bfloat16* act, const uint8
   // CTAs/wave) so all active CTAs fit in Wave 1; otherwise each warp owns one 16-column m-block.
   if (swiglu) {
     if (k % 512 != 0) {
-      Launch<true, 2, 2>(p, expanded_num_rows, stream);
+      Launch<true, 2, 2>(p, expanded_num_rows, stream, overlap);
     } else if (expert_first_token_offset == nullptr && (n % 32 == 0)) {
-      Launch<true, 4, 2>(p, expanded_num_rows, stream);
+      Launch<true, 4, 2>(p, expanded_num_rows, stream, overlap);
     } else {
-      Launch<true, 4, 4>(p, expanded_num_rows, stream);
+      Launch<true, 4, 4>(p, expanded_num_rows, stream, overlap);
     }
   } else if (UsesCompact80(p, expanded_num_rows)) {
-    Launch<false, 1, 2>(p, expanded_num_rows, stream);
+    Launch<false, 1, 2>(p, expanded_num_rows, stream, overlap);
   } else if (expert_first_token_offset == nullptr && ((k / kStepK) % 2 == 0) && (n % 64 == 0)) {
-    Launch<false, 2, 2>(p, expanded_num_rows, stream);
+    Launch<false, 2, 2>(p, expanded_num_rows, stream, overlap);
   } else {
-    Launch<false, 1, 1>(p, expanded_num_rows, stream);
+    Launch<false, 1, 1>(p, expanded_num_rows, stream, overlap);
   }
   return true;
 }

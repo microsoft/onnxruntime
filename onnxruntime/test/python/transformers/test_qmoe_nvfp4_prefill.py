@@ -415,5 +415,218 @@ class TestQMoENvfp4Prefill(unittest.TestCase):
             session.run(None, {**batched, "shared_f32": feeds["shared_f32"].reshape(3, 2, inter)})
 
 
+class _Int4Model:
+    """Random INT4 block-wise (group 32) QMoE with shared expert inputs."""
+
+    def __init__(self, hidden, inter, experts):
+        rng = np.random.default_rng(1)
+        self.hidden, self.inter, self.experts = hidden, inter, experts
+        self.fc1_weight = rng.integers(0, 256, (experts, 2 * inter, hidden // 2), dtype=np.uint8)
+        self.fc1_scales = (rng.uniform(0.5, 1.5, (experts, 2 * inter, hidden // 32)) * 1e-2).astype(np.float32)
+        self.fc2_weight = rng.integers(0, 256, (experts, hidden, inter // 2), dtype=np.uint8)
+        self.fc2_scales = (rng.uniform(0.5, 1.5, (experts, hidden, inter // 32)) * 1e-2).astype(np.float32)
+        self.shared_weight = rng.integers(0, 256, (hidden, inter // 32, 32), dtype=np.uint8)
+        self.shared_scales = (rng.uniform(0.5, 1.5, (hidden, inter // 32)) * 5e-4).astype(np.float32)
+        self.gate_weight = (rng.standard_normal((hidden, 1)) * 0.02).astype(np.float32)
+
+    def session(self, shared=None, bf16_output=False, cuda_graph=False):
+        inputs = ["x", "router", "fc1", "fc1_scales", "", "fc2", "fc2_scales"]
+        attributes = {
+            "k": _TOP_K,
+            "normalize_routing_weights": 1,
+            "activation_type": "swiglu",
+            "swiglu_fusion": 1,
+            "activation_alpha": 1.0,
+            "activation_beta": 0.0,
+            "expert_weight_bits": 4,
+            "quant_type": "int",
+            "block_size": 32,
+            "weights_prepacked": 0,
+        }
+        if shared == "fused":
+            inputs += [""] * 14 + ["shared", "shared_weight", "shared_scales", "gate_weight"]
+            attributes |= {
+                "shared_expert_weight_bits": 8,
+                "shared_expert_block_size": 32,
+                "shared_expert_weight_prepacked": 1,
+            }
+        nodes = [
+            helper.make_node("Cast", ["x_f32"], ["x"], to=_BF16),
+            helper.make_node("Cast", ["router_f32"], ["router"], to=_BF16),
+            helper.make_node(
+                "QMoE",
+                inputs,
+                ["routed" if shared == "separate" else "y"],
+                domain="com.microsoft",
+                **attributes,
+            ),
+            helper.make_node("Cast", ["y"], ["y_f32"], to=TensorProto.FLOAT),
+        ]
+        initializers = [
+            helper.make_tensor("fc1", TensorProto.UINT8, self.fc1_weight.shape, self.fc1_weight.tobytes(), raw=True),
+            _bf16_tensor("fc1_scales", self.fc1_scales),
+            helper.make_tensor("fc2", TensorProto.UINT8, self.fc2_weight.shape, self.fc2_weight.tobytes(), raw=True),
+            _bf16_tensor("fc2_scales", self.fc2_scales),
+        ]
+        graph_inputs = [
+            helper.make_tensor_value_info("x_f32", TensorProto.FLOAT, ["rows", self.hidden]),
+            helper.make_tensor_value_info("router_f32", TensorProto.FLOAT, ["rows", self.experts]),
+        ]
+        if shared is not None:
+            graph_inputs.append(helper.make_tensor_value_info("shared_f32", TensorProto.FLOAT, ["rows", self.inter]))
+            nodes.insert(0, helper.make_node("Cast", ["shared_f32"], ["shared"], to=_BF16))
+            initializers += [
+                helper.make_tensor(
+                    "shared_weight", TensorProto.UINT8, self.shared_weight.shape, self.shared_weight.tobytes(), raw=True
+                ),
+                _bf16_tensor("shared_scales", self.shared_scales),
+                _bf16_tensor("gate_weight", self.gate_weight),
+            ]
+        if shared == "separate":
+            nodes[-1:-1] = [
+                helper.make_node(
+                    "MatMulNBits",
+                    ["shared", "shared_weight", "shared_scales"],
+                    ["shared_output"],
+                    domain="com.microsoft",
+                    K=self.inter,
+                    N=self.hidden,
+                    bits=8,
+                    block_size=32,
+                    weight_prepacked=1,
+                ),
+                helper.make_node(
+                    "GatedAdd", ["routed", "shared_output", "x", "gate_weight"], ["y"], domain="com.microsoft"
+                ),
+            ]
+        if bf16_output:
+            nodes.pop()
+        name, elem_type = ("y", _BF16) if bf16_output else ("y_f32", TensorProto.FLOAT)
+        graph = helper.make_graph(
+            nodes,
+            "qmoe_int4_shared",
+            graph_inputs,
+            [helper.make_tensor_value_info(name, elem_type, ["rows", self.hidden])],
+            initializers,
+        )
+        model = helper.make_model(
+            graph, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]
+        )
+        model.ir_version = 10
+        provider = ("CUDAExecutionProvider", {"enable_cuda_graph": "1" if cuda_graph else "0"})
+        return onnxruntime.InferenceSession(model.SerializeToString(), providers=[provider])
+
+    def feeds(self, rows, shared=False):
+        rng = np.random.default_rng(100 + rows)
+        feeds = {
+            "x_f32": _round_bf16(rng.standard_normal((rows, self.hidden)).astype(np.float32)),
+            "router_f32": _round_bf16((rng.standard_normal((rows, self.experts)) * 2).astype(np.float32)),
+        }
+        if shared:
+            feeds["shared_f32"] = _round_bf16(rng.standard_normal((rows, self.inter)).astype(np.float32))
+        return feeds
+
+
+def _qmoe_routes(lines):
+    """The Route=... values reported by PrintQMoEKernelDebugInfo."""
+    routes = []
+    for line in lines:
+        for token in line.split():
+            if token.startswith("Route="):
+                routes.append(token.partition("=")[2])
+    return routes
+
+
+@unittest.skipUnless(_has_cuda(), "CUDA execution provider is not available")
+@_needs_shared_expert
+class TestQMoEInt4SharedExpert(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.environment = unittest.mock.patch.dict(os.environ, {"ORT_FORCE_DETERMINISTIC_MOE": "1"})
+        cls.environment.start()
+        cls.addClassCleanup(cls.environment.stop)
+        # 256 experts exercises LaunchFusedRouteMaps as well as MoeGemvTcInt4Kernel overlap and SharedExpertTailKernel.
+        cls.model = _Int4Model(hidden=512, inter=512, experts=256)
+
+    def test_decode_matches_separate_and_disabled(self):
+        row_counts = [1, 2, 4, 5, 8]
+        prompts = {rows: self.model.feeds(rows, shared=True) for rows in row_counts}
+
+        def outputs(shared, env=None):
+            with unittest.mock.patch.dict(os.environ, env or {}), _qmoe_debug_output() as lines:
+                session = self.model.session(shared)
+                names = [value.name for value in session.get_inputs()]
+                result = {rows: session.run(None, {k: feeds[k] for k in names})[0] for rows, feeds in prompts.items()}
+            return result, lines
+
+        separate, _ = outputs("separate")
+        experts_only, _ = outputs(None)
+        disabled, disabled_lines = outputs("fused", {"ORT_QMOE_INT4_FUSED_DECODE": "0"})
+        self.assertEqual(_shared_expert_routes(disabled_lines), ["separate"] * len(row_counts), disabled_lines)
+        self.assertNotIn("packed_int_gemv", _qmoe_routes(disabled_lines), disabled_lines)
+
+        fused_default, default_lines = outputs("fused", {"ORT_QMOE_INT4_FUSED_DECODE": "1"})
+        fused_all, all_lines = outputs("fused", {"ORT_QMOE_INT4_FUSED_DECODE": "1", "ORT_MOE_GEMV_TC_MIN_ROWS": "8"})
+        if _cuda_compute_capability() >= (9, 0):
+            # Default moe_tc_min_rows=33 activates packed_int_gemv for rows * 8 >= 33 (rows 5 and 8).
+            default_routes = _qmoe_routes(default_lines)
+            self.assertEqual(
+                [r == "packed_int_gemv" for r in default_routes],
+                [rows * _TOP_K >= 33 for rows in row_counts],
+                default_lines,
+            )
+            # With moe_tc_min_rows=8, all decode rows 1..8 enter packed_int_gemv.
+            self.assertEqual(_qmoe_routes(all_lines), ["packed_int_gemv"] * len(row_counts), all_lines)
+        else:
+            self.assertEqual(_shared_expert_routes(default_lines), ["separate"] * len(row_counts), default_lines)
+            self.assertEqual(_shared_expert_routes(all_lines), ["separate"] * len(row_counts), all_lines)
+
+        for rows, want in separate.items():
+            with self.subTest(rows=rows):
+                self.assertGreater(np.linalg.norm(want - experts_only[rows]), 0.05 * np.linalg.norm(want))
+                atol = 2.0**-6 * np.abs(want).max()
+                np.testing.assert_allclose(disabled[rows], want, rtol=0, atol=atol)
+                np.testing.assert_allclose(fused_default[rows], want, rtol=0, atol=atol)
+                np.testing.assert_allclose(fused_all[rows], want, rtol=0, atol=atol)
+                np.testing.assert_allclose(fused_default[rows], disabled[rows], rtol=0, atol=atol)
+                np.testing.assert_allclose(fused_all[rows], disabled[rows], rtol=0, atol=atol)
+
+    def test_unaligned_output_falls_back_to_separate(self):
+        row_counts = [1, 5, 8]
+        prompts = {rows: self.model.feeds(rows, shared=True) for rows in row_counts}
+        separate = self.model.session("separate")
+        wants = {rows: separate.run(None, feeds)[0] for rows, feeds in prompts.items()}
+        del separate
+        with _qmoe_debug_output() as lines:
+            session = self.model.session("fused", bf16_output=True)
+            for rows, feeds in prompts.items():
+                with self.subTest(rows=rows):
+                    want = wants[rows]
+                    got = (_run_bf16(session, feeds, 8).astype(np.uint32) << 16).view(np.float32)
+                    np.testing.assert_allclose(got, want, rtol=0, atol=2.0**-6 * np.abs(want).max())
+        self.assertEqual(_shared_expert_routes(lines), ["separate"] * len(row_counts), lines)
+
+    def test_cuda_graph_decode(self):
+        feeds = self.model.feeds(5, shared=True)
+        want = self.model.session("fused").run(None, feeds)[0]
+        inputs = {name: _cuda_value(np.zeros_like(value)) for name, value in feeds.items()}
+        output = _cuda_value(np.zeros_like(want))
+        with _qmoe_debug_output() as lines:
+            session = self.model.session("fused", cuda_graph=True)
+            binding = session.io_binding()
+            for name, value in inputs.items():
+                binding.bind_ortvalue_input(name, value)
+            binding.bind_ortvalue_output("y_f32", output)
+            session.run_with_iobinding(binding)
+        if _cuda_compute_capability() >= (9, 0):
+            self.assertIn("packed_int_gemv", _qmoe_routes(lines), lines)
+        for name, value in feeds.items():
+            _copy_to_cuda_value(inputs[name], value)
+        with _qmoe_debug_output() as lines:
+            session.run_with_iobinding(binding)
+        self.assertEqual(lines, [], "the second run did not replay the graph")
+        np.testing.assert_array_equal(_cuda_value_to_numpy(output, want), want)
+
+
 if __name__ == "__main__":
     unittest.main()
