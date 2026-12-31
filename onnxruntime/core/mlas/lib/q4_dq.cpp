@@ -593,6 +593,24 @@ struct BlockwiseQuantizer {
         int32_t columns,
         MLAS_THREADPOOL* thread_pool)
     {
+        // With entire columns of full byte-wide blocks, weights, metadata and
+        // output all have the same block order. Stream contiguous blocks to
+        // avoid striding across columns and reloading metadata per element.
+        if constexpr (Columnwise && qbits == 8 && std::is_same_v<ElementT, float>) {
+            if (rows % block_size == 0) {
+                const ptrdiff_t blocks = static_cast<ptrdiff_t>(rows / block_size) * columns;
+                MlasTryBatchParallel(thread_pool, blocks, [&](ptrdiff_t block) {
+                    const auto offset = block * block_size;
+                    const float scale = scales[block];
+                    const int zp = zero_points ? zero_points[block] : BitsTraits<qbits, false>::kMid;
+                    for (int32_t i = 0; i < block_size; ++i) {
+                        dst[offset + i] = (weights[offset + i] - zp) * scale;
+                    }
+                });
+                return;
+            }
+        }
+
         // Thread partitioning
         const auto thrd_row_blks = (rows + ThreadBlk::kRow - 1) / ThreadBlk::kRow;
         const auto thrd_col_blks = (columns + ThreadBlk::kColumn - 1) / ThreadBlk::kColumn;
