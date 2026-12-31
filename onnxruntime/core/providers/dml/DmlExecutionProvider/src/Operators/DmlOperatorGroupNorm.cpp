@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include "precomp.h"
+#include "core/common/safeint.h"
 
 namespace Dml
 {
@@ -313,7 +314,7 @@ public:
         const uint32_t batch = inputTensorShape[0];
         const uint32_t channels = inputTensorShape[1];
         const uint32_t spatialSize = std::accumulate(
-            inputTensorShape.begin() + 2, inputTensorShape.end(), 1u, std::multiplies<uint32_t>());
+            inputTensorShape.begin() + 2, inputTensorShape.end(), SafeInt<uint32_t>(1), std::multiplies<>());
 
         const auto scaleTensorShape = m_inputTensorDescs[1].GetSizes();
         ML_CHECK_VALID_ARGUMENT(scaleTensorShape.size() == 1 && scaleTensorShape[0] == channels);
@@ -322,7 +323,7 @@ public:
         ML_CHECK_VALID_ARGUMENT(biasTensorShape.size() == 1 && biasTensorShape[0] == channels);
 
         ML_CHECK_VALID_ARGUMENT(numGroups > 0 && channels % numGroups == 0);
-        const uint32_t groups = gsl::narrow_cast<uint32_t>(numGroups);
+        const uint32_t groups = gsl::narrow<uint32_t>(numGroups);
         const uint32_t channelsPerGroup = channels / groups;
 
         // X and Y are viewed as [batch, groups, channelsPerGroup, spatialSize], which is their memory layout.
