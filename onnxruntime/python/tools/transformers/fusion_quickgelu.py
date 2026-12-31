@@ -50,13 +50,18 @@ class FusionQuickGelu(Fusion):
             return
         first_mul_node = first_mul_node[0]
 
-        approximation_value = self.model.get_constant_value(first_mul_node.input[1]).item()
-        if abs(approximation_value - 1.7021484375) >= 1e-3:
-            logger.debug("fuse_quickgelu: failed to match approximation value")
-            return
-
         if first_mul_node.input[0] != root_input:
             logger.debug("fuse_quickgelu: failed to match root input with first Mul node's input")
+            return
+
+        approximation_constant = self.model.get_constant_value(first_mul_node.input[1])
+        if approximation_constant is None or approximation_constant.size != 1:
+            logger.debug("fuse_quickgelu: expected a scalar approximation constant")
+            return
+
+        approximation_value = approximation_constant.item()
+        if abs(approximation_value - 1.7021484375) >= 1e-3:
+            logger.debug("fuse_quickgelu: failed to match approximation value")
             return
 
         new_node = helper.make_node(

@@ -1,10 +1,14 @@
 import math
 import os
+import tempfile
 import unittest
 
+import numpy as np
 import torch
 from parameterized import parameterized
 from parity_utilities import find_transformers_source
+
+import onnxruntime
 
 if find_transformers_source():
     from optimizer import optimize_model
@@ -25,6 +29,20 @@ class HuggingfaceFastGelu(torch.nn.Module):
 class HuggingfaceQuickGelu(torch.nn.Module):
     def forward(self, x):
         return x * torch.sigmoid(1.702 * x)
+
+
+class GatedActivation(torch.nn.Module):
+    def __init__(self, dynamic_gate, same_root):
+        super().__init__()
+        self.same_root = same_root
+        if not dynamic_gate:
+            self.scale = torch.nn.Parameter(torch.tensor([0.5, -1.0, 2.0]))
+
+    def forward(self, x, gate=None):
+        scaled = x * (self.scale if gate is None else gate)
+        if self.same_root:
+            return x * torch.sigmoid(scaled)
+        return torch.nn.functional.silu(scaled)
 
 
 class HuggingfaceTorchGeluTanh(torch.nn.Module):
@@ -99,6 +117,43 @@ class TestGeluFusions(unittest.TestCase):
         expected_node_count = {operator: 1}
 
         self.verify_node_count(optimizer, expected_node_count, test_name)
+
+    @parameterized.expand(
+        [
+            ("dynamic_gate_silu", True, False),
+            ("per_channel_scale_silu", False, False),
+            ("dynamic_gate_same_root", True, True),
+            ("per_channel_scale_same_root", False, True),
+        ]
+    )
+    def test_quickgelu_skips_non_scalar_gate(self, name, dynamic_gate, same_root):
+        x = torch.tensor([[-2.0, 0.5, 3.0], [1.0, -3.0, 0.25]])
+        inputs = (x, torch.tensor([0.5, -1.0, 2.0])) if dynamic_gate else (x,)
+        input_names = ["x", "gate"] if dynamic_gate else ["x"]
+        feed = {key: value.numpy() for key, value in zip(input_names, inputs, strict=True)}
+        session_options = onnxruntime.SessionOptions()
+        session_options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
+        session_options.intra_op_num_threads = 1
+        providers = ["CPUExecutionProvider"]
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            onnx_path = os.path.join(tmp_dir, "model.onnx")
+            torch.onnx.export(
+                GatedActivation(dynamic_gate, same_root),
+                inputs,
+                onnx_path,
+                input_names=input_names,
+                opset_version=17,
+                dynamo=False,
+            )
+            original = onnxruntime.InferenceSession(onnx_path, session_options, providers=providers)
+            expected = original.run(None, feed)[0]
+            optimized = optimize_model(onnx_path, "bert", opt_level=0)
+            self.assertEqual(len(optimized.get_nodes_by_op_type("QuickGelu")), 0)
+            session = onnxruntime.InferenceSession(
+                optimized.model.SerializeToString(), session_options, providers=providers
+            )
+            np.testing.assert_allclose(session.run(None, feed)[0], expected, rtol=1e-6, atol=1e-7)
 
 
 if __name__ == "__main__":
