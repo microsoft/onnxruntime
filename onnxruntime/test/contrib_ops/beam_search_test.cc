@@ -230,7 +230,7 @@ TEST(BeamSearchTest, ExpandBufferRejectsSequenceLengthExceedingMaximum) {
 }
 
 TEST(GenerationDeviceHelperTest, ProcessLogitsRejectsInvalidLogitsShape) {
-  contrib::transformers::BeamSearchParameters parameters;
+  contrib::transformers::BeamSearchParameters parameters{};
   parameters.batch_size = 1;
   parameters.num_beams = 2;
   parameters.vocab_size = 4;
@@ -256,7 +256,7 @@ TEST(GenerationDeviceHelperTest, ProcessLogitsRejectsInvalidLogitsShape) {
 }
 
 TEST(GenerationDeviceHelperTest, GreedySearchProcessLogitsRejectsInvalidLogitsShape) {
-  contrib::transformers::BeamSearchParameters parameters;
+  contrib::transformers::BeamSearchParameters parameters{};
   parameters.batch_size = 2;
   parameters.num_beams = 1;
   parameters.vocab_size = 4;
