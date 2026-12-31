@@ -117,13 +117,13 @@ HyperConnectionLowRankMix<T>::HyperConnectionLowRankMix(const OpKernelInfo& info
           ? onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_HC8_FUSED_UP_PREFILL", 0) != 0
           : fused_up_cfg == "1";
   // The lazy pre-norm prefill of SM 9.0 fuses the norm and the pre-mix into BF16 GEMMs over the hc8 weights. It rounds
-  // fewer intermediates than the cuBLAS path and is faster than it and than the fused INT8 up path, so it is on by
-  // default and precedes both: session config ep.cuda.hyper_connection_lazy_norm ("0" or "1"), else ORT_HC_LAZY_NORM.
+  // differently from the cuBLAS path and precedes it and the fused INT8 up path, so it is opt-in: session config
+  // ep.cuda.hyper_connection_lazy_norm ("0" or "1"), else ORT_HC_LAZY_NORM (default off).
   const std::string lazy_norm_cfg = info.GetConfigOptions().GetConfigOrDefault("ep.cuda.hyper_connection_lazy_norm", "");
   ORT_ENFORCE(lazy_norm_cfg.empty() || lazy_norm_cfg == "0" || lazy_norm_cfg == "1",
               "ep.cuda.hyper_connection_lazy_norm must be \"0\" or \"1\", got \"", lazy_norm_cfg, "\"");
   enable_lazy_norm_ = lazy_norm_cfg.empty()
-                          ? onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_HC_LAZY_NORM", 1) != 0
+                          ? onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_HC_LAZY_NORM", 0) != 0
                           : lazy_norm_cfg == "1";
   // On SM120+ the W8A8 prefill also quantizes the normalized streams to INT8 (down GEMM, PreMix, and injection), so it
   // is opt-in on top of the fused up path: kOrtSessionOptionsCudaHc8W8A8DownPrefill ("0" or "1"), else

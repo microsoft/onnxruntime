@@ -660,7 +660,7 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
 
     @unittest.skipUnless(has_lazy_norm_support(), "the lazy pre-norm prefill needs compute capability 9.0")
     def test_hc8_lazy_norm_prefill(self):
-        """From 1024 rows, SM 9.0 fuses the norm and the pre-mix into BF16 GEMMs over the hc8 weights by default.
+        """From 1024 rows, SM 9.0 fuses the norm and the pre-mix into BF16 GEMMs over the hc8 weights on request.
 
         Covers both prologue modes and row counts that end inside a tile of 64, 128 and 256 rows. The streams must equal
         the cuBLAS path's bit for bit and the other outputs must match the reference.
@@ -679,16 +679,16 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
         for prologue in (False, True):
             model = build_model(TP.BFLOAT16, C, H, R, prologue, ATTRS, weights=weights)
             serialized = model.SerializeToString()
-            default, off, over_fused_up = (
+            lazy, off, over_fused_up = (
                 lazy_norm_session(serialized, lazy_norm, fused_up)
-                for lazy_norm, fused_up in ((None, None), ("0", None), (None, "1"))
+                for lazy_norm, fused_up in (("1", None), (None, None), ("1", "1"))
             )
             for rows in (1023, 1024, 1025, 1217, 2049):
                 with self.subTest(prologue=prologue, rows=rows):
                     inputs = {**make_inputs(dtype, rows, C, H, R, prologue, seed=rows), **weights}
                     feeds = {k: v.numpy() for k, v in inputs.items() if k not in WEIGHT_NAMES}
                     expected = reference({**inputs, **ref_weights}, dtype, C, H, ATTRS)
-                    actual = self._run_lazy_norm(default, feeds, expected=rows >= 1024)
+                    actual = self._run_lazy_norm(lazy, feeds, expected=rows >= 1024)
                     cublas = self._run_lazy_norm(off, feeds, expected=False)
                     for a, e in zip(actual, expected, strict=True):
                         np.testing.assert_allclose(a, e.numpy(), rtol=rtol, atol=atol)
@@ -698,7 +698,7 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
                             np.testing.assert_array_equal(a, e)
 
             # The kernels need the post-mixed streams even when the node does not output them.
-            two_outputs = lazy_norm_session(without_streams_out(model).SerializeToString(), None, None)
+            two_outputs = lazy_norm_session(without_streams_out(model).SerializeToString(), "1", None)
             for a, e in zip(self._run_lazy_norm(two_outputs, feeds), actual[:2], strict=True):
                 np.testing.assert_array_equal(a, e)
 
@@ -721,7 +721,7 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
         streams[70, 3000] = np.inf
         streams[1023, 8191] = -np.inf
         streams[9] = 0.0
-        actual = self._run_lazy_norm(lazy_norm_session(model, None, None), {"streams": streams})
+        actual = self._run_lazy_norm(lazy_norm_session(model, "1", None), {"streams": streams})
         cublas = lazy_norm_session(model, "0", None).run(None, {"streams": streams})
         for a, e in zip(actual, cublas, strict=True):
             np.testing.assert_allclose(a, e, rtol=rtol, atol=atol, equal_nan=True)
@@ -761,7 +761,7 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
                     nan_rows.append(201)
                 model = build_model(TP.BFLOAT16, C, H, R, prologue, ATTRS, weights=weights).SerializeToString()
                 feeds = {k: v.numpy() for k, v in inputs.items() if k not in WEIGHT_NAMES}
-                actual = self._run_lazy_norm(lazy_norm_session(model, None, None), feeds)
+                actual = self._run_lazy_norm(lazy_norm_session(model, "1", None), feeds)
                 cublas = lazy_norm_session(model, "0", None).run(None, feeds)
                 for a, e in zip(actual, cublas, strict=True):
                     np.testing.assert_allclose(a, e, rtol=rtol, atol=atol, equal_nan=True)
@@ -803,7 +803,7 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
                 terms, gate_input, _ = fp64_terms(streams, weights, C, ATTRS)
                 bound = 2.0**-7 * (terms.abs() * (3.0 + gate_input.abs())).sum(1)
                 for path, outputs in (
-                    ("lazy", self._run_lazy_norm(lazy_norm_session(model, None, None), feeds)),
+                    ("lazy", self._run_lazy_norm(lazy_norm_session(model, "1", None), feeds)),
                     ("cuBLAS", lazy_norm_session(model, "0", None).run(None, feeds)),
                 ):
                     error = (torch.from_numpy(outputs[0]).double() - terms.sum(1)).abs() / bound
@@ -825,7 +825,7 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
         model = build_model(TP.BFLOAT16, C, H, R, False, attrs, weights=weights).SerializeToString()
         streams = make_inputs(dtype, 1024, C, H, R, False, seed=51)["streams"].numpy()
         streams[:512] = 1.0
-        actual = self._run_lazy_norm(lazy_norm_session(model, None, None), {"streams": streams})
+        actual = self._run_lazy_norm(lazy_norm_session(model, "1", None), {"streams": streams})
         # Each pair of features adds (129/128)^2 - 130/128 = 2^-14 to the gate input, which is 0.25 in all; rounding
         # norm_scale * inject_weight to BF16 would lose these terms and give sigmoid(0).
         np.testing.assert_array_equal(actual[1][:512], np.float32(0.5625))  # BF16 sigmoid(0.25)
@@ -867,7 +867,7 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
                     attrs["reduction_scale"] = 2.0**100
                 weights = {**base, **overrides}
                 model = build_model(TP.BFLOAT16, C, H, R, False, attrs, weights=weights).SerializeToString()
-                actual = self._run_lazy_norm(lazy_norm_session(model, None, None), {"streams": streams}, expected=False)
+                actual = self._run_lazy_norm(lazy_norm_session(model, "1", None), {"streams": streams}, expected=False)
                 cublas = lazy_norm_session(model, "0", None).run(None, {"streams": streams})
                 for a, e in zip(actual, cublas, strict=True):
                     np.testing.assert_array_equal(a, e)
@@ -883,7 +883,7 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
         # Squares that underflow without an epsilon: normalizing first gives infinities whose products are NaN.
         model = build_model(TP.BFLOAT16, C, H, R, False, {**ATTRS, "epsilon": 0.0}, weights=base).SerializeToString()
         streams = make_inputs(dtype, 1024, C, H, R, False, seed=55)["streams"].numpy() * np.float32(2.0**-90)
-        actual = self._run_lazy_norm(lazy_norm_session(model, None, None), {"streams": streams}, expected=False)
+        actual = self._run_lazy_norm(lazy_norm_session(model, "1", None), {"streams": streams}, expected=False)
         self.assertTrue(np.isnan(actual[1]).all())
         for a, e in zip(actual, lazy_norm_session(model, "0", None).run(None, {"streams": streams}), strict=True):
             np.testing.assert_array_equal(a, e)
@@ -895,7 +895,7 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
             "norm_scale": base["norm_scale"].numpy(),
         }
         serialized = model.SerializeToString()
-        actual = self._run_lazy_norm(lazy_norm_session(serialized, None, None), feeds, expected=False)
+        actual = self._run_lazy_norm(lazy_norm_session(serialized, "1", None), feeds, expected=False)
         for a, e in zip(actual, lazy_norm_session(serialized, "0", None).run(None, feeds), strict=True):
             np.testing.assert_array_equal(a, e)
 
@@ -933,7 +933,7 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
                 weights["norm_scale"] = torch.where(even, scale_even, scale_odd)
                 model = build_model(TP.BFLOAT16, C, H, R, False, attrs, weights=weights).SerializeToString()
                 terms, _, post_gate = fp64_terms(streams, weights, C, attrs)
-                for lazy_norm, lazy in ((None, expected), ("0", False)):
+                for lazy_norm, lazy in (("1", expected), ("0", False)):
                     session = lazy_norm_session(model, lazy_norm, None)
                     outputs = self._run_lazy_norm(session, {"streams": streams.numpy()}, expected=lazy)
                     np.testing.assert_allclose(outputs[0], terms.sum(1).numpy(), rtol=rtol)
@@ -964,7 +964,7 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
                 attrs = {**ATTRS, "reduction_scale": reduction_scale}
                 weights = {**base, "norm_scale": norm_scale}
                 model = build_model(TP.BFLOAT16, C, H, R, False, attrs, weights=weights).SerializeToString()
-                actual = self._run_lazy_norm(lazy_norm_session(model, None, None), {"streams": streams})
+                actual = self._run_lazy_norm(lazy_norm_session(model, "1", None), {"streams": streams})
                 cublas = lazy_norm_session(model, "0", None).run(None, {"streams": streams})
                 np.testing.assert_array_equal(actual[0][:256], np.float32(0.0))
                 np.testing.assert_allclose(actual[0][256:512], cublas[0][256:512], rtol=rtol, atol=atol)

@@ -38,8 +38,8 @@ this to fuse the post-mix and the norm into the down GEMM (the squares are added
 sigmoid and the pre-mix into the up GEMM. The normalized streams and the up projection (134 MB each for 8,192 rows) are
 never written to device memory.
 
-The path is on by default and takes precedence over `ep.cuda.hyper_connection_hc8_fused_up`. Set
-`ep.cuda.hyper_connection_lazy_norm=0` (or `ORT_HC_LAZY_NORM=0`) to turn it off. `streams_out` is bit-identical to the
+The path is opt-in: set `ep.cuda.hyper_connection_lazy_norm=1` (or `ORT_HC_LAZY_NORM=1`). It then takes precedence over
+`ep.cuda.hyper_connection_hc8_fused_up`. `streams_out` is bit-identical to the
 cuBLAS path; `pre_output` and `post_gate` differ by rounding, because fewer intermediates are rounded to BF16. Each
 branch is multiplied by its gate before it is added to the others. The gates are computed with `ex2.approx` and
 `rcp.approx`, whose relative error on an H200 is below 4e-6 down to gates of 2^-126 (smaller ones are zero). With gate
