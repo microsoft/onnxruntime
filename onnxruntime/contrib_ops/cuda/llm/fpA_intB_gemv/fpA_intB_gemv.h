@@ -308,6 +308,10 @@ bool LaunchBf16Int8ShortGemm(const Params& params, cudaStream_t stream);
 // BF16 x symmetric INT8, SM80-interleaved weights, 1..8 rows: tensor-core GEMV (int8_tc_gemv.cuh) that overlaps the
 // previous kernel of the stream. False without launching when it cannot do that here, and for unsupported launches.
 bool LaunchBf16Int8TcGemvOverlapping(Params& params, cudaStream_t stream);
+// BF16 x symmetric INT4 or INT8, SM80-interleaved constant weights, 1..8 rows and at most one block of 16 columns per
+// SM, with programmatic dependent launch: K split over thread block clusters (cluster_tc_gemv.cuh). Bit-identical to
+// the other tensor-core kernels. False without launching for any other launch.
+bool LaunchBf16ClusterGemv(const Params& params, cudaStream_t stream);
 
 // Dequantizes symmetric INT8 weights in the SM80-interleaved layout that kernel_launcher reads for packing arch 80
 // into a row-major [n, k] matrix of the activation type of `type` (an FP16/BF16 Int8Groupwise kernel type).
