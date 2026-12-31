@@ -910,7 +910,7 @@ Status GreedySearchProcessLogits(
   // Copy sequences to device only when repetition penalty or no repeat ngram is used in kernel
   IAllocatorUniquePtr<void> sequences_buffer;
   int current_sequence_length = sequences->GetSequenceLength();
-  if (parameters->repetition_penalty != 1.0f) {
+  if (parameters->repetition_penalty != 1.0f || parameters->no_repeat_ngram_size > 0) {
     size_t bytes = SafeInt<size_t>(sizeof(int32_t)) * batch_beam_size * parameters->max_length;
     sequences_buffer = IAllocator::MakeUniquePtr<void>(allocator, bytes, false, stream);
     CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(sequences_buffer.get(), sequences->GetSequence(0).data(), bytes,
