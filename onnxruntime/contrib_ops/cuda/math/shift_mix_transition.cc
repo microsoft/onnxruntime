@@ -60,7 +60,7 @@ Status ShiftMixTransition<T>::PrePack(const Tensor& tensor, int input_idx, Alloc
                                       PrePackedWeights* /*prepacked_weights*/) {
   is_packed = false;
   // ORT_SHIFT_MIX_FUSED=0 keeps the three separate kernels, to compare the two on another GPU.
-  static const bool fused = ParseEnvironmentVariableWithDefault<int>("ORT_SHIFT_MIX_FUSED", 1) != 0;
+  const bool fused = ParseEnvironmentVariableWithDefault<int>("ORT_SHIFT_MIX_FUSED", 1) != 0;
   if (input_idx != kMixWeightInput || !norm_is_constant_ || !mix_is_constant_ || !fused) return Status::OK();
   const TensorShape& shape = tensor.Shape();
   if (shape.NumDimensions() != 2 || shape[1] <= 0 || shape[1] % 4 != 0 ||

@@ -120,7 +120,8 @@ __device__ __forceinline__ Real SumOverBlock(Real v) {
   return sum;
 }
 
-template <typename T, bool kAligned>
+// MaxVectors: vectors of a row per thread.
+template <typename T, bool kAligned, int MaxVectors>
 __global__ void __launch_bounds__(kThreads)
     FinishNormKernel(const T* __restrict__ block_output, const T* __restrict__ finish_mix,
                      const T* __restrict__ residual, const T* __restrict__ norm_weight, T* __restrict__ normed,
@@ -129,9 +130,9 @@ __global__ void __launch_bounds__(kThreads)
   const int row = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
   const int vectors = hidden / kVector;
-  Vec<T> weight[kMaxVectors];
+  Vec<T> weight[MaxVectors];
 #pragma unroll
-  for (int i = 0; i < kMaxVectors; ++i) {
+  for (int i = 0; i < MaxVectors; ++i) {
     const int q = tid + i * kThreads;
     if (q < vectors) weight[i] = Load<kAligned>(norm_weight + q * kVector);
   }
@@ -139,10 +140,10 @@ __global__ void __launch_bounds__(kThreads)
 
   const int64_t base = static_cast<int64_t>(row) * hidden;
   const float inverse_width = 1.0f / static_cast<float>(hidden);
-  Vec<T> sum[kMaxVectors];
+  Vec<T> sum[MaxVectors];
   float square = 0.0f;
 #pragma unroll
-  for (int i = 0; i < kMaxVectors; ++i) {
+  for (int i = 0; i < MaxVectors; ++i) {
     const int q = tid + i * kThreads;
     if (q >= vectors) continue;
     const int column = q * kVector;
@@ -164,7 +165,7 @@ __global__ void __launch_bounds__(kThreads)
   const float mean = SumOverBlock(square) + epsilon;
   const auto store = [&](auto inverse_rms) {
 #pragma unroll
-    for (int i = 0; i < kMaxVectors; ++i) {
+    for (int i = 0; i < MaxVectors; ++i) {
       const int q = tid + i * kThreads;
       if (q >= vectors) continue;
       Vec<T> n{};
@@ -182,7 +183,7 @@ __global__ void __launch_bounds__(kThreads)
     if (!(mean >= 0x1p-114f && mean <= FLT_MAX)) {
       double wide = 0.0;
 #pragma unroll
-      for (int i = 0; i < kMaxVectors; ++i) {
+      for (int i = 0; i < MaxVectors; ++i) {
         if (tid + i * kThreads >= vectors) continue;
 #pragma unroll
         for (int e = 0; e < kVector; ++e) {
@@ -197,7 +198,7 @@ __global__ void __launch_bounds__(kThreads)
   store(rsqrtf(mean));
 }
 
-template <typename T, bool kAligned>
+template <typename T, bool kAligned, int MaxVectors>
 __global__ void __launch_bounds__(kThreads)
     PrepareKernel(const T* __restrict__ normed, const T* __restrict__ projection, const T* __restrict__ base_mix,
                   T* __restrict__ output, T* __restrict__ finish_mix_out, int hidden, int groups, int block_length) {
@@ -206,9 +207,9 @@ __global__ void __launch_bounds__(kThreads)
   const int tid = static_cast<int>(threadIdx.x);
   const int vectors = hidden / kVector;
   const int group_width = hidden / groups;  // a multiple of kVector
-  Vec<T> mix[kMaxVectors][4];
+  Vec<T> mix[MaxVectors][4];
 #pragma unroll
-  for (int i = 0; i < kMaxVectors; ++i) {
+  for (int i = 0; i < MaxVectors; ++i) {
     const int q = tid + i * kThreads;
 #pragma unroll
     for (int tap = 0; tap < 4; ++tap) {
@@ -219,7 +220,7 @@ __global__ void __launch_bounds__(kThreads)
 
   const int64_t base = static_cast<int64_t>(row) * hidden;
 #pragma unroll
-  for (int i = 0; i < kMaxVectors; ++i) {
+  for (int i = 0; i < MaxVectors; ++i) {
     const int q = tid + i * kThreads;
     if (q >= vectors) continue;
     const int column = q * kVector;
@@ -250,6 +251,7 @@ __global__ void __launch_bounds__(kThreads)
     FinishKernel(const T* __restrict__ block_output, const T* __restrict__ finish_mix, const T* __restrict__ residual,
                  T* __restrict__ residual_out, float* __restrict__ inverse_rms, int hidden, int block_length,
                  float epsilon) {
+  static_assert(kMaxFusedHidden <= kThreads * kVector, "FinishKernel handles one vector per thread");
   onnxruntime::cuda::GridLaunchDependents();
   onnxruntime::cuda::GridWait();
   const int row = static_cast<int>(blockIdx.x);
@@ -257,9 +259,10 @@ __global__ void __launch_bounds__(kThreads)
   const int column = tid * kVector;
   const int64_t base = static_cast<int64_t>(row) * hidden;
   const float inverse_width = 1.0f / static_cast<float>(hidden);
+  Vec<T> sum{};
   float square = 0.0f;
   if (column < hidden) {
-    Vec<T> sum = Load<kAligned>(residual + base + column);
+    sum = Load<kAligned>(residual + base + column);
     if (block_output != nullptr) {
       const Vec<T> x = Load<kAligned>(block_output + base + column);
       const Vec<T> shifted = row % block_length != 0 ? Load<kAligned>(block_output + base - hidden + column) : Vec<T>{};
@@ -274,17 +277,23 @@ __global__ void __launch_bounds__(kThreads)
 #pragma unroll
     for (int e = 0; e < kVector; ++e) square += (inverse_width * F(sum.Get(e))) * F(sum.Get(e));
   }
+  const float mean = SumOverBlock(square) + epsilon;
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    if (!(mean >= 0x1p-114f && mean <= FLT_MAX)) {
+      double wide = 0.0;
+      if (column < hidden) {
 #pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) square += __shfl_xor_sync(0xffffffffu, square, offset);
-  __shared__ float partial[kThreads / 32];
-  if ((tid & 31) == 0) partial[tid >> 5] = square;
-  __syncthreads();
-  if (tid == 0) {
-    float mean = 0.0f;
-#pragma unroll
-    for (int w = 0; w < kThreads / 32; ++w) mean += partial[w];
-    inverse_rms[row] = rsqrtf(mean + epsilon);
+        for (int e = 0; e < kVector; ++e) {
+          const double x = F(sum.Get(e));
+          wide += x * x;
+        }
+      }
+      const double wide_mean = SumOverBlock(wide) * inverse_width + epsilon;
+      if (tid == 0) inverse_rms[row] = static_cast<float>(rsqrt(wide_mean));
+      return;
+    }
   }
+  if (tid == 0) inverse_rms[row] = rsqrtf(mean);
 }
 
 constexpr int kWarpRows = 4;                                 // warps 2 i and 2 i + 1 multiply rows 4 i to 4 i + 3
@@ -449,6 +458,11 @@ Status LaunchRows(cudaStream_t stream, int rows, bool programmatic, Args... args
   return Status::OK();
 }
 
+template <auto kKernel>
+struct Kernel {
+  static constexpr auto value = kKernel;
+};
+
 template <typename... T>
 bool Aligned(const T*... pointers) {
   return ((reinterpret_cast<uintptr_t>(pointers) | ...) & 15u) == 0;
@@ -460,23 +474,33 @@ template <typename T>
 Status LaunchFinishNorm(cudaStream_t stream, const T* block_output, const T* finish_mix, const T* residual,
                         const T* norm_weight, T* normed, T* residual_out, int rows, int hidden, int block_length,
                         float epsilon, bool programmatic) {
+  const auto launch = [&](auto kernel) {
+    return LaunchRows<decltype(kernel)::value>(stream, rows, programmatic, block_output, finish_mix, residual,
+                                               norm_weight, normed, residual_out, hidden, block_length, epsilon);
+  };
+  const bool narrow = hidden <= kThreads * kVector * (kMaxVectors / 2);
   if (Aligned(block_output, finish_mix, residual, norm_weight, normed, residual_out)) {
-    return LaunchRows<FinishNormKernel<T, true>>(stream, rows, programmatic, block_output, finish_mix, residual,
-                                                 norm_weight, normed, residual_out, hidden, block_length, epsilon);
+    return narrow ? launch(Kernel<FinishNormKernel<T, true, kMaxVectors / 2>>{})
+                  : launch(Kernel<FinishNormKernel<T, true, kMaxVectors>>{});
   }
-  return LaunchRows<FinishNormKernel<T, false>>(stream, rows, programmatic, block_output, finish_mix, residual,
-                                                norm_weight, normed, residual_out, hidden, block_length, epsilon);
+  return narrow ? launch(Kernel<FinishNormKernel<T, false, kMaxVectors / 2>>{})
+                : launch(Kernel<FinishNormKernel<T, false, kMaxVectors>>{});
 }
 
 template <typename T>
 Status LaunchPrepare(cudaStream_t stream, const T* normed, const T* projection, const T* base_mix, T* output,
                      T* finish_mix_out, int rows, int hidden, int groups, int block_length, bool programmatic) {
+  const auto launch = [&](auto kernel) {
+    return LaunchRows<decltype(kernel)::value>(stream, rows, programmatic, normed, projection, base_mix, output,
+                                               finish_mix_out, hidden, groups, block_length);
+  };
+  const bool narrow = hidden <= kThreads * kVector * (kMaxVectors / 2);
   if (Aligned(normed, base_mix, output, finish_mix_out)) {
-    return LaunchRows<PrepareKernel<T, true>>(stream, rows, programmatic, normed, projection, base_mix, output,
-                                              finish_mix_out, hidden, groups, block_length);
+    return narrow ? launch(Kernel<PrepareKernel<T, true, kMaxVectors / 2>>{})
+                  : launch(Kernel<PrepareKernel<T, true, kMaxVectors>>{});
   }
-  return LaunchRows<PrepareKernel<T, false>>(stream, rows, programmatic, normed, projection, base_mix, output,
-                                             finish_mix_out, hidden, groups, block_length);
+  return narrow ? launch(Kernel<PrepareKernel<T, false, kMaxVectors / 2>>{})
+                : launch(Kernel<PrepareKernel<T, false, kMaxVectors>>{});
 }
 
 template <typename T>

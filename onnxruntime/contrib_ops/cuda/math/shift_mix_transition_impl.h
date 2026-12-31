@@ -12,10 +12,11 @@ namespace contrib {
 namespace cuda {
 namespace shift_mix {
 
-// Elements a thread handles at once and the largest width the kernels serve (kMaxVectors vectors per thread).
+// Elements a thread handles at once and the largest width the kernels serve (up to 8192 channels, kMaxVectors vectors
+// per thread; rows up to half of that width run on kernels with fewer registers).
 constexpr int kVector = 8;
 constexpr int kThreads = 256;
-constexpr int kMaxVectors = 2;
+constexpr int kMaxVectors = 4;
 constexpr int kMaxHidden = kThreads * kVector * kMaxVectors;
 
 // y = finish(block_output), r = residual + y, normed = norm(r): see the operator ShiftMixTransition. block_output and
@@ -32,10 +33,11 @@ Status LaunchPrepare(cudaStream_t stream, const T* normed, const T* projection, 
                      T* finish_mix_out, int rows, int hidden, int groups, int block_length, bool programmatic);
 
 // The whole transition in two kernels, for up to kMaxFusedRows rows, widths up to kMaxFusedHidden and groups of at most
-// kMaxFusedWidth columns. packed_mix is the projection as [groups, 4, hidden] (LaunchPackMix); inverse_rms is a scratch buffer
-// with one value per row. A group's columns need only the four values per row that its own part of the projection gives, so one
-// thread block per group computes these from the whole rows and finishes the columns with them, instead of a kernel each for the
-// norm, the product and the mix.
+// kMaxFusedWidth columns. Wider rows (up to kMaxHidden = 8192) fall back to the three-kernel path. packed_mix is the
+// projection as [groups, 4, hidden] (LaunchPackMix); inverse_rms is a scratch buffer with one value per row. A group's
+// columns need only the four values per row that its own part of the projection gives, so one thread block per group
+// computes these from the whole rows and finishes the columns with them, instead of a kernel each for the norm, the
+// product and the mix.
 constexpr int kMaxFusedRows = 16;
 constexpr int kMaxFusedHidden = 2048;
 constexpr int kMaxFusedWidth = 64;

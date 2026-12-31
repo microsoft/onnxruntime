@@ -9180,7 +9180,7 @@ This version of the operator has been available since version 1 of the 'com.micr
   
   r is rounded to T before the normalization, as in SkipSimplifiedLayerNormalization. block_output and finish_mix are
   given together (absent for the first sublayer). mix_weight and base_mix are given together (absent after the last
-  sublayer; output is then n).
+  sublayer; output is then n). On CUDA, H must be a multiple of 8 up to 8192 and H / G a multiple of 8.
 
 #### Version
 

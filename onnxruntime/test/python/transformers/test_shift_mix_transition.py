@@ -7,9 +7,11 @@
 import contextlib
 import ctypes
 import functools
+import os
 import re
 import sys
 import unittest
+from unittest import mock
 
 import numpy as np
 from onnx import TensorProto, helper
@@ -48,9 +50,24 @@ def _has_cluster_kernel():
 
 def _fused_kernel(rows, hidden, groups):
     """Whether a constant mix_weight takes the fused kernel, which has one thread block per group."""
+    if os.environ.get("ORT_SHIFT_MIX_FUSED", "1") == "0":
+        return False
+    if not (rows <= 16 and groups > 0 and hidden <= 2048 and hidden % groups == 0):
+        return False
+    width = hidden // groups
+    if width > 64 or width % 8 != 0:
+        return False
     sms = ctypes.c_int()
     _call_driver("cuDeviceGetAttribute", ctypes.byref(sms), 16, _cuda_device())  # MULTIPROCESSOR_COUNT
-    return rows <= 16 and hidden <= 2048 and groups <= sms.value
+    return groups <= sms.value
+
+
+def _cluster_kernel(rows, hidden, groups):
+    """Whether a constant mix_weight takes the cluster kernel when the fused kernel is not used."""
+    n = 4 * groups
+    if not (1 <= rows <= 8 and 32 <= n <= 2048 and n % 32 == 0 and _has_cluster_kernel()):
+        return False
+    return any(hidden % (cluster * 16) == 0 and (hidden // cluster // 16 + 7) // 8 <= 6 for cluster in (8, 4))
 
 
 @contextlib.contextmanager
@@ -218,20 +235,25 @@ class TestShiftMixTransition(unittest.TestCase):
 
     def test_matches_reference(self):
         rng = np.random.default_rng(0)
-        groups = 32
         for elem_type in (TensorProto.BFLOAT16, TensorProto.FLOAT16):
-            for hidden, rows, block, first, last, constant in (
-                (2048, 8, 8, True, False, True),
-                (2048, 8, 8, False, False, True),
-                (2048, 16, 8, False, False, True),  # two blocks: the shift restarts
-                (2048, 16, 16, False, True, True),
-                (2048, 8, 8, False, False, False),
-                (4096, 8, 8, False, False, True),
-                (4096, 16, 8, False, False, True),
+            for hidden, groups, rows, block, first, last, constant in (
+                (2048, 32, 8, 8, True, False, True),
+                (2048, 32, 8, 8, False, False, True),
+                (2048, 32, 16, 8, False, False, True),  # two blocks: the shift restarts
+                (2048, 32, 16, 16, False, True, True),
+                (2048, 32, 8, 8, False, False, False),
+                (4096, 32, 8, 8, False, False, True),
+                (4096, 32, 16, 8, False, False, True),
+                (6656, 416, 8, 8, False, False, True),  # wide (> 4096), falls back to 3-kernel path
+                (6656, 416, 16, 16, False, False, True),  # more vectors than the kernels for up to 4096 channels hold
+                (8192, 512, 8, 8, False, False, True),  # max width 8192, constant weights
+                (8192, 512, 16, 8, False, False, False),  # max width 8192, two blocks, variable weights
+                (8192, 32, 8, 8, False, True, True),  # max width 8192, last transition without mix_weight
             ):
                 with self.subTest(
                     elem_type=elem_type,
                     hidden=hidden,
+                    groups=groups,
                     rows=rows,
                     block=block,
                     first=first,
@@ -240,12 +262,36 @@ class TestShiftMixTransition(unittest.TestCase):
                 ):
                     feeds = _make_feeds(rng, elem_type, rows, hidden, groups, first, last)
                     fused = constant and _fused_kernel(rows, hidden, groups)
-                    # The cluster kernel takes up to 8 rows and constant weights.
-                    cluster = constant and rows <= 8 and _has_cluster_kernel()
+                    cluster = constant and _cluster_kernel(rows, hidden, groups)
                     used = "fused" if fused else "cluster" if cluster else "cuBLAS"
                     with self._expect_projection(None if last else used):
                         got = self._run(feeds, elem_type, block, constant)
                     self._check(got, _reference(feeds, elem_type, block, fused), elem_type)
+
+    def test_fused_toggle_narrow_and_wide(self):
+        # Verify narrow (<= 4096) and wide (6656, 8192) channels with and without ORT_SHIFT_MIX_FUSED=0.
+        rng = np.random.default_rng(5)
+        for elem_type in (TensorProto.BFLOAT16, TensorProto.FLOAT16):
+            for hidden, groups, rows, block in (
+                (2048, 32, 8, 8),
+                (4096, 32, 8, 8),
+                (6656, 416, 16, 8),
+                (8192, 512, 8, 8),
+            ):
+                feeds = _make_feeds(rng, elem_type, rows, hidden, groups)
+                for fused_env in ("1", "0"):
+                    with (
+                        self.subTest(elem_type=elem_type, hidden=hidden, groups=groups, fused_env=fused_env),
+                        mock.patch.dict(os.environ, {"ORT_SHIFT_MIX_FUSED": fused_env}),
+                    ):
+                        fused = _fused_kernel(rows, hidden, groups)
+                        if fused_env == "0" or hidden > 2048:
+                            self.assertFalse(fused)
+                        cluster = _cluster_kernel(rows, hidden, groups)
+                        used = "fused" if fused else "cluster" if cluster else "cuBLAS"
+                        with self._expect_projection(used):
+                            got = self._run(feeds, elem_type, block, constant_weights=True)
+                        self._check(got, _reference(feeds, elem_type, block, fused), elem_type)
 
     def test_narrow_groups_and_many_rows(self):
         # More than 16 rows, more groups than SMs and a mix_weight that is not constant take the separate kernels.
@@ -341,7 +387,7 @@ class TestShiftMixTransition(unittest.TestCase):
             (TensorProto.BFLOAT16, 2.0**-7, 255 * 2.0**120, 2.0**100, 2.0**-100, 2.0**-133),
             (TensorProto.FLOAT16, 2.0**-10, 65504.0, 2.0**10, 2.0**-14, 2.0**-24),
         ):
-            for hidden in (64, 2048):
+            for hidden in (64, 2048, 8192):
                 x, zero, one = rng.standard_normal(hidden), np.zeros(hidden), np.arange(hidden) == 5
                 large_rows = [x, zero, zero + large, x * large, np.copysign(largest, x)]
                 large_rows += [np.where(one, value, x) for value in (largest, np.inf, np.nan)]
@@ -361,6 +407,16 @@ class TestShiftMixTransition(unittest.TestCase):
                             want = _reference(feeds, elem_type, 1, epsilon=epsilon)
                             np.testing.assert_array_equal(got[1], want[1], err_msg="residual_out")
                             np.testing.assert_allclose(got[0], want[0], rtol=ulp, atol=smallest, err_msg="output")
+
+        # Also check bf16 square overflow on the fused 2-kernel path (FinishKernel + NormMixKernel).
+        hidden, groups, rows = 2048, 32, 8
+        feeds = _make_feeds(rng, TensorProto.BFLOAT16, rows, hidden, groups, first=True, last=False)
+        feeds["residual"] = _round(
+            (rng.standard_normal((rows, hidden)) * 2.0**100).astype(np.float32), TensorProto.BFLOAT16
+        )
+        fused = _fused_kernel(rows, hidden, groups)
+        got = self._run(feeds, TensorProto.BFLOAT16, 1, constant_weights=True)
+        self._check(got, _reference(feeds, TensorProto.BFLOAT16, 1, fused), TensorProto.BFLOAT16)
 
     def test_tensors_at_an_element_offset(self):
         # The kernels read and write 16 bytes at a time, which needs aligned tensors. Others must give the same bits. This

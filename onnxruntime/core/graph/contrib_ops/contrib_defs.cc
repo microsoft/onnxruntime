@@ -1009,7 +1009,7 @@ within a block and 0 in the first row of a block. H is the hidden width, G the n
 
 r is rounded to T before the normalization, as in SkipSimplifiedLayerNormalization. block_output and finish_mix are
 given together (absent for the first sublayer). mix_weight and base_mix are given together (absent after the last
-sublayer; output is then n).
+sublayer; output is then n). On CUDA, H must be a multiple of 8 up to 8192 and H / G a multiple of 8.
 )DOC")
         .Attr("block_length", "Rows per draft block.", AttributeProto::INT, static_cast<int64_t>(8))
         .Attr("epsilon", "Normalization epsilon.", AttributeProto::FLOAT, 1e-6f)
