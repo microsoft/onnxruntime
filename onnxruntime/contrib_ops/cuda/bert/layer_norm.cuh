@@ -24,9 +24,11 @@ limitations under the License.
 #include "core/providers/cuda/cuda_common.h"
 #include "core/providers/cuda/cu_inc/common.cuh"
 #include "core/providers/cuda/shared_inc/cuda_call.h"
+#include <cfloat>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <cublas_v2.h>
+#include <type_traits>
 
 using namespace onnxruntime::cuda;
 using namespace cub;
@@ -131,15 +133,47 @@ __device__ inline void SimplifiedLayerNorm(
   // Uses fp32 accumulation to avoid overflow in fp16/bf16.
 
   using BlockReduce = cub::BlockReduce<float, TPB>;
-  __shared__ typename BlockReduce::TempStorage temp_storage;
+  using DoubleReduceStorage =
+      std::conditional_t<std::is_same_v<T, nv_bfloat16>, typename cub::BlockReduce<double, TPB>::TempStorage, char>;
+  __shared__ union {
+    typename BlockReduce::TempStorage f;
+    DoubleReduceStorage d;
+  } temp_storage;
   __shared__ float rsigma;  // 1 / std.dev.
+  __shared__ float mean_sq;
 
-  const float sum = BlockReduce(temp_storage).Sum(thread_data);
+  const float sum = BlockReduce(temp_storage.f).Sum(thread_data);
 
   if (threadIdx.x == 0) {
-    rsigma = rsqrtf(sum + epsilon);
+    const float mean = sum + epsilon;
+    mean_sq = mean;
+    rsigma = rsqrtf(mean);
   }
   __syncthreads();
+
+  if constexpr (std::is_same_v<T, nv_bfloat16>) {
+    // bf16 has the exponent range of float, so squares can overflow or, for tiny epsilon, underflow.
+    if (!(mean_sq >= 0x1p-114f && mean_sq <= FLT_MAX)) {
+      double wide = 0.0;
+      for (int i = threadIdx.x; i < ld; i += TPB) {
+        const double val = static_cast<double>(static_cast<float>(output[offset + i]));
+        wide += val * val;
+      }
+      const double wide_sum = cub::BlockReduce<double, TPB>(temp_storage.d).Sum(wide);
+      __shared__ double rsigma_d;
+      if (threadIdx.x == 0) {
+        rsigma_d = ::rsqrt(wide_sum / static_cast<double>(ld) + static_cast<double>(epsilon));
+      }
+      __syncthreads();
+      for (int i = threadIdx.x; i < ld; i += TPB) {
+        const int idx = offset + i;
+        const double val = static_cast<double>(static_cast<float>(output[idx]));
+        const double g = static_cast<double>(static_cast<float>(gamma[i]));
+        output[idx] = static_cast<T>(static_cast<float>(g * (val * rsigma_d)));
+      }
+      return;
+    }
+  }
 
   for (int i = threadIdx.x; i < ld; i += TPB) {
     const int idx = offset + i;
@@ -204,8 +238,14 @@ __device__ inline void SimplifiedLayerNormSmall(const T* input_v, const float& t
   // Uses fp32 accumulation to avoid overflow in fp16/bf16.
   using VecT = aligned_vector<T, ILP>;
   using BlockReduce = cub::BlockReduce<float, TPB>;
-  __shared__ typename BlockReduce::TempStorage temp_storage;
+  using DoubleReduceStorage =
+      std::conditional_t<std::is_same_v<T, nv_bfloat16>, typename cub::BlockReduce<double, TPB>::TempStorage, char>;
+  __shared__ union {
+    typename BlockReduce::TempStorage f;
+    DoubleReduceStorage d;
+  } temp_storage;
   __shared__ float rsigma;  // 1 / std.dev.
+  __shared__ float mean_sq;
 
   const bool is_valid = ILP * threadIdx.x < ld;
 
@@ -216,12 +256,45 @@ __device__ inline void SimplifiedLayerNormSmall(const T* input_v, const float& t
     *gamma_val = *reinterpret_cast<const VecT*>(&gamma[threadIdx.x * ILP]);
   }
 
-  const float sum = BlockReduce(temp_storage).Sum(thread_data);
+  const float sum = BlockReduce(temp_storage.f).Sum(thread_data);
 
   if (threadIdx.x == 0) {
-    rsigma = rsqrtf(sum + epsilon);
+    const float mean = sum + epsilon;
+    mean_sq = mean;
+    rsigma = rsqrtf(mean);
   }
   __syncthreads();
+
+  if constexpr (std::is_same_v<T, nv_bfloat16>) {
+    // bf16 has the exponent range of float, so squares can overflow or, for tiny epsilon, underflow.
+    if (!(mean_sq >= 0x1p-114f && mean_sq <= FLT_MAX)) {
+      double wide = 0.0;
+      if (is_valid) {
+#pragma unroll
+        for (int i = 0; i < ILP; i++) {
+          const double in_d = static_cast<double>(static_cast<float>(input_v[i]));
+          wide += in_d * in_d;
+        }
+      }
+      const double wide_sum = cub::BlockReduce<double, TPB>(temp_storage.d).Sum(wide);
+      __shared__ double rsigma_d;
+      if (threadIdx.x == 0) {
+        rsigma_d = ::rsqrt(wide_sum / static_cast<double>(ld) + static_cast<double>(epsilon));
+      }
+      __syncthreads();
+      if (is_valid) {
+#pragma unroll
+        for (int i = 0; i < ILP; i++) {
+          const double in_d = static_cast<double>(static_cast<float>(input_v[i]));
+          const double g_d = static_cast<double>(static_cast<float>(gamma_v[i]));
+          output_v[i] = static_cast<T>(static_cast<float>(g_d * (in_d * rsigma_d)));
+        }
+        VecT* output_val = reinterpret_cast<VecT*>(&output_v);
+        *(reinterpret_cast<VecT*>(&output[idx])) = *output_val;
+      }
+      return;
+    }
+  }
 
   if (is_valid) {
 #pragma unroll

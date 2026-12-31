@@ -1,7 +1,10 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <limits>
+#include "test/common/cuda_op_test_utils.h"
 #include "test/providers/compare_provider_test_utils.h"
+#include "test/util/include/default_providers.h"
 
 namespace onnxruntime {
 namespace test {
@@ -151,6 +154,85 @@ TEST(CudaKernelTest, SimplifiedLayerNorm_LargeSizeTensor) {
   std::vector<int64_t> X_dims{16, 512, 1024};
   TestLayerNorm(X_dims, SIMPLIFIED_LAYER_NORM_OP, k_epsilon_default);
 }
+
+#ifdef USE_CUDA
+TEST(CudaKernelTest, SimplifiedLayerNorm_BFloat16LargeAndSmallRows) {
+  if (!HasCudaEnvironment(0) || !CudaHasBF16Support()) GTEST_SKIP() << "CUDA BF16 unavailable";
+
+  constexpr float kLargest = 255.0f * 0x1p120f;
+  constexpr float kLarge = 0x1p100f;
+  constexpr float kSmall = 0x1p-100f;
+  constexpr float kSmallest = 0x1p-133f;
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  constexpr float kNan = std::numeric_limits<float>::quiet_NaN();
+
+  for (int64_t hidden : {64LL, 2048LL}) {
+    for (float epsilon : {1e-5f, 0.0f}) {
+      SCOPED_TRACE(MakeString("hidden=", hidden, ", epsilon=", epsilon));
+      std::vector<std::vector<float>> rows;
+      auto make_row = [&](float fill) { return std::vector<float>(static_cast<size_t>(hidden), fill); };
+      auto single = [&](float special) {
+        std::vector<float> r(static_cast<size_t>(hidden), 1.0f);
+        r[5] = special;
+        return r;
+      };
+      rows.push_back(make_row(1.0f));
+      rows.push_back(make_row(0.0f));
+      rows.push_back(make_row(kLarge));
+      rows.push_back(make_row(kLargest));
+      rows.push_back(single(kLargest));
+      rows.push_back(single(kInf));
+      rows.push_back(single(kNan));
+      rows.push_back(make_row(kSmall));
+      rows.push_back(make_row(kSmallest));
+      auto one_small = make_row(0.0f);
+      one_small[5] = kSmallest;
+      rows.push_back(one_small);
+
+      const int64_t num_rows = static_cast<int64_t>(rows.size());
+      std::vector<BFloat16> x(static_cast<size_t>(num_rows * hidden));
+      std::vector<BFloat16> scale(static_cast<size_t>(hidden));
+      std::vector<BFloat16> expected(static_cast<size_t>(num_rows * hidden));
+      std::vector<float> expected_inv_std(static_cast<size_t>(num_rows));
+      for (int64_t j = 0; j < hidden; ++j) {
+        scale[static_cast<size_t>(j)] = BFloat16((j % 2 == 0) ? 1.5f : -0.75f);
+      }
+      for (int64_t r = 0; r < num_rows; ++r) {
+        double sum_sq = 0.0;
+        for (int64_t j = 0; j < hidden; ++j) {
+          const BFloat16 xv(rows[static_cast<size_t>(r)][static_cast<size_t>(j)]);
+          x[static_cast<size_t>(r * hidden + j)] = xv;
+          const double xd = static_cast<double>(xv.ToFloat());
+          sum_sq += xd * xd;
+        }
+        const double inv_std = 1.0 / std::sqrt(sum_sq / static_cast<double>(hidden) + static_cast<double>(epsilon));
+        expected_inv_std[static_cast<size_t>(r)] = static_cast<float>(inv_std);
+        for (int64_t j = 0; j < hidden; ++j) {
+          const double xd = static_cast<double>(x[static_cast<size_t>(r * hidden + j)].ToFloat());
+          const double gd = static_cast<double>(scale[static_cast<size_t>(j)].ToFloat());
+          expected[static_cast<size_t>(r * hidden + j)] =
+              BFloat16(static_cast<float>(gd * (xd * inv_std)));
+        }
+      }
+
+      OpTester test(SIMPLIFIED_LAYER_NORM_OP.c_str(), 1);
+      test.AddAttribute("axis", static_cast<int64_t>(-1));
+      test.AddAttribute("epsilon", epsilon);
+      test.AddInput<BFloat16>("X", {num_rows, hidden}, x);
+      test.AddInput<BFloat16>("scale", {hidden}, scale);
+      test.AddOutput<BFloat16>("output", {num_rows, hidden}, expected);
+      test.AddOutput<float>("var", {num_rows, 1}, expected_inv_std);
+      test.SetOutputRelErr("output", 1.0f / 128.0f);
+      test.SetOutputAbsErr("output", kSmallest);
+      SessionOptions options;
+      ORT_THROW_IF_ERROR(options.config_options.AddConfigEntry("session.disable_cpu_ep_fallback", "1"));
+      std::vector<std::unique_ptr<IExecutionProvider>> eps;
+      eps.push_back(DefaultCudaExecutionProvider());
+      test.Run(options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+    }
+  }
+}
+#endif
 
 // LayerNormalization is an ONNX operator in opset 17. It uses the same implementation so this is just a sanity check.
 TEST(CudaKernelTest, LayerNorm_SmallSizeTensor_Opset17) {

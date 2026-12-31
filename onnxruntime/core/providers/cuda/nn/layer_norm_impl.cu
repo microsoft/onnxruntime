@@ -22,6 +22,7 @@
 
 /* Modifications Copyright (c) Microsoft. */
 
+#include <cfloat>
 #include <cstdint>
 
 #include "core/providers/cuda/cu_inc/common.cuh"
@@ -277,6 +278,72 @@ __global__ void cuApplyLayerNorm(
 
     const int numx = blockDim.x * blockDim.y;
     const int thrx = threadIdx.x + threadIdx.y * blockDim.x;
+    if constexpr (simplified && std::is_same_v<T, BFloat16> && std::is_same_v<U, float>) {
+      // bf16 has the exponent range of float, so squares can overflow or, for tiny epsilon, underflow.
+      const U mean_sq_eps = sigma2 + epsilon;
+      if (!(mean_sq_eps >= 0x1p-114f && mean_sq_eps <= FLT_MAX)) {
+        double sum_sq_d = 0.0;
+        for (int i = thrx; i < n2; i += numx) {
+          U curr = static_cast<U>(lvals[i]);
+          if (bias != nullptr) {
+            curr += static_cast<U>(bias[i]);
+          }
+          if (skip_vals != nullptr) {
+            curr += static_cast<U>(skip_vals[i]);
+          }
+          const double curr_d = static_cast<double>(curr);
+          sum_sq_d += curr_d * curr_d;
+        }
+#pragma unroll
+        for (int stride = GPU_WARP_SIZE / 2; stride > 0; stride /= 2) {
+          sum_sq_d += WARP_SHFL_DOWN(sum_sq_d, stride);
+        }
+        if (blockDim.y > 1) {
+          // blockDim.x == GPU_WARP_SIZE, so a block has at most 32 warps.
+          __shared__ double partial[32];
+          if (threadIdx.x == 0) {
+            partial[threadIdx.y] = sum_sq_d;
+          }
+          __syncthreads();
+          double total_d = 0.0;
+          for (unsigned int w = 0; w < blockDim.y; ++w) {
+            total_d += partial[w];
+          }
+          // Finish reading partial before the next grid-stride row overwrites it.
+          __syncthreads();
+          sum_sq_d = total_d;
+        } else {
+          sum_sq_d = WARP_SHFL(sum_sq_d, 0);
+        }
+        const double inv_std_d = ::rsqrt(sum_sq_d / static_cast<double>(n2) + static_cast<double>(epsilon));
+        for (int i = thrx; i < n2; i += numx) {
+          U curr = static_cast<U>(lvals[i]);
+          if (bias != nullptr) {
+            curr += static_cast<U>(bias[i]);
+          }
+          if (skip_vals != nullptr) {
+            curr += static_cast<U>(skip_vals[i]);
+          }
+          const int index = gamma_beta_offset + i;
+          const U gamma_i = (gamma != nullptr) ? static_cast<U>(gamma[index]) : U(1);
+          if constexpr (stash_normalized) {
+            const T normalized = static_cast<T>(static_cast<float>(static_cast<double>(curr) * inv_std_d));
+            ovals[i] = static_cast<V>(gamma_i * static_cast<U>(normalized));
+          } else {
+            ovals[i] = static_cast<V>(
+                static_cast<float>(static_cast<double>(gamma_i) * (static_cast<double>(curr) * inv_std_d)));
+          }
+          if (skip_input_bias_add_ovals != nullptr) {
+            skip_input_bias_add_ovals[i] = static_cast<T>(curr);
+          }
+        }
+        if (threadIdx.x == 0 && threadIdx.y == 0) {
+          if (mean != nullptr) mean[i1] = mu;
+          if (inv_std_dev != nullptr) inv_std_dev[i1] = static_cast<U>(inv_std_d);
+        }
+        continue;
+      }
+    }
     // Pairwise loads/stores require aligned pointers and even row/scale offsets. Keep arithmetic in FP32 to avoid
     // intermediate FP16 overflow/underflow before normalization brings values back into range.
     bool use_scalar = true;
