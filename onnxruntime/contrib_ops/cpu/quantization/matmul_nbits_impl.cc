@@ -21,21 +21,22 @@ template <class T, class zeroT>
 void Dequantize4BitsKernelReOrder(
     T* output, const uint8_t* quant_data, const T* scale_data,
     const zeroT* zero_points, const int32_t* reorder_idx, int block_size,
-    int groups_per_threadblock, int total_groups, int out_rows, int out_cols,
-    int blockIdx_x, int threadIdx_x) {
-  const int group_id = blockIdx_x * groups_per_threadblock + ((threadIdx_x * 8) / block_size);
+    int groups_per_threadblock, int64_t total_groups, int out_rows, int out_cols,
+    int64_t blockIdx_x, int threadIdx_x) {
+  // Offsets are computed in 64-bit: N * ceil(K / block_size) * block_size can exceed INT32_MAX.
+  const int64_t group_id = blockIdx_x * groups_per_threadblock + ((threadIdx_x * 8) / block_size);
   if (group_id >= total_groups) {
     return;
   }
-  const int scales_shape_x = (out_cols + block_size - 1) / block_size;
-  const int zero_point_shape_x = (scales_shape_x + 1) / 2;
+  const int64_t scales_shape_x = (static_cast<int64_t>(out_cols) + block_size - 1) / block_size;
+  const int64_t zero_point_shape_x = (scales_shape_x + 1) / 2;
 
-  int n_idx = group_id / scales_shape_x;
-  int kb_idx = group_id % scales_shape_x;
-  int element_offset = group_id * block_size + ((threadIdx_x * 8) & (block_size - 1));
+  const int64_t n_idx = group_id / scales_shape_x;
+  const int64_t kb_idx = group_id % scales_shape_x;
+  const int64_t element_offset = group_id * block_size + ((threadIdx_x * 8) & (block_size - 1));
 
-  const int out_x = element_offset % (scales_shape_x * block_size);
-  const int out_y = element_offset / (scales_shape_x * block_size);
+  const int64_t out_x = element_offset % (scales_shape_x * block_size);
+  const int64_t out_y = element_offset / (scales_shape_x * block_size);
   if (out_y >= out_rows || out_x >= out_cols) {
     return;
   }
@@ -49,10 +50,10 @@ void Dequantize4BitsKernelReOrder(
                   static_cast<uint32_t>(c[2]) << 16 |
                   static_cast<uint32_t>(c[3]) << 24;
   }
-  const int remain_x = std::min(8, out_cols - out_x);
+  const int remain_x = static_cast<int>(std::min<int64_t>(8, out_cols - out_x));
   const int32_t* reorder_idx_with_off = reorder_idx + kb_idx * block_size + ((threadIdx_x * 8) & (block_size - 1));
   for (int i = 0; i < remain_x; i++) {
-    int32_t rid = reorder_idx ? reorder_idx_with_off[i] : kb_idx;
+    int32_t rid = reorder_idx ? reorder_idx_with_off[i] : static_cast<int32_t>(kb_idx);
     T scale = *(scale_data + n_idx * scales_shape_x + rid);
     float zp_f = 8;
     if (zero_points) {
@@ -61,7 +62,7 @@ void Dequantize4BitsKernelReOrder(
         zp = zero_points[n_idx * zero_point_shape_x + rid / 2];
         zp = (rid & 0x01) ? (zp >> 4) : (zp & 0x0f);
       } else {
-        zp_f = *(zero_points + static_cast<uint64_t>(n_idx) * static_cast<uint64_t>(scales_shape_x) + static_cast<uint64_t>(rid));
+        zp_f = *(zero_points + n_idx * scales_shape_x + rid);
       }
     }
 
@@ -87,19 +88,19 @@ void DequantizeBlockwise(
     int32_t K,                   // number of rows in quantized input
     int32_t N,                   // number of columns in quantized input
     onnxruntime::concurrency::ThreadPool* pool) {
-  auto ceildiv = [](int a, int b) { return (a + b - 1) / b; };
+  auto ceildiv = [](int64_t a, int64_t b) { return (a + b - 1) / b; };
   constexpr int element_per_thread = 8;
   int groups_per_threadblock = 256 * element_per_thread / block_size;
-  int groups_per_K = ceildiv(K, block_size);
-  int total_groups = N * groups_per_K;  // total elemenets in quant_data
-  int blocks_per_grid = static_cast<int>(ceildiv(total_groups, groups_per_threadblock));
+  const int64_t groups_per_K = ceildiv(K, block_size);
+  const int64_t total_groups = static_cast<int64_t>(N) * groups_per_K;  // total groups in quant_data
+  const int64_t blocks_per_grid = ceildiv(total_groups, groups_per_threadblock);
   concurrency::ThreadPool::TrySimpleParallelFor(
       pool, static_cast<std::ptrdiff_t>(blocks_per_grid),
       [&](std::ptrdiff_t block_id) {
         for (int j = 0; j < 256; j++) {
           Dequantize4BitsKernelReOrder(output, quant_data, scales_data, zero_points,
                                        reorder_idx, block_size, groups_per_threadblock,
-                                       total_groups, N, K, static_cast<int>(block_id), j);
+                                       total_groups, N, K, static_cast<int64_t>(block_id), j);
         }
       });
 }
