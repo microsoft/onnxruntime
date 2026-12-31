@@ -294,4 +294,144 @@ public:
 
 DML_OP_DEFINE_CREATION_FUNCTION(GroupNorm, DmlOperatorGroupNorm);
 
+// ONNX GroupNormalization-21: X is (N, C, D1, ..., Dn), scale and bias have C elements.
+class DmlOperatorGroupNormalization : public DmlOperator
+{
+public:
+    DmlOperatorGroupNormalization(const MLOperatorKernelCreationContext& kernelCreationContext)
+    :   DmlOperator(kernelCreationContext)
+    {
+        ML_CHECK_VALID_ARGUMENT(kernelCreationContext.GetInputCount() == 3);
+        ML_CHECK_VALID_ARGUMENT(kernelCreationContext.GetOutputCount() == 1);
+        DmlOperator::Initialize(kernelCreationContext, std::nullopt, std::nullopt, std::nullopt, std::nullopt, 1);
+
+        const float epsilon = kernelCreationContext.GetOptionalAttribute<float>(AttrName::Epsilon, DefaultEpsilon);
+        const int64_t numGroups = kernelCreationContext.GetAttribute<int64_t>(AttrName::NumGroups);
+
+        const auto inputTensorShape = m_inputTensorDescs[0].GetSizes();
+        ML_CHECK_VALID_ARGUMENT(inputTensorShape.size() >= 2);
+        const uint32_t batch = inputTensorShape[0];
+        const uint32_t channels = inputTensorShape[1];
+        const uint32_t spatialSize = std::accumulate(
+            inputTensorShape.begin() + 2, inputTensorShape.end(), 1u, std::multiplies<uint32_t>());
+
+        const auto scaleTensorShape = m_inputTensorDescs[1].GetSizes();
+        ML_CHECK_VALID_ARGUMENT(scaleTensorShape.size() == 1 && scaleTensorShape[0] == channels);
+
+        const auto biasTensorShape = m_inputTensorDescs[2].GetSizes();
+        ML_CHECK_VALID_ARGUMENT(biasTensorShape.size() == 1 && biasTensorShape[0] == channels);
+
+        ML_CHECK_VALID_ARGUMENT(numGroups > 0 && channels % numGroups == 0);
+        const uint32_t groups = gsl::narrow_cast<uint32_t>(numGroups);
+        const uint32_t channelsPerGroup = channels / groups;
+
+        // X and Y are viewed as [batch, groups, channelsPerGroup, spatialSize], which is their memory layout.
+        // Scale and bias are broadcast over that shape with strides.
+        const std::array<uint32_t, 4> shape = {batch, groups, channelsPerGroup, spatialSize};
+        const std::array<uint32_t, 4> scaleBiasStrides = {0, channelsPerGroup, 1, 0};
+
+        TensorDesc floatTensorDesc(DML_TENSOR_DATA_TYPE_FLOAT32, shape);
+        const DML_TENSOR_DESC floatDmlTensorDesc = floatTensorDesc.GetDmlDesc();
+
+        TensorDesc floatScaleBiasTensorDesc(DML_TENSOR_DATA_TYPE_FLOAT32, shape, scaleBiasStrides);
+        const DML_TENSOR_DESC floatScaleBiasDmlTensorDesc = floatScaleBiasTensorDesc.GetDmlDesc();
+
+        DML_MEAN_VARIANCE_NORMALIZATION_OPERATOR_DESC mvnDesc{};
+        mvnDesc.InputTensor = &floatDmlTensorDesc;
+        mvnDesc.ScaleTensor = &floatScaleBiasDmlTensorDesc;
+        mvnDesc.BiasTensor = &floatScaleBiasDmlTensorDesc;
+        mvnDesc.OutputTensor = &floatDmlTensorDesc;
+        mvnDesc.CrossChannel = false;
+        mvnDesc.NormalizeVariance = true;
+        mvnDesc.Epsilon = epsilon;
+        const DML_OPERATOR_DESC mvnDmlDesc = {DML_OPERATOR_MEAN_VARIANCE_NORMALIZATION, &mvnDesc};
+
+        const DML_TENSOR_DATA_TYPE dataType = m_inputTensorDescs[0].GetDmlDataType();
+        if (dataType == DML_TENSOR_DATA_TYPE_FLOAT32)
+        {
+            SetDmlOperatorDesc(mvnDmlDesc, kernelCreationContext);
+            return;
+        }
+
+        // FLOAT16 is computed in FLOAT32 (as the default stash_type asks for): MVN in FLOAT16 is far off
+        // for inputs with a large mean.
+        TensorDesc tensorDesc(dataType, shape);
+        const DML_TENSOR_DESC dmlTensorDesc = tensorDesc.GetDmlDesc();
+
+        // Scale and bias are cast at their own size, and broadcast by the strides of the MVN inputs.
+        const std::array<uint32_t, 4> compactScaleBiasShape = {1, groups, channelsPerGroup, 1};
+        TensorDesc scaleBiasTensorDesc(dataType, compactScaleBiasShape);
+        const DML_TENSOR_DESC scaleBiasDmlTensorDesc = scaleBiasTensorDesc.GetDmlDesc();
+
+        TensorDesc castScaleBiasTensorDesc(DML_TENSOR_DATA_TYPE_FLOAT32, compactScaleBiasShape);
+        const DML_TENSOR_DESC castScaleBiasDmlTensorDesc = castScaleBiasTensorDesc.GetDmlDesc();
+
+        const DML_CAST_OPERATOR_DESC castInputDesc = {&dmlTensorDesc, &floatDmlTensorDesc};
+        const DML_OPERATOR_DESC castInputDmlDesc = {DML_OPERATOR_CAST, &castInputDesc};
+
+        const DML_CAST_OPERATOR_DESC castScaleBiasDesc = {&scaleBiasDmlTensorDesc, &castScaleBiasDmlTensorDesc};
+        const DML_OPERATOR_DESC castScaleBiasDmlDesc = {DML_OPERATOR_CAST, &castScaleBiasDesc};
+
+        const DML_CAST_OPERATOR_DESC castOutputDesc = {&floatDmlTensorDesc, &dmlTensorDesc};
+        const DML_OPERATOR_DESC castOutputDmlDesc = {DML_OPERATOR_CAST, &castOutputDesc};
+
+        enum NodeIndex : uint32_t
+        {
+            castInputIndex,
+            castScaleIndex,
+            castBiasIndex,
+            mvnIndex,
+            castOutputIndex,
+        };
+
+        std::array<const DML_OPERATOR_DESC*, 5> opDescs = {
+            &castInputDmlDesc,
+            &castScaleBiasDmlDesc,
+            &castScaleBiasDmlDesc,
+            &mvnDmlDesc,
+            &castOutputDmlDesc,
+        };
+
+        // {GraphInputIndex, ToNodeIndex, ToNodeInputIndex}
+        const std::array<DML_INPUT_GRAPH_EDGE_DESC, 3> inputEdges = {{
+            {0, castInputIndex, 0},
+            {1, castScaleIndex, 0},
+            {2, castBiasIndex, 0},
+        }};
+
+        // {FromNodeIndex, FromNodeOutputIndex, ToNodeIndex, ToNodeInputIndex}
+        const std::array<DML_INTERMEDIATE_GRAPH_EDGE_DESC, 4> intermediateEdges = {{
+            {castInputIndex, 0, mvnIndex, 0},
+            {castScaleIndex, 0, mvnIndex, 1},
+            {castBiasIndex, 0, mvnIndex, 2},
+            {mvnIndex, 0, castOutputIndex, 0},
+        }};
+
+        // {FromNodeIndex, FromNodeOutputIndex, GraphOutputIndex}
+        const DML_OUTPUT_GRAPH_EDGE_DESC outputEdge = {castOutputIndex, 0, 0};
+
+        MLOperatorGraphDesc operatorGraphDesc = {};
+        operatorGraphDesc.inputEdgeCount = gsl::narrow_cast<uint32_t>(inputEdges.size());
+        operatorGraphDesc.inputEdges = inputEdges.data();
+        operatorGraphDesc.intermediateEdgeCount = gsl::narrow_cast<uint32_t>(intermediateEdges.size());
+        operatorGraphDesc.intermediateEdges = intermediateEdges.data();
+        operatorGraphDesc.outputEdgeCount = 1;
+        operatorGraphDesc.outputEdges = &outputEdge;
+        operatorGraphDesc.nodeCount = gsl::narrow_cast<uint32_t>(opDescs.size());
+        operatorGraphDesc.nodes = opDescs.data();
+        SetDmlOperatorGraphDesc(std::move(operatorGraphDesc), kernelCreationContext);
+    }
+};
+
+void CALLBACK QueryGroupNormalization(IMLOperatorSupportQueryContextPrivate* context, /*out*/ bool* isSupported)
+{
+    // stash_type FLOAT (1), FLOAT16 (10) and BFLOAT16 (16) are all computed in FLOAT32 here.
+    // DOUBLE (11) and invalid values are left to the CPU kernel, which computes in double or reports the error.
+    MLOperatorAttributes attributes(context);
+    const auto stashType = attributes.GetOptionalAttribute<int64_t>(AttrName::StashType, 1);
+    *isSupported = stashType == 1 || stashType == 10 || stashType == 16;
+}
+
+DML_OP_DEFINE_CREATION_FUNCTION(GroupNormalization, DmlOperatorGroupNormalization);
+
 } // namespace Dml

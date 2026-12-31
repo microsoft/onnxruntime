@@ -67,6 +67,7 @@ namespace AttrName
     static constexpr const char* NewAxis = "new_axis";
     static constexpr const char* NoopWithEmptyAxes = "noop_with_empty_axes";
     static constexpr const char* NormalizeVariance = "normalize_variance";
+    static constexpr const char* NumGroups = "num_groups";
     static constexpr const char* NumOutputs = "num_outputs";
     static constexpr const char* P = "p";
     static constexpr const char* PaddingMode = "padding_mode";
@@ -92,6 +93,7 @@ namespace AttrName
     static constexpr const char* Split = "split";
     static constexpr const char* Start = "start";
     static constexpr const char* Starts = "starts";
+    static constexpr const char* StashType = "stash_type";
     static constexpr const char* Steepness = "steepness";
     static constexpr const char* StorageOrder = "storage_order";
     static constexpr const char* Strides = "strides";

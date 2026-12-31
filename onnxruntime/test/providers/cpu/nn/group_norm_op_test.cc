@@ -95,6 +95,19 @@ void RunOnCpuAndCuda(OpTester& test, OpTester::ExpectResult expect_result = OpTe
   }
 }
 
+// DirectML takes float and float16 (stash_type != 11). It gets its own session with CPU fallback disabled, so that
+// the test fails if DML does not take the node.
+template <typename T>
+constexpr bool kGroupNormRunsOnDml = std::is_same_v<T, float> || std::is_same_v<T, MLFloat16>;
+
+void RunOnDml(OpTester& test) {
+  if (auto dml_ep = DefaultDmlExecutionProvider()) {
+    SessionOptions options;
+    ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    test.Config(options).ConfigEp(std::move(dml_ep)).RunWithConfig();
+  }
+}
+
 template <typename T>
 struct GroupNormTolerance {
   static constexpr float value = 2e-5f;
@@ -163,6 +176,11 @@ void RunGroupNormCase(const GroupNormCase& c) {
   test.SetOutputAbsErr("Y", tolerance);
   test.SetOutputRelErr("Y", tolerance);
   RunOnCpuAndCuda(test);
+  if constexpr (kGroupNormRunsOnDml<T>) {
+    if (c.stash_type != 11) {
+      RunOnDml(test);
+    }
+  }
 }
 
 }  // namespace
@@ -231,6 +249,11 @@ TYPED_TEST(GroupNormalizationTypedOpTest, ConstantInput) {
   test.SetOutputAbsErr("Y", 0.0f);
   test.SetOutputRelErr("Y", 0.0f);
   RunOnCpuAndCuda(test);
+  if constexpr (kGroupNormRunsOnDml<TypeParam>) {
+    // DML's mean of a constant group is not exact on every GPU.
+    test.SetOutputAbsErr("Y", 1e-3f);
+    RunOnDml(test);
+  }
 }
 
 // stash_type=11 (DOUBLE) computes in double: tight tolerance for double.
@@ -254,8 +277,10 @@ TEST(GroupNormalizationNativeOpTest, EmptyBatch) {
   test.AddInput<float>("bias", {4}, {0.f, 0.f, 0.f, 0.f});
   test.AddOutput<float>("Y", {0, 4, 3}, std::vector<float>());
   RunOnCpuAndCuda(test);
+  RunOnDml(test);
 }
 
+// Not run on DML: its float32 mean over a group this large is not exact, and with a variance of 0 the error is not small.
 TEST(GroupNormalizationNativeOpTest, LargeConstantGroup) {
   const std::vector<int64_t> dims{1, 8, 256, 256};
   const size_t count = 8 * 256 * 256;
@@ -295,6 +320,7 @@ void RunLeadingOutlierGroup(float abs_error, float rel_error) {
   test.SetOutputAbsErr("Y", abs_error);
   test.SetOutputRelErr("Y", rel_error);
   RunOnCpuAndCuda(test);
+  RunOnDml(test);
 }
 }  // namespace
 
@@ -315,6 +341,7 @@ TEST(GroupNormalizationNativeOpTest, HandChecked) {
   test.AddOutput<float>("Y", {1, 2, 2}, {-2.683271f, -0.894424f, 10.447212f, 11.341635f});
   test.SetOutputTolerance(1e-4f);
   RunOnCpuAndCuda(test);
+  RunOnDml(test);
 }
 
 TEST(GroupNormalizationNativeOpTest, Opset18FunctionBody) {
@@ -370,6 +397,7 @@ TEST(GroupNormalizationNativeOpTest, NaNAndInfPropagateWithinGroup) {
     test.AddOutput<float>("Y", dims, y);
     test.SetOutputTolerance(1e-4f);
     RunOnCpuAndCuda(test);
+    RunOnDml(test);
   }
 }
 
