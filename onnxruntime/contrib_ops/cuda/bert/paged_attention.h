@@ -83,6 +83,10 @@ class PagedAttention final : public CudaKernel {
   // ORT_PAGED_GQA_DECODE=0 keeps XQA.
   bool enable_gqa_decode_;
   int gqa_wgmma_min_kv_len_;
+  // A short step of one sequence over a BF16 cache of at most 8K keys (a block drafter with a sliding window) runs on
+  // the kernels of paged_block_attention.cu instead of FlashAttention's split-KV kernels. Defaults on for SM 12.0;
+  // ORT_PAGED_BLOCK_ATTENTION=0/1 turns it off or on.
+  bool enable_block_attention_;
   // The fused QK-Norm / RoPE prologue of BFloat16 heads of 128 channels runs the vectorized kernel, which is bitwise
   // identical to the per-head one. Defaults on; ORT_PAGED_QK_PROLOGUE_VEC=0 keeps one block per (token, head).
   bool enable_vectorized_qk_prologue_;

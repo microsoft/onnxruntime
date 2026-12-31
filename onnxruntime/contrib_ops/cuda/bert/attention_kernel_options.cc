@@ -163,6 +163,8 @@ void AttentionKernelDebugInfo::Print(const char* operator_name,
     sstream << "LATENT_ATTENTION";
   } else if (use_gqa_tc_decode.has_value() && use_gqa_tc_decode.value()) {
     sstream << "GQA_TC_DECODE";
+  } else if (use_block_attention.has_value() && use_block_attention.value()) {
+    sstream << "BLOCK_ATTENTION";
   } else if (use_xqa.has_value() && use_xqa.value()) {
     sstream << "XQA";
   } else if (use_flash_attention.has_value() && use_flash_attention.value()) {
