@@ -99,7 +99,7 @@ punctuation) that make CSV quoting fragile.
 ```
 # ort_cuda_gemm_tactic_cache	v1
 # table	matmulnbits_fpa_intb
-# tactic_selection_version	9
+# tactic_selection_version	10
 # device_name	NVIDIA A100-SXM4-80GB
 # sm	80
 # multiprocessor_count	108
@@ -172,6 +172,23 @@ signature = {
 - Rationale: RTX 4090 and RTX 4060 are both `sm_89` but perform differently, so the **device name**,
   not just SM, is the primary discriminator — matching the requirement.
 
+### 5.1 Rejected files
+
+The strict fields are in the file header, so they hold for the whole file and not for single rows. If one
+of them differs, no row is loaded, whatever its weight type, shape, or M bucket. A new
+`tactic_selection_version` therefore also discards the rows whose timing did not change: version 10 only
+changes how INT8 weights are timed for up to 8 rows, but it rejects a version 9 or older file completely,
+including its INT4 rows and its larger M buckets.
+
+The version is not part of the file name, so a new build finds the old file under the same path:
+
+| Cache mode | What happens to the old file | What to do |
+|---|---|---|
+| `load_save` (default), `save` | It is ignored, all buckets are profiled again, and the file is replaced when the session closes. The new file has only the rows that the new build tuned; old rows are not merged into it. | Nothing. The first start takes longer unless the file was tuned again before, with `fpa_intb_tune.py`. |
+| `load` | It is ignored but never replaced, so every session profiles again. | Tune again with `fpa_intb_tune.py`, or run once in `load_save` mode, and ship the new file. |
+
+Builds with different versions should not share a file: each one ignores the other's rows and replaces them.
+
 ## 6. Cache keys (problem keys)
 
 Use op-specific keys rather than a single sparse superset.
@@ -206,10 +223,11 @@ apply to those nodes. `cuda_kernel_variant` preserves the selected GEMV implemen
 rejects older selections made before the streaming-L2 decode profiler and its new candidates;
 version 5 rejects selections made before the `tensor_core_gemv` key column existed, version 6 those
 made before the `swiglu` column, version 7 those made before the `short_scales` column, which
-separates nodes whose INT4 scales allow the tensor-core GEMV's one-FMA dequantization, and version 9
-those made before the `overlapped_gemv` column (rows without these columns are ignored). A new key
-column always needs a new version: older readers ignore columns that they do not know, and would merge
-entries that differ only in the new one.
+separates nodes whose INT4 scales allow the tensor-core GEMV's one-FMA dequantization, version 9 those
+made before the `overlapped_gemv` column (rows without these columns are ignored), and version 10 when
+INT8 weights for up to 8 rows were first timed from DRAM instead of the L2 cache. A new key column always
+needs a new version: older readers ignore columns that they do not know, and would merge entries that
+differ only in the new one. Each of these changes rejects the whole older file (section 5.1).
 Loaded decode variants must still pass the current layout, dtype, quantization, M-bucket, and
 grid-limit checks before they are validated on the device.
 

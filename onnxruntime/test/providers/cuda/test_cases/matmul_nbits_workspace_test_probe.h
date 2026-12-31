@@ -28,6 +28,20 @@ namespace test {
 // from OpKernel). See the definition in matmul_nbits_workspace_test.cc.
 size_t GetMatMulNBitsLastComputeWorkspaceBytes(const OpKernel* kernel);
 
+// A symmetric MatMulNBits node of block size 32 in the SM80 weight layout, and the device it runs on.
+struct TacticProfilerProblem {
+  bool bf16 = false;
+  int bits = 8;
+  int n = 0;
+  int k = 0;
+  int device_sm = 0;
+  size_t l2_cache_bytes = 0;
+  bool tensor_core_gemv = true;
+};
+
+// Returns the scratch size (bytes) that the tactic profiler of the node allocates to time M bucket `m`.
+size_t GetTacticProfilerScratchBytes(const TacticProfilerProblem& problem, int m);
+
 // contrib::cuda::HasFusedW8A8Kernel: whether the provider has the SM 12.x kernel of the W8A8 route for the device.
 bool HasFusedW8A8Kernel(int device_id, int device_sm);
 

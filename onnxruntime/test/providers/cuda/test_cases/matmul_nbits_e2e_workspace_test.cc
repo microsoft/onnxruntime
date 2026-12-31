@@ -85,7 +85,8 @@ constexpr int64_t kE2eBits = 4;
 #if USE_FPA_INTB_GEMM
 constexpr int64_t kWeightPrepackedSm80 = 1;
 #endif
-constexpr uint16_t kHalfOne = 0x3C00;  // 1.0 in IEEE-754 half precision.
+constexpr uint16_t kHalfOne = 0x3C00;    // 1.0 in IEEE-754 half precision.
+constexpr uint16_t kBFloatOne = 0x3F80;  // 1.0 in bfloat16.
 
 // Builds a minimal single-node MatMulNBits model and returns its serialized ModelProto bytes.
 // The compact fpA_intB path does not support bias. Other builds use the valid optional-input
@@ -103,7 +104,8 @@ std::string BuildMatMulNBitsModelBytes(const char* m_dim_param = nullptr,
                                        int64_t k = kE2eK,
                                        uint8_t packed_weight_byte = 0,
                                        [[maybe_unused]] bool include_bias = true,
-                                       int64_t bits = kE2eBits) {
+                                       int64_t bits = kE2eBits,
+                                       int32_t elem_type = ONNX_NAMESPACE::TensorProto_DataType_FLOAT16) {
   const int64_t k_blocks = (k + kE2eBlockSize - 1) / kE2eBlockSize;
   const int64_t blob_size = (kE2eBlockSize * bits + 7) / 8;  // 16 for int4, 32 for int8
 
@@ -121,12 +123,12 @@ std::string BuildMatMulNBitsModelBytes(const char* m_dim_param = nullptr,
   auto* graph = model.mutable_graph();
   graph->set_name("matmul_nbits_workspace_e2e");
 
-  // Sets a rank-2 fp16 shape. The leading dim is symbolic (dim_param) when `d0_param` is non-null,
+  // Sets a rank-2 fp16 (or bf16) shape. The leading dim is symbolic (dim_param) when `d0_param` is non-null,
   // otherwise it is the concrete value `d0`. The trailing dim is always the concrete value `d1`.
-  auto set_fp16_shape = [](ONNX_NAMESPACE::ValueInfoProto* vi, const char* d0_param, int64_t d0,
-                           int64_t d1) {
+  auto set_fp16_shape = [elem_type](ONNX_NAMESPACE::ValueInfoProto* vi, const char* d0_param, int64_t d0,
+                                    int64_t d1) {
     auto* tt = vi->mutable_type()->mutable_tensor_type();
-    tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16);
+    tt->set_elem_type(elem_type);
     auto* shape = tt->mutable_shape();
     auto* dim0 = shape->add_dim();
     if (d0_param != nullptr) {
@@ -156,16 +158,17 @@ std::string BuildMatMulNBitsModelBytes(const char* m_dim_param = nullptr,
   b->mutable_raw_data()->assign(static_cast<size_t>(n * k_blocks * blob_size),
                                 static_cast<char>(packed_weight_byte));
 
-  // scales initializer: fp16 {N, k_blocks}, all 1.0.
+  // scales initializer: fp16 (or bf16) {N, k_blocks}, all 1.0.
   auto* scales = graph->add_initializer();
   scales->set_name("scales");
-  scales->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16);
+  scales->set_data_type(elem_type);
   scales->add_dims(n);
   scales->add_dims(k_blocks);
   const size_t n_scales = static_cast<size_t>(n * k_blocks);
+  const uint16_t one = elem_type == ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16 ? kBFloatOne : kHalfOne;
   std::string scale_raw(n_scales * sizeof(uint16_t), '\0');
   for (size_t i = 0; i < n_scales; ++i) {
-    std::memcpy(&scale_raw[i * sizeof(uint16_t)], &kHalfOne, sizeof(uint16_t));
+    std::memcpy(&scale_raw[i * sizeof(uint16_t)], &one, sizeof(uint16_t));
   }
   *scales->mutable_raw_data() = std::move(scale_raw);
 
@@ -175,7 +178,7 @@ std::string BuildMatMulNBitsModelBytes(const char* m_dim_param = nullptr,
   if (include_bias) {
     auto* bias = graph->add_initializer();
     bias->set_name("bias");
-    bias->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16);
+    bias->set_data_type(elem_type);
     bias->add_dims(n);
     bias->mutable_raw_data()->assign(static_cast<size_t>(n * sizeof(uint16_t)), '\0');
   }
@@ -303,10 +306,13 @@ std::optional<Level1MemoryEstimate> EstimateMemoryFromGraphProtoShape(
     contrib::cuda::MatMulNBitsMemoryEstimateOptions options = {},
     gsl::span<const int64_t> inferred_shape = {},
     int64_t bits = kE2eBits,
-    int device_major = 8) {
+    int device_major = 8,
+    int l2_cache_bytes = 0,
+    int32_t elem_type = ONNX_NAMESPACE::TensorProto_DataType_FLOAT16,
+    int device_minor = 0) {
   ONNX_NAMESPACE::TypeProto input_type;
   auto* tensor_type = input_type.mutable_tensor_type();
-  tensor_type->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT16);
+  tensor_type->set_elem_type(elem_type);
   auto* shape = tensor_type->mutable_shape();
   for (const int64_t dimension : input_a_shape) {
     shape->add_dim()->set_dim_value(dimension);
@@ -332,8 +338,9 @@ std::optional<Level1MemoryEstimate> EstimateMemoryFromGraphProtoShape(
 
   cudaDeviceProp device_prop{};
   device_prop.major = device_major;
-  device_prop.minor = 0;
+  device_prop.minor = device_minor;
   device_prop.multiProcessorCount = 108;
+  device_prop.l2CacheSize = l2_cache_bytes;
   return inferred_shape.empty()
              ? EstimateMatMulNBitsMemoryForTest(&node, device_prop, options)
              : EstimateMatMulNBitsMemoryForTest(&node, inferred_shape, device_prop, options);
@@ -877,6 +884,111 @@ TEST(MatMulNBitsWorkspace, Level1DequantGemmScratch) {
     SCOPED_TRACE(std::string("value='") + invalid + "'");
     EXPECT_FALSE(estimate(512, 8, 8, std::string_view{invalid}).has_value());
   }
+}
+
+// The estimate charges rotating copies of the weights exactly where the tactic profiler makes them: INT4 weights for one
+// row, and INT8 weights for up to eight rows if the tensor-core GEMV runs, which needs BF16 activations and SM 8.9.
+TEST(MatMulNBitsWorkspace, Level1ProfileScratchMatchesTheTacticProfiler) {
+  constexpr int kL2Bytes = 64 << 20;
+  constexpr int32_t kFp16 = ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
+  constexpr int32_t kBf16 = ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16;
+  struct Case {
+    int32_t elem_type;
+    int bits;
+    int device_sm;
+    const char* disable_gemv_tc;
+    bool one_row_rotates;
+    bool eight_rows_rotate;
+  };
+  for (const Case& c : {Case{kBf16, 8, 90, "0", true, true}, Case{kBf16, 8, 89, "0", true, true},
+                        Case{kBf16, 8, 90, "1", false, false}, Case{kBf16, 8, 86, "0", false, false},
+                        Case{kBf16, 8, 80, "0", false, false}, Case{kFp16, 8, 90, "0", false, false},
+                        Case{kFp16, 8, 80, "0", false, false}, Case{kBf16, 4, 90, "0", true, false},
+                        Case{kFp16, 4, 80, "0", true, false}, Case{kFp16, 4, 80, "1", true, false}}) {
+    SCOPED_TRACE(testing::Message() << (c.elem_type == kBf16 ? "bf16" : "fp16") << " bits=" << c.bits
+                                    << " device_sm=" << c.device_sm << " disable_gemv_tc=" << c.disable_gemv_tc);
+    // The constructor profiles M=1, and the first run with eight rows profiles M=8.
+    const std::array<int64_t, 2> shape{8, kE2eK};
+    contrib::cuda::MatMulNBitsMemoryEstimateOptions options{/*fpa_intb_gemm=*/std::string_view{"1"},
+                                                            /*profile_m=*/std::string_view{"1"}};
+    options.disable_gemv_tc = c.disable_gemv_tc;
+    const auto estimate = EstimateMemoryFromGraphProtoShape(shape, options, {}, c.bits, c.device_sm / 10, kL2Bytes,
+                                                            c.elem_type, c.device_sm % 10);
+    ASSERT_TRUE(estimate.has_value());
+    const TacticProfilerProblem problem{c.elem_type == kBf16, c.bits, static_cast<int>(kE2eN), static_cast<int>(kE2eK),
+                                        c.device_sm, kL2Bytes, /*tensor_core_gemv=*/c.disable_gemv_tc[0] == '0'};
+    EXPECT_EQ(estimate->initialization_scratch_bytes, GetTacticProfilerScratchBytes(problem, 1));
+    EXPECT_EQ(estimate->runtime_transient_bytes, GetTacticProfilerScratchBytes(problem, 8));
+    // One matrix is far smaller than L2 and its copies overflow it.
+    EXPECT_EQ(estimate->initialization_scratch_bytes > size_t{kL2Bytes}, c.one_row_rotates);
+    EXPECT_EQ(estimate->runtime_transient_bytes > size_t{kL2Bytes}, c.eight_rows_rotate);
+  }
+
+  // The environment variable applies without the option, and a value that the kernel rejects leaves no estimate.
+  const auto transient_bytes = [](const char* env) {
+    ScopedEnvironmentVariables scoped_env(EnvVarMap{{"ORT_DISABLE_FPA_INTB_GEMV_TC", optional<std::string>{env}}});
+    const std::array<int64_t, 2> shape{8, kE2eK};
+    const auto estimate = EstimateMemoryFromGraphProtoShape(
+        shape, {/*fpa_intb_gemm=*/std::string_view{"1"}, /*profile_m=*/std::string_view{"1"}}, {}, /*bits=*/8,
+        /*device_major=*/9, kL2Bytes, kBf16);
+    return estimate.has_value() ? std::optional<size_t>{estimate->runtime_transient_bytes} : std::nullopt;
+  };
+  EXPECT_GT(transient_bytes("0").value_or(0), size_t{kL2Bytes});
+  EXPECT_LT(transient_bytes("1").value_or(kL2Bytes), size_t{kL2Bytes});
+  EXPECT_FALSE(transient_bytes("invalid").has_value());
+}
+
+// The hard budget charges the rotating copies only to a node whose profiler makes them, and GetCapability passes
+// ep.cuda.disable_fpa_intb_gemv_tc on to the estimate. No other provider has a BF16 MatMulNBits, so the session fails to
+// initialize without the CUDA kernel.
+TEST(MatMulNBitsWorkspace, GetCapabilityBudgetChargesRotatingWeightsOnlyToTheTensorCoreGemv) {
+  const int device_sm = CudaDeviceComputeCapabilityOrNegative();
+  if (device_sm < 80) {
+    GTEST_SKIP() << "BF16 MatMulNBits requires a CUDA device with sm >= 80";
+  }
+  const std::string model_bytes =
+      BuildMatMulNBitsModelBytes(nullptr, 0, /*m_dim_value=*/8, kE2eN, kE2eK, 0, /*include_bias=*/false, /*bits=*/8,
+                                 ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16);
+  // Initializers, packed copies, output and the scratch with one weight matrix come to less than 1 MiB. The copies take
+  // more than four times the L2 size.
+  const auto fits_budget = [&](const char* disable_gemv_tc) {
+    SessionOptions so;
+    ORT_THROW_IF_ERROR(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBGemm, "1"));
+    ORT_THROW_IF_ERROR(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBProfileM, "1"));
+    ORT_THROW_IF_ERROR(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaDisableFpAIntBGemvTc, disable_gemv_tc));
+    ORT_THROW_IF_ERROR(
+        so.config_options.AddConfigEntry(kOrtSessionOptionsResourceCudaPartitioningSettings, "2048,"));
+    InferenceSessionWrapper session(so, GetEnvironment());
+    ORT_THROW_IF_ERROR(session.RegisterExecutionProvider(
+        std::make_shared<CUDAExecutionProvider>(CUDAExecutionProviderInfo{})));
+    ORT_THROW_IF_ERROR(session.Load(model_bytes.data(), static_cast<int>(model_bytes.size())));
+    return session.Initialize().IsOK();
+  };
+  EXPECT_TRUE(fits_budget("1"));
+  EXPECT_EQ(fits_budget("0"), device_sm < 89);
+}
+
+// The profiler times small row counts of INT8 weights on rotating copies of the weights, so one of those buckets can need
+// more scratch than the largest one.
+TEST(MatMulNBitsWorkspace, Level1LazyProfileScratchCoversEveryMissingBucket) {
+  ScopedEnvironmentVariables scoped_env(
+      EnvVarMap{{"ORT_MATMULNBITS_M_CHUNK_SIZE", optional<std::string>{}},
+                {"ORT_MATMULNBITS_FORCE_CHUNKED", optional<std::string>{"0"}}});
+  const auto transient_bytes = [](int64_t rows, std::string_view profile_m, bool rows_are_upper_bound = false) {
+    const std::array<int64_t, 2> planning_shape{rows, kE2eK};
+    const std::array<int64_t, 2> dynamic_shape{-1, kE2eK};
+    const auto estimate = EstimateMemoryFromGraphProtoShape(
+        rows_are_upper_bound ? dynamic_shape : planning_shape,
+        {/*fpa_intb_gemm=*/std::string_view{"1"}, profile_m, rows_are_upper_bound},
+        rows_are_upper_bound ? gsl::make_span(planning_shape) : gsl::span<const int64_t>{},
+        /*bits=*/8, /*device_major=*/9, /*l2_cache_bytes=*/64 << 20, ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16);
+    return estimate.has_value() ? estimate->runtime_transient_bytes : size_t{0};
+  };
+
+  const size_t bucket_8 = transient_bytes(8, "1");
+  ASSERT_GT(bucket_8, transient_bytes(256, "1,2,4,8"));
+  EXPECT_EQ(transient_bytes(256, "1", /*rows_are_upper_bound=*/true), bucket_8);
+  EXPECT_EQ(transient_bytes(-1, "1"), bucket_8);
 }
 
 TEST(MatMulNBitsWorkspace, MaxShapeBudgetChargesMissingSmallerProfileBucket) {
