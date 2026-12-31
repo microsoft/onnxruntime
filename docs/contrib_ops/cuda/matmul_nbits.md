@@ -1255,6 +1255,24 @@ more bytes per output value through memory. The results are the same bits:
   the output, so no block waits for one that has not started. Small outputs share
   tiles between SMs the same way.
 - NaN and infinite rows or columns are computed from the unquantized operands.
+- Fused `activation = "swiglu"` is supported by the SM 12.x fused W8A8 kernel: it
+  stages at most `kW8A8SwiGluRows` (1024) output rows at a time and runs
+  `LaunchSwiGLUBlock4` before the next launch overwrites the staging buffer. The
+  fused kernel also raises the weight-size cap from 128M to 512M elements.
+
+### 6.11 SM 12.0 TMA decode GEMV (`tma_gemv_sm120.cu`)
+
+For large 4-bit weights (at least 14 MB of codes + scales, `K % 256 == 0`,
+`N % 64 == 0`) and `1 <= M <= 32` rows on SM 12.0, `MatMulNBits` (symmetric INT4,
+`block_size = 32`, SM80 layout, `short_scales` where `-24 * scale` is exact, no bias,
+PDL and tensor-core GEMV enabled) dispatches to the shared TMA decode kernel in
+[tma_gemv_sm120.cu](../../../onnxruntime/contrib_ops/cuda/llm/common/tma_gemv_sm120.cu)
+(also supporting NVFP4 weights). Each block computes 128 output columns, streams
+256-K weight/scale stages with 2D TMA copies while overlapping the preceding kernel
+via PDL, stages activations once for all 128 columns, and splits `K` across clusters
+of up to 2 blocks when `2 * ceil(N / 128) <= num_sms`. `activation = "swiglu"` is
+fused in the epilogue. Compiled in `onnxruntime_providers_cuda[_plugin]_sm120_tma`
+under `ORT_ENABLE_BLOCKQUANT_SM120`. Set `ORT_TMA_GEMV=0` to disable.
 
 The kernel belongs to the native SM 12.x sources (`onnxruntime_providers_cuda_sm120`,
 built whenever native SM 12.x code is requested). Builds without native code for the
@@ -1315,6 +1333,7 @@ present. `ComputeInternal` then:
 | `ORT_MATMUL_NBITS_W8A8_PREFILL` | `0`, `1` or `2`, unset | INT8 activations for large `M` in nodes with `accuracy_level = 0` (§6.10); `2` includes INT4 weights. Session option `ep.cuda.matmul_nbits_w8a8_prefill` takes precedence. |
 | `ORT_FPA_INTB_W8A8_MIN_M` | int, `512` on SM 12.0 and SM 8.9 and `0` elsewhere | Minimum `M` for the W8A8 route (§6.10). `0` disables it. |
 | `ORT_FPA_INTB_W8A8_FUSED` | `0` or `1`, `1` | Use the fused W8A8 kernel on SM 12.x (§6.10) instead of the cuBLAS INT8 GEMM. The results are the same bits. |
+| `ORT_TMA_GEMV` | `0` or `1`, `1` | Enable the SM 12.0 TMA decode GEMV (§6.11) for large INT4 (`block_size = 32`, short scales) and NVFP4 weights with `1 <= M <= 32`. |
 | `ORT_DISABLE_FPA_INTB_GEMV_TC` | `1` disables, unset | Use the scalar fpA_intB GEMV kernel instead of the SM 9.0 tensor-core INT8 GEMV (§6.5). Accepts `0` or `1` (default `0`); session option `ep.cuda.disable_fpa_intb_gemv_tc` takes precedence. Read once during kernel construction. |
 | `ORT_MATMUL_NBITS_PDL` | `0` or `1`, `1` | `0` starts the GEMV and short GEMM kernels only after the previous kernel has finished, also in the tactic profiler (§6.5). The BF16 x INT4 short GEMM overlaps the previous kernel only for up to 16 rows and if its thread blocks fit on the device at once. Tactics that were timed with and without the overlap are cached separately. Read once during kernel construction. `ORT_DENSE_PDL=0` turns the overlap off for all kernels of the process that use it. |
 | `ORT_MATMUL_NBITS_L2_PREFETCH` | int, `4` on integrated GPUs and `0` elsewhere | K steps of weights that the tensor-core INT8 GEMV (§6.5) and the BF16 x INT4 short GEMM request for the L2 cache ahead of their loads when they overlap the previous kernel. Values are limited to `[0, K / 64]`. Read once during kernel construction. |

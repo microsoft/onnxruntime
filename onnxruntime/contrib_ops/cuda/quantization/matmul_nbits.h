@@ -149,6 +149,8 @@ inline int ComputeFpAIntBDequantGemmMinM(
 constexpr const char* kW8A8PrefillEnvVar = "ORT_MATMUL_NBITS_W8A8_PREFILL";
 constexpr const char* kW8A8MinMEnvVar = "ORT_FPA_INTB_W8A8_MIN_M";
 constexpr int kW8A8DefaultMinM = 512;
+// Rows of an activation="swiglu" product that are staged at a time, so that the [rows, N] product stays in the L2 cache.
+constexpr int kW8A8SwiGluRows = 1024;
 constexpr int64_t kW8A8MaxCBytes = 128 * 1024 * 1024;
 
 inline bool IsValidW8A8PrefillOption(const std::string& option) {
@@ -175,9 +177,10 @@ inline int ComputeMatMulNBitsW8A8MinM(int min_m_env, int device_sm, int packing_
   const bool accuracy_ok =
       accuracy_level == 4 || (accuracy_level == 0 && (w8a8_prefill == "1" || w8a8_prefill == "2"));
   const bool bits_ok = nbits == 8 || (nbits == 4 && fused && w8a8_prefill == "2");
-  // activation="swiglu" has no W8A8 epilogue: the route writes all N columns, the output has N / 2.
-  const bool supported = bits_ok && accuracy_ok && k <= kMaxK && !has_zero_points && !has_bias && !swiglu &&
-                         packing_sm == 80 && n % 16 == 0 && k % 64 == 0 && n * k <= 128LL * 1024 * 1024;
+  // The cuBLAS W8A8 route has no SwiGLU epilogue; the fused SM 12.x kernel stages kW8A8SwiGluRows rows at a time.
+  const bool supported = bits_ok && accuracy_ok && k <= kMaxK && !has_zero_points && !has_bias &&
+                         (fused || !swiglu) && packing_sm == 80 && n % 16 == 0 && k % 64 == 0 &&
+                         n * k <= (fused ? 512LL : 128LL) * 1024 * 1024;
   return supported ? min_m : 0;
 }
 
