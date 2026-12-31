@@ -92,8 +92,8 @@ TEST_F(DrmDeviceDiscoveryTest, CreatesIntegratedNvidiaDeviceForJetsonGpu) {
 TEST_F(DrmDeviceDiscoveryTest, DetectsDeviceTreeGpuAndSkipsItsDisplayController) {
   CreateDeviceTreeGpu(temp_dir_ / "card1", "asahi", "apple,agx-g13s");
   // The display controller is a separate DRM card. It has no render node.
-  CreatePlatformDrmCard(temp_dir_ / "card2", "apple-drm");
-  fs::create_directories(temp_dir_ / "card2" / "device" / "drm" / "card2");
+  CreateDeviceTreeGpu(temp_dir_ / "card2", "apple-drm", "apple,display-subsystem");
+  fs::remove(temp_dir_ / "card2" / "device" / "drm" / "renderD128");
 
   std::vector<drm_device_discovery::GpuSysfsPathInfo> gpu_paths;
   ASSERT_STATUS_OK(drm_device_discovery::DetectGpuSysfsPaths(temp_dir_, gpu_paths));
