@@ -45,18 +45,24 @@ the user that the orchestrated review was not performed.
 
 ## 1. Freeze the scope
 
-Resolve immutable commits. For a GitHub pull request, for example:
+Resolve the base and head commits. For a GitHub pull request, for example:
 
 ```text
 git fetch origin main
-git fetch origin pull/<N>/head:refs/review/pr-<N>
-head       = git rev-parse refs/review/pr-<N>
-base       = git rev-parse origin/main          # or the PR's actual target branch
+git fetch origin pull/<N>/head
+head       = git rev-parse FETCH_HEAD        # resolve now; the next fetch overwrites FETCH_HEAD
+base       = git rev-parse origin/main       # or the PR's actual target branch
 merge_base = git merge-base <base> <head>
 diff       = git diff <merge_base> <head>
 ```
 
 All reviewers use the same range. Do not let subagents choose the base.
+
+To review uncommitted changes, use the working tree as the head: diff it with `git diff <base>`, include untracked files
+that belong to the change (`git status` lists them; `git diff` does not), and have reviewers read files from the
+working tree. For staged changes only, use `git diff --cached <base>` and read files with `git show :<path>`. These
+changes are not frozen, so tell the user at the start that edits made before the review finishes can make findings
+inaccurate, and state in the final report that the review covered uncommitted changes.
 
 Every reviewer must read head-revision content. If the working tree is not at `head`, either create a detached worktree
 with `git worktree add --detach <path> <head>` and point every subagent at it, or read files with
@@ -234,7 +240,7 @@ the outcome and link to the report.
 
 The final report contains:
 
-1. the commit range and a summary of the plan's domains;
+1. the reviewed range, including whether it covered uncommitted or staged changes, and a summary of the plan's domains;
 2. coverage and validation: for each material configuration and gap, its support status, how it was validated
    (runtime-tested, build-only, statically reviewed, or not checked), and its disposition, plus deliberately omitted
    combinations;

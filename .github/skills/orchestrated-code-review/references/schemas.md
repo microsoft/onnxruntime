@@ -18,9 +18,9 @@ scope:
   repository: microsoft/onnxruntime
   change: <PR number, branch, or description>
   base: <immutable commit>
-  head: <immutable commit>
+  head: <immutable commit, "working tree", or "staged">
   merge_base: <immutable commit>
-  head_access: <worktree path, or "git show <head>:<path>">
+  head_access: <worktree path, working tree path, "git show :<path>", or "git show <head>:<path>">
   intent: <behavioral purpose>
   dirty_paths: []            # user's working-tree changes that must not be touched
   changed_files: 0

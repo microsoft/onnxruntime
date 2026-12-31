@@ -57,7 +57,8 @@ post review comments only after the user confirms.
 
 Before posting:
 
-- confirm the pull request head still matches the reviewed commit;
+- confirm the review covered exactly the pull request's current head commit, with no local changes. If it did not, do
+  not post; report the findings to the user instead;
 - confirm each comment anchor is a line in the pull request diff;
 - check existing review comments and drop or adjust findings they already cover;
 - submit all comments as one review with event `COMMENT`, unless the user requests otherwise.

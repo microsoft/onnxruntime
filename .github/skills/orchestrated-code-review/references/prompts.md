@@ -7,8 +7,9 @@ includes the information requested in their template.
 ## Domain specialist
 
 ```text
-Review immutable range <MERGE_BASE>..<HEAD> of microsoft/onnxruntime.
-Read head-revision code only, from <HEAD_ACCESS> (a worktree path, or `git show <HEAD>:<path>`).
+Review range <MERGE_BASE>..<HEAD> of microsoft/onnxruntime.
+Read head-revision code only, from <HEAD_ACCESS> (a worktree path, the working tree for uncommitted changes,
+`git show :<path>` for staged changes, or `git show <HEAD>:<path>`).
 Work read-only. Do not modify <DIRTY_PATHS> or any repository files.
 
 Intent:
@@ -70,8 +71,11 @@ Return one concise report directly to the lead. Keep evidence concise and do not
 Challenge the completeness and integration of this review of microsoft/onnxruntime range <MERGE_BASE>..<HEAD>.
 Read head-revision code only, from <HEAD_ACCESS>. Work read-only. Do not modify repository files.
 
-Review plan path: <PLAN_PATH>
-Known coverage gaps: <COVERAGE_GAPS>
+Review plan:
+<PLAN>
+
+Known coverage gaps:
+<COVERAGE_GAPS>
 
 Read the plan and coverage gaps before reviewing. Do not repeat the bounded domain reviews or rely on specialists'
 conclusions.
