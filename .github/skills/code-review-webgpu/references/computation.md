@@ -19,14 +19,13 @@ ABI and artifacts belong to [platform support and release](platform.md).
    [template workflow](../../../../onnxruntime/core/providers/webgpu/wgsl_templates/README.md),
    without editing generated headers. View/copy kernels may reuse context paths.
 3. Trace the stages below. Allocate/run through the context; apply
-   [capture/ownership](execution.md), [shader](computation.md), and
-   [feature eligibility](platform.md) checks as applicable.
+   [capture/ownership](execution.md#graph-capture), [shader](#dispatch-and-wgsl), and
+   [feature eligibility](platform.md#devices-and-options) checks as applicable.
    Runtime values use inputs/uniforms; code specializations need cache identity.
    Retain fallbacks for optional fast paths.
 4. Complete [registration](#registration) and separately gated
-   capability/optimizer predicates. Check [source/build integration](platform.md)
-   for built-in, shared/static plugin, and WASM targets as affected, including
-   `plugin-ep-webgpu/paths.txt` and template discovery.
+   capability/optimizer predicates. Check [source and template discovery](platform.md#build-and-artifact-checks)
+   for affected built-in, shared/static plugin, and WASM targets.
 5. Add [validation](validation.md) for the advertised contract and specializations:
    malformed inputs, scalars/empty tensors, tails, broadcasts, dtype/opset
    boundaries, feature fallbacks, and same-context input/shape changes.
@@ -42,7 +41,7 @@ Read changed functions in full, including their base versions, then trace:
    `SetDispatchGroupSize`, `SetWorkgroupSize`, `SetSubgroupSize`, `CacheHint`,
    `AddUniformVariables`, overrides, and `SetIndirectDispatchTensor`.
 3. **Shader:** `GenerateShaderCode` or `.wgsl.template` and C++ parameters;
-   map every text-changing value to [cache identity](computation.md#cache-identity).
+   trace generated code and pipeline layout to [cache identity](#cache-identity).
 4. **Registration:** macro/table, domain/opsets/types, and host-input declarations.
 5. **Tests:** WebGPU execution of each variant via [validation](validation.md).
 
@@ -54,11 +53,15 @@ Read changed functions in full, including their base versions, then trace:
 - Audit shape/dimension/pad/axis/offset/attribute/size casts reaching uniforms:
   `static_cast<int32_t>`, `static_cast<uint32_t>`, `gsl::narrow_cast`, and C-style
   casts need range checks or `onnxruntime::narrow`.
-- Use overflow-safe element/byte arithmetic (`SafeInt` for bytes). Counts above
-  2^32 cannot fit a `u32` uniform: return a clear `Status`, or prove segmented
-  access and representable per-segment indices without narrowing the total.
-- GPU-read indices, positions, sequence lengths, and offsets need shader
-  clamps/skips **after negative-index wrapping**. Avoid host readback; use
+- Use overflow-safe element/byte arithmetic (`SafeInt` for bytes). A count of
+  2^32 already exceeds `u32`. Reject unrepresentable values with a clear `Status`
+  or prove segmented access without narrowing the total. Check intermediate
+  products and cast operands to signed types before potentially negative differences.
+- Determine optional input presence from the tensor. An empty slot still counts
+  toward `InputCount()`. Test omitted, explicitly empty, and populated slots.
+- Guard GPU-read indices, positions, sequence lengths, and offsets before use.
+  Wrap negative indices only where the operator permits it, then check bounds
+  and preserve the specified out-of-range behavior. Avoid host readback. Use
   [capture-safe interaction](execution.md#graph-capture).
 
 ## Registration
@@ -77,23 +80,25 @@ Read changed functions in full, including their base versions, then trace:
   tested range contract consistent with `GetOpTypeConstraints` and `enableInt64`.
 - Declare **every host-read input** with `InputMemoryType(OrtMemTypeCPUInput, index)`
   in every affected registration/opset range.
-- Regenerate `docs/OperatorKernels.md`; `windows_gpu_doc_gen.yml` validates
+- Regenerate `docs/OperatorKernels.md` when changing registrations. During
+  review check the generated diff. `windows_gpu_doc_gen.yml` validates
   WebGPU-enabled generation. `js/web/docs/webgpu-operators.md` describes
   deprecated JSEP and does not establish native support.
 - Prove tests reach the advertised domain/opsets/types on WebGPU.
 
 ## Cache identity
 
-1. Enumerate every text-changing member/attribute, dtype, rank, component count,
-   shape/vectorization choice, feature/vendor branch, provider option, and
-   `.wgsl.template` parameter.
-2. Map each to `CacheHint`, input/output `ProgramTensorMetadataDependency`
-   (`Type`, `Rank`, `Shape`), components, or workgroup/subgroup size. Verify
-   `CalculateProgramCacheKey` in `onnxruntime/core/providers/webgpu/program_cache_key.cc`,
-   including pipeline overrides; setting an override does not prove keyed identity.
-3. An unkeyed specialization is blocking: give two calls differing only in that
-   value that reuse the wrong pipeline. Nightly validation after merge does not
-   replace this audit.
+1. Compare WGSL, pipeline overrides, binding layouts and host uniform packing.
+   Trace differences to attributes, dtype, rank, components, shape, feature/vendor
+   branches, options and template parameters.
+2. Inspect the full key in `CalculateProgramCacheKey` (`program_cache_key.cc`).
+   Check `CacheHint`, `ProgramTensorMetadataDependency` (`Type`, `Rank`, `Shape`),
+   workgroup/subgroup settings, uniform lengths, segments and view owners.
+   Setting an override does not automatically key its value.
+3. For a collision, show two reachable calls sharing a cache and a complete key
+   that require different pipelines or layouts. A missing hint may be implied by
+   another field. Distinguish harmless source differences from incorrect reuse
+   and report diagnostic failures separately.
 
 The `WebGpuContext` owns the cache: device-fixed features/limits need no extra
 key; options varying between sessions sharing it do. Check concrete loop/unroll/
@@ -115,15 +120,21 @@ with differing specializations, not an unexercised dump.
   `ProgramManager::NormalizeDispatchGroupSize` reshapes/pads grids exceeding
   `maxComputeWorkgroupsPerDimension`; raw `global_id`/`workgroup_id` addressing
   can fail. Explicit `workgroup_id.x/y/z` requires each dimension within limits.
-- Disable out-of-range invocations before memory access, subject to barrier
-  participation below. Return before `RunProgram` for empty output: zero dispatch
-  is invalid. Check rank-0, broadcast dimensions of 1, and empty spatial dimensions.
+- Guard padded workgroups and tail lanes before memory access while preserving
+  barrier participation. Check flattened indices for overflow after padding.
+  ORT rejects zero direct dispatch dimensions. Skip empty work while preserving
+  required outputs, including reductions over empty axes. Check rank-0,
+  broadcast dimensions of 1, and empty spatial dimensions.
 - Bounds-check partial M/N/K loads/stores, including subgroup-matrix tiles;
   configurable `enableRobustness` is no substitute.
 - Uniform-array indexing uses `GetElementAt` (`getElementAt` in templates) for vec4 packing.
-- Check f32/f16 workgroup storage and invocation counts against guaranteed
-  minima (16 KiB, 256 invocations) or queried adapter limits; count bindings
-  against `maxStorageBuffersPerShaderStage`.
+- Check workgroup storage in bytes, per-axis sizes and total invocations against
+  `WebGpuContext::DeviceLimits()`. A supplied device can expose lower limits
+  than its adapter. Include any reduced limits in the context.
+- Count storage segments per buffer owner, including optional outputs, against
+  `maxStorageBuffersPerShaderStage`. Count all entries including uniforms against
+  `maxBindingsPerBindGroup`. For dynamic shapes, check limits at runtime and
+  preserve a working fallback when fusion or tiling would exceed them.
 - Tensor storage access at kernel/template call sites uses **only**
   `ShaderVariableHelper` APIs: `Get`, `GetByOffset`, `GetByIndices`, `Set`,
   `SetByOffset`, `SetByIndices`, even for small tensors. No direct storage-name
@@ -131,7 +142,8 @@ with differing specializations, not an unexercised dump.
   view offsets, and storage/value conversion; extend the API when necessary.
   Helper-internal indexing and workgroup/private arrays are exempt.
 - Do not bind overlapping byte ranges of the same buffer when either binding is
-  writable. Include dynamic offsets; disjoint segmented bindings are allowed.
+  writable. Resolve dynamic offsets and whole-buffer sizes. Disjoint segmented
+  bindings are allowed.
 
 ### Synchronization
 
@@ -184,6 +196,8 @@ with differing specializations, not an unexercised dump.
 - Identify operand, timing, and lifetime: initializer prepack, lazy constant
   cache, or runtime activation preparation. Check dynamic/disabled-prepack
   fallbacks, session reuse, failure cleanup, and constant ownership through capture.
+- Check [submission](execution.md#allocation-transfers-and-external-data) even
+  when prepacking retains the original initializer for validation or fallback.
 - Promote rank-1 MatMul to matrix views before dispatch and restore output rank;
   check scalar/broadcast Gemm bias independently.
 - Respect per-group channels/output layout: packed u32 input does not imply vec4
@@ -219,7 +233,7 @@ Inspect `nn/conv*`, `math/matmul*`, `shader_variable.cc`, and contrib
   decisions. Test accepted/rejected patterns and prove the expected graph rewrite
   and WebGPU execution; CPU or unfused success is insufficient.
 - Review other providers/minimal builds for shared optimizer edits. Align
-  native/plugin predicates through [operator support](computation.md#registration).
+  native/plugin predicates through [operator support](#registration).
 
 Inspect `core/optimizer/graph_transformer_utils.cc`, `conv_activation_fusion.cc`,
 `group_query_attention_pre_norm_fusion.cc`, `matmul_nbits_*fusion*`, capability

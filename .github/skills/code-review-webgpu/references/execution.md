@@ -12,10 +12,16 @@ Establish implementation, host version, mode, and sharing boundary using the liv
 [plugin contract](../../../../onnxruntime/core/providers/webgpu/ep/README.md#runtime-compatibility),
 `ep/runtime_compatibility.*`, and native/plugin concurrent-Run callbacks.
 
-- Independent concurrent sessions require plugin hosts enabled by the runtime
-  predicate; built-in WebGPU retains serialized use. Both callbacks currently
-  reject overlapping same-session `Run`, which ORT serializes. Explicit stream/
-  I/O-binding operations still need serialization with that session's Run.
+- Built-in WebGPU requires serialized use. The plugin supports independent
+  concurrent sessions only on hosts enabled by the runtime predicate.
+  Both providers ask ORT to serialize `Run` on the same session.
+- In concurrent plugin mode, distinguish the session recording lock from
+  application buffer ownership. Independent tensors can support concurrent
+  allocation and transfers. Never mutate an in-flight binding or its storage.
+  For [graph capture](../../../../onnxruntime/core/providers/webgpu/ep/README.md#graph-capture-and-io-binding),
+  serialize CPU binding updates and external session allocator/stream operations
+  with capture. Check warmup, release and recapture separately from replay.
+  Recording locks alone cannot protect graph-private buffer selection.
 - Plugin serialized compatibility mode requires callers to serialize **all
   same-device operations**: session creation/destruction, allocation, binding,
   transfers, Run/replay, without callback reentry. This is neither an internal
@@ -24,9 +30,9 @@ Establish implementation, host version, mode, and sharing boundary using the liv
   `ImplicitDeviceSynchronization`; WASM does not. Dawn synchronization does not
   protect ORT state. Check WASM threads/workers and static plugins under actual guards.
 - Inventory process/context-shared, session, per-run, and callback state.
-  Recordings have one caller; plugin streamless operations need independent
-  recordings. Audit cache lookup/insertion, duplicate builds, published lifetime,
-  context/factory creation, allocation/free, error/profiling state, and shutdown.
+  Trace recording ownership and locking in each mode. Audit cache lookup/insertion,
+  duplicate builds, published lifetime, context/factory creation, allocation/free,
+  error/profiling state, and shutdown.
   Returned cache pointers need stable storage after unlock, including eviction.
 - Trace lock order through submission/callbacks/logging/destruction; never wait
   holding a lock completion needs. Check lazy initialization and every shared
@@ -75,9 +81,15 @@ plugin/WASM/device gaps via [validation](validation.md).
 
 ## Allocation, transfers, and external data
 
-- Trace effective allocator/transfer wrapper, context, buffer manager, and
-  recording. Streamless work cannot borrow another session's recording/capture;
-  submit required clears/uploads/copies before returning. Preserve session-stream order.
+- Trace allocator, transfer wrapper, context, buffer manager and recording.
+  In concurrent plugin mode, ordinary allocations submit independent clears.
+  Matching session streams can defer clears in order with copies and kernels.
+  Reject foreign streams. In serialized mode, session allocations can defer
+  clears during `Run`. Check ordering when an older host drops the stream.
+- Trace prepack commands through submission before first use and profiling.
+  `is_packed` controls initializer release. A false value can leave GPU work
+  queued because `WebGpuKernel::PrePack` conditionally flushes. Check the first
+  profiled run with initializer weights and a disabled-prepack control.
 - Prove shared-container/reuse-flag synchronization; relaxed atomics need an
   ownership/happens-before argument. Check coverage of public allocation/upload/completion/
   readback during another session/replay; allocation/free misses deferred clears.
@@ -91,8 +103,9 @@ plugin/WASM/device gaps via [validation](validation.md).
   buffer handles by identity, not address ranges; assess numeric GPU consumption
   after producer release/disposal, not disposal-only tests.
 - Separate live/pending/captured/cached/staging bytes. Bound retention across
-  buckets/generations, idle tails, and transient peaks. Check fresh-context identity
-  reuse under changing shapes; counts/warmed caches can hide churn.
+  buckets/generations, idle tails, and transient peaks. Start with an isolated
+  cache and vary shapes and simultaneous demand. Keep original buffers alive
+  when comparing handles so recycled addresses cannot masquerade as reuse.
 - External loaders need safe offset/length arithmetic, alignment, destination
   identity, upload completion, and failure ownership. Check ordinary/accelerated
   paths and platform guards; unsupported modes must fail clearly or fall back.

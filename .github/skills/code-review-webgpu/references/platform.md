@@ -58,16 +58,11 @@ also need [cache identity](computation.md#cache-identity).
 - Shared plugins need exact exports/runtime dependencies; static plugins need
   prefixed entry points/API initialization. Check factory registration/removal
   and context/logger/library teardown.
-- New internal dependencies must reach `plugin-ep-webgpu/paths.txt` and EP
-  adapters. Inspect other adapter consumers (including CUDA) and affected native,
-  shared/static plugin, and WASM integration via [build checks](platform.md).
+- Trace internal dependencies across the EP adapter boundary. Inspect other
+  adapter consumers (including CUDA) and [affected targets](#build-and-artifact-checks).
 
 Inspect `ep/{api,ep,factory,allocator,sync_stream}.cc`, public EP APIs/adapters,
 and session `ep_factory_webgpu.*`.
-
-Review source/configuration and existing CI evidence only; do not invoke the
-updater, builds, packaging, or CI. The workflow below describes authoring and
-the evidence a reviewer assesses.
 
 ## Dawn roll workflow
 
@@ -93,9 +88,13 @@ the evidence a reviewer assesses.
 
 ## Build and artifact checks
 
-- Inspect affected D3D12/Vulkan/Metal, browser WASM, built-in, shared/static plugin
-  CMake paths/definitions and source sets. One configuration proves only itself;
-  recheck current Windows WebGPU plugin compilation jobs.
+- Trace new sources, generated templates, exclusions, definitions and link
+  dependencies in [WebGPU CMake](../../../../cmake/onnxruntime_providers_webgpu.cmake)
+  for affected built-in, shared/static plugin and browser WASM targets.
+  Check D3D12/Vulkan/Metal guards, generated headers and current Windows plugin jobs.
+- [`plugin-ep-webgpu/paths.txt`](../../../../plugin-ep-webgpu/README.md#contents)
+  filters commit history for release notes. Change it only when release coverage
+  should change. Adding a path has no effect on compilation or linking.
 - Trace independent source/binary pins through `cmake/deps.txt`, external CMake,
   `cmake/patches/dawn/`, manifests, plugin staging, Node, wheels, and NuGet.
   A provider build does not prove packaging.

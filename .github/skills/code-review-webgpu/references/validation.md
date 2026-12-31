@@ -9,17 +9,24 @@ CI bots execute validation; reviewers assess its evidence and record gaps.
 
 ## Select tests that execute the change
 
-Every behavior change needs an `OpTester`/WebGPU test executing it on WebGPU.
-Cover each new variant across f16/f32, vector/scalar, every supported rank,
-broadcast/non-broadcast, empty tensors, and large tensors for indexing changes.
-Shared `OpTester` tests include WebGPU unless excluded: verify the path, nonzero
-counts, and separate skips. Explain exclusions of `kWebGpuExecutionProvider` and
-tolerance changes; f16 may justify tolerance, while relaxed f32 can hide defects
-and needs error analysis.
+Match the test to the changed contract. Require WebGPU assignment and execution
+for each new shader variant. For packaging, options, tooling or callbacks, check
+the affected artifact or interface directly. Cover applicable f16/f32, vector
+and scalar paths, supported ranks, broadcasts, empty tensors and indexing limits.
 
+- A shared `OpTester` pass can come from another EP even when WebGPU skipped
+  unsupported FP16. Check `BaseTester` provider selection, exclusions, per-EP
+  skips and nonzero execution counts. Require a reason for excluding
+  `kWebGpuExecutionProvider` and error analysis for tolerance changes,
+  especially relaxed f32 comparisons.
+- For [shared conformance cases](../../../../onnxruntime/test/ep_op_conformance/README.md),
+  check required node assignment, comparison results and skips in the affected
+  host. Compare built-in coverage with the cases selected by the
+  [plugin profile](../../../../plugin-ep-webgpu/test/ep_op_conformance_profile.json).
 - Acquire provider/capabilities **before** constructing `OpTester`. `GTEST_SKIP()`
   returns only from its function; helper skips after construction can leave an
-  unrun tester that traps in Debug. Disable CPU fallback for WebGPU regressions.
+  unrun tester that traps in Debug. Disable CPU fallback for isolated WebGPU
+  regressions. For partition tests verify the expected EP for each relevant node.
 - Provider availability does not prove f16/subgroup-matrix support. Guard native
   probes/includes in plugin adapter builds and use supported capability APIs.
   Choose nonzero, distinguishable data exposing row/head/component/stride/order errors.
@@ -41,7 +48,7 @@ and needs error analysis.
   CI wiring unless the repository contract or changed behavior requires it.
 - Inspect current jobs' hardware/backend/workload; separate compilation,
   software adapters, and hardware runs. Vendor changes need that hardware's
-  results in the PR description or an explicit gap.
+  results or an explicit gap.
 - Check CI configuration against `ort-build`/`ort-test` and checkout instructions.
   CPU fallback or another branch's binary is not WebGPU evidence; build-only
   proves compilation.
@@ -54,13 +61,20 @@ and needs error analysis.
 
 ## Shader generation and cache keys
 
-For codegen/identity changes, assess nightly CI or author-provided evidence.
-Find the job via the validator or `ORT_WEBGPU_EP_SHADER_DUMP_FILE`: it should
-use a fresh dump from the reviewed build's affected provider tests and pass it
-on stdin, from the repository root, to
-`node .github/actions/webgpu-validate-shader-key/validate-shader-key.js`.
-Verify recorded exit codes and a nonempty dump exercising differing specializations;
-the dump contains each program's WGSL/key. Empty/unexercised validation proves nothing.
+For code generation or key changes, inspect [CI](../../../../.github/workflows/webgpu_shader_validation.yml)
+or author evidence for the reviewed revision. Check which variants actually ran.
+
+- **Cache reuse.** Look for [`ORT_WEBGPU_EP_VALIDATE_SHADER_CACHE=1`](../../../../docs/debugging/webgpu_shader_cache.md)
+  before the first session and both variants in one `ProgramManager` lifetime.
+  This compares regenerated WGSL, pipeline overrides, bindings and host uniform
+  layouts on pending and completed hits. It is independent of `validationMode`.
+  Replay alone does not regenerate shaders. Check numerical results separately.
+- **Separate builds.** A fresh `ORT_WEBGPU_EP_SHADER_DUMP_FILE` from affected
+  provider tests goes to `node .github/actions/webgpu-validate-shader-key/validate-shader-key.js`
+  on stdin from the repository root. Verify exit status and nonempty records.
+  It compares WGSL for the same configuration and key across builds, including
+  independent contexts. It misses cache hits and override-only or layout-only
+  differences. A clean dump cannot rule out a collision.
 
 For WebGPU errors, evidence should use `validationMode`
 (`ep.webgpuexecutionprovider.validationMode`) set to `full`; inspect effective
@@ -73,6 +87,10 @@ changes need results from `python tools/python/wgsl_template/test/run_tests.py`.
   warmup/repetitions/method (`docs/PR_Guidelines.md`). Separate initialization/
   prepack/compile, steady runs, and replay; control partitions, CPU fallback,
   transfers, and cold/warm caches.
+- For GPU-resident I/O binding, identify what waits for the owning queue to
+  finish. Trace `SynchronizeOutputs` through the provider's `Sync` implementation.
+  A successful no-op can measure submission alone. Report readback costs and
+  GPU timestamps separately. Disable shader-cache diagnostics for timing.
 - Tie regression concerns to per-run compilation, readback/copies, lost
   vectorization, padded waves, or retained memory. Less theoretical work does
   not prove lower latency.
