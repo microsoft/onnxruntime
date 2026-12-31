@@ -394,26 +394,25 @@ static int64_t GetConstantFoldingMaxOutputSize(const ConfigOptions& config_optio
 }
 
 Status ConstantFolding::ApplyImpl(Graph& graph, bool& modified, int graph_level, const logging::Logger& logger) const {
-  InlinedHashSet<std::string_view> empty_dirty_outer_args;
-  return ApplyImplInternal(graph, modified, graph_level, logger, empty_dirty_outer_args);
+  return ApplyImplInternal(graph, modified, graph_level, logger, {});
 }
 
 Status ConstantFolding::ApplyImplInternal(Graph& graph,
                                           bool& modified,
                                           int graph_level,
                                           const logging::Logger& logger,
-                                          const InlinedHashSet<std::string_view>& dirty_outer_arg_names) const {
+                                          const InlinedHashSet<const NodeArg*>& dirty_outer_args) const {
   // Track folded constants, updated shapes and restored shape values to limit downstream
   // re-inference. Inlining an If requires full re-inference because it introduces nodes
   // and edges outside the original topological order.
   bool force_update_all_shapes = false;
   InlinedHashSet<const NodeArg*> updated_node_args;
-  // Seed the dirty cone with any outer-scope values that were folded or re-inferred in an
-  // enclosing graph before descending into this subgraph, so branch nodes consuming those
-  // captured values still run UpdateShapeInference in the same pass.
-  for (std::string_view outer_name : dirty_outer_arg_names) {
-    if (const NodeArg* local_arg = graph.GetNodeArg(std::string(outer_name));
-        local_arg != nullptr && local_arg->Exists()) {
+  // Captures have their own NodeArgs. Merge the enclosing graph's latest shape as Resolve
+  // would, so Shape can fold a captured runtime tensor before the next Resolve.
+  for (const NodeArg* outer_arg : dirty_outer_args) {
+    if (NodeArg* local_arg = graph.GetNodeArg(outer_arg->Name()); local_arg != nullptr && local_arg->Exists()) {
+      ORT_RETURN_IF_ERROR(local_arg->UpdateTypeAndShape(*outer_arg, /*strict=*/true, /*override_types=*/false,
+                                                        graph.GetLogger()));
       updated_node_args.insert(local_arg);
     }
   }
@@ -443,16 +442,15 @@ Status ConstantFolding::ApplyImplInternal(Graph& graph,
       }
 
       bool subgraph_modified = false;
-      bool has_dirty_implicit_input = false;
-      InlinedHashSet<std::string_view> child_dirty_outer_args;
+      InlinedHashSet<const NodeArg*> child_dirty_outer_args;
       for (const NodeArg* implicit_input_def : node->ImplicitInputDefs()) {
         if (implicit_input_def == nullptr || !implicit_input_def->Exists()) {
           continue;
         }
+        // A nested capture with no local NodeArg refers directly to its ancestor's NodeArg.
         if (force_update_all_shapes || updated_node_args.count(implicit_input_def) != 0 ||
-            dirty_outer_arg_names.count(implicit_input_def->Name()) != 0) {
-          has_dirty_implicit_input = true;
-          child_dirty_outer_args.insert(implicit_input_def->Name());
+            dirty_outer_args.count(implicit_input_def) != 0) {
+          child_dirty_outer_args.insert(implicit_input_def);
         }
       }
       const int subgraph_level = graph_level + 1;
@@ -476,7 +474,7 @@ Status ConstantFolding::ApplyImplInternal(Graph& graph,
       // UpdateShapeInference does not handle control flow. Propagate changes through
       // unfolded nodes so their downstream consumers still get re-inferred.
       if (!force_update_all_shapes) {
-        bool subgraph_node_dirty = subgraph_modified || has_dirty_implicit_input;
+        bool subgraph_node_dirty = subgraph_modified || !child_dirty_outer_args.empty();
         if (!subgraph_node_dirty && !updated_node_args.empty()) {
           for (const NodeArg* input_def : node->InputDefs()) {
             if (input_def != nullptr && input_def->Exists() && updated_node_args.count(input_def) != 0) {

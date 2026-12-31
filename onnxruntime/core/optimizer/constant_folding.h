@@ -52,7 +52,7 @@ class ConstantFolding : public GraphTransformer {
                            bool& modified,
                            int graph_level,
                            const logging::Logger& logger,
-                           const InlinedHashSet<std::string_view>& dirty_outer_arg_names) const;
+                           const InlinedHashSet<const NodeArg*>& dirty_outer_args) const;
 
   bool skip_dequantize_linear_;
   const ConfigOptions& config_options_;

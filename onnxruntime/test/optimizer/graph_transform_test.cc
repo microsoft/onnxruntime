@@ -558,6 +558,66 @@ TEST_F(GraphTransformationTests, ConstantFoldingSkipsUnreachableIfBranchWithFold
   EXPECT_THAT(result.DataAsSpan<float>(), ::testing::ElementsAre(3.f, 2.f, 1.f, 0.f, 4.f, 5.f));
 }
 
+TEST_F(GraphTransformationTests, ConstantFoldingRefreshesCapturedRuntimeShapeInOneStep) {
+  // R remains a runtime tensor. Only folding the parent Add makes its dimensions concrete.
+  const char* code = R"(
+    <ir_version: 11, opset_import: ["" : 23]>
+    captured_shape (float[6] X, bool cond) => (int64[2] Y) {
+      a = Constant <value = int64[2] {2, 0}> ()
+      b = Constant <value = int64[2] {0, 3}> ()
+      target = Add (a, b)
+      R = Reshape (X, target)
+      Y = If (cond) <
+        then_branch = then_graph () => (int64[2] then_shape) {
+          then_shape = Shape (R)
+        },
+        else_branch = else_graph () => (int64[2] else_shape) {
+          else_shape = Shape (R)
+        }
+      >
+    }
+  )";
+  OnnxParser parser(code);
+  ModelProto proto;
+  const auto status = parser.Parse(proto);
+  ASSERT_TRUE(status.IsOK()) << status.ErrorMessage();
+  ASSERT_TRUE(parser.EndOfInput());
+  std::shared_ptr<Model> model;
+  ASSERT_STATUS_OK(Model::Load(std::move(proto), model, nullptr, *logger_));
+  Graph& graph = model->MainGraph();
+
+  // If initial resolution already made R concrete, Shape could fold without a capture update.
+  const Node* dynamic_if = graph.GetProducerNode("Y");
+  ASSERT_NE(dynamic_if, nullptr);
+  for (const auto& [name, branch] : dynamic_if->GetAttributeNameToSubgraphMap()) {
+    const NodeArg* capture = branch->GetNodeArg("R");
+    ASSERT_NE(capture, nullptr) << name;
+    ASSERT_FALSE(optimizer_utils::IsShapeKnownOnAllDims(*capture, 2)) << name;
+  }
+
+  const ConfigOptions config_options;
+  CPUExecutionProvider cpu_ep(CPUExecutionProviderInfo{});
+  GraphTransformerManager mgr{1};
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<ConstantFolding>(cpu_ep, /*skip_dequantize_linear=*/false, config_options),
+      TransformerLevel::Level1));
+  ASSERT_STATUS_OK(mgr.ApplyTransformers(graph, TransformerLevel::Level1, *logger_));
+
+  const Node* if_node = graph.GetProducerNode("Y");
+  ASSERT_NE(if_node, nullptr);
+  ASSERT_EQ(if_node->OpType(), "If");
+  const auto& branches = if_node->GetAttributeNameToSubgraphMap();
+  ASSERT_EQ(branches.size(), 2u);
+  for (const auto& [name, branch] : branches) {
+    SCOPED_TRACE(name);
+    EXPECT_EQ(branch->NumberOfNodes(), 0);
+    const TensorProto* folded = nullptr;
+    ASSERT_TRUE(branch->GetInitializedTensor(branch->GetOutputs().front()->Name(), folded));
+    Initializer result{*branch, *folded, branch->ModelPath()};
+    EXPECT_THAT(result.DataAsSpan<int64_t>(), ::testing::ElementsAre(2, 3));
+  }
+}
+
 TEST_F(GraphTransformationTests, ConstantFoldingRestoresSiblingShapeValuesInOneStep) {
   Model model("sibling_shape_values", false, ModelMetaData(), PathString(),
               IOnnxRuntimeOpSchemaRegistryList(), {{kOnnxDomain, 23}}, {}, *logger_);
