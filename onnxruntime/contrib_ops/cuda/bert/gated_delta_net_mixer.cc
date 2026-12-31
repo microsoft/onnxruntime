@@ -15,6 +15,7 @@
 #include "contrib_ops/cuda/bert/gated_delta_net_impl.h"
 #include "contrib_ops/cuda/bert/gated_delta_net_mixer_impl.h"
 #include "contrib_ops/cuda/bert/linear_attention_gates_impl.h"
+#include "contrib_ops/cuda/bert/tree_parent_ids_cuda_helper.h"
 #include "contrib_ops/cuda/cuda_session_options.h"
 #include "core/platform/env_var_utils.h"
 #include "core/providers/cuda/cuda_common.h"
@@ -35,7 +36,7 @@ namespace {
 constexpr std::array kInputNames{
     "projected", "z", "decay", "beta", "conv_weight", "conv_bias", "past_conv_state", "past_recurrent_state", "a_log",
     "dt_bias", "norm_weight", "capture_count", "pending_conv_state_update", "pending_recurrent_state_update",
-    "pending_count"};
+    "pending_count", "tree_parent_ids"};
 constexpr std::array kOutputNames{"output", "present_conv_state", "present_recurrent_state", "conv_state_update",
                                   "recurrent_state_update"};
 constexpr size_t kPastConvState = 6;
@@ -183,6 +184,7 @@ Status GatedDeltaNetMixer<T>::ComputeInternal(OpKernelContext* context) const {
   const Tensor* pending_conv = optional_input(12);
   const Tensor* pending_state = optional_input(13);
   const Tensor* pending_count = optional_input(14);
+  const Tensor* tree_parent_ids = optional_input(15);
 
   ORT_RETURN_IF_NOT((state_update_capacity_ > 0) == (capture_count != nullptr),
                     "capture_count must be present exactly when state_update_capacity is positive");
@@ -265,6 +267,19 @@ Status GatedDeltaNetMixer<T>::ComputeInternal(OpKernelContext* context) const {
     ORT_RETURN_IF_NOT(pending_count->Shape() == TensorShape({batch}), "pending_count must be [batch]");
   }
 
+  // As in GatedDeltaNet: requests of more than 32 tokens and steps whose requests are all linear run as without trees.
+  if (tree_parent_ids != nullptr && seq_len > tree_verify::kMaxTreeTokensPerSeq) tree_parent_ids = nullptr;
+  if (tree_parent_ids != nullptr) {
+    const int64_t tokens = static_cast<int64_t>(batch) * seq_len;
+    ORT_RETURN_IF_NOT(tree_parent_ids->Shape() == TensorShape({tokens}),
+                      "tree_parent_ids must be [batch * sequence_length]");
+    bool has_tree_rows = true;
+    ORT_RETURN_IF_ERROR(ValidateTreeParentIdsCuda(Stream(context), "GatedDeltaNetMixer",
+                                                  tree_parent_ids->Data<int32_t>(), nullptr, batch, tokens, seq_len,
+                                                  &has_tree_rows));
+    if (!has_tree_rows) tree_parent_ids = nullptr;
+  }
+
   // A batch-1 verify window only needs the rows the MoE offload computes, as in GatedDeltaNet (see
   // core/providers/cuda/decode_active_rows.h).
   static const bool use_active_rows = ParseEnvironmentVariableWithDefault<int>("ORT_GDN_ACTIVE_ROWS", 1) != 0;
@@ -293,6 +308,7 @@ Status GatedDeltaNetMixer<T>::ComputeInternal(OpKernelContext* context) const {
   layout.decay_stride = decay_width;
   layout.beta_stride = beta != nullptr ? num_heads_v : decay_width;
   layout.active_rows = active_rows;
+  layout.tree_parent_ids = tree_parent_ids != nullptr ? tree_parent_ids->Data<int32_t>() : nullptr;
 
   Tensor* output = context->Output(0, TensorShape({batch, seq_len, value_width}));
   Tensor* present_conv = context->Output(1, past_conv->Shape());
@@ -366,6 +382,7 @@ Status GatedDeltaNetMixer<T>::ComputeInternal(OpKernelContext* context) const {
     p.dt_bias = dt_bias->Data<float>();
     p.norm_weight = reinterpret_cast<const CudaT*>(norm_weight->Data<T>());
     p.active_rows = active_rows;
+    p.tree_parent_ids = layout.tree_parent_ids;
     p.output = reinterpret_cast<CudaT*>(output->MutableData<T>());
     p.projected_stride = projected_width;
     p.z_stride = layout.z_stride;
@@ -413,6 +430,8 @@ Status GatedDeltaNetMixer<T>::ComputeUnfused(OpKernelContext* context, const Lay
   const int64_t value_width = layout.value_width;
   const int64_t conv_channels = layout.conv_channels;
   const int64_t tokens = static_cast<int64_t>(batch) * seq_len;
+  // The tree kernels compute every row; the rows after the active ones are never committed.
+  const int64_t* active_rows = layout.tree_parent_ids != nullptr ? nullptr : layout.active_rows;
   ORT_RETURN_IF_NOT(layout.projected_width <= std::numeric_limits<int>::max(), "projected width must fit in int32");
 
   Tensor* output = context->Output(0, TensorShape({batch, seq_len, value_width}));
@@ -435,8 +454,8 @@ Status GatedDeltaNetMixer<T>::ComputeUnfused(OpKernelContext* context, const Lay
                                              compute_stream);
     ORT_RETURN_IF_ERROR(mixer::LaunchFoldConvHistory<CudaT>(
         conv_history, reinterpret_cast<const CudaT*>(pending_conv->Data<T>()), pending_count->Data<int32_t>(),
-        folded_history.get(), batch, static_cast<int>(conv_channels), layout.state_length, state_update_capacity_,
-        stream));
+        layout.tree_parent_ids, folded_history.get(), batch, seq_len, static_cast<int>(conv_channels),
+        layout.state_length, state_update_capacity_, stream));
     conv_history = folded_history.get();
   }
 
@@ -451,13 +470,14 @@ Status GatedDeltaNetMixer<T>::ComputeUnfused(OpKernelContext* context, const Lay
       layout.kernel_size, /*dilation=*/1, static_cast<int>(layout.projected_width), /*channel_offset=*/0,
       layout.state_length, /*state_channels_last=*/false, /*apply_silu=*/true,
       conv_update != nullptr ? reinterpret_cast<CudaT*>(conv_update->MutableData<T>()) : nullptr,
-      state_update_capacity_, layout.active_rows));
+      state_update_capacity_, active_rows, layout.tree_parent_ids));
 
   // Without both state updates the caller could not commit the tokens later, so the states advance as usual.
   const bool defers = pending_count != nullptr && conv_update != nullptr && capsule != nullptr;
-  if (defers) {
+  if (defers || layout.tree_parent_ids != nullptr) {
     ORT_RETURN_IF_ERROR(mixer::LaunchKeepDeferredConvHistory<CudaT>(
-        conv_history, pending_count->Data<int32_t>(), capture_count->Data<int32_t>(), layout.active_rows,
+        conv_history, defers ? pending_count->Data<int32_t>() : nullptr,
+        defers ? capture_count->Data<int32_t>() : nullptr, active_rows, layout.tree_parent_ids,
         reinterpret_cast<CudaT*>(present_conv->MutableData<T>()), batch, seq_len, static_cast<int>(conv_channels),
         layout.state_length, state_update_capacity_, stream));
   }
@@ -491,6 +511,7 @@ Status GatedDeltaNetMixer<T>::ComputeUnfused(OpKernelContext* context, const Lay
   desc.chunk_size = 64;
   desc.state_update_capacity = state_update_capacity_;
   desc.state_update_active = state_update_capacity_ > 0;
+  desc.tree_verify = layout.tree_parent_ids != nullptr;
   desc.update_rule = gdn::UpdateRule::kGatedDelta;
   desc.gate_activation = gdn::GateActivation::kSoftplusDecay;
   desc.beta_activation = gdn::BetaActivation::kSigmoid;
@@ -535,6 +556,8 @@ Status GatedDeltaNetMixer<T>::ComputeUnfused(OpKernelContext* context, const Lay
                     plan.reject_reason ? plan.reject_reason : "unknown", ")");
   ORT_RETURN_IF_NOT(plan.engine != gdn::Engine::kCudnn,
                     "GatedDeltaNetMixer: the cuDNN engine is reserved and not implemented");
+  ORT_RETURN_IF(desc.tree_verify && !plan.warp_specialized,
+                "GatedDeltaNetMixer: tree_parent_ids requires head_size_qk in {64, 128, 256}");
   if (plan.engine == gdn::Engine::kRecurrent && !plan.warp_specialized) {
     const size_t smem = gdn::RecurrentSmemBytes(head_size_qk, head_size_v);
     ORT_RETURN_IF_NOT(smem <= prop.sharedMemPerBlockOptin, "GatedDeltaNetMixer: the recurrent engine needs ", smem,
@@ -543,9 +566,9 @@ Status GatedDeltaNetMixer<T>::ComputeUnfused(OpKernelContext* context, const Lay
 
   const size_t key_row_bytes = static_cast<size_t>(key_width) * sizeof(T);
   const size_t value_row_bytes = static_cast<size_t>(value_width) * sizeof(T);
-  const bool direct_packed_decode =
-      plan.engine == gdn::Engine::kRecurrent && plan.warp_specialized && tokens <= 8LL * batch;
-  if (layout.active_rows != nullptr && !direct_packed_decode) {
+  const bool direct_packed_decode = plan.engine == gdn::Engine::kRecurrent && plan.warp_specialized &&
+                                    (tokens <= 8LL * batch || desc.tree_verify);
+  if (active_rows != nullptr && !direct_packed_decode) {
     return ORT_MAKE_STATUS(
         ONNXRUNTIME, NOT_IMPLEMENTED,
         "GatedDeltaNetMixer: ep.cuda.decode_active_rows_ptr capture is unsupported for fallback geometries "
@@ -600,7 +623,8 @@ Status GatedDeltaNetMixer<T>::ComputeUnfused(OpKernelContext* context, const Lay
   pack.output = core.get();
   pack.final_state = present_state->MutableData<float>();
   pack.state_update = capsule != nullptr ? capsule->MutableData<float>() : nullptr;
-  pack.active_rows = layout.active_rows;
+  pack.active_rows = active_rows;
+  pack.tree_parent_ids = layout.tree_parent_ids;
   if (pending_count != nullptr) {
     pack.pending_state_update = pending_state->Data<float>();
     pack.pending_count = pending_count->Data<int32_t>();

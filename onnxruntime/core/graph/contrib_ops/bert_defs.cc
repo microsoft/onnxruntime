@@ -6992,6 +6992,12 @@ the pending ones of the next call, without a separate replay of the states. Othe
 negative pending_count, get the states after their last token, and a negative pending_count applies nothing. With an
 active row count (ep.cuda.decode_active_rows_ptr) the tokens of a request are its active ones.
 
+Speculative trees. With tree_parent_ids, which CausalConvWithState and GatedDeltaNet of the composition get as well, a
+row continues the path of its ancestors instead of the row before it. present_conv_state and the state updates keep the
+row order, and present_recurrent_state is the state after the path of the last row. The caller commits an accepted path
+by moving its rows of the state updates to the front, in path order, and then replaying them or passing them as the
+pending ones of the next call. A request can both be a tree and be deferred.
+
 past_conv_state and present_conv_state may be the same buffer, and so may past_recurrent_state and
 present_recurrent_state. No other input may share memory with an output.
 
@@ -7071,6 +7077,13 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "Number of leading pending rows to apply to the past states of each request, shape (batch_size). At "
                "most state_update_capacity are applied. A negative count turns deferral off for the request.",
                "TI", OpSchema::Optional)
+        .Input(15, "tree_parent_ids",
+               "Speculative-tree parents of the rows, shape (batch_size * sequence_length), with the contract of "
+               "GatedDeltaNet's input: -2 in every row of a linear request, otherwise -1 <= tree_parent_ids[t] < t for "
+               "local index t, where -1 marks a row that follows the past states. Ignored when sequence_length exceeds "
+               "32. An eager run rejects a malformed tree. A replayed CUDA graph gives it NaN outputs, keeps its past "
+               "states and captures no transitions.",
+               "TI", OpSchema::Optional)
         .Output(0, "output",
                 "Normalized and gated recurrence output, shape (batch_size, sequence_length, num_heads_v * head_size_v).",
                 "T")
@@ -7091,7 +7104,7 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .TypeConstraint("TS", {"tensor(float)"}, "The recurrent state, its updates and the gate parameters are float.")
         .TypeConstraint("TG", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
                         "Decay and beta are float or the element type of projected. Gate arithmetic is float.")
-        .TypeConstraint("TI", {"tensor(int32)"}, "Constrain capture_count and pending_count to int32.")
+        .TypeConstraint("TI", {"tensor(int32)"}, "Constrain the counts and tree_parent_ids to int32.")
         .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
           propagateElemTypeFromInputToOutput(ctx, 0, 0);
           propagateElemTypeFromInputToOutput(ctx, 0, 1);
