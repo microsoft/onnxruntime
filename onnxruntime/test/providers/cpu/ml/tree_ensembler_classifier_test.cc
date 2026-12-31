@@ -449,6 +449,30 @@ TEST(MLOpTest, TreeEnsembleClassifierBinaryLogisticAllPositiveWeights) {
   }
 }
 
+TEST(MLOpTest, TreeEnsembleClassifierBinaryLogisticZeroWeight) {
+  OpTester test("TreeEnsembleClassifier", 1, onnxruntime::kMLDomain);
+  test.AddAttribute("nodes_treeids", std::vector<int64_t>{0});
+  test.AddAttribute("nodes_nodeids", std::vector<int64_t>{0});
+  test.AddAttribute("nodes_featureids", std::vector<int64_t>{0});
+  test.AddAttribute("nodes_values", std::vector<float>{0.0f});
+  test.AddAttribute("nodes_modes", std::vector<std::string>{"LEAF"});
+  test.AddAttribute("nodes_truenodeids", std::vector<int64_t>{-1});
+  test.AddAttribute("nodes_falsenodeids", std::vector<int64_t>{-1});
+  test.AddAttribute("class_treeids", std::vector<int64_t>{0});
+  test.AddAttribute("class_nodeids", std::vector<int64_t>{0});
+  test.AddAttribute("class_ids", std::vector<int64_t>{0});
+  test.AddAttribute("class_weights", std::vector<float>{0.0f});
+  test.AddAttribute("classlabels_int64s", std::vector<int64_t>{0, 1});
+  test.AddAttribute("base_values", std::vector<float>{0.4054651f});
+  test.AddAttribute("post_transform", "LOGISTIC");
+
+  // The raw score is below 0.5, but sigmoid(log(1.5)) is 0.6.
+  test.AddInput<float>("X", {1, 1}, {0.0f});
+  test.AddOutput<int64_t>("Y", {1}, {1});
+  test.AddOutput<float>("Z", {1, 2}, {0.4f, 0.6f});
+  test.Run();
+}
+
 TEST(MLOpTest, TreeEnsembleClassifierMismatchedClassArrays) {
   OpTester test("TreeEnsembleClassifier", 1, onnxruntime::kMLDomain);
 

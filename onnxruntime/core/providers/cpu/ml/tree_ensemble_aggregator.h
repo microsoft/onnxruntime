@@ -532,7 +532,9 @@ class TreeAggregatorClassifier : public TreeAggregatorSum<InputType, ThresholdTy
     ThresholdType pos_weight = has_score1 ? score1 : (has_score0 ? score0 : 0);  // only 1 class
     if (binary_case_) {
       if (weights_are_all_positive_) {
-        if (pos_weight > 0.5) {
+        // LOGISTIC scores are log-odds, so a score of 0 corresponds to a probability of 0.5.
+        const auto threshold = this->post_transform_ == POST_EVAL_TRANSFORM::LOGISTIC ? 0.0 : 0.5;
+        if (pos_weight > threshold) {
           write_additional_scores = 0;
           return class_labels_[1];  // positive label
         } else {
