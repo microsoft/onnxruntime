@@ -247,6 +247,7 @@ struct PrepareShared {
   float lower[kG][kCK * kCK];
   float inv[kG][kCK * kCK];
   float sumsq[kPrepThreads / 32][kCK];
+  bool prefix_inaccurate[kG];
 };
 
 template <int kDV>
@@ -359,16 +360,39 @@ __global__ void __launch_bounds__(kPrepThreads, 2) GatedDeltaNetReg16PrepareKern
                  : 1.0f;
     }
     sm.beta[j][i] = bval;
+    const float step = g;
 #pragma unroll
     for (int o = 1; o < kCK; o <<= 1) {
       const float prev = __shfl_up_sync(mask, g, o, kCK);
       if (i >= o) g += prev;
     }
+    const float prev_prefix = __shfl_up_sync(mask, g, 1, kCK);
+    // Detect non-finite prefixes and steps whose contribution was lost in FP32 (e.g. weak decays after a reset).
+    const bool bad = !isfinite(g) || (i > 0 && fabsf((g - prev_prefix) - step) > 1e-5f);
+    const uint32_t head_mask = lane < kCK ? ((1u << kCK) - 1u) : (((1u << kCK) - 1u) << kCK);
+    const bool head_bad = (__ballot_sync(mask, bad) & head_mask) != 0;
+    const bool any_in_warp = __any_sync(mask, bad);
+    if (i == 0) sm.prefix_inaccurate[j] = head_bad;
     sm.prefix[j][i] = g;
     const float first = __shfl_sync(mask, g, 0, kCK);
     sm.control[j].prefix[i] = FastEx2((g - first) * kLog2E);
     const float last = __shfl_sync(mask, g, kCK - 1, kCK);
     sm.control[j].suffix[i] = FastEx2((last - g) * kLog2E);
+    if (any_in_warp) {
+      float rel_prefix = 0.0f;
+      float rel_suffix = 0.0f;
+#pragma unroll
+      for (int u = 0; u < kCK; ++u) {
+        const float su = __shfl_sync(mask, step, u, kCK);
+        if (u >= 1 && u <= i) rel_prefix += su;
+        if (u > i) rel_suffix += su;
+      }
+      if (head_bad) {
+        sm.control[j].prefix[i] = FastEx2(rel_prefix * kLog2E);
+        sm.control[j].suffix[i] = FastEx2(rel_suffix * kLog2E);
+        sm.prefix[j][i] = step;
+      }
+    }
     if (i < 4) sm.control[j].head[i] = i == 0 ? FastEx2(first * kLog2E) : 0.0f;
   }
   __syncthreads();
@@ -406,7 +430,16 @@ __global__ void __launch_bounds__(kPrepThreads, 2) GatedDeltaNetReg16PrepareKern
     const int j = e / (kCK * kCK);
     const int r = (e / kCK) % kCK;
     const int c = e % kCK;
-    const float decay = r >= c ? FastEx2((sm.prefix[j][r] - sm.prefix[j][c]) * kLog2E) : 0.0f;
+    float decay = 0.0f;
+    if (r >= c) {
+      if (sm.prefix_inaccurate[j]) {
+        float sum = 0.0f;
+        for (int u = c + 1; u <= r; ++u) sum += sm.prefix[j][u];
+        decay = FastEx2(sum * kLog2E);
+      } else {
+        decay = FastEx2((sm.prefix[j][r] - sm.prefix[j][c]) * kLog2E);
+      }
+    }
     const float kk = r >= c ? sm.gram[0][r * kCK + c] * decay : 0.0f;
     sm.lower[j][r * kCK + c] = r > c ? sm.beta[j][r] * kk : 0.0f;
     sm.control[j].mqk[FragmentIndex(r, c)] = r >= c ? sm.gram[1][r * kCK + c] * decay : 0.0f;

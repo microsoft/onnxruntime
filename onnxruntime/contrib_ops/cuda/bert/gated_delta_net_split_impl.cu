@@ -134,7 +134,8 @@ struct PrepTile {
 // ---------------------------------------------------------------------------
 template <typename T, typename MT, bool kExactFp32Uv, int DK, int DV, int BT>
 __device__ __forceinline__ void RunPrepareStep(
-    char* smem_raw, const KernelParams& p, int len, bool needs_retrieval, MT* out, float* uv_out,
+    char* smem_raw, const VariantPack<T>& pack, const KernelParams& p, int64_t tok_base,
+    int chunk0, int len, int hv, bool needs_decay, bool needs_retrieval, MT* out, float* uv_out,
     float* decay_out, bool negate_decay, int tid, int warp_id, int lane) {
   using L = SplitLd<DK, DV, BT, 64>;
   using Tile = PrepTile<DK, DV, BT>;
@@ -183,8 +184,10 @@ __device__ __forceinline__ void RunPrepareStep(
   }
   __syncthreads();
 
-  InclusiveScanBT<BT>(s.gc, tid);
-  __syncthreads();
+  const bool any_prefix_inaccurate = InclusiveScanBT<BT>(s.gc, tid);
+  auto relative_decay = [&](int from_t, int to_t) -> float {
+    return LoadChunkRelativeDecay(pack, p, tok_base, chunk0, len, hv, needs_decay, from_t, to_t);
+  };
   const float g_total = s.gc[BT - 1];
 
   // M and its exact inverse.
@@ -194,7 +197,8 @@ __device__ __forceinline__ void RunPrepareStep(
   for (int idx = tid; idx < BT * BT; idx += kChunkedThreads) {
     const int t = idx / BT, sc = idx % BT;
     const float m = (sc < t && needs_retrieval)
-                        ? s.beta[t] * s.t_f[t * L::kF1 + sc] * __expf(s.gc[t] - s.gc[sc])
+                        ? s.beta[t] * s.t_f[t * L::kF1 + sc] *
+                              (any_prefix_inaccurate ? relative_decay(sc, t) : __expf(s.gc[t] - s.gc[sc]))
                         : 0.0f;
     s.m_h[t * L::kMh + sc] = FloatToElem<MT>(m);
   }
@@ -238,7 +242,9 @@ __device__ __forceinline__ void RunPrepareStep(
   // row scaling W needs.
   for (int idx = tid; idx < BT * DK; idx += kChunkedThreads) {
     const int t = idx / DK, d = idx % DK;
-    kd_out[idx] = ScaleElem(s.k_h[t * L::kKh + d], __expf(g_total - s.gc[t]));
+    const float sk = any_prefix_inaccurate ? (t < len ? relative_decay(t, len - 1) : 0.0f)
+                                           : __expf(g_total - s.gc[t]);
+    kd_out[idx] = ScaleElem(s.k_h[t * L::kKh + d], sk);
     qg_out[idx] = ScaleElem(s.q_h[t * L::kKh + d], __expf(s.gc[t]));
   }
   __syncthreads();
@@ -250,7 +256,10 @@ __device__ __forceinline__ void RunPrepareStep(
   for (int idx = tid; idx < BT * BT; idx += kChunkedThreads) {
     const int t = idx / BT, sc = idx % BT;
     p_out[idx] = FloatToElem<MT>(
-        (sc <= t && t < len) ? s.t_f[t * L::kF1 + sc] * __expf(s.gc[t] - s.gc[sc]) : 0.0f);
+        (sc <= t && t < len)
+            ? s.t_f[t * L::kF1 + sc] *
+                  (any_prefix_inaccurate ? relative_decay(sc, t) : __expf(s.gc[t] - s.gc[sc]))
+            : 0.0f);
   }
   for (int idx = tid; idx < BT * DK; idx += kChunkedThreads) {
     const int t = idx / DK, d = idx % DK;
@@ -274,10 +283,12 @@ __device__ __forceinline__ void RunPrepareStep(
 
 template <typename T, int DK, int DV, int BT>
 __device__ __noinline__ void RunPrepareStepExactBf16Fallback(
-    char* smem_raw, const KernelParams& p, int len, bool needs_retrieval, T* out, float* uv_out,
+    char* smem_raw, const VariantPack<T>& pack, const KernelParams& p, int64_t tok_base,
+    int chunk0, int len, int hv, bool needs_decay, bool needs_retrieval, T* out, float* uv_out,
     float* decay_out, bool negate_decay, int tid, int warp_id, int lane) {
   RunPrepareStep<T, T, /*kExactFp32Uv=*/true, DK, DV, BT>(
-      smem_raw, p, len, needs_retrieval, out, uv_out, decay_out, negate_decay, tid, warp_id, lane);
+      smem_raw, pack, p, tok_base, chunk0, len, hv, needs_decay, needs_retrieval, out, uv_out,
+      decay_out, negate_decay, tid, warp_id, lane);
 }
 
 template <typename T, int DK, int DV, int BT,
@@ -399,30 +410,31 @@ __global__ __launch_bounds__(kChunkedThreads) void GatedDeltaNetPrepareKernel(
     if constexpr (kBf16Prec == Bf16Precision::kBf16) {
       __syncthreads();
       RunPrepareStep<T, T, /*kExactFp32Uv=*/false, DK, DV, BT>(
-          smem_raw, p, len, needs_retrieval, out, uv_out, decay_out, /*negate_decay=*/false, tid,
-          warp_id, lane);
+          smem_raw, pack, p, tok_base, chunk0, len, hv, needs_decay, needs_retrieval, out, uv_out,
+          decay_out, /*negate_decay=*/false, tid, warp_id, lane);
     } else if constexpr (kBf16Prec == Bf16Precision::kFp16) {
       const bool out_of_fp16 = __syncthreads_or(thread_out_of_fp16) != 0;
       if (!out_of_fp16) {
         RunPrepareStep<T, __half, /*kExactFp32Uv=*/false, DK, DV, BT>(
-            smem_raw, p, len, needs_retrieval, reinterpret_cast<__half*>(out), uv_out, decay_out,
-            /*negate_decay=*/false, tid, warp_id, lane);
+            smem_raw, pack, p, tok_base, chunk0, len, hv, needs_decay, needs_retrieval,
+            reinterpret_cast<__half*>(out), uv_out, decay_out, /*negate_decay=*/false, tid, warp_id,
+            lane);
       } else {
         RunPrepareStepExactBf16Fallback<T, DK, DV, BT>(
-            smem_raw, p, len, needs_retrieval, out, uv_out, decay_out, /*negate_decay=*/true, tid,
-            warp_id, lane);
+            smem_raw, pack, p, tok_base, chunk0, len, hv, needs_decay, needs_retrieval, out, uv_out,
+            decay_out, /*negate_decay=*/true, tid, warp_id, lane);
       }
     } else {
       __syncthreads();
       RunPrepareStep<T, T, /*kExactFp32Uv=*/true, DK, DV, BT>(
-          smem_raw, p, len, needs_retrieval, out, uv_out, decay_out, /*negate_decay=*/false, tid,
-          warp_id, lane);
+          smem_raw, pack, p, tok_base, chunk0, len, hv, needs_decay, needs_retrieval, out, uv_out,
+          decay_out, /*negate_decay=*/false, tid, warp_id, lane);
     }
   } else {
     __syncthreads();
     RunPrepareStep<T, T, /*kExactFp32Uv=*/false, DK, DV, BT>(
-        smem_raw, p, len, needs_retrieval, out, uv_out, decay_out, /*negate_decay=*/false, tid,
-        warp_id, lane);
+        smem_raw, pack, p, tok_base, chunk0, len, hv, needs_decay, needs_retrieval, out, uv_out,
+        decay_out, /*negate_decay=*/false, tid, warp_id, lane);
   }
 }
 
@@ -552,8 +564,10 @@ __device__ __noinline__ void RunScanStepExactBf16Fallback(
     }
     __syncthreads();
 
-    InclusiveScanBT<BT>(gc, tid);
-    __syncthreads();
+    const bool any_prefix_inaccurate = InclusiveScanBT<BT>(gc, tid);
+    auto relative_decay = [&](int from_t, int to_t) -> float {
+      return LoadChunkRelativeDecay(pack, p, tok_base, chunk0, len, hv, needs_decay, from_t, to_t);
+    };
     const float g_total = gc[BT - 1];
     decay_all = __expf(g_total);
 
@@ -566,7 +580,8 @@ __device__ __noinline__ void RunScanStepExactBf16Fallback(
     for (int idx = tid; idx < BT * BT; idx += kChunkedThreads) {
       const int t = idx / BT, sc = idx % BT;
       const float m = (sc < t && needs_retrieval)
-                          ? beta[t] * tf0[t * L::kF2 + sc] * __expf(gc[t] - gc[sc])
+                          ? beta[t] * tf0[t * L::kF2 + sc] *
+                                (any_prefix_inaccurate ? relative_decay(sc, t) : __expf(gc[t] - gc[sc]))
                           : 0.0f;
       m_h[t * L::kMh + sc] = FloatToElem<T>(m);
     }
@@ -623,11 +638,16 @@ __device__ __noinline__ void RunScanStepExactBf16Fallback(
     for (int idx = tid; idx < BT * BT; idx += kChunkedThreads) {
       const int t = idx / BT, sc = idx % BT;
       s.p_h[t * L::kMh + sc] = FloatToElem<T>(
-          (sc <= t && t < len) ? tf0[t * L::kF2 + sc] * __expf(gc[t] - gc[sc]) : 0.0f);
+          (sc <= t && t < len)
+              ? tf0[t * L::kF2 + sc] *
+                    (any_prefix_inaccurate ? relative_decay(sc, t) : __expf(gc[t] - gc[sc]))
+              : 0.0f);
     }
     for (int idx = tid; idx < BT * DK; idx += kChunkedThreads) {
       const int t = idx / DK, d = idx % DK;
-      s.kd_h[t * L::kKh + d] = ScaleElem(k_h[t * L::kKh + d], __expf(g_total - gc[t]));
+      const float sk = any_prefix_inaccurate ? (t < len ? relative_decay(t, len - 1) : 0.0f)
+                                             : __expf(g_total - gc[t]);
+      s.kd_h[t * L::kKh + d] = ScaleElem(k_h[t * L::kKh + d], sk);
     }
     __syncthreads();
   } else {

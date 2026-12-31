@@ -15,6 +15,7 @@
 #include <mutex>
 #include <unordered_set>
 
+#include "contrib_ops/cuda/bert/gated_delta_net_impl.h"
 #include "contrib_ops/cuda/bert/gated_delta_net_plan.h"
 #include "core/providers/cuda/cu_inc/common.cuh"
 #include "core/providers/cuda/cuda_common.h"
@@ -859,33 +860,67 @@ __device__ __forceinline__ void SmemGemmFp32StateDualUBf16(
   }
 }
 
+// Returns true when any prefix entry is non-finite or loses more than 1e-5 of its step in FP32.
+// Ends with __syncthreads_or, replacing the caller's barrier after the scan.
 template <int BT>
-__device__ __forceinline__ void InclusiveScanBT(float* x, int tid) {
+__device__ __forceinline__ bool InclusiveScanBT(float* x, int tid) {
   static_assert(BT == 32 || BT == 64, "chunk length must be 32 or 64");
-  if (tid >= 32) return;
-  if (BT == 32) {
-    float a = x[tid];
+  bool inaccurate = false;
+  if (tid < 32) {
+    if constexpr (BT == 32) {
+      const float step = x[tid];
+      float a = step;
 #pragma unroll
-    for (int off = 1; off < 32; off <<= 1) {
-      float ta = __shfl_up_sync(0xffffffff, a, off);
-      if (tid >= off) a += ta;
-    }
-    x[tid] = a;
-    return;
-  }
-  float a = x[tid], b = x[tid + 32];
+      for (int off = 1; off < 32; off <<= 1) {
+        float ta = __shfl_up_sync(0xffffffff, a, off);
+        if (tid >= off) a += ta;
+      }
+      const float prev_raw = __shfl_up_sync(0xffffffff, a, 1);
+      const float prev = tid > 0 ? prev_raw : 0.0f;
+      inaccurate = !isfinite(a) || (tid > 0 && fabsf((a - prev) - step) > 1e-5f);
+      x[tid] = a;
+    } else {
+      const float step_a = x[tid];
+      const float step_b = x[tid + 32];
+      float a = step_a, b = step_b;
 #pragma unroll
-  for (int off = 1; off < 32; off <<= 1) {
-    float ta = __shfl_up_sync(0xffffffff, a, off);
-    float tb = __shfl_up_sync(0xffffffff, b, off);
-    if (tid >= off) {
-      a += ta;
-      b += tb;
+      for (int off = 1; off < 32; off <<= 1) {
+        float ta = __shfl_up_sync(0xffffffff, a, off);
+        float tb = __shfl_up_sync(0xffffffff, b, off);
+        if (tid >= off) {
+          a += ta;
+          b += tb;
+        }
+      }
+      const float total = __shfl_sync(0xffffffff, a, 31);
+      b += total;
+      const float prev_a_raw = __shfl_up_sync(0xffffffff, a, 1);
+      const float prev_b_raw = __shfl_up_sync(0xffffffff, b, 1);
+      const float prev_a = tid > 0 ? prev_a_raw : 0.0f;
+      const float prev_b = tid > 0 ? prev_b_raw : total;
+      inaccurate = !isfinite(a) || !isfinite(b) ||
+                   (tid > 0 && fabsf((a - prev_a) - step_a) > 1e-5f) ||
+                   fabsf((b - prev_b) - step_b) > 1e-5f;
+      x[tid] = a;
+      x[tid + 32] = b;
     }
   }
-  const float total = __shfl_sync(0xffffffff, a, 31);
-  x[tid] = a;
-  x[tid + 32] = b + total;
+  return __syncthreads_or(inaccurate ? 1 : 0) != 0;
+}
+
+template <typename T>
+__device__ __forceinline__ float LoadChunkRelativeDecay(
+    const VariantPack<T>& pack, const KernelParams& p, int64_t tok_base, int chunk0,
+    int len, int hv, bool needs_decay, int from_t, int to_t) {
+  if (from_t >= to_t || !needs_decay) return 1.0f;
+  float sum = 0.0f;
+  const int limit = to_t < len ? to_t : len - 1;
+  for (int u = from_t + 1; u <= limit; ++u) {
+    const int64_t gi = (tok_base + chunk0 + u) * p.num_heads_v + hv;
+    sum += EffectiveDecay(LoadGate<T>(pack.decay, gi, pack.gates_in_input_type),
+                          pack.a_log, pack.dt_bias, hv, p.gate_activation, p.gate_lower_bound);
+  }
+  return __expf(sum);
 }
 
 // ti = (I + m)^-1 for the strictly lower BT x BT matrix in `m`. Exact.
