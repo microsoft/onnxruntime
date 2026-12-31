@@ -84,19 +84,6 @@ class TransformerMemcpyImpl {
   const ProviderTypeToProviderMap& providers_by_type_;
 };
 
-/** Helper that returns a pointer to the corresponding TensorProto for a name if it is an initializer.
-@param check_outer_scope If true and the graph is a subgraph, check parent graph/s for 'name' if not found in 'graph'.
-*/
-static const onnx::TensorProto* GetInitializer(const Graph& graph, const std::string& name, bool check_outer_scope) {
-  const onnx::TensorProto* initializer = nullptr;
-  if (graph.GetInitializedTensor(name, initializer)) {
-    return initializer;
-  } else if (check_outer_scope && graph.IsSubgraph()) {
-    return GetInitializer(*graph.ParentGraph(), name, check_outer_scope);
-  }
-  return initializer;
-}
-
 // very simple GraphTransformer that uses TransformerMemcpyImpl for each graph
 // and mainly provides the subgraph recursion functionality
 Status MemcpyTransformer::ApplyImpl(Graph& graph, bool& modified, int graph_level,
@@ -140,7 +127,7 @@ Status MemcpyTransformer::ApplyImpl(Graph& graph, bool& modified, int graph_leve
 
 Overview: The transformer transforms the input graph as follows:
 
-(1) For every initializer W that is referenced by both provider and non-provider nodes,
+(1) For every constant initializer W that is referenced by both provider and non-provider nodes,
 we create a duplicate initializer W2 and change all provider nodes to reference this
 duplicate copy.
 
@@ -151,8 +138,9 @@ are considered as non-provider references here.)
 
 (3 For every ml-value X that is computed by a non-provider node and referenced by
 a provider node, we introduce a new ml-value X2. We replace all references to X in
-provider nodes by X2, and introduce a copy from X to X2. (All graph inputs are
-considered to be non-provider here.)
+provider nodes by X2, and introduce a copy from X to X2. (All graph inputs,
+including the ones with a default value from an initializer, are considered to be
+non-provider here.)
 
 Note that every ml-value is computed at a unique point (either provider or non-provider),
 but it may be referenced and used at multiple points (by both provider and non-provider).
@@ -180,7 +168,7 @@ Status TransformerMemcpyImpl::ModifyGraph(const KernelRegistryManager& kernel_re
                              "Execution provider '", node_provider_type, "' assigned to node '",
                              node.Name(), "' is not registered.");
     }
-    // as we process the defs, collect all the initializers consumed at the current graph level
+    // as we process the defs, collect all the constant initializers consumed at the current graph level
     ProcessDefs(node, kernel_registries, initializers_consumed, logger);
   }
 
@@ -197,10 +185,12 @@ Status TransformerMemcpyImpl::ModifyGraph(const KernelRegistryManager& kernel_re
   for (auto arg : non_provider_output_defs_)
     BuildDefsMapping(arg, kernel_registries, logger);
 
-  for (auto arg : graph_.GetInputs())
+  for (auto arg : graph_.GetInputsIncludingInitializers())
     // For inputs we need to create a copy node only when the input is connected to both provider
     // and non-provider nodes. Otherwise utils::CopyInputsAcrossDevices() will do the job.
-    if (provider_input_defs_.count(arg) && non_provider_input_defs_.count(arg)) {
+    // Constant initializers were handled by ProcessInitializers().
+    if (provider_input_defs_.count(arg) && non_provider_input_defs_.count(arg) &&
+        initializers_consumed.count(arg->Name()) == 0) {
       AddCopyNode(const_cast<onnxruntime::NodeArg*>(arg), true, logger);
       copy_node_counter++;
       modified = true;
@@ -300,8 +290,10 @@ void TransformerMemcpyImpl::ProcessDefs(onnxruntime::Node& node,
     bool is_implicit_input = false;
     auto process_inputs =
         [this, &node, &kci, &initializers_consumed, &is_implicit_input](const onnxruntime::NodeArg& arg, size_t index) {
-          // check if this NodeArg is an initializer defined in current outer graph level
-          const auto* initializer_tensor_proto = GetInitializer(graph_, arg.Name(), true);
+          // check if this NodeArg is a constant initializer defined in the current or an outer graph level.
+          // an initializer that can be overridden by a graph input must not be duplicated, as the copy would keep
+          // the default value.
+          const auto* initializer_tensor_proto = graph_.GetConstantInitializer(arg.Name(), true);
           if (initializer_tensor_proto != nullptr) {
             initializers_consumed[arg.Name()] = initializer_tensor_proto;
           }
@@ -435,7 +427,7 @@ static const onnxruntime::NodeArg* FindNodeArg(const NodeArgSetType& def_set, co
   return nullptr;
 }
 
-// We duplicate any initializer that is used by both provider nodes and non-provider nodes
+// We duplicate any constant initializer that is used by both provider nodes and non-provider nodes
 // to ensure that provider nodes and non-provider nodes don't share initializers, as they
 // need to stay in different memory locations.
 bool TransformerMemcpyImpl::ProcessInitializers(const KernelRegistryManager& kernel_registries,
