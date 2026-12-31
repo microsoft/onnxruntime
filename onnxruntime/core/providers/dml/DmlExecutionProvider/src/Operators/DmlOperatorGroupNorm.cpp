@@ -497,6 +497,15 @@ private:
 
 void CALLBACK QueryGroupNormalization(IMLOperatorSupportQueryContextPrivate* context, /*out*/ bool* isSupported)
 {
+    *isSupported = false;
+
+    // DML tensors have at most 8 dimensions. Leave higher ranks to the CPU kernel.
+    uint32_t inputRank = 0;
+    if (FAILED(context->GetInputTensorDimensionCount(0, &inputRank)) || inputRank > MaximumDimensionCount)
+    {
+        return;
+    }
+
     // stash_type FLOAT (1), FLOAT16 (10) and BFLOAT16 (16) are all computed in FLOAT32 here.
     // DOUBLE (11) and invalid values are left to the CPU kernel, which computes in double or reports the error.
     MLOperatorAttributes attributes(context);

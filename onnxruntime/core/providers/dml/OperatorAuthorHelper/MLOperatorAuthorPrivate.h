@@ -154,6 +154,12 @@ IMLOperatorSupportQueryContextPrivate : public IMLOperatorAttributes1
         uint32_t outputIndex,
         _Out_ MLOperatorEdgeDescription* edgeDescription
         ) const noexcept PURE;
+
+    //! Gets the number of dimensions of a tensor input of the operator, or 0 if its shape is not known.
+    STDMETHOD(GetInputTensorDimensionCount)(
+        uint32_t inputIndex,
+        _Out_ uint32_t* dimensionCount
+        ) const noexcept PURE;
 };
 
 interface __declspec(uuid("023954b3-aed2-4b03-b7c7-f0838053a9a1")) DECLSPEC_NOVTABLE

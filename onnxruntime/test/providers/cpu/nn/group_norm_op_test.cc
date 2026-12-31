@@ -196,7 +196,7 @@ class GroupNormalizationTypedOpTest : public ::testing::Test {};
 using GroupNormalizationTypedOpTestTypes = ::testing::Types<float, double, MLFloat16, BFloat16>;
 TYPED_TEST_SUITE(GroupNormalizationTypedOpTest, GroupNormalizationTypedOpTestTypes);
 
-// Rank 2, 3, 4 and 5 inputs; one group (LayerNormalization-like), several groups and one channel per group
+// Rank 2, 3, 4, 5 and 8 inputs; one group (LayerNormalization-like), several groups and one channel per group
 // (InstanceNormalization-like).
 TYPED_TEST(GroupNormalizationTypedOpTest, Ranks_And_NumGroups) {
   RunGroupNormCase<TypeParam>({{2, 6}, 2});
@@ -207,6 +207,7 @@ TYPED_TEST(GroupNormalizationTypedOpTest, Ranks_And_NumGroups) {
   RunGroupNormCase<TypeParam>({{3, 8, 4, 5}, 4});
   RunGroupNormCase<TypeParam>({{3, 8, 4, 5}, 8});
   RunGroupNormCase<TypeParam>({{2, 4, 3, 2, 5}, 2});
+  RunGroupNormCase<TypeParam>({{2, 4, 1, 2, 1, 3, 1, 2}, 2});
   RunGroupNormCase<TypeParam>({{1, 4, 1, 1}, 2});
   RunGroupNormCase<TypeParam>({{1, 1, 7}, 1});
 }
@@ -284,6 +285,23 @@ TEST(GroupNormalizationNativeOpTest, EmptyBatch) {
   test.AddOutput<float>("Y", {0, 4, 3}, std::vector<float>());
   RunOnCpuAndCuda(test);
   RunOnDml(test);
+}
+
+// DML tensors have at most 8 dimensions, so a rank 9 input has to fall back to the CPU kernel.
+TEST(GroupNormalizationNativeOpTest, Rank9FallsBackFromDml) {
+  auto dml_ep = DefaultDmlExecutionProvider();
+  if (!dml_ep) {
+    GTEST_SKIP() << "DML is not available";
+  }
+  const std::vector<int64_t> dims{1, 4, 1, 1, 1, 1, 1, 1, 2};
+  OpTester test("GroupNormalization", 21);
+  test.AddAttribute<float>("epsilon", 0.0f);
+  test.AddAttribute<int64_t>("num_groups", 2);
+  test.AddInput<float>("X", dims, {1.f, 1.f, 3.f, 3.f, 2.f, 2.f, 6.f, 6.f});
+  test.AddInput<float>("scale", {4}, {1.f, 2.f, 3.f, 4.f});
+  test.AddInput<float>("bias", {4}, {0.f, 1.f, 0.f, 1.f});
+  test.AddOutput<float>("Y", dims, {-1.f, -1.f, 3.f, 3.f, -3.f, -3.f, 5.f, 5.f});
+  test.ConfigEp(std::move(dml_ep)).RunWithConfig();
 }
 
 TEST(GroupNormalizationNativeOpTest, LargeConstantGroup) {
