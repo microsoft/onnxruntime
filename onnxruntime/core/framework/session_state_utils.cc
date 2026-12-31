@@ -184,6 +184,9 @@ static common::Status DeserializeTensorProto(const Env& env, const std::basic_st
                                        std::move(tensor), ort_value);
     }
   } else {
+    // Reject a string count that does not match the declared shape before allocating a string per element.
+    ORT_RETURN_IF_ERROR(utils::ValidateStringTensorProtoElementCount(tensor_proto));
+
     if (device == default_cpu_device) {
       // deserialize directly to CPU tensor
       // Do not use arena for internal initializer, just like we do for OrtValue initializers
