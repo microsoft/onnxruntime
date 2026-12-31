@@ -185,7 +185,8 @@ def prepare_environment(cache_dir, output_dir, use_gpu, provider=None):
 
 def get_latency_result(latency_list, batch_size):
     latency_ms = sum(latency_list) / float(len(latency_list)) * 1000.0
-    latency_variance = numpy.var(latency_list, dtype=numpy.float64) * 1000.0
+    # Variance scales with the square of the seconds-to-milliseconds conversion.
+    latency_variance = numpy.var(latency_list, dtype=numpy.float64) * 1000.0**2
     throughput = batch_size * (1000.0 / latency_ms)
 
     return {
