@@ -72,13 +72,14 @@ struct MemoryEfficientAttentionParams {
   void* workspace = nullptr;                // [B, S, N, H_v] when kNeedsOutputAccumulatorBuffer, nullptr otherwise
   void* output = nullptr;                   // [B, S, N, H_v]
 
-  static bool need_workspace(size_t v_head_size, bool is_float) {
-    return (v_head_size > 128 && !is_float);
+  static bool need_workspace(size_t max_head_size, bool is_float) {
+    return (max_head_size > 128 && !is_float);
   }
 };
 
 void run_memory_efficient_attention(const MemoryEfficientAttentionParams& params);
 
+// The shared memory of the device needs no check: LaunchCutlassFmha asserts that every kernel fits.
 inline bool has_memory_efficient_attention(int32_t sm, bool is_half, bool is_bf16, int qk_head_size, int v_head_size) {
   if (is_bf16 && sm < 80) return false;
   return sm >= (is_half ? 53 : 50) &&

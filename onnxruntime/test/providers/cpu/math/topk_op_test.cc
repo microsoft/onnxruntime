@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 
@@ -974,8 +975,12 @@ TEST(TopKOperator, StableHybridBFloat16LargeLastAxis) {
   RunStableHybridTopKCases<BFloat16>(24, {{248320, 16}, {248320, 65}, {500000, 256}});
 }
 
-static void RunExactCudaTopKCase(const std::vector<float>& input_vals,
-                                 const std::vector<float>& expected_vals,
+static float TopKValueAsFloat(float value) { return value; }
+static float TopKValueAsFloat(MLFloat16 value) { return value.ToFloat(); }
+
+template <typename T>
+static void RunExactCudaTopKCase(const std::vector<T>& input_vals,
+                                 const std::vector<T>& expected_vals,
                                  const std::vector<int64_t>& expected_indices,
                                  int64_t sorted = 1,
                                  bool check_zero_sign = false,
@@ -989,21 +994,23 @@ static void RunExactCudaTopKCase(const std::vector<float>& input_vals,
   if (largest == 0) {
     test.AddAttribute("largest", largest);
   }
-  test.AddInput<float>("X", {1, dimension}, input_vals);
+  test.AddInput<T>("X", {1, dimension}, input_vals);
   test.AddInput<int64_t>("K", {1}, {k});
-  test.AddOutput<float>("Values", {1, k}, expected_vals);
+  test.AddOutput<T>("Values", {1, k}, expected_vals);
   test.AddOutput<int64_t>("Indices", {1, k}, expected_indices);
   test.SetCustomOutputVerifier(
       [expected_vals, expected_indices, check_zero_sign, dimension](const std::vector<OrtValue>& fetches,
                                                                     const std::string& /*provider_type*/) {
         ASSERT_EQ(fetches.size(), 2u);
-        const auto* values = fetches[0].Get<Tensor>().Data<float>();
+        const auto* values = fetches[0].Get<Tensor>().Data<T>();
         const auto* indices = fetches[1].Get<Tensor>().Data<int64_t>();
         for (size_t i = 0; i < expected_vals.size(); ++i) {
-          if (std::isnan(expected_vals[i])) {
-            EXPECT_TRUE(std::isnan(values[i]));
+          const float value = TopKValueAsFloat(values[i]);
+          const float expected_value = TopKValueAsFloat(expected_vals[i]);
+          if (std::isnan(expected_value)) {
+            EXPECT_TRUE(std::isnan(value));
           } else {
-            EXPECT_EQ(values[i], expected_vals[i]);
+            EXPECT_EQ(value, expected_value);
           }
           EXPECT_EQ(indices[i], expected_indices[i]);
           EXPECT_GE(indices[i], 0);
@@ -1012,7 +1019,7 @@ static void RunExactCudaTopKCase(const std::vector<float>& input_vals,
             EXPECT_NE(indices[i], indices[j]);
           }
           if (check_zero_sign) {
-            EXPECT_EQ(std::signbit(values[i]), std::signbit(expected_vals[i]));
+            EXPECT_EQ(std::signbit(value), std::signbit(expected_value));
           }
         }
       });
@@ -1061,6 +1068,74 @@ TEST(TopKOperator, SmallKScatteredWinners) {
   RunScatteredCudaTopKCase(50000, {17, 17000, 33000, 49999});
 }
 
+// The large values all land on 31 of each block's 256 threads, so the 32nd largest per-thread maximum bounds nothing and
+// an eighth of the elements pass it. The CUDA small-K kernel has to reduce them before they overflow its buffer: once or
+// twice in a random order, and after every chunk of elements if they rise along its scan. sorted = 0 keeps HybridTopK,
+// which is preferred for one row, from taking the case; the small-K kernel returns the values in order either way.
+template <typename T>
+static void RunTopKCasesWithWinnersOnFewThreads() {
+  constexpr int64_t k = 32;
+  // One block, and the maximum of 64 blocks, each with four times as many elements.
+  for (int64_t dimension : {int64_t{1} << 14, int64_t{1} << 22}) {
+    for (bool rising : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "dimension=" << dimension << " rising=" << rising);
+      std::vector<T> input_vals(dimension);
+      for (int64_t i = 0; i < dimension; ++i) {
+        const int64_t rank = rising ? i : (i * 7919) % dimension;  // each integer below dimension once
+        const float offset = 20000.0f * static_cast<float>(rank) / static_cast<float>(dimension);
+        const int64_t thread = i / static_cast<int64_t>(16 / sizeof(T)) % 256;
+        input_vals[i] = static_cast<T>(thread < 31 ? 20000.0f + offset : -offset);
+      }
+      std::vector<int64_t> expected_indices(dimension);
+      std::iota(expected_indices.begin(), expected_indices.end(), 0);
+      std::partial_sort(expected_indices.begin(), expected_indices.begin() + k, expected_indices.end(),
+                        [&](int64_t a, int64_t b) {
+                          const float value_a = TopKValueAsFloat(input_vals[a]);
+                          const float value_b = TopKValueAsFloat(input_vals[b]);
+                          return value_a != value_b ? value_a > value_b : a < b;
+                        });
+      expected_indices.resize(k);
+      std::vector<T> expected_vals;
+      for (int64_t index : expected_indices) expected_vals.push_back(input_vals[index]);
+      RunExactCudaTopKCase(input_vals, expected_vals, expected_indices, /*sorted=*/0);
+    }
+  }
+}
+
+TEST(TopKOperator, SmallKWinnersOnFewThreads) {
+  RunTopKCasesWithWinnersOnFewThreads<float>();
+}
+
+TEST(TopKOperator, SmallKHalfWinnersOnFewThreads) {
+  RunTopKCasesWithWinnersOnFewThreads<MLFloat16>();
+}
+
+// 64 blocks, the most one row gets: the final pass of the CUDA small-K kernel merges their K-element lists one by one
+// for a large K and packs several into a load for a small one.
+TEST(TopKOperator, SmallKAtMaximumBlockCount) {
+  constexpr int64_t dimension = 1 << 20;
+  std::vector<float> input_vals(dimension);
+  for (int64_t i = 0; i < dimension; ++i) {
+    input_vals[i] = static_cast<float>((i * 7919) % dimension);  // each integer below dimension once
+  }
+  for (int64_t largest : {1, 0}) {
+    std::vector<int64_t> order(32);
+    for (int64_t i = 0; i < dimension; ++i) {
+      const int64_t value = static_cast<int64_t>(input_vals[i]);
+      const int64_t rank = largest ? dimension - 1 - value : value;
+      if (rank < 32) order[rank] = i;
+    }
+    for (int64_t k : {1, 2, 4, 5, 8, 9, 32}) {
+      SCOPED_TRACE(testing::Message() << "largest=" << largest << " k=" << k);
+      const std::vector<int64_t> expected_indices(order.begin(), order.begin() + k);
+      std::vector<float> expected_vals(k);
+      for (int64_t i = 0; i < k; ++i) expected_vals[i] = input_vals[expected_indices[i]];
+      RunExactCudaTopKCase(input_vals, expected_vals, expected_indices, /*sorted=*/0, /*check_zero_sign=*/false,
+                           largest);
+    }
+  }
+}
+
 TEST(TopKOperator, SmallKUnsortedUsesValueOrder) {
   constexpr int64_t dimension = 5000;
   std::vector<float> input_vals(dimension, -1000.0f);
@@ -1100,6 +1175,48 @@ TEST(TopKOperator, StableHybridSignedZero) {
 TEST(TopKOperator, StableSmallKSignedZero) {
   RunStableSignedZeroTopKCase(5000, 16, 1);
   RunStableSignedZeroTopKCase(5000, 16, 0);
+}
+
+TEST(TopKOperator, StableSmallAxisSignedZero) {
+  RunStableSignedZeroTopKCase(16, 3, 1);
+  RunStableSignedZeroTopKCase(16, 3, 0);
+}
+
+static void RunSmallAxisUnsortedCase(int64_t largest, const std::vector<int64_t>& expected_indices) {
+  const std::vector<float> input_vals = {3.0f, 5.0f, 1.0f, 4.0f, 2.0f};
+  const int64_t k = static_cast<int64_t>(expected_indices.size());
+  std::vector<float> expected_vals;
+  for (int64_t index : expected_indices) {
+    expected_vals.push_back(input_vals[index]);
+  }
+
+  OpTester test("TopK", 11);
+  test.AddAttribute<int64_t>("sorted", 0);
+  test.AddAttribute("largest", largest);
+  test.AddInput<float>("X", {1, 5}, input_vals);
+  test.AddInput<int64_t>("K", {1}, {k});
+  test.AddOutput<float>("Values", {1, k}, expected_vals);
+  test.AddOutput<int64_t>("Indices", {1, k}, expected_indices);
+  test.SetCustomOutputVerifier(
+      [input_vals, expected_indices](const std::vector<OrtValue>& fetches, const std::string& /*provider_type*/) {
+        ASSERT_EQ(fetches.size(), 2u);
+        const auto values = fetches[0].Get<Tensor>().DataAsSpan<float>();
+        const auto indices = fetches[1].Get<Tensor>().DataAsSpan<int64_t>();
+        ASSERT_THAT(std::vector<int64_t>(indices.begin(), indices.end()),
+                    ::testing::UnorderedElementsAreArray(expected_indices));
+        for (size_t i = 0; i < indices.size(); ++i) {
+          EXPECT_EQ(values[i], input_vals[indices[i]]);
+        }
+      });
+
+  SessionOptions session_options;
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  test.Config(session_options).ConfigEp(DefaultCudaExecutionProvider()).RunWithConfig();
+}
+
+TEST(TopKOperator, SmallAxisUnsortedKeepsValueIndexPairs) {
+  RunSmallAxisUnsortedCase(1, {1, 3, 0});
+  RunSmallAxisUnsortedCase(0, {2, 4, 0});
 }
 #endif
 

@@ -138,7 +138,7 @@ Status MatMulNBitsSmallMProgram::GenerateShaderCode(ShaderHelper& shader) const 
   const ShaderVariableHelper* zero_points = nullptr;
   const auto& a = shader.AddInput("input_a", ShaderUsage::UseValueTypeAlias);
   const auto& b = shader.AddInput("input_b");
-  const auto& scales_b = shader.AddInput("scales_b");
+  const auto& scales_b = shader.AddInput("scales_b", ShaderUsage::None);
   if (has_zero_points_) {
     zero_points = &shader.AddInput("zero_points", ShaderUsage::UseUniform);
   }
@@ -183,6 +183,28 @@ bool CanApplyWideTileMatMulNBits(uint32_t M,
   return components_a == 4 && components_b == (nbits == 2 ? 2u : 4u);
 }
 
+// When WideTile would otherwise be selected (no SubgroupMatrix/DP4A), prefer M-tiled SmallM
+// for intermediate M (up to 3/4 of WideTile's M tile: <=24 for FP16, <=12 for FP32) where
+// WideTile wastes work on empty rows, or for narrow N (up to 2 WideTile M tiles) where
+// WideTile's 128-column tile launches too few workgroups to occupy the GPU.
+bool ShouldPreferTiledSmallMOverWideTile(uint32_t batch_count, uint32_t M, uint32_t N, bool is_f16) {
+  if (M <= kSmallMMaxM) {
+    return false;
+  }
+  const uint32_t wide_tile_m = is_f16 ? 32u : 16u;
+  const uint32_t max_tiled_m = (wide_tile_m * 3u) / 4u;
+  if (M <= max_tiled_m) {
+    return true;
+  }
+  const uint32_t max_narrow_m = wide_tile_m * 2u;
+  if (M > max_narrow_m || batch_count >= 32u) {
+    return false;
+  }
+  const uint64_t wide_workgroups =
+      static_cast<uint64_t>(CeilDiv(N, 128u)) * CeilDiv(M, wide_tile_m) * batch_count;
+  return wide_workgroups < 32u;
+}
+
 namespace {
 
 // Shape of the small M program. Up to M = 4 a lane computes one column and 256 lanes split K 32 ways for 8
@@ -200,10 +222,17 @@ SmallMConfig GetSmallMConfig(uint32_t M, bool one_column) {
   return M <= 4 || one_column ? SmallMConfig{256, 8, 1} : SmallMConfig{128, 8, 2};
 }
 
+bool CanApplySmallMMatMulNBitsFormat(uint32_t M, uint32_t dispatch_M, uint32_t K, uint32_t block_size, int64_t nbits,
+                                     bool has_weight_idx_indirect, bool has_qlora, bool single_scale_weights) {
+  return M >= 2 && M == dispatch_M && nbits == 4 && block_size == 32 && K % 32 == 0 &&
+         !has_weight_idx_indirect && !has_qlora && !single_scale_weights;
+}
+
 bool CanApplySmallMMatMulNBits(uint32_t M, uint32_t dispatch_M, uint32_t K, uint32_t block_size, int64_t nbits,
                                bool has_weight_idx_indirect, bool has_qlora, bool single_scale_weights) {
-  return M >= 2 && M <= kSmallMMaxM && M == dispatch_M && nbits == 4 && block_size == 32 && K % 32 == 0 &&
-         !has_weight_idx_indirect && !has_qlora && !single_scale_weights;
+  return M <= kSmallMMaxM &&
+         CanApplySmallMMatMulNBitsFormat(M, dispatch_M, K, block_size, nbits, has_weight_idx_indirect, has_qlora,
+                                         single_scale_weights);
 }
 
 Status ApplySmallMMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* scales, const Tensor* zero_points,
@@ -216,14 +245,16 @@ Status ApplySmallMMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* sc
   const bool fast_dequant = a->DataType() == DataTypeImpl::GetType<MLFloat16>();
   const auto vendor = std::string_view{context.AdapterInfo().vendor};
   const bool one_column = acc_f32 && (vendor == "apple" || (fast_dequant && vendor != "nvidia"));
-  const SmallMConfig c = GetSmallMConfig(M, one_column);
+  const uint32_t num_M_tile = CeilDiv(M, kSmallMMaxM);
+  const uint32_t tile_m = CeilDiv(M, num_M_tile);
+  const SmallMConfig c = GetSmallMConfig(tile_m, one_column);
   const uint32_t n_blocks = K / 32;
   const uint32_t num_N_tile = CeilDiv(N, c.lane_cols * c.cols_per_lane);
 
-  MatMulNBitsSmallMProgram program{M, c.lane_cols, c.cols_per_lane, fast_dequant,
+  MatMulNBitsSmallMProgram program{tile_m, c.lane_cols, c.cols_per_lane, fast_dequant,
                                    has_zero_points, has_bias, has_weight_idx, acc_f32};
   program.SetWorkgroupSize(c.workgroup_size);
-  program.SetDispatchGroupSize(num_N_tile * batch_count);
+  program.SetDispatchGroupSize(num_N_tile, num_M_tile, batch_count);
   program.AddInputs({{a, ProgramTensorMetadataDependency::Type, 4},
                      {b, ProgramTensorMetadataDependency::Type, 16},
                      {scales, ProgramTensorMetadataDependency::Type}});
@@ -234,9 +265,16 @@ Status ApplySmallMMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* sc
     program.AddInput({bias, ProgramTensorMetadataDependency::None});
   }
   program.AddOutput({y, ProgramTensorMetadataDependency::Type});
-  program.AddUniformVariables(
-      {{M}, {N}, {K / 4}, {n_blocks}, {zero_blocks_per_col}, {num_N_tile}, {batch_count}, {weight_index}});
-  program.CacheHint(M, c.lane_cols, c.cols_per_lane, fast_dequant, has_zero_points, has_bias,
+  program.AddUniformVariables({{M},
+                               {N},
+                               {K / 4},
+                               {n_blocks},
+                               {zero_blocks_per_col},
+                               {num_N_tile},
+                               {num_M_tile},
+                               {batch_count},
+                               {weight_index}});
+  program.CacheHint(tile_m, c.lane_cols, c.cols_per_lane, fast_dequant, has_zero_points, has_bias,
                     has_weight_idx, acc_f32);
   return context.RunProgram(program);
 }
@@ -542,6 +580,14 @@ Status ApplyMatMulNBits(const Tensor* a, const Tensor* b, const Tensor* scales, 
   // This program is optimized for FP32/FP16 Block32 prefill.
   if (!has_qlora_down && CanApplyWideTileMatMulNBits(M, K, block_size, nbits, has_weight_idx_indirect,
                                                      components_a, components_b)) {
+    const bool is_f16 = a->DataType() == DataTypeImpl::GetType<MLFloat16>();
+    if (CanApplySmallMMatMulNBitsFormat(M, dispatch_M, K, block_size, nbits, has_weight_idx_indirect,
+                                        has_qlora_down || has_qlora_up, single_scale_weights) &&
+        ShouldPreferTiledSmallMOverWideTile(batch_count, M, N, is_f16)) {
+      const bool acc_f32 = is_fp32 || context.EnableMatmulFp32Accumulation();
+      return ApplySmallMMatMulNBits(a, b, scales, zero_points, bias, batch_count, M, N, K, zero_blocks_per_col,
+                                    context, y, weight_index, acc_f32);
+    }
     return ApplyWideTileMatMulNBits(a, b, scales, zero_points, bias, batch_count, dispatch_M, N, K,
                                     block_size, zero_blocks_per_col, static_cast<uint32_t>(nbits),
                                     context, y, weight_index, weight_index_indirect, lora_t, lora_b, lora_b_scales);

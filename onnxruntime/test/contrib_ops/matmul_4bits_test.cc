@@ -3,6 +3,7 @@
 
 #ifndef ORT_MINIMAL_BUILD
 
+#include <cmath>
 #include <optional>
 #include <sstream>
 
@@ -648,6 +649,81 @@ TEST(MatMulNBits, Float16_4b_Accuracy4) {
   TestMatMulNBitsTyped<MLFloat16, 369, 6144, 2048, 32, 4>(0.2f, 0.03f);
 }
 
+// activation="swiglu" halves the output (N / 2 columns); only the CUDA execution provider implements it, so the CPU
+// kernel must refuse the node instead of producing the unfused projection.
+static void ExpectActivationRejectedByCpuKernel(std::vector<std::unique_ptr<IExecutionProvider>> eps) {
+  OpTester test("MatMulNBits", 1, kMSDomain);
+  test.AddAttribute<int64_t>("K", 32);
+  test.AddAttribute<int64_t>("N", 8);
+  test.AddAttribute<int64_t>("bits", 4);
+  test.AddAttribute<int64_t>("block_size", 32);
+  test.AddAttribute<std::string>("activation", "swiglu");
+  test.AddInput<float>("A", {1, 32}, std::vector<float>(32, 1.0f));
+  test.AddInput<uint8_t>("B", {8, 1, 16}, std::vector<uint8_t>(128, 0x88), true);
+  test.AddInput<float>("scales", {8, 1}, std::vector<float>(8, 1.0f), true);
+  test.AddOutput<float>("Y", {1, 4}, std::vector<float>(4, 0.0f));
+  test.Run(OpTester::ExpectResult::kExpectFailure, "only supported by the CUDA execution provider", {}, nullptr, &eps);
+}
+
+TEST(MatMulNBits, ActivationRejectedByCpuKernel) {
+  std::vector<std::unique_ptr<IExecutionProvider>> eps;
+  eps.push_back(DefaultCpuExecutionProvider());
+  ExpectActivationRejectedByCpuKernel(std::move(eps));
+}
+
+#if defined(USE_WEBGPU)
+// WebGPU must leave the node to the providers behind it when it partitions the graph, so the CPU kernel reports the
+// error: had WebGPU claimed the node, its own kernel constructor would fail the session.
+TEST(MatMulNBits, ActivationNotClaimedByWebGpu) {
+  std::vector<std::unique_ptr<IExecutionProvider>> eps;
+  eps.push_back(DefaultWebGpuExecutionProvider());
+  if (eps.back() == nullptr) {
+    GTEST_SKIP() << "WebGPU EP not available.";
+  }
+  eps.push_back(DefaultCpuExecutionProvider());
+  ExpectActivationRejectedByCpuKernel(std::move(eps));
+}
+
+#if defined(USE_CUDA) && USE_FPA_INTB_GEMM
+TEST(MatMulNBits, ActivationRunsOnCudaBehindWebGpu) {
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "MatMulNBits activation requires CUDA SM80+.";
+  }
+  std::vector<std::unique_ptr<IExecutionProvider>> eps;
+  eps.push_back(DefaultWebGpuExecutionProvider());
+  if (eps.back() == nullptr) {
+    GTEST_SKIP() << "WebGPU EP not available.";
+  }
+  eps.push_back(DefaultCudaExecutionProvider());
+
+  // Weight rows alternate 4 gate rows of 1 / K and 4 up rows of 2 / K, so every gate is 1 and every up is 2.
+  constexpr int64_t N = 64, K = 128, block_size = 32;
+  std::vector<uint8_t> b;
+  for (int64_t row = 0; row < N; ++row) {
+    b.insert(b.end(), static_cast<size_t>(K / 2), row % 8 < 4 ? uint8_t{0x99} : uint8_t{0xAA});
+  }
+  OpTester test("MatMulNBits", 1, kMSDomain);
+  test.AddAttribute<int64_t>("K", K);
+  test.AddAttribute<int64_t>("N", N);
+  test.AddAttribute<int64_t>("bits", 4);
+  test.AddAttribute<int64_t>("block_size", block_size);
+  test.AddAttribute<std::string>("activation", "swiglu");
+  test.AddInput<MLFloat16>("A", {1, K}, std::vector<MLFloat16>(K, MLFloat16(1.0f)));
+  test.AddInput<uint8_t>("B", {N, K / block_size, block_size / 2}, b, true);
+  test.AddInput<MLFloat16>("scales", {N, K / block_size},
+                           std::vector<MLFloat16>(N * K / block_size, MLFloat16(1.0f / K)), true);
+  test.AddOutput<MLFloat16>("Y", {1, N / 2},
+                            std::vector<MLFloat16>(N / 2, MLFloat16(2.0f / (1.0f + std::exp(-1.0f)))));
+  test.SetOutputAbsErr("Y", 2e-3f);
+  // Neither provider falls back to the CPU, which would reject the node.
+  SessionOptions so;
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBGemm, "1"));
+  test.Run(so, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+}
+#endif  // defined(USE_CUDA) && USE_FPA_INTB_GEMM
+#endif  // defined(USE_WEBGPU)
+
 TEST(MatMulNBits, LegacyShape_4b) {
   constexpr bool legacy_shape = true;
   TestMatMulNBitsTyped<float, 4, 2, 16, 16, 4, legacy_shape>();
@@ -1277,9 +1353,9 @@ TEST(MatMulNBits, Float32_Large) {
 //             128 * 8 * 112 = 114688. The block-local `sum` follows the same accumulator type, but
 //             it spans at most 32 products and peaks at 32 * 896 = 28672, inside the f16 range in
 //             either mode, so what this case actually isolates is the cross-K accumulator.
-//   M = 16 -> matmul_nbits_wide_tile.wgsl.template. No cross-lane split of K here: results[m] carries
-//             the whole prefix and peaks at 4096 * 8 * 112 = 3670016, which is still exact in f32
-//             (under 2^24) and far outside f16.
+//   M = 65 -> matmul_nbits_wide_tile.wgsl.template (past the tiled SmallM thresholds). No cross-lane split of K
+//             here: results[m] carries the whole prefix and peaks at 4096 * 8 * 112 = 3670016, which is still exact
+//             in f32 (under 2^24) and far outside f16.
 //
 // One limitation, so nobody reads more into a pass than it carries: WGSL permits extra intermediate
 // precision, and Intel's D3D12 compiler promotes unrolled f16 `acc +=` chains to f32 on its own. On
@@ -1322,7 +1398,7 @@ TEST(MatMulNBits, Float16_LargeK_AccumulatorOverflow) {
     }
   }
 
-  for (const int64_t M : {int64_t{1}, int64_t{16}}) {
+  for (const int64_t M : {int64_t{1}, int64_t{65}}) {
     SCOPED_TRACE("M:" + std::to_string(M));
 
     std::vector<float> input0_vals(static_cast<size_t>(M * K), a_value);
@@ -1368,9 +1444,9 @@ TEST(MatMulNBits, Float16_LargeK_AccumulatorOverflow) {
 // not written one.
 //
 // The shapes below pick the dispatch:
-//   M = 1                   -> matmul_nbits.wgsl.template
-//   M = 16, block_size 32   -> matmul_nbits_wide_tile.wgsl.template
-//   accuracy_level 4, M = 16 -> dp4a_matmul.wgsl.template (where the adapter supports it)
+//   M = 1                    -> matmul_nbits.wgsl.template
+//   M = 65, block_size 32    -> matmul_nbits_wide_tile.wgsl.template
+//   accuracy_level 4, M = 16 -> dp4a_matmul.wgsl.template (where the adapter supports it; tiled small-M otherwise)
 // CanApplyDP4AMatrixMatMulNBits also needs subgroups, a non-Apple vendor and M >= 4
 // (kMinMForTileOptimization) for an fp16 output, so the last case below only reaches
 // dp4a_matmul_k_parallel on an fp32-output or Qualcomm adapter; elsewhere it lands on the generic
@@ -1394,9 +1470,9 @@ TEST(MatMulNBits, Float16_AccumulatorPrecisionOption_AllPaths) {
   constexpr Case cases[] = {
       {1, 128, 1024, 32, 0, false},   // generic, decode shape
       {1, 128, 1024, 32, 0, true},    // generic, with bias
-      {16, 128, 1024, 32, 0, false},  // wide tile, prefill shape
-      {16, 128, 1024, 32, 0, true},   // wide tile, with bias
-      {16, 128, 4096, 32, 4, false},  // dp4a where available, otherwise wide tile
+      {65, 128, 1024, 32, 0, false},  // wide tile, prefill shape
+      {65, 128, 1024, 32, 0, true},   // wide tile, with bias
+      {16, 128, 4096, 32, 4, false},  // dp4a where available, otherwise tiled small-M
       {1, 128, 4096, 32, 4, false},   // dp4a small-M only on fp32-output/Qualcomm, generic otherwise
   };
 

@@ -420,11 +420,33 @@ TEST(WebGpuMatMulNBitsTest, Float32_4Bits_SmallM) {
   RunMatMulNBitsSmallMTests<float>();
 }
 
-// One row and nine rows and 8 bit weights keep the other programs.
+// One row, large M past the tiled SmallM thresholds, wide-N prefill, and 8 bit weights keep the other programs.
 TEST(WebGpuMatMulNBitsTest, Float16_SmallMNotTaken) {
   RunMatMulNBitsTileTest<MLFloat16>(4, 1, 130, 512, true, true, 1, 32, 0, false, false);
-  RunMatMulNBitsTileTest<MLFloat16>(4, 9, 130, 512, true, true, 1, 32, 0, false, false);
+  RunMatMulNBitsTileTest<MLFloat16>(4, 65, 130, 512, true, true, 1, 32, 0, false, false);
+  RunMatMulNBitsTileTest<MLFloat16>(4, 32, 4098, 512, true, true, 1, 32, 0, false, false);
   RunMatMulNBitsTileTest<MLFloat16>(8, 4, 130, 512, true, true, 1, 32, 0, false, false);
+}
+
+// When WideTile would otherwise run (accuracy_level=0 and non-subgroup-matrix N % 64 != 0), M-tiled SmallM handles
+// intermediate M (9..24 for FP16, 9..12 for FP32) and narrow-N shapes with partial M tiles and batching.
+TEST(WebGpuMatMulNBitsTest, Float16_4Bits_TiledSmallM) {
+  for (int64_t m : {9, 12, 16, 17, 24}) {
+    RunMatMulNBitsTileTest<MLFloat16>(4, m, 130, 512, true, true, 1, 32, 0, false, true);
+  }
+  // Batched input (flattened M = batch * M) and narrow-N prefill (wide_workgroups < 32).
+  RunMatMulNBitsTileTest<MLFloat16>(4, 9, 130, 512, true, true, 2, 32, 0, false, true);
+  RunMatMulNBitsTileTest<MLFloat16>(4, 32, 258, 512, true, true, 1, 32, 0, false, true);
+}
+
+TEST(WebGpuMatMulNBitsTest, Float32_4Bits_TiledSmallM) {
+  for (int64_t m : {9, 12}) {
+    RunMatMulNBitsTileTest<float>(4, m, 130, 512, true, true, 1, 32, 0, false, true);
+  }
+  // Narrow-N prefill (12 < M <= 32 with wide_workgroups < 32).
+  RunMatMulNBitsTileTest<float>(4, 16, 130, 512, true, true, 1, 32, 0, false, true);
+  RunMatMulNBitsTileTest<float>(4, 32, 258, 512, true, true, 1, 32, 0, false, true);
+  RunMatMulNBitsTileTest<float>(4, 33, 130, 512, true, true, 1, 32, 0, false, false);
 }
 
 TEST(WebGpuMatMulNBitsTest, Float32_SmallMKeepsDP4AOnNvidia) {

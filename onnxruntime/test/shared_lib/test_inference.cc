@@ -3,11 +3,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <concepts>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -48,6 +50,8 @@
 
 #ifdef USE_CUDA
 #include "core/providers/cuda/cuda_provider_options.h"
+#endif
+#if defined(USE_CUDA) || defined(USE_TENSORRT)
 #include <cuda_runtime.h>
 #endif
 
@@ -2515,12 +2519,24 @@ TEST(CApiTest, basic_cuda_graph) {
   [[maybe_unused]] const auto& api = Ort::GetApi();
   Ort::SessionOptions session_options;
 
+#if defined(USE_CUDA) || defined(USE_TENSORRT)
+  cudaStream_t test_stream = nullptr;
+  ASSERT_EQ(cudaSuccess, cudaStreamCreateWithFlags(&test_stream, cudaStreamNonBlocking));
+  auto destroy_test_stream = gsl::finally([test_stream]() {
+    if (test_stream != nullptr) {
+      static_cast<void>(cudaStreamSynchronize(test_stream));
+      static_cast<void>(cudaStreamDestroy(test_stream));
+    }
+  });
+#endif
+
 #if defined(USE_TENSORRT)
   // Enable cuda graph in TRT provider option.
   Ort::TensorRTProviderOptions trt_options;
   std::unordered_map<std::string, std::string> trt_options_map = {{"trt_cuda_graph_enable",
                                                                    "1"}};
   trt_options.Update(trt_options_map);
+  trt_options.UpdateWithValue("user_compute_stream", test_stream);
   session_options.AppendExecutionProvider_TensorRT_V2(*trt_options);
 
 #elif defined(USE_CUDA)
@@ -2529,6 +2545,7 @@ TEST(CApiTest, basic_cuda_graph) {
   std::unordered_map<std::string, std::string> options_map = {{"enable_cuda_graph",
                                                                "1"}};
   cuda_options.Update(options_map);
+  cuda_options.UpdateWithValue("user_compute_stream", test_stream);
   session_options.AppendExecutionProvider_CUDA_V2(*cuda_options);
 
 #elif defined(USE_DML)
@@ -2560,7 +2577,10 @@ TEST(CApiTest, basic_cuda_graph) {
   ASSERT_NE(input_data.get(), nullptr);
 
 #if defined(USE_CUDA) || defined(USE_TENSORRT)
-  ASSERT_EQ(cudaSuccess, cudaMemcpy(input_data.get(), x_values.data(), sizeof(float) * x_values.size(), cudaMemcpyHostToDevice));
+  // Order H2D uploads, graph capture/replay, and D2H readbacks on the same non-blocking stream
+  // (instead of mixing the legacy default stream with an internal non-blocking EP stream).
+  ASSERT_EQ(cudaSuccess, cudaMemcpyAsync(input_data.get(), x_values.data(), sizeof(float) * x_values.size(),
+                                         cudaMemcpyHostToDevice, test_stream));
 #elif defined(USE_DML)
   ComPtr<ID3D12Resource> input_resource;
   Ort::ThrowOnError(ort_dml_api->GetD3D12ResourceFromAllocation(allocator, input_data.get(), &input_resource));
@@ -2598,7 +2618,9 @@ TEST(CApiTest, basic_cuda_graph) {
   std::array<float, 3 * 2> y_values;
 
 #if defined(USE_CUDA) || defined(USE_TENSORRT)
-  ASSERT_EQ(cudaSuccess, cudaMemcpy(y_values.data(), output_data.get(), sizeof(float) * y_values.size(), cudaMemcpyDeviceToHost));
+  ASSERT_EQ(cudaSuccess, cudaMemcpyAsync(y_values.data(), output_data.get(), sizeof(float) * y_values.size(),
+                                         cudaMemcpyDeviceToHost, test_stream));
+  ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(test_stream));
 #elif defined(USE_DML)
   ComPtr<ID3D12Resource> output_resource;
   Ort::ThrowOnError(ort_dml_api->GetD3D12ResourceFromAllocation(allocator, output_data.get(), &output_resource));
@@ -2614,7 +2636,9 @@ TEST(CApiTest, basic_cuda_graph) {
   binding.SynchronizeOutputs();
 
 #if defined(USE_CUDA) || defined(USE_TENSORRT)
-  ASSERT_EQ(cudaSuccess, cudaMemcpy(y_values.data(), output_data.get(), sizeof(float) * y_values.size(), cudaMemcpyDeviceToHost));
+  ASSERT_EQ(cudaSuccess, cudaMemcpyAsync(y_values.data(), output_data.get(), sizeof(float) * y_values.size(),
+                                         cudaMemcpyDeviceToHost, test_stream));
+  ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(test_stream));
 #elif defined(USE_DML)
   DownloadDataFromDml(dml_objects, output_resource.Get(), gsl::make_span(output_cpu_bytes, sizeof(float) * y_values.size()));
 #endif
@@ -2625,7 +2649,8 @@ TEST(CApiTest, basic_cuda_graph) {
   x_values = {10.0f, 20.0f, 30.0f, 40.0f, 50.0f, 60.0f};
 
 #if defined(USE_CUDA) || defined(USE_TENSORRT)
-  ASSERT_EQ(cudaSuccess, cudaMemcpy(input_data.get(), x_values.data(), sizeof(float) * x_values.size(), cudaMemcpyHostToDevice));
+  ASSERT_EQ(cudaSuccess, cudaMemcpyAsync(input_data.get(), x_values.data(), sizeof(float) * x_values.size(),
+                                         cudaMemcpyHostToDevice, test_stream));
 #elif defined(USE_DML)
   UploadDataToDml(dml_objects, input_resource.Get(), gsl::make_span(reinterpret_cast<const std::byte*>(x_values.data()), sizeof(float) * x_values.size()));
 #endif
@@ -2637,7 +2662,9 @@ TEST(CApiTest, basic_cuda_graph) {
   binding.SynchronizeOutputs();
 
 #if defined(USE_CUDA) || defined(USE_TENSORRT)
-  ASSERT_EQ(cudaSuccess, cudaMemcpy(y_values.data(), output_data.get(), sizeof(float) * y_values.size(), cudaMemcpyDeviceToHost));
+  ASSERT_EQ(cudaSuccess, cudaMemcpyAsync(y_values.data(), output_data.get(), sizeof(float) * y_values.size(),
+                                         cudaMemcpyDeviceToHost, test_stream));
+  ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(test_stream));
 #elif defined(USE_DML)
   DownloadDataFromDml(dml_objects, output_resource.Get(), gsl::make_span(output_cpu_bytes, sizeof(float) * y_values.size()));
 #endif
@@ -3082,6 +3109,41 @@ TEST(CApiTest, create_tensor_with_data_float16) {
   for (size_t i = 0; i < values_length; ++i) {
     ASSERT_NEAR(values[i], output_values[i], 1e-3);
   }
+}
+
+// clang rejects this if Float16_t == Float16_t is ambiguous in C++20, even where the warning for it is disabled.
+static_assert(std::equality_comparable<Ort::Float16_t>);
+
+TEST(CApiTest, Float16ComparisonOperators) {
+  const Ort::Float16_t one(1.f);
+  const Ort::Float16_t two(2.f);
+  const Ort::Float16_t positive_zero(0.f);
+  const Ort::Float16_t negative_zero(-0.f);
+  const Ort::Float16_t nan(std::numeric_limits<float>::quiet_NaN());
+
+  EXPECT_TRUE(one == Ort::Float16_t(1.f));
+  EXPECT_FALSE(one != Ort::Float16_t(1.f));
+  EXPECT_TRUE(one != two);
+  EXPECT_TRUE(one < two);
+  EXPECT_FALSE(two < one);
+
+  // Zeros of either sign are not ordered relative to each other, and NaN is unequal to and unordered with
+  // everything.
+  EXPECT_FALSE(negative_zero < positive_zero);
+  EXPECT_FALSE(positive_zero < negative_zero);
+  EXPECT_FALSE(nan == nan);
+  EXPECT_TRUE(nan != nan);
+  EXPECT_FALSE(nan < one);
+  EXPECT_FALSE(one < nan);
+
+  // The inherited member operators stay available for explicit calls and comparisons through the base class.
+  const onnxruntime_float16::Float16Impl<Ort::Float16_t>& one_base = one;
+  EXPECT_TRUE(one.operator==(Ort::Float16_t(1.f)));
+  EXPECT_TRUE(one.operator!=(two));
+  EXPECT_TRUE(one.operator<(two));
+  EXPECT_TRUE(one_base == one);
+  EXPECT_TRUE(one_base != two);
+  EXPECT_TRUE(one_base < two);
 }
 
 TEST(CApiTest, create_tensor_with_data_bfloat16) {

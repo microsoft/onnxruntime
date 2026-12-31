@@ -112,6 +112,9 @@ void GetPackedMultiHeadAttentionData_Batch2_HeadSize8_AttnBias(PackedAttentionTe
 
 void GetPackedMultiHeadAttentionData_Batch2_HeadSize8_BroadcastAttnBias(PackedAttentionTestData& data);
 
+// Sequences of 40, 200 and 300 tokens with a Q/K head size of 192 and a V head size of 128.
+void GetPackedMultiHeadAttentionData_Batch3_QKHeadSize192_VHeadSize128(PackedAttentionTestData& data);
+
 bool SkipAttentionKernel(AttentionTestData& data, AttentionKernelType kernel_type);
 }  // namespace test
 }  // namespace onnxruntime

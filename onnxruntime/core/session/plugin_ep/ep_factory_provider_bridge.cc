@@ -33,7 +33,7 @@ OrtStatus* ProviderBridgeEpFactory::CreateIExecutionProvider(const OrtHardwareDe
                                                              size_t num_devices,
                                                              const OrtSessionOptions* session_options,
                                                              const OrtLogger* session_logger,
-                                                             std::unique_ptr<IExecutionProvider>* ep) noexcept {
+                                                             std::unique_ptr<IExecutionProvider>* ep) {
   // get the provider specific options
   auto ep_options = GetOptionsFromSessionOptions(session_options->value);
   auto& provider = provider_library_.Get();

@@ -112,4 +112,6 @@ struct MLAS_TANH_CONSTANTS {
     float beta_4;
     float beta_2;
     float beta_0;
+    float NegativeOne;
+    float PositiveOne;
 };

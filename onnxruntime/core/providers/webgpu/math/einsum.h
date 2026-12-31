@@ -47,6 +47,7 @@ class EinsumProgram final : public Program<EinsumProgram> {
       : Program{"Einsum"}, input_count_(input_count), parsed_equation_{parsed_equation} {}
 
   Status GenerateShaderCode(ShaderHelper& sh) const override;
+  bool SupportsSegmentedInputPacking() const override { return true; }
 
   WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"output_size", ProgramUniformVariableDataType::Uint32});
 

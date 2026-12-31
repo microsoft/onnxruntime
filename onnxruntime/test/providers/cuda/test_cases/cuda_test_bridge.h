@@ -74,10 +74,10 @@ std::optional<contrib::cuda::PackedAttentionWorkspaceAggregate> EstimatePackedAt
 #if !defined(USE_CUDA_MINIMAL) && !defined(DISABLE_CONTRIB_OPS)
 std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryForTest(
     const void* node, const cudaDeviceProp& device_prop,
-    contrib::cuda::MatMulNBitsMemoryEstimateOptions options = {});
+    contrib::cuda::MatMulNBitsMemoryEstimateOptions options = {}, int device_id = 0);
 std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryForTest(
     const void* node, gsl::span<const int64_t> input_shape, const cudaDeviceProp& device_prop,
-    contrib::cuda::MatMulNBitsMemoryEstimateOptions options = {});
+    contrib::cuda::MatMulNBitsMemoryEstimateOptions options = {}, int device_id = 0);
 std::optional<size_t> EstimateMatMulNBitsWorkspaceForTest(
     const void* node, const cudaDeviceProp& device_prop);
 std::optional<size_t> EstimateMatMulNBitsWorkspaceForTest(

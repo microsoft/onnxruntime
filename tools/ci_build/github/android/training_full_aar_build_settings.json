@@ -16,6 +16,7 @@
         "--build_shared_lib",
         "--use_nnapi",
         "--use_xnnpack",
+        "--cmake_extra_defines=onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES=OFF",
         "--skip_tests",
         "--enable_training_apis"
     ]

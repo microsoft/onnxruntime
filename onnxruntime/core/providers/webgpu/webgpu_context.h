@@ -207,6 +207,7 @@ struct WebGpuContextConfig {
   };
   bool enable_robustness_explicitly_set{false};
   bool preserve_device{false};
+  bool test_only_default_device{false};
   WeightLoadAccelerationMode weight_load_acceleration_mode{
       WeightLoadAccelerationMode::Off};
   // When true, skip Dawn adapter/device creation and all device-dependent initialization; the context
@@ -245,6 +246,7 @@ class WebGpuContextFactory {
   struct WebGpuContextInfo {
     std::unique_ptr<WebGpuContext> context;
     int ref_count;
+    bool test_only_default_device{false};
 #if !defined(__wasm__)
     const OrtDawnCacheInterface* dawn_cache_interface{nullptr};
 #endif
@@ -359,9 +361,9 @@ class WebGpuContext final {
                     const webgpu::BufferManager& buffer_manager,
                     CommandRecordingState& recording);
   void CaptureEnd(CommandRecordingState& recording);
-  void Replay(const std::vector<webgpu::CapturedCommand>& captured_commands,
-              const webgpu::BufferManager& buffer_manager,
-              CommandRecordingState& recording);
+  Status Replay(const std::vector<webgpu::CapturedCommand>& captured_commands,
+                const webgpu::BufferManager& buffer_manager,
+                CommandRecordingState& recording);
   void ReleaseGraphResources(std::vector<webgpu::CapturedCommand>& captured_commands);
 
   Status Flush(const webgpu::BufferManager& buffer_mgr, CommandRecordingState& recording);
@@ -412,10 +414,13 @@ class WebGpuContext final {
   // session-level and run-level profiling.
   void SetProfilingStartTime(TimePoint profiling_start_time);
   void StartProfiling();
-  // Collect pending GPU profiling data into the given events vector.
-  void CollectProfilingData(profiling::Events& events);
+  // Collect pending GPU profiling data into the given events vector and end the profiling window.
+  // Fails when the timestamps can't be read back, e.g. because the device was lost.
+  Status CollectProfilingData(profiling::Events& events);
   // Collect pending GPU profiling data into the shared events_ vector (run-level).
-  void CollectProfilingData();
+  Status CollectProfilingData();
+  // End the profiling window of a failed run without reading back its GPU profiling data.
+  void DiscardProfilingData();
   void EndProfiling(TimePoint, profiling::Events& events);
 
   //
@@ -541,10 +546,16 @@ class WebGpuContext final {
   struct DeviceErrorState {
     std::mutex mutex;
     Status status;
+    // Set when the device is lost, even if an earlier error was recorded in `status`.
+    Status lost_status;
   };
   std::shared_ptr<DeviceErrorState> device_error_state_{std::make_shared<DeviceErrorState>()};
   wgpu::Instance instance_;
   wgpu::Device device_;
+#if defined(__EMSCRIPTEN__)
+  // The lost future of a device created by this context. Every Wait() also waits for it.
+  wgpu::Future device_lost_future_{};
+#endif
 
   webgpu::ValidationMode validation_mode_;
   bool validation_mode_explicitly_set_;

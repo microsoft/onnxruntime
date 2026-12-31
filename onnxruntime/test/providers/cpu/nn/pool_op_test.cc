@@ -2275,6 +2275,23 @@ TEST(PoolTest, LpPoolCeilMode) {
            {kCudaExecutionProvider, kCudaNHWCExecutionProvider, kTensorrtExecutionProvider});
 }
 
+// The ceil-mode output size must be computed exactly for widths that are not representable as float.
+// An empty batch keeps the test small while still exercising the output size computation.
+TEST(PoolTest, MaxPoolCeilModeLargeWidthOutputSize) {
+  OpTester test("MaxPool", 12);
+  test.AddShapeToTensorData(false);
+
+  test.AddAttribute("kernel_shape", std::vector<int64_t>{1, 2});
+  test.AddAttribute("strides", std::vector<int64_t>{1, 1});
+  test.AddAttribute("ceil_mode", static_cast<int64_t>(1));
+  test.AddInput<float>("X", {0, 1, 1, 16777219}, std::vector<float>{});
+  test.AddOutput<float>("Y", {0, 1, 1, 16777218}, std::vector<float>{});
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
 // With stride > kernel the input can be larger than what the windows span. auto_pad=SAME_* must then use no padding,
 // not a negative amount.
 TEST(PoolTest, SameAutoPadWithStrideLargerThanKernel) {

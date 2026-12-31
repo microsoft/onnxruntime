@@ -1128,6 +1128,96 @@ TEST(QuantizeLinearOpTest, Opset25_Uint8_Cuda) {
   RunQuantizeLinearOp25CudaOnly(test);
 }
 
+TEST(QuantizeLinearOpTest, Opset25_SaturateBeforeZeroPointOverflow_Cuda) {
+  // Both extreme inputs fit in int32, but adding the zero point can overflow.
+  // The half-way values also check that rounding precedes the odd zero point.
+  const std::vector<int64_t> dims{6};
+  const std::vector<float> x{2147483520.0f, -2147483648.0f, 0.5f, 1.5f, -0.5f, -1.5f};
+  {
+    OpTester test("QuantizeLinear", 25);
+    test.AddInput<float>("x", dims, x);
+    test.AddInput<float>("y_scale", {}, {1.0f});
+    test.AddInput<uint8_t>("y_zero_point", {}, {135});
+    test.AddOutput<uint8_t>("y", dims, {255, 0, 135, 137, 135, 133});
+    RunQuantizeLinearOp25CudaOnly(test);
+  }
+  {
+    OpTester test("QuantizeLinear", 25);
+    test.AddInput<float>("x", dims, x);
+    test.AddInput<float>("y_scale", {}, {1.0f});
+    test.AddInput<int8_t>("y_zero_point", {}, {-5});
+    test.AddOutput<int8_t>("y", dims, {127, -128, -5, -3, -5, -7});
+    RunQuantizeLinearOp25CudaOnly(test);
+  }
+  {
+    OpTester test("QuantizeLinear", 25);
+    test.AddInput<float>("x", dims, x);
+    test.AddInput<float>("y_scale", {}, {1.0f});
+    test.AddInput<Int4x2>("y_zero_point", {}, {Int4x2(-5, 0)});
+    test.AddOutput<Int4x2>("y", dims, {Int4x2(7, -8), Int4x2(-5, -3), Int4x2(-5, -7)});
+    RunQuantizeLinearOp25CudaOnly(test);
+  }
+  {
+    // Division may also produce a value outside the int32 range.
+    OpTester test("QuantizeLinear", 25);
+    test.AddInput<float>("x", {4}, {3.0e9f, -3.0e9f, 0.5f, 1.5f});
+    test.AddInput<float>("y_scale", {}, {1.0f});
+    test.AddInput<UInt4x2>("y_zero_point", {}, {UInt4x2(13, 0)});
+    test.AddOutput<UInt4x2>("y", {4}, {UInt4x2(15, 0), UInt4x2(13, 15)});
+    RunQuantizeLinearOp25CudaOnly(test);
+  }
+}
+
+TEST(QuantizeLinearOpMLFloat16Test, Opset25_ScaledValueOverflow_Cuda) {
+  constexpr int min_cuda_architecture = 530;
+  if (!HasCudaEnvironment(min_cuda_architecture)) {
+    GTEST_SKIP() << "CUDA compute capability " << min_cuda_architecture << " or higher is required.";
+  }
+
+  // Both finite inputs overflow half precision when divided by the scale.
+  OpTester test("QuantizeLinear", 25);
+  test.AddInput<MLFloat16>("x", {2}, {MLFloat16(65504.0f), MLFloat16(-65504.0f)});
+  test.AddInput<MLFloat16>("y_scale", {}, {MLFloat16(0.25f)});
+  test.AddInput<uint8_t>("y_zero_point", {}, {135});
+  test.AddOutput<uint8_t>("y", {2}, {255, 0});
+  RunQuantizeLinearOp25CudaOnly(test);
+}
+
+template <typename T>
+static void TestQuantizeLinearNaNCuda() {
+  const T nan{std::numeric_limits<float>::quiet_NaN()};
+  // Exercise each nibble of a packed output next to a finite value.
+  const auto x = {nan, T(1.0f), T(-1.0f), nan};
+  {
+    OpTester test("QuantizeLinear", 25);
+    test.AddInput<T>("x", {4}, x);
+    test.AddInput<T>("y_scale", {}, {T(1.0f)});
+    test.AddInput<uint8_t>("y_zero_point", {}, {135});
+    test.AddOutput<uint8_t>("y", {4}, {135, 136, 134, 135});
+    RunQuantizeLinearOp25CudaOnly(test);
+  }
+  {
+    OpTester test("QuantizeLinear", 25);
+    test.AddInput<T>("x", {4}, x);
+    test.AddInput<T>("y_scale", {}, {T(1.0f)});
+    test.AddInput<Int4x2>("y_zero_point", {}, {Int4x2(-5, 0)});
+    test.AddOutput<Int4x2>("y", {4}, {Int4x2(-5, -4), Int4x2(-6, -5)});
+    RunQuantizeLinearOp25CudaOnly(test);
+  }
+}
+
+TEST(QuantizeLinearOpTest, Opset25_NaNMapsToZeroPoint_Cuda) {
+  TestQuantizeLinearNaNCuda<float>();
+}
+
+TEST(QuantizeLinearOpMLFloat16Test, Opset25_NaNMapsToZeroPoint_Cuda) {
+  constexpr int min_cuda_architecture = 530;
+  if (!HasCudaEnvironment(min_cuda_architecture)) {
+    GTEST_SKIP() << "CUDA compute capability " << min_cuda_architecture << " or higher is required.";
+  }
+  TestQuantizeLinearNaNCuda<MLFloat16>();
+}
+
 TEST(QuantizeLinearOpMLFloat16Test, Opset25_PerAxisInt8_Cuda) {
   constexpr int min_cuda_architecture = 530;
   if (!HasCudaEnvironment(min_cuda_architecture)) {

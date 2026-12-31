@@ -909,6 +909,14 @@ if (onnxruntime_USE_WEBGPU)
           #
           ${Patch_EXECUTABLE} --binary --ignore-whitespace -p1 < ${PROJECT_SOURCE_DIR}/patches/dawn/dawn_device_lost_keepalive.patch &&
 
+          # The dawn_wait_any_cleanup.patch contains the following changes:
+          #
+          # - (private) Don't leave anything behind after a wait in emwgpuWaitAny
+          #   Promise.race() added reactions to the promises of futures that stay pending, such as the device lost
+          #   future, and the timer of a finite timeout kept running after a GPU promise won.
+          #
+          ${Patch_EXECUTABLE} --binary --ignore-whitespace -p1 < ${PROJECT_SOURCE_DIR}/patches/dawn/dawn_wait_any_cleanup.patch &&
+
           # The dawn_dxc_output_dir.patch contains the following changes:
           #
           # - (private) Fix DXC output directory for RelWithDebInfo and MinSizeRel configs

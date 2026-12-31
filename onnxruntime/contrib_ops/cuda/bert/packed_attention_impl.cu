@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
 #include <cassert>
 #include <cuda_fp16.h>
 #include "core/providers/cuda/cu_inc/common.cuh"
@@ -556,7 +557,10 @@ Status FusedScaledDotProductAttentionCutlass(
   p.broadcast_attn_bias_dim_1 = parameters.broadcast_attn_bias_dim_1;
 
   p.output = data.output;
-  p.workspace = MemoryEfficientAttentionParams::need_workspace(v_head_size, sizeof(T) == sizeof(float)) ? accum_workspace : nullptr;
+  p.workspace = MemoryEfficientAttentionParams::need_workspace(std::max(qk_head_size, v_head_size),
+                                                               sizeof(T) == sizeof(float))
+                    ? accum_workspace
+                    : nullptr;
   p.stream = stream;
   p.has_custom_right_padding = false;
   run_memory_efficient_attention(p);

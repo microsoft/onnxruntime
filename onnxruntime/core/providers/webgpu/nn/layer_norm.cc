@@ -97,7 +97,7 @@ Status LayerNorm<simplified>::ComputeInternal(onnxruntime::webgpu::ComputeContex
 
 // Short rows get fewer threads so that one workgroup normalizes several rows. Aim for about four vectors per
 // thread, as a power of two no larger than the workgroup.
-static uint32_t GetThreadsPerRow(uint32_t norm_size_vectorized) {
+uint32_t LayerNormProgram::GetThreadsPerRow(uint32_t norm_size_vectorized) {
   uint32_t threads = 1;
   while (threads < LayerNormProgram::kMultiRowWorkgroupSize && threads * 4 < norm_size_vectorized) {
     threads *= 2;
@@ -128,7 +128,7 @@ Status RunLayerNormProgram(ComputeContext& context,
 
   // Only the simplified, non-split shader shares workgroups between rows.
   const uint32_t threads_per_row =
-      simplified && !split_norm_dim ? GetThreadsPerRow(norm_size_vectorized) : uint32_t{WORKGROUP_SIZE};
+      simplified && !split_norm_dim ? LayerNormProgram::GetThreadsPerRow(norm_size_vectorized) : uint32_t{WORKGROUP_SIZE};
   LayerNormProgram program{bias != nullptr, simplified, mean != nullptr, inv_std_dev != nullptr,
                            split_norm_dim, fp32_normalization, threads_per_row};
 

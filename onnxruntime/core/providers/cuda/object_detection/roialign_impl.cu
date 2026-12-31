@@ -211,7 +211,7 @@ void RoiAlignImpl(
     const bool half_pixel,
     const int64_t* batch_indices_ptr,
     const int64_t batch_size) {
-  int blocksPerGrid = (int)(ceil(static_cast<float>(nthreads) / GridDim::maxThreadsPerBlock));
+  int blocksPerGrid = static_cast<int>(CeilDiv(nthreads, GridDim::maxThreadsPerBlock));
   RoIAlignForward<T><<<blocksPerGrid, GridDim::maxThreadsPerBlock, 0, stream>>>(
       nthreads,
       bottom_data,

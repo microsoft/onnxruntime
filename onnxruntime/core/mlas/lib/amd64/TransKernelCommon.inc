@@ -82,6 +82,8 @@ TanhConstants STRUCT
         beta_4 DWORD ?
         beta_2 DWORD ?
         beta_0 DWORD ?
+        NegativeOne DWORD ?
+        PositiveOne DWORD ?
 
 TanhConstants ENDS
 
