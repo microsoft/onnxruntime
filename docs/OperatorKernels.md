@@ -1768,9 +1768,9 @@ The **OpSet Version** column uses the following notation:
 |||[11, 13]|**T** = tensor(float), tensor(float16), tensor(int32), tensor(uint32)<br/> **T2** = tensor(int32), tensor(int64)|
 |DFT|*in* input:**T1**<br> *in* dft_length:**T2**<br> *in* axis:**tensor(int64)**<br> *out* output:**T1**<br><br>or<br><br>*in* input:**T1**<br> *in* dft_length:**T2**<br> *out* output:**T1**|20+|**T1** = tensor(float), tensor(float16)<br/> **T2** = tensor(int32), tensor(int64)|
 |||[17, 19]|**T1** = tensor(float), tensor(float16)<br/> **T2** = tensor(int32), tensor(int64)|
-|DepthToSpace|*in* input:**T**<br> *out* output:**T**|28+|**T** = tensor(float), tensor(float16)|
-|||[13, 27]|**T** = tensor(float), tensor(float16)|
-|||[11, 12]|**T** = tensor(float), tensor(float16)|
+|DepthToSpace|*in* input:**T**<br> *out* output:**T**|28+|**T** = tensor(float), tensor(float16), tensor(int32), tensor(uint32)|
+|||[13, 27]|**T** = tensor(float), tensor(float16), tensor(int32), tensor(uint32)|
+|||[11, 12]|**T** = tensor(float), tensor(float16), tensor(int32), tensor(uint32)|
 |DequantizeLinear|*in* x:**T**<br> *in* x_scale:**tensor(float)**<br> *in* x_zero_point:**T**<br> *out* y:**tensor(float)**<br><br>or<br><br>*in* x:**T1**<br> *in* x_scale:**T2**<br> *in* x_zero_point:**T1**<br> *out* y:**T2**<br><br>or<br><br>*in* x:**T1**<br> *in* x_scale:**T2**<br> *in* x_zero_point:**T1**<br> *out* y:**T3**|23+|**T1** = tensor(int32), tensor(int4), tensor(int8), tensor(uint4), tensor(uint8)<br/> **T2** = tensor(float), tensor(float16)|
 |||[21, 22]|**T1** = tensor(int32), tensor(int4), tensor(int8), tensor(uint4), tensor(uint8)<br/> **T2** = tensor(float), tensor(float16)|
 |||[19, 20]|**T1** = tensor(int32), tensor(int4), tensor(int8), tensor(uint4), tensor(uint8)<br/> **T2** = tensor(float), tensor(float16)|
@@ -1804,8 +1804,8 @@ The **OpSet Version** column uses the following notation:
 |Gather|*in* data:**T**<br> *in* indices:**Tind**<br> *out* output:**T**|13+|**T** = tensor(bool), tensor(float), tensor(float16), tensor(int32), tensor(int8), tensor(uint32), tensor(uint8)<br/> **Tind** = tensor(int32), tensor(int64)|
 |||[11, 12]|**T** = tensor(bool), tensor(float), tensor(float16), tensor(int32), tensor(int8), tensor(uint32), tensor(uint8)<br/> **Tind** = tensor(int32), tensor(int64)|
 |||[1, 10]|**T** = tensor(bool), tensor(float), tensor(float16), tensor(int32), tensor(int8), tensor(uint32), tensor(uint8)<br/> **Tind** = tensor(int32), tensor(int64)|
-|GatherElements|*in* data:**T**<br> *in* indices:**Tind**<br> *out* output:**T**|13+|**T** = tensor(float), tensor(float16)|
-|||[11, 12]|**T** = tensor(float), tensor(float16)|
+|GatherElements|*in* data:**T**<br> *in* indices:**Tind**<br> *out* output:**T**|13+|**T** = tensor(float), tensor(float16), tensor(int32), tensor(uint32)|
+|||[11, 12]|**T** = tensor(float), tensor(float16), tensor(int32), tensor(uint32)|
 |GatherND|*in* data:**T**<br> *in* indices:**tensor(int64)**<br> *out* output:**T**|13+|**T** = tensor(float), tensor(float16), tensor(int32), tensor(uint32)<br/> **indices** = tensor(int64)|
 |||12|**T** = tensor(float), tensor(float16), tensor(int32), tensor(uint32)<br/> **indices** = tensor(int64)|
 |||11|**T** = tensor(float), tensor(float16), tensor(int32), tensor(uint32)<br/> **indices** = tensor(int64)|
@@ -2035,7 +2035,8 @@ The **OpSet Version** column uses the following notation:
 |||[11, 23]|**I** = tensor(int64)<br/> **T** = tensor(float), tensor(float16)|
 |||10|**I** = tensor(int64)<br/> **T** = tensor(float), tensor(float16)|
 |||[1, 9]|**T** = tensor(float), tensor(float16)|
-|Transpose|*in* data:**T**<br> *out* transposed:**T**|24+|**T** = tensor(float), tensor(float16), tensor(int32), tensor(uint32)|
+|Transpose|*in* data:**T**<br> *out* transposed:**T**|25+|**T** = tensor(float), tensor(float16), tensor(int32), tensor(uint32)|
+|||24|**T** = tensor(float), tensor(float16), tensor(int32), tensor(uint32)|
 |||23|**T** = tensor(float), tensor(float16), tensor(int32), tensor(uint32)|
 |||[21, 22]|**T** = tensor(float), tensor(float16), tensor(int32), tensor(uint32)|
 |||[13, 20]|**T** = tensor(float), tensor(float16), tensor(int32), tensor(uint32)|
@@ -2120,9 +2121,9 @@ The **OpSet Version** column uses the following notation:
 |||[1, 10]|**T** = tensor(float), tensor(float16)|
 |ConvTranspose|*in* X:**T**<br> *in* W:**T**<br> *in* B:**T**<br> *out* Y:**T**|11+|**T** = tensor(float), tensor(float16)|
 |||[1, 10]|**T** = tensor(float), tensor(float16)|
-|DepthToSpace|*in* input:**T**<br> *out* output:**T**|28+|**T** = tensor(float), tensor(float16)|
-|||[13, 27]|**T** = tensor(float), tensor(float16)|
-|||[11, 12]|**T** = tensor(float), tensor(float16)|
+|DepthToSpace|*in* input:**T**<br> *out* output:**T**|28+|**T** = tensor(float), tensor(float16), tensor(int32), tensor(uint32)|
+|||[13, 27]|**T** = tensor(float), tensor(float16), tensor(int32), tensor(uint32)|
+|||[11, 12]|**T** = tensor(float), tensor(float16), tensor(int32), tensor(uint32)|
 |GlobalAveragePool|*in* X:**T**<br> *out* Y:**T**|1+|**T** = tensor(float), tensor(float16)|
 |GlobalLpPool|*in* X:**T**<br> *out* Y:**T**|2+|**T** = tensor(float), tensor(float16)|
 |GlobalMaxPool|*in* X:**T**<br> *out* Y:**T**|1+|**T** = tensor(float), tensor(float16)|

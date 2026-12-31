@@ -72,10 +72,19 @@ ONNX_OPERATOR_VERSIONED_KERNEL_EX(
         .TypeConstraint("T", WebGpuSupportedNumberTypes()),
     Transpose);
 
+ONNX_OPERATOR_VERSIONED_KERNEL_EX(
+    Transpose,
+    kOnnxDomain,
+    24, 24,
+    kWebGpuExecutionProvider,
+    (*KernelDefBuilder::Create())
+        .TypeConstraint("T", WebGpuSupportedNumberTypes()),
+    Transpose);
+
 ONNX_OPERATOR_KERNEL_EX(
     Transpose,
     kOnnxDomain,
-    24,
+    25,
     kWebGpuExecutionProvider,
     (*KernelDefBuilder::Create())
         .TypeConstraint("T", WebGpuSupportedNumberTypes()),
@@ -118,6 +127,10 @@ Status TransposeProgram::GenerateShaderCode(ShaderHelper& shader) const {
                               << "      " << output.SetByIndices("output_indices_t(output_row, output_col)", "tile[local_id.x][local_id.y + j]") << "\n"
                               << "    }\n"
                                  "  }";
+  } else if (perm_.size() <= 1) {
+    // Scalars and vectors have no multi-dimensional indices to permute.
+    shader.MainFunctionBody() << shader.GuardAgainstOutOfBoundsWorkgroupSizes("uniforms.output_size")
+                              << output.SetByOffset("global_idx", input.GetByOffset("global_idx"));
   } else {
     shader.AdditionalImplementation() << "fn perm(i: output_indices_t)->a_indices_t {\n"
                                          "  var a: a_indices_t;\n";
@@ -159,12 +172,17 @@ Status Transpose::DoTranspose(onnxruntime::webgpu::ComputeContextBase& context,
   SqueezeShape(input_shape.GetDims(), permutations, new_shape, new_perm);
 
   // A permutation that only reorders size-1 dimensions leaves the memory layout unchanged.
-  // Short-circuit to a direct GPU buffer copy before any shader dispatch (including OIHW2OHWI).
   if (std::is_sorted(new_perm.begin(), new_perm.end())) {
     if (input.DataRaw() == output.DataRaw()) {
       return Status::OK();
     }
-    return context.CopyTensor(input, output);
+    // Imported storage buffers need not support CopyBufferToBuffer.
+    const auto src = static_cast<WGPUBuffer>(const_cast<void*>(input.DataRaw()));
+    const auto dst = static_cast<WGPUBuffer>(output.MutableDataRaw());
+    if ((wgpuBufferGetUsage(src) & WGPUBufferUsage_CopySrc) != 0 &&
+        (wgpuBufferGetUsage(dst) & WGPUBufferUsage_CopyDst) != 0) {
+      return context.CopyTensor(input, output);
+    }
   }
 
   // Check if `OIHW2OHWIProgram` can be applied.
@@ -282,19 +300,6 @@ Status Transpose::ComputeInternal(ComputeContext& context) const {
   ORT_RETURN_IF_ERROR(ComputeOutputShape(*input_tensor, output_dims, default_perm, p_perm));
   TensorShape output_shape(output_dims);
   auto* output_tensor = context.Output(0, output_shape);
-
-  int64_t output_size = output_shape.Size();
-  if (output_size == 0) {
-    return Status::OK();
-  }
-
-  // 1D transpose is identity - just copy the GPU buffer.
-  if (rank == 1) {
-    if (input_tensor->DataRaw() == output_tensor->DataRaw()) {
-      return Status::OK();
-    }
-    return Info().GetDataTransferManager().CopyTensor(*input_tensor, *output_tensor);
-  }
 
   return DoTranspose(context, *p_perm, *input_tensor, *output_tensor);
 }

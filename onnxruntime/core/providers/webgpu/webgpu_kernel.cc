@@ -22,13 +22,13 @@ Status WebGpuKernel::Compute(OpKernelContext* p_op_kernel_context) const {
                          *this,
                          *p_op_kernel_context};
 
-  if (webgpu_context_.ValidationMode() >= ValidationMode::Full) {
+  if (webgpu_context_.ValidationMode(&ep_.Recording()) >= ValidationMode::Full) {
     webgpu_context_.PushErrorScope();
   }
 
   Status s = ComputeInternal(context);
 
-  if (webgpu_context_.ValidationMode() >= ValidationMode::Full) {
+  if (webgpu_context_.ValidationMode(&ep_.Recording()) >= ValidationMode::Full) {
     ORT_RETURN_IF_ERROR(webgpu_context_.PopErrorScope());
   }
 
@@ -39,7 +39,7 @@ Status WebGpuKernel::PrePack(const Tensor& tensor, int input_idx, AllocatorPtr /
                              /*out*/ bool& is_packed, /*out*/ PrePackedWeights* /* prepacked_weights */) {
   ComputeContextBase context{webgpu_context_, ep_, *this};
 
-  if (webgpu_context_.ValidationMode() >= ValidationMode::Full) {
+  if (webgpu_context_.ValidationMode(&ep_.Recording()) >= ValidationMode::Full) {
     webgpu_context_.PushErrorScope();
   }
 
@@ -56,7 +56,7 @@ Status WebGpuKernel::PrePack(const Tensor& tensor, int input_idx, AllocatorPtr /
     s = webgpu_context_.Flush(ep_.InitializerBufferManager(), ep_.Recording());
   }
 
-  if (webgpu_context_.ValidationMode() >= ValidationMode::Full) {
+  if (webgpu_context_.ValidationMode(&ep_.Recording()) >= ValidationMode::Full) {
     ORT_RETURN_IF_ERROR(webgpu_context_.PopErrorScope());
   }
 

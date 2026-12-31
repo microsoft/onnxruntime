@@ -563,6 +563,7 @@ static std::shared_ptr<IExecutionProviderFactory> CreateWebGpuProviderFactory(
   auto& context = WebGpuContextFactory::CreateContext(config);
 
   // Create WebGPU EP factory.
+  webgpu_ep_config.validation_mode = config.validation_mode;
   return std::make_shared<WebGpuProviderFactory>(config.context_id, context, std::move(webgpu_ep_config));
 }
 

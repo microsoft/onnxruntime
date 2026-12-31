@@ -32,14 +32,18 @@ ComputeContext::ComputeContext(WebGpuContext& webgpu_context,
                                const WebGpuExecutionProvider& ep,
                                const OpKernel& op_kernel,
                                OpKernelContext& kernel_context)
-    : ComputeContextBase(webgpu_context, ep, op_kernel),
-      kernel_context_{kernel_context} {
+    : ComputeContextBase(webgpu_context, ep, op_kernel) {
+  kernel_context_ = &kernel_context;
 }
 
 // Native test targets also include compute_context.h but do not use the EP adapter types.
-Tensor ComputeContext::CreateGPUTensor(MLDataType data_type, const TensorShape& shape) {
+Tensor ComputeContextBase::CreateGPUTensor(MLDataType data_type, const TensorShape& shape) {
+  if (!kernel_context_) {
+    // Initializer prepacking runs without an execution frame.
+    return {data_type, shape, ep_.PrepackAllocator()};
+  }
   AllocatorPtr allocator;
-  ORT_THROW_IF_ERROR(kernel_context_.GetTempSpaceAllocator(&allocator));
+  ORT_THROW_IF_ERROR(kernel_context_->GetTempSpaceAllocator(&allocator));
 #if defined(ORT_USE_EP_API_ADAPTERS)
   if (ep::UseSerializedExecutionMode()) {
     return {data_type, shape, allocator};
@@ -49,7 +53,7 @@ Tensor ComputeContext::CreateGPUTensor(MLDataType data_type, const TensorShape& 
   // clears, causing frequent submissions when scratch allocations reuse cached buffers.
   // A null stream still falls back to plain Alloc's immediate-submission policy.
   auto buffer = IAllocator::MakeUniquePtr<void>(
-      allocator, bytes, false, reinterpret_cast<Stream*>(kernel_context_.GetSyncStream()));
+      allocator, bytes, false, reinterpret_cast<Stream*>(kernel_context_->GetSyncStream()));
   Tensor tensor(data_type, shape, buffer.get(), allocator);
   buffer.release();
   return tensor;

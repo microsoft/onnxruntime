@@ -711,8 +711,9 @@ Status WebGpuContext::Run(ComputeContextBase& context, const ProgramBase& progra
   const webgpu::BufferManager& buffer_mgr = ComputeContextBase::BufferManagerAccessor::Get(context);
   CommandRecordingState& recording = ComputeContextBase::BufferManagerAccessor::GetRecording(context);
 
+  const auto validation_mode = ValidationMode(&recording);
   // validate inputs and outputs are on WebGPU buffers
-  if (ValidationMode() >= ValidationMode::Basic) {
+  if (validation_mode >= ValidationMode::Basic) {
     ORT_ENFORCE(std::all_of(inputs.begin(), inputs.end(), [](const ProgramInput& input) {
                   const auto* tensor = input.tensor;
                   return tensor != nullptr &&
@@ -741,7 +742,7 @@ Status WebGpuContext::Run(ComputeContextBase& context, const ProgramBase& progra
   const ProgramMetadata& metadata = program.Metadata();
 
   // validate program metadata
-  if (ValidationMode() >= ValidationMode::Basic) {
+  if (validation_mode >= ValidationMode::Basic) {
     const auto& [constants, overridable_constants, uniform_variables] = metadata;
 
     // check overridable constants
@@ -750,7 +751,7 @@ Status WebGpuContext::Run(ComputeContextBase& context, const ProgramBase& progra
                   "\", Expected: ", overridable_constants.size(),
                   ", Actual: ", program.OverridableConstants().size());
 
-    if (ValidationMode() >= ValidationMode::Full) {
+    if (validation_mode >= ValidationMode::Full) {
       size_t num_overridable_constants = program.OverridableConstants().size();
       for (size_t i = 0; i < num_overridable_constants; ++i) {
         const auto& override_value = program.OverridableConstants()[i];
@@ -771,7 +772,7 @@ Status WebGpuContext::Run(ComputeContextBase& context, const ProgramBase& progra
                   "\", Expected: ", uniform_variables.size(),
                   ", Actual: ", program.UniformVariables().size());
 
-    if (ValidationMode() >= ValidationMode::Full) {
+    if (validation_mode >= ValidationMode::Full) {
       size_t num_uniform_variables = program.UniformVariables().size();
       for (size_t i = 0; i < num_uniform_variables; ++i) {
         const auto& uniform_value = program.UniformVariables()[i];
@@ -854,7 +855,7 @@ Status WebGpuContext::Run(ComputeContextBase& context, const ProgramBase& progra
                                                                : program_artifact->shape_uniform_ranks;
   std::vector<ProgramUniformVariableValue> shape_uniforms;
   shape_uniforms.reserve(shape_uniform_ranks.size() * 2);
-  if (ValidationMode() >= ValidationMode::Basic) {
+  if (validation_mode >= ValidationMode::Basic) {
     ORT_RETURN_IF_NOT(shape_uniform_ranks.size() == inputs.size() + outputs.size() + program.Indices().size(),
                       "Invalid program artifact: variable size (", shape_uniform_ranks.size(),
                       ") does not match current program (input: ", inputs.size(),

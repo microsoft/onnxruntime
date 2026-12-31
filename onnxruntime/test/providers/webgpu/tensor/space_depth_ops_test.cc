@@ -5,6 +5,9 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <string>
+#include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -124,7 +127,7 @@ TEST(TensorOpTest, DepthToSpaceTest_WebGPU_CRD2) {
 
 #ifdef USE_WEBGPU
 template <typename T>
-static void RunDepthToSpaceIntegerTest(const std::string& mode, int opset) {
+static void RunDepthToSpaceIntegerTest(std::string_view mode, int opset) {
   auto webgpu_ep = DefaultWebGpuExecutionProvider();
   if (webgpu_ep == nullptr) {
     GTEST_SKIP() << "WebGPU EP is not available.";
@@ -132,7 +135,7 @@ static void RunDepthToSpaceIntegerTest(const std::string& mode, int opset) {
 
   OpTester test("DepthToSpace", opset);
   test.AddAttribute<int64_t>("blocksize", 2);
-  test.AddAttribute<std::string>("mode", mode);
+  test.AddAttribute<std::string>("mode", std::string(mode));
 
   // Include values that cannot be represented exactly in float32 to verify lossless integer handling.
   std::vector<T> X;
@@ -158,8 +161,8 @@ static void RunDepthToSpaceIntegerTest(const std::string& mode, int opset) {
 }
 
 TEST(TensorOpTest, DepthToSpaceTest_WebGPU_Int32AndUint32) {
-  for (int opset : {11, 13}) {
-    for (const std::string& mode : {"DCR", "CRD"}) {
+  for (int opset : {11, 13, 28}) {
+    for (const char* mode : {"DCR", "CRD"}) {
       SCOPED_TRACE(MakeString("opset=", opset, ", mode=", mode));
       RunDepthToSpaceIntegerTest<int32_t>(mode, opset);
       RunDepthToSpaceIntegerTest<uint32_t>(mode, opset);

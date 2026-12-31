@@ -3476,6 +3476,61 @@ TEST(WebGpuContextTest, DefaultValidationModeMatchesPlatformAndBuildType) {
   EXPECT_FALSE(config.validation_mode_explicitly_set);
 }
 
+TEST(WebGpuContextTest, ValidationModeIsPerSessionOnSharedDevice) {
+  using webgpu::ValidationMode;
+  auto check_sessions = [](bool use_default) {
+    SCOPED_TRACE(use_default);
+    ConfigOptions options;
+    if (!use_default) {
+      // Exercise the WASM Release ordering on native builds too.
+      ASSERT_STATUS_OK(options.AddConfigEntry(kValidationMode, kValidationMode_Disabled));
+    }
+    InferenceSession first_session{SessionOptions{}, GetEnvironment()};
+    auto first_provider = WebGpuProviderFactoryCreator::Create(options)->CreateProvider();
+    ASSERT_NE(first_provider, nullptr);
+    auto& first = static_cast<WebGpuExecutionProvider&>(*first_provider);
+    ASSERT_STATUS_OK(first_session.RegisterExecutionProvider(std::move(first_provider)));
+    auto& context = webgpu::WebGpuContextFactory::GetContext(first.GetDeviceId());
+    const auto first_mode = use_default ? webgpu::WebGpuContextConfig{}.validation_mode : ValidationMode::Disabled;
+#if GTEST_HAS_DEATH_TEST
+    ASSERT_EQ(context.ValidationMode(), first_mode);
+#endif
+    EXPECT_EQ(context.ValidationMode(&first.Recording()), first_mode);
+
+    ConfigOptions basic_options;
+    ASSERT_STATUS_OK(basic_options.AddConfigEntry(kValidationMode, kValidationMode_basic));
+    InferenceSession basic_session{SessionOptions{}, GetEnvironment()};
+    auto basic_provider = WebGpuProviderFactoryCreator::Create(basic_options)->CreateProvider();
+    ASSERT_NE(basic_provider, nullptr);
+    auto& basic = static_cast<WebGpuExecutionProvider&>(*basic_provider);
+    ASSERT_STATUS_OK(basic_session.RegisterExecutionProvider(std::move(basic_provider)));
+    ASSERT_EQ(&context, &webgpu::WebGpuContextFactory::GetContext(basic.GetDeviceId()));
+    EXPECT_EQ(context.ValidationMode(&first.Recording()), first_mode);
+    EXPECT_EQ(context.ValidationMode(&basic.Recording()), ValidationMode::Basic);
+
+#if !defined(__wasm__) && !defined(USE_EXTERNAL_DAWN)
+    // A run scope should intercept the injected error only for sessions with validation enabled.
+    RunOptions run_options;
+    for (auto* ep : {&basic, &first}) {
+      context.PushErrorScope();
+      ASSERT_STATUS_OK(ep->OnRunStart(run_options));
+      context.Device().InjectError(wgpu::ErrorType::Validation, "session-validation");
+      const auto run_status = ep->OnRunEnd(false, run_options);
+      const auto outer_status = context.PopErrorScope();
+      const bool scoped = ep == &basic || first_mode >= ValidationMode::Basic;
+      EXPECT_EQ(run_status.IsOK(), !scoped);
+      EXPECT_EQ(outer_status.IsOK(), scoped);
+      EXPECT_THAT((scoped ? run_status : outer_status).ErrorMessage(), testing::HasSubstr("session-validation"));
+    }
+#endif
+  };
+
+  // Another test may still own context 0. Isolate the first session's device settings where supported.
+  for (bool use_default : {true, false}) {
+    RunWithFreshDefaultContext([&] { check_sessions(use_default); });
+  }
+}
+
 }  // namespace
 }  // namespace test
 }  // namespace onnxruntime

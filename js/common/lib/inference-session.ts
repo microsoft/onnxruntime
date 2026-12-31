@@ -288,15 +288,18 @@ export declare namespace InferenceSession {
 
     /**
      * Specify the validation mode for WebGPU execution provider.
-     * - 'disabled': Disable all validation.
-     * When used in Node.js, disable validation may cause process crash if WebGPU errors occur. Be cautious when using
-     * this mode.
-     * When used in web, this mode is equivalent to 'wgpuOnly'.
-     * - 'wgpuOnly': Perform WebGPU internal validation only.
-     * - 'basic': Perform basic validation including WebGPU internal validation. This is the default mode.
+     * - 'disabled': Disable ONNX Runtime validation. In browsers, WebGPU still validates commands, so this is
+     * equivalent to 'wgpuOnly'. In Node.js, disabling device validation can cause WebGPU errors to crash the process.
+     * - 'wgpuOnly': Request WebGPU internal validation only.
+     * - 'basic': Perform basic validation, including a WebGPU error scope for each run.
      * - 'full': Perform full validation. This mode may have performance impact. Use it for debugging purpose.
      *
-     * @default 'basic'
+     * To keep per-run validation in WebAssembly Release builds, set `validationMode: 'basic'` on the WebGPU
+     * execution provider. Without a per-run scope, WebGPU errors may be reported outside the run.
+     * Each session controls its own ONNX Runtime checks and error scopes. Native WebGPU device validation is
+     * configured when the device is created and cannot be changed by another session sharing that device.
+     *
+     * @default 'disabled' in WebAssembly Release (onnxruntime-web), 'basic' in native Release, 'full' in Debug.
      */
     validationMode?: 'disabled' | 'wgpuOnly' | 'basic' | 'full';
 

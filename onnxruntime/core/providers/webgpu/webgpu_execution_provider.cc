@@ -288,7 +288,8 @@ static const BuildKernelCreateInfoFn build_kernel_create_info_function_table[] =
     BuildKernelCreateInfo<class ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 13, 20, Transpose)>,
     BuildKernelCreateInfo<class ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 21, 22, Transpose)>,
     BuildKernelCreateInfo<class ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 23, 23, Transpose)>,
-    BuildKernelCreateInfo<class ONNX_OPERATOR_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 24, Transpose)>,
+    BuildKernelCreateInfo<class ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 24, 24, Transpose)>,
+    BuildKernelCreateInfo<class ONNX_OPERATOR_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 25, Transpose)>,
 
     BuildKernelCreateInfo<class ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 11, 12, DepthToSpace)>,
     BuildKernelCreateInfo<class ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain,
@@ -672,7 +673,7 @@ WebGpuExecutionProvider::WebGpuExecutionProvider(int context_id,
 #if defined(_WIN32) && defined(ENABLE_D3D12_FILE_LOADING)
       weight_load_acceleration_mode_{config.weight_load_acceleration_mode},
 #endif
-      recording_{std::make_unique<webgpu::CommandRecordingState>()},
+      recording_{std::make_unique<webgpu::CommandRecordingState>(config.validation_mode)},
       prepack_allocator_{CreateWebGpuAllocator(
           context_id,
           /*device_free=*/!context.HasDevice(),
@@ -972,7 +973,7 @@ Status WebGpuExecutionProvider::OnRunStart(const onnxruntime::RunOptions& run_op
     }
   });
 #endif
-  if (context_.ValidationMode() >= ValidationMode::Basic) {
+  if (context_.ValidationMode(recording_.get()) >= ValidationMode::Basic) {
     context_.PushErrorScope();
   }
 
@@ -1049,7 +1050,7 @@ Status WebGpuExecutionProvider::OnRunEnd(bool /* sync_stream */, const onnxrunti
       }
     }
     graph_buffer_mgr_active_ = false;
-    if (context_.ValidationMode() >= ValidationMode::Basic) {
+    if (context_.ValidationMode(recording_.get()) >= ValidationMode::Basic) {
       static_cast<void>(context_.PopErrorScope());
     }
     run_active_.store(false);
@@ -1084,7 +1085,7 @@ Status WebGpuExecutionProvider::OnRunEnd(bool /* sync_stream */, const onnxrunti
   graph_buffer_mgr_active_ = false;
   run_active_.store(false);
 
-  if (context_.ValidationMode() >= ValidationMode::Basic) {
+  if (context_.ValidationMode(recording_.get()) >= ValidationMode::Basic) {
     return context_.PopErrorScope();
   } else {
     return Status::OK();

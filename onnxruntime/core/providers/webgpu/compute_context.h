@@ -143,6 +143,16 @@ class ComputeContextBase {
   }
 
   //
+  // Create GPU tensor.
+  //
+  // This method creates a tensor of the given data type and shape, using the WebGPU allocator.
+  // The tensor owns the underlying WebGPU storage buffer.
+  // In the plugin, the temp-space allocator is the existing Session device allocator,
+  // not an Env shared allocator or a new allocator created for each tensor.
+  //
+  Tensor CreateGPUTensor(MLDataType data_type, const TensorShape& shape);
+
+  //
   // Run a compute shader program.
   //
   inline Status RunProgram(const ProgramBase& program) {
@@ -170,6 +180,7 @@ class ComputeContextBase {
   WebGpuContext& webgpu_context_;
   const WebGpuExecutionProvider& ep_;
   const OpKernel& op_kernel_;
+  OpKernelContext* kernel_context_{nullptr};
 };
 
 //
@@ -189,7 +200,7 @@ class ComputeContext final : public ComputeContextBase {
   // Get the kernel context.
   //
   inline OpKernelContext& KernelContext() {
-    return kernel_context_;
+    return *kernel_context_;
   }
 
   //
@@ -197,14 +208,14 @@ class ComputeContext final : public ComputeContextBase {
   //
   template <typename T = onnxruntime::Tensor>
   inline const T* Input(int index) const {
-    return kernel_context_.Input<T>(index);
+    return kernel_context_->Input<T>(index);
   }
 
   //
   // Get input count.
   //
   inline int InputCount() const {
-    return kernel_context_.InputCount();
+    return kernel_context_->InputCount();
   }
 
   //
@@ -212,14 +223,14 @@ class ComputeContext final : public ComputeContextBase {
   //
   template <typename TensorShapeType>
   inline Tensor* Output(int index, TensorShapeType&& shape) {
-    return kernel_context_.Output(index, std::forward<TensorShapeType>(shape));
+    return kernel_context_->Output(index, std::forward<TensorShapeType>(shape));
   }
 
   //
   // Get output count.
   //
   inline int OutputCount() const {
-    return kernel_context_.OutputCount();
+    return kernel_context_->OutputCount();
   }
 
   //
@@ -231,19 +242,9 @@ class ComputeContext final : public ComputeContextBase {
   template <typename TensorShapeType>
   Tensor CreateCPUTensor(MLDataType data_type, TensorShapeType&& shape) {
     AllocatorPtr allocator;
-    ORT_THROW_IF_ERROR(kernel_context_.GetTempSpaceCPUAllocator(&allocator));
+    ORT_THROW_IF_ERROR(kernel_context_->GetTempSpaceCPUAllocator(&allocator));
     return {data_type, std::forward<TensorShapeType>(shape), allocator};
   }
-
-  //
-  // Create GPU tensor.
-  //
-  // This method creates a tensor of the given data type and shape, using the WebGPU allocator.
-  // The tensor owns the underlying WebGPU storage buffer.
-  // In the plugin, the temp-space allocator is the existing Session device allocator,
-  // not an Env shared allocator or a new allocator created for each tensor.
-  //
-  Tensor CreateGPUTensor(MLDataType data_type, const TensorShape& shape);
 
   //
   // Fill a GPU tensor with zeros.
@@ -252,9 +253,6 @@ class ComputeContext final : public ComputeContextBase {
     WGPUBuffer buffer = reinterpret_cast<WGPUBuffer>(dst.MutableDataRaw());
     webgpu_context_.ClearBuffer(buffer, dst.SizeInBytes(), ep_.Recording());
   }
-
- private:
-  OpKernelContext& kernel_context_;
 };
 
 }  // namespace webgpu

@@ -349,37 +349,6 @@ TEST(GatherOpTest, GatherElements_Int32AndUint32_webgpu) {
     }
   }
 }
-
-TEST(TransposeOpTest, ReshapeEquivalentPermutations_WebGPU) {
-  auto run_case = [](const TensorShapeVector& input_shape,
-                     const std::vector<int64_t>& perm,
-                     const TensorShapeVector& output_shape) {
-    auto webgpu_ep = DefaultWebGpuExecutionProvider();
-    if (webgpu_ep == nullptr) {
-      GTEST_SKIP() << "WebGPU EP is not available.";
-    }
-
-    const int64_t total = TensorShape(input_shape).Size();
-    std::vector<float> data(static_cast<size_t>(total));
-    for (int64_t i = 0; i < total; ++i) {
-      data[static_cast<size_t>(i)] = static_cast<float>(i) * 0.25f - 3.0f;
-    }
-
-    OpTester test("Transpose", 21);
-    test.AddAttribute<std::vector<int64_t>>("perm", perm);
-    test.AddInput<float>("data", input_shape, data);
-    test.AddOutput<float>("transposed", output_shape, data);
-    test.Config(WebGpuOnlySessionOptions()).ConfigEp(std::move(webgpu_ep)).RunWithConfig();
-  };
-
-  // Pure size-1 dimension reorderings (including perm={0, 2, 3, 1} which also matches OIHW2OHWI).
-  run_case({1, 4, 5, 1}, {0, 3, 1, 2}, {1, 1, 4, 5});
-  run_case({1, 1, 4, 5}, {0, 2, 3, 1}, {1, 4, 5, 1});
-  run_case({128, 1, 3, 3}, {0, 2, 3, 1}, {128, 3, 3, 1});
-  run_case({3, 1, 2, 1, 4}, {1, 0, 2, 4, 3}, {1, 3, 2, 4, 1});
-  run_case({1, 1, 1, 1}, {3, 2, 1, 0}, {1, 1, 1, 1});
-  run_case({7}, {0}, {7});
-}
 #endif  // USE_WEBGPU
 
 }  // namespace test

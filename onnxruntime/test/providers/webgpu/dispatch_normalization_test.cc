@@ -24,6 +24,7 @@
 #include "core/providers/webgpu/nn/conv2d_mm.h"
 #include "core/providers/webgpu/program_manager.h"
 #include "core/providers/webgpu/webgpu_provider_factory_creator.h"
+#include "core/providers/webgpu/tensor/transpose.h"
 #include "test/test_environment.h"
 #include "test/util/include/asserts.h"
 
@@ -116,9 +117,8 @@ class DispatchTestKernel final : public OpKernel {
   Status Compute(OpKernelContext*) const override { return Status::OK(); }
 };
 
-template <typename T>
-void RunAndReadProgram(WebGpuExecutionProvider& ep, const ProgramBase& program,
-                       WGPUBuffer output_buffer, std::vector<T>& output_data) {
+template <typename Fn>
+void WithComputeContext(WebGpuExecutionProvider& ep, Fn run) {
   auto& context = WebGpuContextFactory::GetContext(ep.GetDeviceId());
   ConfigOptions options;
   Model model("dispatch_padding", false, DefaultLoggingManager().DefaultLogger());
@@ -126,14 +126,23 @@ void RunAndReadProgram(WebGpuExecutionProvider& ep, const ProgramBase& program,
   auto kernel_def = KernelDefBuilder().SetName("Identity").Provider(kWebGpuExecutionProvider).SinceVersion(1).Build();
   const std::unordered_map<int, OrtValue> initializers;
   const OrtValueNameIdxMap values;
-  const DataTransferManager transfers;
+  DataTransferManager transfers;
+  ASSERT_STATUS_OK(transfers.RegisterDataTransfer(ep.GetDataTransfer()));
   const AllocatorMap allocators;
   OpKernelInfo info(node, *kernel_def, ep, initializers, values, transfers, allocators, options);
   DispatchTestKernel kernel(info);
   ComputeContextBase compute_context(context, ep, kernel);
-  ASSERT_STATUS_OK(compute_context.RunProgram(program));
-  ASSERT_STATUS_OK(ep.BufferManager().Download(ep.Recording(), output_buffer, output_data.data(),
-                                               output_data.size() * sizeof(T)));
+  run(compute_context);
+}
+
+template <typename T>
+void RunAndReadProgram(WebGpuExecutionProvider& ep, const ProgramBase& program,
+                       WGPUBuffer output_buffer, std::vector<T>& output_data) {
+  WithComputeContext(ep, [&](ComputeContextBase& compute_context) {
+    ASSERT_STATUS_OK(compute_context.RunProgram(program));
+    ASSERT_STATUS_OK(ep.BufferManager().Download(ep.Recording(), output_buffer, output_data.data(),
+                                                 output_data.size() * sizeof(T)));
+  });
 }
 
 template <typename T>
@@ -666,6 +675,61 @@ void CheckLogicalDispatch(WebGpuExecutionProvider& ep, const std::array<uint32_t
                             [](float value) { return value == kOutputPaddingCanary; }))
         << "Normalization-added workgroups modified output padding.";
   }
+}
+
+TEST_F(WebGpuDispatchExecutionTest, ReshapeTransposeChecksImportedBufferUsage) {
+  auto& ep = Ep();
+  auto& context = WebGpuContextFactory::GetContext(ep.GetDeviceId());
+  auto& recording = ep.Recording();
+  const OrtMemoryInfo memory_info(WEBGPU_BUFFER, OrtDeviceAllocator, ep.GetDevice(), OrtMemTypeDefault);
+  const std::array<float, 4> values{1.0f, -2.0f, 3.0f, 4.0f};
+  using Usage = wgpu::BufferUsage;
+  WithComputeContext(ep, [&](ComputeContextBase& compute_context) {
+    auto run = [&](const TensorShape& input_shape, const TensorShape& output_shape,
+                   const InlinedVector<size_t>& perm, bool copy_src, bool copy_dst) {
+      SCOPED_TRACE(testing::Message() << "copy_src=" << copy_src << ", copy_dst=" << copy_dst);
+      wgpu::BufferDescriptor desc{};
+      desc.size = sizeof(values);
+      desc.usage = Usage::Storage;
+      if (copy_src) desc.usage |= Usage::CopySrc;
+      desc.mappedAtCreation = true;
+      auto src = context.Device().CreateBuffer(&desc);
+      auto* mapped = static_cast<float*>(src.GetMappedRange());
+      ASSERT_NE(mapped, nullptr);
+      std::copy(values.begin(), values.end(), mapped);
+      src.Unmap();
+      desc.usage = Usage::Storage | Usage::CopySrc;
+      if (copy_dst) desc.usage |= Usage::CopyDst;
+      desc.mappedAtCreation = false;
+      auto dst = context.Device().CreateBuffer(&desc);
+
+      Tensor input(DataTypeImpl::GetType<float>(), input_shape, src.Get(), memory_info);
+      Tensor output(DataTypeImpl::GetType<float>(), output_shape, dst.Get(), memory_info);
+      std::vector<CapturedCommand> commands;
+      context.CaptureBegin(&commands, ep.BufferManager(), recording);
+      const auto status = webgpu::Transpose::DoTranspose(compute_context, perm, input, output);
+      const auto flush_status = context.Flush(ep.BufferManager(), recording);
+      context.CaptureEnd(recording);
+      ASSERT_STATUS_OK(status);
+      ASSERT_STATUS_OK(flush_status);
+      ASSERT_EQ(commands.size(), 1u);
+      if (copy_src && copy_dst) {
+        EXPECT_TRUE(std::holds_alternative<CapturedBufferCopy>(commands.front().operation));
+      } else {
+        EXPECT_TRUE(std::holds_alternative<DispatchCommandInfo>(commands.front().operation));
+      }
+      std::array<float, 4> actual{};
+      ASSERT_STATUS_OK(ep.BufferManager().Download(recording, dst.Get(), actual.data(), sizeof(actual)));
+      EXPECT_TRUE(std::equal(actual.begin(), actual.begin() + output_shape.Size(), values.begin()));
+    };
+    for (bool copy_src : {false, true}) {
+      for (bool copy_dst : {false, true}) {
+        run({1, 2, 2}, {2, 2, 1}, {1, 2, 0}, copy_src, copy_dst);
+      }
+    }
+    run({4}, {4}, {0}, false, false);
+    run({}, {}, {}, false, false);
+  });
 }
 
 TEST_F(WebGpuDispatchExecutionTest, LogicalCoordinatesAndPadding) {

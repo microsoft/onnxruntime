@@ -146,8 +146,11 @@ struct CapturedCommand {
 // Streamless plugin operations use independent recordings; buffer releases synchronize separately.
 struct CommandRecordingState {
   CommandRecordingState() = default;
+  explicit CommandRecordingState(ValidationMode mode) : session_validation_mode{mode} {}
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(CommandRecordingState);
 
+  // Sessions sharing a device choose their own ORT checks. Streamless operations use the device context.
+  const std::optional<ValidationMode> session_validation_mode;
   std::recursive_mutex mutex;
   wgpu::CommandEncoder command_encoder;
   wgpu::ComputePassEncoder compute_pass_encoder;
@@ -385,8 +388,8 @@ class WebGpuContext final {
   CommandRecordingState* ActiveSerializedRecording() const { return serialized_active_recording_; }
   void SetActiveSerializedRecording(CommandRecordingState* recording) { serialized_active_recording_ = recording; }
 
-  inline webgpu::ValidationMode ValidationMode() const {
-    return validation_mode_;
+  inline webgpu::ValidationMode ValidationMode(const CommandRecordingState* recording = nullptr) const {
+    return recording ? recording->session_validation_mode.value_or(validation_mode_) : validation_mode_;
   }
 
   // False for a device-free ("virtual device") context, which has no Dawn device and can only run graph

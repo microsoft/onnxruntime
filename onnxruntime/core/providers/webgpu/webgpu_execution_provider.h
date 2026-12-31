@@ -41,6 +41,7 @@ template <typename T>
 KernelCreateInfo BuildKernelCreateInfo();
 
 class WebGpuContext;
+enum class ValidationMode;
 class WebGpuProfiler;
 class GpuBufferAllocator;
 #if defined(_WIN32) && defined(ENABLE_D3D12_FILE_LOADING)
@@ -54,6 +55,7 @@ std::shared_ptr<KernelRegistry> GetKernelRegistry(bool enable_graph_capture, boo
 }  // namespace webgpu
 
 struct WebGpuExecutionProviderConfig {
+  webgpu::ValidationMode validation_mode{};
   DataLayout data_layout{DataLayout::NHWC};  // preferred layout is NHWC by default
   bool enable_graph_capture{false};          // graph capture feature is disabled by default
   webgpu::WeightLoadAccelerationMode weight_load_acceleration_mode{

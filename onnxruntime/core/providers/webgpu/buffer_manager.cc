@@ -22,15 +22,15 @@ constexpr size_t NormalizeCopySize(size_t size) {
   return (size + 3) / 4 * 4;
 }
 
-common::Status ValidateBufferUnmapped(WebGpuContext& context, WGPUBuffer buffer) {
-  if (context.ValidationMode() > ValidationMode::Basic) {
+common::Status ValidateBufferUnmapped(ValidationMode mode, WGPUBuffer buffer) {
+  if (mode > ValidationMode::Basic) {
     ORT_RETURN_IF(wgpuBufferGetMapState(buffer) != WGPUBufferMapState_Unmapped, "Buffer is still mapped.");
   }
   return Status::OK();
 }
 
-void EnforceBufferUnmapped(WebGpuContext& context, WGPUBuffer buffer) {
-  ORT_THROW_IF_ERROR(ValidateBufferUnmapped(context, buffer));
+void EnforceBufferUnmapped(ValidationMode mode, WGPUBuffer buffer) {
+  ORT_THROW_IF_ERROR(ValidateBufferUnmapped(mode, buffer));
 }
 
 }  // namespace
@@ -604,7 +604,7 @@ void BufferManager::UploadBatch(CommandRecordingState& recording, gsl::span<cons
         const auto aligned_size = NormalizeCopySize(upload.size);
         if (aligned_size != 0) {
           ORT_ENFORCE(aligned_size <= wgpuBufferGetSize(upload.target));
-          EnforceBufferUnmapped(context_, upload.target);
+          EnforceBufferUnmapped(context_.ValidationMode(&recording), upload.target);
           encoder.CopyBufferToBuffer(staging_buffer, offset, upload.target, 0, aligned_size);
         }
         offset += aligned_size;
@@ -617,8 +617,8 @@ void BufferManager::UploadBatch(CommandRecordingState& recording, gsl::span<cons
 
 void BufferManager::MemCpy(CommandRecordingState& recording, WGPUBuffer src, WGPUBuffer dst, size_t size) const {
   ORT_ENFORCE(src != dst, "Source and destination buffers must be different.");
-  EnforceBufferUnmapped(context_, src);
-  EnforceBufferUnmapped(context_, dst);
+  EnforceBufferUnmapped(context_.ValidationMode(&recording), src);
+  EnforceBufferUnmapped(context_.ValidationMode(&recording), dst);
 
   auto copy_size = NormalizeCopySize(size);
   auto src_size = static_cast<size_t>(wgpuBufferGetSize(src));
@@ -686,7 +686,7 @@ bool BufferManager::SupportsUMA() const {
 }
 
 void BufferManager::Release(WGPUBuffer buffer, const CommandRecordingState* recording) const {
-  EnforceBufferUnmapped(context_, buffer);
+  EnforceBufferUnmapped(context_.ValidationMode(recording), buffer);
   std::lock_guard<std::mutex> lock{mutex_};
   auto& cache = GetCacheManager(buffer);
   // Keep reusable buffers out of the cache while this recording has unsubmitted work.
@@ -709,7 +709,7 @@ common::Status BufferManager::Download(CommandRecordingState& recording, WGPUBuf
   // in order.
   ORT_RETURN_IF_ERROR(context_.EncodeDeferredDispatches(recording));
 
-  ORT_RETURN_IF_ERROR(ValidateBufferUnmapped(context_, src));
+  ORT_RETURN_IF_ERROR(ValidateBufferUnmapped(context_.ValidationMode(&recording), src));
   auto buffer_size = NormalizeBufferSize(size);
 
   wgpu::BufferDescriptor desc{};
