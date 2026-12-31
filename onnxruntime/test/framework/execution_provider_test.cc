@@ -186,5 +186,54 @@ TEST(ExecutionProviderTest, MetadefIdGeneratorUsingModelHashing) {
   ASSERT_NE(model_hash, model_hash2) << "Hash from model path should differ from hash based on model contents";
 }
 
+TEST(ExecutionProviderTest, MetadefIdGeneratorVirtualModelPathUsesGraphHash) {
+  TestEP ep;
+
+  auto load_with_virtual_path = [](const PathChar* real_path, std::shared_ptr<Model>& out_model) {
+    std::ifstream model_file_stream(real_path, std::ios::in | std::ios::binary);
+    ONNX_NAMESPACE::ModelProto model_proto;
+    ASSERT_STATUS_OK(Model::Load(model_file_stream, &model_proto));
+    ASSERT_STATUS_OK(Model::Load(std::move(model_proto),
+                                 ORT_TSTR("/tmp/shared_folder/virtual_model.onnx"),
+                                 out_model, nullptr, DefaultLoggingManager().DefaultLogger()));
+  };
+
+  std::shared_ptr<Model> model1;
+  std::shared_ptr<Model> model2;
+  load_with_virtual_path(ORT_TSTR("testdata/mnist.onnx"), model1);
+  load_with_virtual_path(ORT_TSTR("testdata/ort_github_issue_4031.onnx"), model2);
+
+  HashValue model_hash1 = 0;
+  HashValue model_hash2 = 0;
+  ASSERT_EQ(ep.GetId(GraphViewer(model1->MainGraph()), model_hash1), 0);
+  ASSERT_EQ(ep.GetId(GraphViewer(model2->MainGraph()), model_hash2), 0);
+  ASSERT_NE(model_hash1, model_hash2)
+      << "Distinct models sharing a virtual_model.onnx path must not collide";
+}
+
+TEST(ExecutionProviderTest, MetadefIdGeneratorVirtualPathsInDifferentFoldersDoNotCollide) {
+  TestEP ep;
+
+  auto load_with_virtual_path = [](const PathChar* virtual_path, std::shared_ptr<Model>& out_model) {
+    std::ifstream model_file_stream(ORT_TSTR("testdata/mnist.onnx"), std::ios::in | std::ios::binary);
+    ONNX_NAMESPACE::ModelProto model_proto;
+    ASSERT_STATUS_OK(Model::Load(model_file_stream, &model_proto));
+    ASSERT_STATUS_OK(Model::Load(std::move(model_proto), virtual_path, out_model, nullptr,
+                                 DefaultLoggingManager().DefaultLogger()));
+  };
+
+  std::shared_ptr<Model> model1;
+  std::shared_ptr<Model> model2;
+  load_with_virtual_path(ORT_TSTR("/tmp/folder_a/virtual_model.onnx"), model1);
+  load_with_virtual_path(ORT_TSTR("/tmp/folder_b/virtual_model.onnx"), model2);
+
+  HashValue model_hash1 = 0;
+  HashValue model_hash2 = 0;
+  ASSERT_EQ(ep.GetId(GraphViewer(model1->MainGraph()), model_hash1), 0);
+  ASSERT_EQ(ep.GetId(GraphViewer(model2->MainGraph()), model_hash2), 0);
+  ASSERT_NE(model_hash1, model_hash2)
+      << "Identical graphs under virtual_model.onnx paths in different folders must not collide";
+}
+
 }  // namespace test
 }  // namespace onnxruntime

@@ -40,15 +40,21 @@ int ModelMetadefIdGenerator::GenerateId(const onnxruntime::GraphViewer& graph_vi
     uint32_t hash[4] = {0, 0, 0, 0};
 
     // prefer path the model was loaded from
-    // this may not be available if the model was loaded from a stream or in-memory bytes
+    // this may not be available if the model was loaded from a stream or in-memory bytes,
+    // or may be a synthesized virtual_model.onnx path when external initializer folder is set
     const auto model_path_str = PathToUTF8String(main_graph.ModelPath().native());
-    if (!model_path_str.empty()) {
-      MurmurHash3::x86_128(model_path_str.data(), model_path_str.size(), hash[0], &hash);
-    } else {
-      auto hash_str = [&hash](const std::string& str) {
-        MurmurHash3::x86_128(str.data(), str.size(), hash[0], &hash);
-      };
+    const bool is_virtual_model_path =
+        main_graph.ModelPath().filename() == ORT_TSTR("virtual_model.onnx");
 
+    auto hash_str = [&hash](const std::string& str) {
+      MurmurHash3::x86_128(str.data(), str.size(), hash[0], &hash);
+    };
+
+    if (!model_path_str.empty()) {
+      hash_str(model_path_str);
+    }
+    // Also fingerprint the graph contents for virtual paths, where distinct graphs can share a folder.
+    if (model_path_str.empty() || is_virtual_model_path) {
       // fingerprint the main graph by hashing graph inputs and the ordered outputs from each node
       for (const auto* node_arg : main_graph.GetInputsIncludingInitializers()) {
         hash_str(node_arg->Name());
