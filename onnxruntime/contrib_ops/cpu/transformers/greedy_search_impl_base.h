@@ -209,6 +209,10 @@ class GreedySearchBase : public GenerateBase {
 
   ParametersT* parameters_;
 
+  // Mutable copy of the presence_mask input (CPU only).
+  gsl::span<int32_t> presence_mask_;
+  IAllocatorUniquePtr<void> presence_mask_buffer_;
+
   // Device specific functions
   GenerationDeviceHelper::GreedySearchProcessLogitsFunc<T> process_logits_func_;
 };
@@ -243,6 +247,15 @@ Status GreedySearchBase<T, ParametersT>::Initialize() {
   parameters_->output_scores = false;
 
   if (!this->IsCuda()) {
+    if (!parameters_->presence_mask.empty() && parameters_->presence_penalty != 0.0f) {
+      // Sampling marks generated tokens in the mask, so use a copy to keep the op input unmodified.
+      // The logits processor reads the same buffer through parameters_->presence_mask.
+      presence_mask_ = AllocateBuffer<int32_t>(this->cpu_allocator_, presence_mask_buffer_,
+                                               parameters_->presence_mask.size(), this->ort_stream_);
+      gsl::copy(parameters_->presence_mask, presence_mask_);
+      parameters_->presence_mask = presence_mask_;
+    }
+
     // Logits processor is used in CPU only. In CUDA, cuda kernels are used instead.
     // Initialize processors after CheckInputs so that parameters_->vocab_mask is ready.
     this->logits_processors_.Init(*parameters_);

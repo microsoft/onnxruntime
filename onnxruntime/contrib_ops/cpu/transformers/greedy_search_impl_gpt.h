@@ -224,6 +224,7 @@ Status GreedySearchGpt<T, ParametersT>::Execute(const FeedsFetchesManager* init_
                         parameters->seed,
                         this->IsCuda(),
                         this->ort_stream_);
+    sampling_state.presence_mask = this->presence_mask_;
   }
 
   IAllocatorUniquePtr<char> buffer;
