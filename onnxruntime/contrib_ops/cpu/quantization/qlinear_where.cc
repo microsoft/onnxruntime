@@ -262,10 +262,11 @@ QLinearWhere::QLinearWhere(const OpKernelInfo& info) : OpKernel(info) {
     // Can not build fix lookup table
     return;
   }
+  // The zero points of x and y may be run-time inputs; Compute() checks their types then.
+  const auto z_zero_point_type = tensor_z_zero_point->GetElementType();
   ORT_ENFORCE(
-      tensor_x_zero_point->GetElementType() == tensor_y_zero_point->GetElementType() &&
-          tensor_x_zero_point->GetElementType() == tensor_z_zero_point->GetElementType() &&
-          tensor_y_zero_point->GetElementType() == tensor_z_zero_point->GetElementType(),
+      (!get_x_zero_point || tensor_x_zero_point->GetElementType() == z_zero_point_type) &&
+          (!get_y_zero_point || tensor_y_zero_point->GetElementType() == z_zero_point_type),
       "Wrong input type encountered for zero point input def of x, y, z");
   bool is_signed_int8 = tensor_z_zero_point->IsDataType<int8_t>();
   const auto identity_float = [](float v) -> float { return v; };

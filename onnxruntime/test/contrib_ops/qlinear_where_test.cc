@@ -121,5 +121,30 @@ TEST(QLinearWhereTest, QLinearWhereVectorX_VectorY_MatrixCondition) {
   QLinearWhereVectorX_VectorY_MatrixCondition<uint8_t>();
 }
 
+// z_scale and z_zero_point are initializers, so the kernel builds the lookup tables in its
+// constructor, while the zero point of x or y is a run-time input.
+template <typename T>
+void QLinearWhereConstantOutputParamsDynamicZeroPoint(bool dynamic_x_zero_point) {
+  OpTester test("QLinearWhere", 1, onnxruntime::kMSDomain);
+  test.AddInput<bool>("condition", {3}, {true, false, true}, true);
+  test.AddInput<T>("X", {3}, {10, 20, 30});
+  test.AddInput<float>("x_scale", {}, {1.0f}, true);
+  test.AddInput<T>("x_zero_point", {}, {0}, !dynamic_x_zero_point);
+  test.AddInput<T>("Y", {3}, {30, 40, 50});
+  test.AddInput<float>("y_scale", {}, {1.0f}, true);
+  test.AddInput<T>("y_zero_point", {}, {0}, dynamic_x_zero_point);
+  test.AddInput<float>("z_scale", {}, {2.0f}, true);
+  test.AddInput<T>("z_zero_point", {}, {0}, true);
+  test.AddOutput<T>("Z", {3}, {5, 20, 15});
+  test.Run(OpTester::ExpectResult::kExpectSuccess);
+}
+
+TEST(QLinearWhereTest, QLinearWhereConstantOutputParamsDynamicZeroPoint) {
+  for (bool dynamic_x_zero_point : {true, false}) {
+    QLinearWhereConstantOutputParamsDynamicZeroPoint<int8_t>(dynamic_x_zero_point);
+    QLinearWhereConstantOutputParamsDynamicZeroPoint<uint8_t>(dynamic_x_zero_point);
+  }
+}
+
 }  // namespace test
 }  // namespace onnxruntime
