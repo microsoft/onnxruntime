@@ -959,6 +959,10 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
         if (query_bound == 1) {
           tree_parent_ids = nullptr;
         }
+      } else if (skip_input_sanitizer_ && parameters.batch_size == 1 &&
+                 parameters.token_count > tree_verify::kMaxTreeTokensPerSeq) {
+        // The caller vouches for its inputs, and a valid sequence of this length is linear: no need to read it back.
+        tree_parent_ids = nullptr;
       } else {
         bool has_tree_rows = true;
         ORT_RETURN_IF_ERROR(ValidateTreeParentIdsCuda(

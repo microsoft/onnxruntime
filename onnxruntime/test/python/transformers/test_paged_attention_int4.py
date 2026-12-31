@@ -1353,6 +1353,8 @@ class TestPagedAttentionInt4(unittest.TestCase):
             ((40, 0, 17), (0, 5, 300), False),
             ((1, 1), (513, 138), False),
             ((16,), (513,), True),
+            ((17,), (513,), True),
+            ((32,), (513,), True),
             ((16, 9), (300, 1200), True),
         )
         for lengths, past, tree in cases:
