@@ -68,21 +68,28 @@ Status GroupNorm<T>::ComputeInternal(OpKernelContext* context) const {
   CudaT* y_data = reinterpret_cast<CudaT*>(Y->MutableData<T>());
 
   const int num_blocks = static_cast<int>(params.batch_size * params.num_groups);
-  const int num_channels = static_cast<int>(params.num_channels);
   const int num_groups = static_cast<int>(params.num_groups);
   const int spatial_size = static_cast<int>(params.spatial_size);
   const int group_size = static_cast<int>(params.group_size);
 
+  // Large groups are split across several blocks, which exchange per-chunk statistics (16 bytes per chunk).
+  const int chunk_size = GroupNormChunkSize(num_blocks, group_size);
+  IAllocatorUniquePtr<double2> chunk_stats;
+  if (chunk_size < group_size) {
+    chunk_stats = GetScratchBuffer<double2>(
+        static_cast<size_t>(num_blocks) * GroupNormChunksPerGroup(group_size, chunk_size), GetComputeStream(context));
+  }
+
   // stash_type is a minimum precision: double inputs are always computed in double.
   if constexpr (std::is_same_v<T, double>) {
-    GroupNormImpl<CudaT, double>(Stream(context), x_data, scale_data, bias_data, y_data, num_blocks, num_channels,
-                                 num_groups, spatial_size, group_size, epsilon_);
+    GroupNormImpl<CudaT, double>(Stream(context), x_data, scale_data, bias_data, y_data, chunk_stats.get(), num_blocks,
+                                 num_groups, spatial_size, group_size, chunk_size, epsilon_);
   } else if (stash_type_ == 11) {
-    GroupNormImpl<CudaT, double>(Stream(context), x_data, scale_data, bias_data, y_data, num_blocks, num_channels,
-                                 num_groups, spatial_size, group_size, epsilon_);
+    GroupNormImpl<CudaT, double>(Stream(context), x_data, scale_data, bias_data, y_data, chunk_stats.get(), num_blocks,
+                                 num_groups, spatial_size, group_size, chunk_size, epsilon_);
   } else {
-    GroupNormImpl<CudaT, float>(Stream(context), x_data, scale_data, bias_data, y_data, num_blocks, num_channels,
-                                num_groups, spatial_size, group_size, epsilon_);
+    GroupNormImpl<CudaT, float>(Stream(context), x_data, scale_data, bias_data, y_data, chunk_stats.get(), num_blocks,
+                                num_groups, spatial_size, group_size, chunk_size, epsilon_);
   }
   CUDA_RETURN_IF_ERROR(cudaGetLastError());
   return Status::OK();
