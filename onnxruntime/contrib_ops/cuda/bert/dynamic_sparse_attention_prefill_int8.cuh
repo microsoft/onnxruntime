@@ -54,6 +54,7 @@
 
 #pragma once
 
+#include "core/providers/cuda/cu_inc/programmatic_launch.cuh"
 #include "contrib_ops/cuda/bert/dynamic_sparse_attention_prefill.cuh"
 
 #include <cuda_fp16.h>
@@ -364,6 +365,8 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
     int union_tile_stride_ints = 0,
     int union_tiles_per_batch = 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  // The merge of the splits is launched behind this kernel and waits for it.
+  if constexpr (kSplitK) onnxruntime::cuda::GridLaunchDependents();
   extern __shared__ __align__(16) unsigned char smem_raw[];
   constexpr int kKVStages = kTwoBufferSmem ? 1 : 2;
   unsigned char* sK8 = smem_raw;
@@ -371,7 +374,9 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
   int32_t* sIdx = reinterpret_cast<int32_t*>(smem_raw + 2 * kKVStages * kInt8TileBytes);
   float* sM = reinterpret_cast<float*>(sIdx + kIdxStages * kTile);
   __half* sP = reinterpret_cast<__half*>(sM + kMaxGroup * 4);
-  __half* sQ = reinterpret_cast<__half*>(smem_raw);
+  // The staged query uses a tile buffer that is still empty: with kSplitK the first keys may already be on their way to
+  // the first one, and the second one holds the values of tile 0 (two buffers) or the keys of tile 1, which come later.
+  __half* sQ = reinterpret_cast<__half*>(smem_raw + (kSplitK ? kInt8TileBytes : 0));
   // kSplitK only: fp16 residual of the probability tile, right behind sP (see kInt8SplitKSharedBytes).
   [[maybe_unused]] __half* sPResidual = sP + kMaxGroup * kInt8PStride;
 
@@ -439,6 +444,98 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
       }
       return;
     }
+  }
+
+  // Encodings in sIdx: >= 0 physical hot-cache row; -1 invalid/masked; <= -2 overflow fallback row (-2 - raw).
+  auto resolve_index = [&](int raw) -> int {
+    if (raw < 0 || raw >= total || raw > query_position || raw >= capacity) return -1;
+    if (page_table == nullptr) return raw;
+    const int sl = page_table[raw >> 2];
+    if (sl >= 0) return (sl << 2) | (raw & 3);
+    return (fallback_key_base != nullptr && fallback_value_base != nullptr) ? (-2 - raw) : -1;
+  };
+
+  // The first tiles' indices, one tile per two warps.
+  const int first_candidate = tile_begin * kTile;
+  const auto load_first_indices = [&]() {
+    if ((tid >> 6) < tiles) {
+      const int tile = tid >> 6;
+      const int candidate = first_candidate + tile * kTile + (tid & 63);
+      sIdx[tile * kTile + (tid & 63)] = candidate < count ? resolve_index(row_indices[candidate]) : -1;
+    }
+    __syncthreads();
+  };
+
+  const uint32_t k_smem_base = static_cast<uint32_t>(__cvta_generic_to_shared(sK8));
+  const uint32_t v_smem_base = static_cast<uint32_t>(__cvta_generic_to_shared(sV8));
+  const uint32_t p_smem_base = static_cast<uint32_t>(__cvta_generic_to_shared(sP));
+  [[maybe_unused]] const uint32_t p_residual_smem_base = p_smem_base + static_cast<uint32_t>(kInt8PBytes);
+  const int load_chunk = tid & 15;
+
+  // 16 B per lane: 16 lanes per candidate row, 8 rows per pass, 8 passes per tile (K and V).
+  auto issue_k_tile = [&](int stage, int idx_buf) {
+#pragma unroll
+    for (int i = 0; i < kTile / 8; ++i) {
+      const int cand = i * 8 + (tid >> 4);
+      const int index = sIdx[idx_buf * kTile + cand];
+      const bool is_fb = index <= -2;
+      const bool valid = index >= 0 || is_fb;
+      const int row_idx = is_fb ? (-2 - index) : (index >= 0 ? index : 0);
+      const int8_t* k_src = is_fb ? fallback_key_base : key_base;
+      const int64_t source = static_cast<int64_t>(row_idx) * kHeadDim + load_chunk * 16;
+      const uint32_t offset = static_cast<uint32_t>(stage * kInt8TileBytes + cand * kInt8RowStride + load_chunk * 16);
+      CpAsync16Zfill(k_smem_base + offset, k_src + source, valid);
+    }
+  };
+  auto issue_v_tile = [&](int stage, int idx_buf) {
+#pragma unroll
+    for (int i = 0; i < kTile / 8; ++i) {
+      const int cand = i * 8 + (tid >> 4);
+      const int index = sIdx[idx_buf * kTile + cand];
+      const bool is_fb = index <= -2;
+      const bool valid = index >= 0 || is_fb;
+      const int row_idx = is_fb ? (-2 - index) : (index >= 0 ? index : 0);
+      const int8_t* v_src = is_fb ? fallback_value_base : value_base;
+      const int64_t source = static_cast<int64_t>(row_idx) * kHeadDim + load_chunk * 16;
+      const uint32_t offset = static_cast<uint32_t>(stage * kInt8TileBytes + cand * kInt8RowStride + load_chunk * 16);
+      CpAsync16Zfill(v_smem_base + offset, v_src + source, valid);
+    }
+  };
+  auto issue_tile = [&](int stage, int idx_buf) {
+#pragma unroll
+    for (int i = 0; i < kTile / 8; ++i) {
+      const int cand = i * 8 + (tid >> 4);
+      const int index = sIdx[idx_buf * kTile + cand];
+      const bool is_fb = index <= -2;
+      const bool valid = index >= 0 || is_fb;
+      const int row_idx = is_fb ? (-2 - index) : (index >= 0 ? index : 0);
+      const int8_t* k_src = is_fb ? fallback_key_base : key_base;
+      const int8_t* v_src = is_fb ? fallback_value_base : value_base;
+      const int64_t source = static_cast<int64_t>(row_idx) * kHeadDim + load_chunk * 16;
+      const uint32_t offset = static_cast<uint32_t>(stage * kInt8TileBytes + cand * kInt8RowStride + load_chunk * 16);
+      CpAsync16Zfill(k_smem_base + offset, k_src + source, valid);
+      CpAsync16Zfill(v_smem_base + offset, v_src + source, valid);
+    }
+  };
+
+  const auto request_first_tile = [&]() {
+    if constexpr (kTwoBufferSmem) {
+      issue_k_tile(0, 0);
+    } else {
+      issue_tile(0, 0);
+    }
+    CpAsyncCommit();
+  };
+  bool first_tile_requested = false;
+  if constexpr (kSplitK) {
+    // This kernel may start while the ones that prepare the query and append the rows of this step to the cache still
+    // run. The selection and the older rows are complete, so everything up to the first tile can be on its way when
+    // they end, unless that tile has a row of this step.
+    load_first_indices();
+    const bool reads_new_row = page_table != nullptr || (tid < kTile && sIdx[tid] >= total - sequence_length);
+    first_tile_requested = !__syncthreads_or(reads_new_row);
+    if (first_tile_requested) request_first_tile();
+    onnxruntime::cuda::GridWait();
   }
 
   // Q' = Q * key_scale as fp16; the padding rows are zero so their (ignored) scores stay finite. The whole CTA is
@@ -623,7 +720,7 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
       *reinterpret_cast<uint4*>(sQ + r * kInt8QStride + chunk * 8) = packed;
     }
   }
-  // The condition is uniform across the CTA and no cp.async is in flight yet.
+  // The condition is uniform across the CTA, and the copies of the first tile have landed.
   auto attend_fp32 = [&]() {
     const float* kv_key_scale = key_scale + kv_head * kHeadDim;
     const float* kv_value_scale = value_scale + kv_head * kHeadDim;
@@ -644,6 +741,8 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
     }
   };
   if (__syncthreads_or(needs_fp32)) {
+    CpAsyncWait<0>();
+    __syncthreads();
     attend_fp32();
     return;
   }
@@ -660,86 +759,12 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
     qf[j][2] = lo.y;
     qf[j][3] = hi.y;
   }
-  // sQ aliases sK8[0]: this barrier also tells the CTA whether the probability depth has to be checked (see below).
+  // sQ aliases a tile buffer: this barrier also tells the CTA whether the probability depth has to be checked (see
+  // below).
   const bool check_tail_depth = __syncthreads_or(large_value_scale);
 
-  // Encodings in sIdx: >= 0 physical hot-cache row; -1 invalid/masked; <= -2 overflow fallback row (-2 - raw).
-  auto resolve_index = [&](int raw) -> int {
-    if (raw < 0 || raw >= total || raw > query_position || raw >= capacity) return -1;
-    if (page_table == nullptr) return raw;
-    const int sl = page_table[raw >> 2];
-    if (sl >= 0) return (sl << 2) | (raw & 3);
-    return (fallback_key_base != nullptr && fallback_value_base != nullptr) ? (-2 - raw) : -1;
-  };
-
-  const int first_candidate = tile_begin * kTile;
-  if ((tid >> 6) < tiles) {
-    const int tile = tid >> 6;
-    const int candidate = first_candidate + tile * kTile + (tid & 63);
-    sIdx[tile * kTile + (tid & 63)] = candidate < count ? resolve_index(row_indices[candidate]) : -1;
-  }
-  __syncthreads();
-
-  const uint32_t k_smem_base = static_cast<uint32_t>(__cvta_generic_to_shared(sK8));
-  const uint32_t v_smem_base = static_cast<uint32_t>(__cvta_generic_to_shared(sV8));
-  const uint32_t p_smem_base = static_cast<uint32_t>(__cvta_generic_to_shared(sP));
-  [[maybe_unused]] const uint32_t p_residual_smem_base = p_smem_base + static_cast<uint32_t>(kInt8PBytes);
-  const int load_chunk = tid & 15;
-
-  // 16 B per lane: 16 lanes per candidate row, 8 rows per pass, 8 passes per tile (K and V).
-  auto issue_k_tile = [&](int stage, int idx_buf) {
-#pragma unroll
-    for (int i = 0; i < kTile / 8; ++i) {
-      const int cand = i * 8 + (tid >> 4);
-      const int index = sIdx[idx_buf * kTile + cand];
-      const bool is_fb = index <= -2;
-      const bool valid = index >= 0 || is_fb;
-      const int row_idx = is_fb ? (-2 - index) : (index >= 0 ? index : 0);
-      const int8_t* k_src = is_fb ? fallback_key_base : key_base;
-      const int64_t source = static_cast<int64_t>(row_idx) * kHeadDim + load_chunk * 16;
-      const uint32_t offset = static_cast<uint32_t>(stage * kInt8TileBytes + cand * kInt8RowStride + load_chunk * 16);
-      CpAsync16Zfill(k_smem_base + offset, k_src + source, valid);
-    }
-  };
-  auto issue_v_tile = [&](int stage, int idx_buf) {
-#pragma unroll
-    for (int i = 0; i < kTile / 8; ++i) {
-      const int cand = i * 8 + (tid >> 4);
-      const int index = sIdx[idx_buf * kTile + cand];
-      const bool is_fb = index <= -2;
-      const bool valid = index >= 0 || is_fb;
-      const int row_idx = is_fb ? (-2 - index) : (index >= 0 ? index : 0);
-      const int8_t* v_src = is_fb ? fallback_value_base : value_base;
-      const int64_t source = static_cast<int64_t>(row_idx) * kHeadDim + load_chunk * 16;
-      const uint32_t offset = static_cast<uint32_t>(stage * kInt8TileBytes + cand * kInt8RowStride + load_chunk * 16);
-      CpAsync16Zfill(v_smem_base + offset, v_src + source, valid);
-    }
-  };
-  auto issue_tile = [&](int stage, int idx_buf) {
-#pragma unroll
-    for (int i = 0; i < kTile / 8; ++i) {
-      const int cand = i * 8 + (tid >> 4);
-      const int index = sIdx[idx_buf * kTile + cand];
-      const bool is_fb = index <= -2;
-      const bool valid = index >= 0 || is_fb;
-      const int row_idx = is_fb ? (-2 - index) : (index >= 0 ? index : 0);
-      const int8_t* k_src = is_fb ? fallback_key_base : key_base;
-      const int8_t* v_src = is_fb ? fallback_value_base : value_base;
-      const int64_t source = static_cast<int64_t>(row_idx) * kHeadDim + load_chunk * 16;
-      const uint32_t offset = static_cast<uint32_t>(stage * kInt8TileBytes + cand * kInt8RowStride + load_chunk * 16);
-      CpAsync16Zfill(k_smem_base + offset, k_src + source, valid);
-      CpAsync16Zfill(v_smem_base + offset, v_src + source, valid);
-    }
-  };
-
-  if (tiles > 0) {
-    if constexpr (kTwoBufferSmem) {
-      issue_k_tile(0, 0);
-    } else {
-      issue_tile(0, 0);
-    }
-  }
-  CpAsyncCommit();
+  if constexpr (!kSplitK) load_first_indices();
+  if (tiles > 0 && !first_tile_requested) request_first_tile();
 
   float acc_o[8][4];
 #pragma unroll
