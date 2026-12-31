@@ -1,8 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-// Skinny (M <= 8, or up to 64 as groups of eight rows on sm_90+) 16-bit projection for a MoE layer that produces the router logits and the shared-expert
-// gated activation in one kernel:
+// Skinny (M <= 8, on sm_90+ up to 64 rows in groups of eight) 16-bit projection for a MoE layer that produces the
+// router logits and the shared-expert gated activation in one kernel:
 //   Y = X[M, K] * W[K, N], N = router + 2 * inter
 //   router_out[M, router]  = T(Y[:, :router])
 //   act_out[M, inter]      = Activation(T(Y[:, router : router + inter]), T(Y[:, router + inter :]))
@@ -150,11 +150,6 @@ __global__ void RouterGateUpProjKernel(Params) {}
 template <int NI, bool kBf16>
 __global__ void RouterGateUpProjKernel32(Params) {}
 #else
-// The weights of the first kPre K iterations are loaded into registers before griddepcontrol.wait and those of the
-// others are only prefetched into L2, then loaded right before their MMAs. With kPre < NI the kernel stays within 128
-// registers, so a CTA fits on an SM next to one of the hyper-connection kernels that run before it; with all NI
-// iterations in registers (206 registers at NI = 5) its clusters only found SMs as those kernels exited. The MMAs and
-// their order are the same either way.
 // Points `p` at the rows of a group.
 __device__ __forceinline__ void SelectRowGroup(Params& p, unsigned group) {
   const size_t first = static_cast<size_t>(group) * kMaxRows;
@@ -164,6 +159,11 @@ __device__ __forceinline__ void SelectRowGroup(Params& p, unsigned group) {
   p.rows = min(p.rows - static_cast<int>(first), kMaxRows);
 }
 
+// The weights of the first kPre K iterations are loaded into registers before griddepcontrol.wait and those of the
+// others are only prefetched into L2, then loaded right before their MMAs. With kPre < NI the kernel stays within 128
+// registers, so a CTA fits on an SM next to one of the hyper-connection kernels that run before it; with all NI
+// iterations in registers (206 registers at NI = 5) its clusters only found SMs as those kernels exited. The MMAs and
+// their order are the same either way.
 template <int NI, bool kBf16, int kPre>
 __global__ void __launch_bounds__(kThreads, kPre < NI ? 2 : 1) __cluster_dims__(kKSplit, 1, 1)
     RouterGateUpProjKernel(Params p) {
