@@ -7,6 +7,7 @@
 
 const CHUNK: u32 = chunk_size;
 var<workgroup> prefix_decay: array<f32, chunk_size>;
+var<workgroup> prefix_inaccurate: u32;
 var<workgroup> beta_values: array<f32, chunk_size>;
 var<workgroup> retrieval_matrix: array<f32, chunk_size * chunk_size>;
 var<workgroup> output_matrix: array<f32, chunk_size * chunk_size>;
@@ -14,10 +15,10 @@ var<workgroup> chunk_keys: array<f32, chunk_size * 128>;
 var<workgroup> chunk_queries: array<f32, chunk_size * 128>;
 
 fn gdn_chunk_relative_decay(row: u32, column: u32, first: u32, value_head: u32) -> f32 {
-  if (bitcast<u32>(prefix_decay[column]) != 0xff800000u) {
+  if (prefix_inaccurate == 0u) {
     return exp(prefix_decay[row] - prefix_decay[column]);
   }
-  // Recompute the interval after a saturated prefix to avoid -inf - -inf.
+  // Recompute the interval after a non-finite or inaccurate prefix to avoid -inf - -inf or lost weak decays.
   var decay_sum = 0.0;
   for (var token = column + 1u; token <= row; token++) {
     decay_sum += parameters.getByOffset(((first + token) * uniforms.num_heads_v + value_head) * 2u);
@@ -67,10 +68,19 @@ $MAIN {
   let key_base = uniforms.total_tokens * uniforms.num_heads_q * uniforms.head_size_qk;
   if (local_idx < CHUNK) {
     var decay_sum = 0.0;
+    var inaccurate = false;
     for (var row = 0u; row <= local_idx && row < length; row++) {
-      decay_sum += parameters.getByOffset(((first + row) * uniforms.num_heads_v + value_head) * 2u);
+      let step = parameters.getByOffset(((first + row) * uniforms.num_heads_v + value_head) * 2u);
+      let previous = decay_sum;
+      decay_sum += step;
+      // Check non-finite prefixes and steps that lost more than 1e-5 in f32 (matching CUDA's check).
+      inaccurate = inaccurate || (bitcast<u32>(decay_sum) & 0x7fffffffu) >= 0x7f800000u ||
+                   abs((decay_sum - previous) - step) > 1e-5;
     }
     prefix_decay[local_idx] = decay_sum;
+    if (local_idx == length - 1u) {
+      prefix_inaccurate = select(0u, 1u, inaccurate);
+    }
     beta_values[local_idx] = 0.0;
     if (local_idx < length) {
       beta_values[local_idx] = parameters.getByOffset(((first + local_idx) * uniforms.num_heads_v + value_head) * 2u + 1u);
