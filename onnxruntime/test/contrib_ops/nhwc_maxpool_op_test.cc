@@ -8,6 +8,7 @@
 #include "core/mlas/inc/mlas.h"
 #include "gtest/gtest.h"
 #include "test/providers/provider_test_utils.h"
+#include "test/util/include/default_providers.h"
 
 namespace onnxruntime {
 namespace test {
@@ -276,6 +277,59 @@ TEST(NhwcMaxPoolContribOpTest, KernelRankMismatch_S8) {
 
   test.Run(OpTester::ExpectResult::kExpectFailure, "kernel_shape rank must match",
            {kTensorrtExecutionProvider, kQnnExecutionProvider, kDmlExecutionProvider});
+}
+
+static void ExpectKernelVolumeFailureOnCpu(OpTester& test) {
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectFailure, "kernel_shape volume exceeds the supported range", {}, nullptr,
+           &execution_providers);
+}
+
+// A kernel_shape whose volume overflows int64 must be rejected before the indirection buffer is sized.
+TEST(NhwcMaxPoolContribOpTest, KernelVolumeOverflow_U8) {
+  OpTester test("NhwcMaxPool", 1, onnxruntime::kMSDomain);
+  test.AddShapeToTensorData(false);
+
+  constexpr int64_t big = (int64_t{1} << 62) + 1;
+  test.AddAttribute("kernel_shape", std::vector<int64_t>{big, 4});
+  test.AddAttribute("pads", std::vector<int64_t>{big - 1, 3, 0, 0});
+
+  test.AddInput<uint8_t>("x", {1, 1, 1, 1}, {3});
+  test.AddOutput<uint8_t>("y", {1, 1, 1, 1}, {3});
+
+  ExpectKernelVolumeFailureOnCpu(test);
+}
+
+// A kernel volume that fits int64 but whose pointer buffer size would not fit size_t must also be rejected.
+TEST(NhwcMaxPoolContribOpTest, KernelVolumeExceedsPointerBuffer_U8) {
+  OpTester test("NhwcMaxPool", 1, onnxruntime::kMSDomain);
+  test.AddShapeToTensorData(false);
+
+  constexpr int64_t big = int64_t{1} << 60;
+  test.AddAttribute("kernel_shape", std::vector<int64_t>{big, 2});
+  test.AddAttribute("pads", std::vector<int64_t>{big - 1, 1, 0, 0});
+
+  test.AddInput<uint8_t>("x", {1, 1, 1, 1}, {3});
+  test.AddOutput<uint8_t>("y", {1, 1, 1, 1}, {3});
+
+  ExpectKernelVolumeFailureOnCpu(test);
+}
+
+// One window's pointers fit, but the buffer reserves space for several windows, so its total size does not.
+TEST(NhwcMaxPoolContribOpTest, KernelVolumeExceedsBatchedPointerBuffer_U8) {
+  OpTester test("NhwcMaxPool", 1, onnxruntime::kMSDomain);
+  test.AddShapeToTensorData(false);
+
+  // On 64-bit, 2^59 pointers fit in size_t but 4 output windows of them do not.
+  constexpr int64_t big = int64_t{1} << 59;
+  test.AddAttribute("kernel_shape", std::vector<int64_t>{big, 1});
+  test.AddAttribute("pads", std::vector<int64_t>{big - 1, 0, 0, 0});
+
+  test.AddInput<uint8_t>("x", {1, 1, 4, 1}, {1, 2, 3, 4});
+  test.AddOutput<uint8_t>("y", {1, 1, 4, 1}, {1, 2, 3, 4});
+
+  ExpectKernelVolumeFailureOnCpu(test);
 }
 
 }  // namespace test

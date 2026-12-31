@@ -1854,7 +1854,7 @@ TEST(DynamicSparseAttentionTest, Int8CacheGroupedDecodeAlternateSwitchesInFreshP
         {"ORT_DSA_INT8_VECTOR_STAGING", mode.vector_staging},
         {"ORT_DSA_SHARED_SCALE_MERGE", mode.shared_scale_merge},
     }};
-    ASSERT_EQ(RunGTestFilterInFreshProcess(filter), 0);
+    ASSERT_TRUE(RunGTestFilterInFreshProcess(filter));
   }
 }
 

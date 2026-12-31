@@ -451,6 +451,47 @@ static Status DoTransposeSubByte(const gsl::span<const size_t>& permutations, co
   return Status::OK();
 }
 
+#if !defined(DISABLE_FLOAT4_TYPES)
+// Float4E2M1x2 packs two 4-bit values per byte with the first element in the low nibble. Work on the packed bytes
+// directly so the 4-bit values are moved without reinterpreting them as another element type.
+static Status DoTransposeFloat4(const gsl::span<const size_t>& permutations, const Tensor& input, Tensor& output,
+                                const TensorShape* input_shape_override, concurrency::ThreadPool* tp) {
+  ORT_RETURN_IF_NOT(output.IsDataType<Float4E2M1x2>(), "Expected to transpose Float4E2M1x2 tensor");
+  ORT_RETURN_IF_NOT(input.SizeInBytes() == output.SizeInBytes(), "Float4E2M1x2 transpose size mismatch");
+
+  const TensorShape& shape = input_shape_override ? *input_shape_override : input.Shape();
+  if (IsTransposeReshape(permutations, shape.GetDims())) {
+    // The element order does not change, so the packed bytes can be copied as-is.
+    CopyCpuTensor(&input, &output);
+    return Status::OK();
+  }
+
+  const size_t num_elems = narrow<size_t>(input.Shape().Size());
+  ORT_RETURN_IF_NOT(narrow<size_t>(output.Shape().Size()) == num_elems, "Float4E2M1x2 transpose size mismatch");
+
+  AllocatorPtr cpu_allocator = CPUAllocator::DefaultInstance();
+  Tensor input_unpacked(DataTypeImpl::GetType<uint8_t>(), input.Shape(), cpu_allocator);
+  Tensor output_unpacked(DataTypeImpl::GetType<uint8_t>(), output.Shape(), cpu_allocator);
+
+  const auto* src = static_cast<const uint8_t*>(input.DataRaw());
+  auto* unpacked = input_unpacked.MutableData<uint8_t>();
+  for (size_t i = 0; i < num_elems; ++i) {
+    unpacked[i] = static_cast<uint8_t>((src[i >> 1] >> ((i & 1) * 4)) & 0x0F);
+  }
+
+  ORT_RETURN_IF_ERROR(TransposeImpl(permutations, input_unpacked, output_unpacked, input_shape_override, tp));
+
+  auto* dst = static_cast<uint8_t*>(output.MutableDataRaw());
+  const auto* transposed = output_unpacked.Data<uint8_t>();
+  for (size_t i = 0; i < num_elems; i += 2) {
+    const uint8_t high = (i + 1 < num_elems) ? static_cast<uint8_t>(transposed[i + 1] << 4) : uint8_t{0};
+    dst[i >> 1] = static_cast<uint8_t>(transposed[i] | high);
+  }
+
+  return Status::OK();
+}
+#endif
+
 //`input_shape_override` overrides the shape of `input` for compute purposes.
 Status TransposeBase::DoTranspose(const gsl::span<const size_t>& permutations, const Tensor& input, Tensor& output,
                                   const TensorShape* input_shape_override, concurrency::ThreadPool* tp) {
@@ -479,6 +520,17 @@ Status TransposeBase::DoTranspose(const gsl::span<const size_t>& permutations, c
   if (input.IsDataType<UInt2x4>()) {
     return DoTransposeSubByte<UInt2x4>(permutations, input, output, input_shape_override, tp);
   }
+
+#if !defined(DISABLE_FLOAT4_TYPES)
+  if (input.IsDataType<Float4E2M1x2>()) {
+    return DoTransposeFloat4(permutations, input, output, input_shape_override, tp);
+  }
+#endif
+
+  // Any other packed type would be transposed per byte while its storage is sized per packed element.
+  const auto* prim_type = input_type->AsPrimitiveDataType();
+  ORT_RETURN_IF(prim_type != nullptr && prim_type->HasSubElems(),
+                "Transpose does not support packed element type ", input_type);
 
   return TransposeImpl(permutations, input, output, input_shape_override, tp);
 }

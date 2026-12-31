@@ -138,7 +138,7 @@ Status MatMulNBitsSmallMProgram::GenerateShaderCode(ShaderHelper& shader) const 
   const ShaderVariableHelper* zero_points = nullptr;
   const auto& a = shader.AddInput("input_a", ShaderUsage::UseValueTypeAlias);
   const auto& b = shader.AddInput("input_b");
-  const auto& scales_b = shader.AddInput("scales_b");
+  const auto& scales_b = shader.AddInput("scales_b", ShaderUsage::None);
   if (has_zero_points_) {
     zero_points = &shader.AddInput("zero_points", ShaderUsage::UseUniform);
   }
