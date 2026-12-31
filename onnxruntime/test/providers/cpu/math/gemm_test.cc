@@ -263,6 +263,15 @@ TEST(GemmOpTest, ZeroKScalesBiasFloat16) {
   test.ConfigEps(std::move(execution_providers)).RunWithConfig();
 }
 
+TEST(GemmOpTest, Float16ColumnBiasWithSquareOutput) {
+  OpTester test("Gemm", 13);
+  test.AddInput<MLFloat16>("A", {2, 1}, {MLFloat16(1.0f), MLFloat16(1.0f)});
+  test.AddInput<MLFloat16>("B", {1, 2}, {MLFloat16(1.0f), MLFloat16(1.0f)});
+  test.AddInput<MLFloat16>("C", {2, 1}, {MLFloat16(1.0f), MLFloat16(2.0f)});
+  test.AddOutput<MLFloat16>("Y", {2, 2}, {MLFloat16(2.0f), MLFloat16(2.0f), MLFloat16(3.0f), MLFloat16(3.0f)});
+  test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+}
+
 // Only CUDA, CoreML and XNNPack kernels have float 16 support
 TEST(GemmOpTest, GemmNoTrans_f16) {
 #ifdef USE_CUDA
