@@ -220,7 +220,8 @@ struct BFloat16 : onnxruntime_float16::BFloat16Impl<BFloat16> {
       // IEEE defines that NaN is not equal to anything, including itself.
       return false;
     }
-    return val == rhs.val;
+    // IEEE defines that positive and negative zero are equal.
+    return val == rhs.val || AreZeroHostDevice(*this, rhs);
   }
 
   ORT_HOST_DEVICE bool operator!=(const BFloat16& rhs) const noexcept {
