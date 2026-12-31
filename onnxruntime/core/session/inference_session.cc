@@ -3755,7 +3755,15 @@ common::Status InferenceSession::ValidateOpaqueInputOutputAliases(
             continue;
           }
           for (size_t other_idx = 0; other_idx < feeds.size(); ++other_idx) {
-            if (other_idx != feed_idx && feeds[feed_idx].HasSameDataAddress(feeds[other_idx])) {
+            if (other_idx == feed_idx) {
+              continue;
+            }
+            // Frame setup applies feeds in order, so a repeated name silently replaces the validated binding.
+            if (feed_names[other_idx] == feed_names[feed_idx]) {
+              return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "MustInplace input '", feed_names[feed_idx],
+                                     "' is fed more than once.");
+            }
+            if (feeds[feed_idx].HasSameDataAddress(feeds[other_idx])) {
               return ORT_MAKE_STATUS(
                   ONNXRUNTIME, INVALID_ARGUMENT, "MustInplace input '", feed_names[feed_idx],
                   "' shares its object with another model input '", feed_names[other_idx], "'.");

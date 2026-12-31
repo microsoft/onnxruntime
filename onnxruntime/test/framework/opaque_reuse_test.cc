@@ -9,6 +9,7 @@
 #include "core/framework/allocation_planner.h"
 #include "core/framework/customregistry.h"
 #include "core/framework/data_types.h"
+#include "core/framework/kernel_registry.h"
 #include "core/framework/op_kernel.h"
 #include "core/framework/session_state.h"
 #include "core/graph/model.h"
@@ -337,7 +338,8 @@ class OpaqueReuseTest : public testing::Test {
 
   std::unique_ptr<InferenceSession> Initialize(const std::vector<std::string>& outputs,
                                                ExecutionMode mode = ExecutionMode::ORT_SEQUENTIAL,
-                                               const char* stream_config = nullptr) {
+                                               const char* stream_config = nullptr,
+                                               std::unique_ptr<IExecutionProvider> extra_provider = nullptr) {
     auto& graph = model_->MainGraph();
     std::vector<const NodeArg*> output_args;
     for (const auto& name : outputs) output_args.push_back(graph.GetNodeArg(name));
@@ -358,6 +360,9 @@ class OpaqueReuseTest : public testing::Test {
       ORT_THROW_IF_ERROR(options.config_options.AddConfigEntry(kNodePartitionConfigFile, "opaque_reuse_streams.json"));
     }
     auto session = std::make_unique<InferenceSession>(options, GetEnvironment());
+    if (extra_provider != nullptr) {
+      ORT_THROW_IF_ERROR(session->RegisterExecutionProvider(std::move(extra_provider)));
+    }
     ORT_THROW_IF_ERROR(session->RegisterCustomRegistry(registry_));
     std::istringstream stream(model_->ToProto().SerializeAsString());
     ORT_THROW_IF_ERROR(session->Load(stream));
@@ -1074,6 +1079,27 @@ TEST_F(OpaqueReuseTest, MustInplaceRejectsDistinctPreallocatedOutputBeforeExecut
   EXPECT_EQ(TestPrng::copied.load(), 0);
 }
 
+TEST_F(OpaqueReuseTest, MustInplaceRejectsRepeatedFeedNameBeforeExecution) {
+  AddGenerate("s0", "v1", "s1", "GenerateMust");
+  auto session = Initialize({"v1", "s1"});
+  OrtValue first = PrngValue(42);
+  OrtValue last = PrngValue(7);
+  const std::vector<std::string> feed_names{"s0", "s0"};
+  const std::vector<OrtValue> feeds{first, last};
+  const std::vector<std::string> outputs{"v1", "s1"};
+  std::vector<OrtValue> fetches(2);
+  fetches[1] = first;
+
+  // Frame setup would bind the last feed, so the output must not be validated against the first.
+  const auto status = session->Run(RunOptions{}, feed_names, feeds, outputs, &fetches);
+
+  EXPECT_EQ(status.Code(), common::INVALID_ARGUMENT);
+  EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("MustInplace input 's0' is fed more than once"));
+  EXPECT_EQ(first.Get<TestPrng>().State(), 42u);
+  EXPECT_EQ(last.Get<TestPrng>().State(), 7u);
+  EXPECT_EQ(TestPrng::reused.load(), 0);
+}
+
 TEST_F(OpaqueReuseTest, MustInplaceAcceptsSameObjectIOBinding) {
   AddGenerate("s0", "v1", "s1", "GenerateMust");
   auto session = Initialize({"v1", "s1"});
@@ -1275,6 +1301,78 @@ TEST_F(OpaqueReuseTest, MustInplaceRejectsMultiStreamExecutionAtSessionInitializ
       {"v1", "s1", "v2", "t1"}, "not supported with parallel or multi-stream execution",
       ExecutionMode::ORT_SEQUENTIAL,
       R"({"type":"DeviceBasedPartitioner","streams":[["seed","v1"],["seed2_node","v2"]],"devices":["0","0"]})");
+}
+
+namespace {
+class CopyFloatKernel final : public OpKernel {
+ public:
+  explicit CopyFloatKernel(const OpKernelInfo& info) : OpKernel(info) {}
+
+  Status Compute(OpKernelContext* context) const override {
+    const auto* input = context->Input<Tensor>(0);
+    auto* output = context->Output(0, input->Shape());
+    std::copy_n(input->Data<float>(), input->Shape().Size(), output->MutableData<float>());
+    return Status::OK();
+  }
+};
+
+// Places nodes on a non-CPU logical stream with host-memory I/O, so no GPU hardware is needed.
+class HostIoDeviceExecutionProvider : public IExecutionProvider {
+ public:
+  HostIoDeviceExecutionProvider()
+      : IExecutionProvider("OpaqueReuseHostIoDeviceEP", OrtDevice(OrtDevice::GPU, OrtDevice::MemType::DEFAULT, 0, 0)),
+        registry_(std::make_shared<KernelRegistry>()) {
+    ORT_THROW_IF_ERROR(registry_->Register(KernelCreateInfo(
+        KernelDefBuilder()
+            .SetName("Identity")
+            .SetDomain(kOnnxDomain)
+            .Provider(Type())
+            .SinceVersion(13, 13)
+            .TypeConstraint("T", DataTypeImpl::GetTensorType<float>())
+            .InputMemoryType(OrtMemTypeCPUInput, 0)
+            .OutputMemoryType(OrtMemTypeCPUOutput, 0)
+            .Build(),
+        [](FuncManager&, const OpKernelInfo& info, std::unique_ptr<OpKernel>& out) -> Status {
+          out = std::make_unique<CopyFloatKernel>(info);
+          return Status::OK();
+        })));
+  }
+
+  std::shared_ptr<KernelRegistry> GetKernelRegistry() const override { return registry_; }
+
+ private:
+  std::shared_ptr<KernelRegistry> registry_;
+};
+}  // namespace
+
+TEST_F(OpaqueReuseTest, MustInplaceRejectsMixedDeviceStreamsAtSessionInitialization) {
+  AddSeed();
+  AddGenerate("s0", "v1", "s1", "GenerateMust");
+  model_->MainGraph().AddNode("device_identity", "Identity", "",
+                              {&Scalar("v1", ONNX_NAMESPACE::TensorProto_DataType_FLOAT)},
+                              {&Scalar("w1", ONNX_NAMESPACE::TensorProto_DataType_FLOAT)});
+
+  // One stream per device type still counts as multi-stream execution.
+  EXPECT_THAT([&] { Initialize({"w1", "s1"}, ExecutionMode::ORT_SEQUENTIAL, nullptr,
+                               std::make_unique<HostIoDeviceExecutionProvider>()); },
+              testing::ThrowsMessage<OnnxRuntimeException>(
+                  testing::HasSubstr("not supported with parallel or multi-stream execution")));
+}
+
+TEST_F(OpaqueReuseTest, MixedDeviceStreamsWithoutMustInplaceInitialize) {
+  AddSeed();
+  AddGenerate("s0", "v1", "s1");
+  model_->MainGraph().AddNode("device_identity", "Identity", "",
+                              {&Scalar("v1", ONNX_NAMESPACE::TensorProto_DataType_FLOAT)},
+                              {&Scalar("w1", ONNX_NAMESPACE::TensorProto_DataType_FLOAT)});
+
+  auto session = Initialize({"w1", "s1"}, ExecutionMode::ORT_SEQUENTIAL, nullptr,
+                            std::make_unique<HostIoDeviceExecutionProvider>());
+
+  const auto& execution_plan = session->GetSessionState().GetExecutionPlan()->execution_plan;
+  ASSERT_EQ(execution_plan.size(), 2u);
+  EXPECT_EQ(execution_plan[0]->device_.Type(), OrtDevice::CPU);
+  EXPECT_EQ(execution_plan[1]->device_.Type(), OrtDevice::GPU);
 }
 #endif
 

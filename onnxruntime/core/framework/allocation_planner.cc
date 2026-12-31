@@ -628,7 +628,11 @@ class PlannerImpl {
     must_inplace = true;
     ORT_RETURN_IF(parent_node_ != nullptr, "Kernel '", node.Name(), "' (", node.OpType(),
                   ") requires MustInplace, which is not supported in subgraphs.");
-    ORT_RETURN_IF(context_->IsParallelExecutionEnabled(), "Kernel '", node.Name(), "' (", node.OpType(),
+    // IsSingleStream() permits one stream per device type, so count nonempty logical streams directly.
+    const auto nonempty_streams = std::count_if(stream_nodes_.begin(), stream_nodes_.end(),
+                                                [](const auto& stream) { return !stream.empty(); });
+    ORT_RETURN_IF(context_->IsParallelExecutionEnabled() || nonempty_streams > 1, "Kernel '", node.Name(), "' (",
+                  node.OpType(),
                   ") requires MustInplace, which is not supported with parallel or multi-stream execution.");
     ORT_RETURN_IF(mapping->first < 0 || static_cast<size_t>(mapping->first) >= node.InputDefs().size(),
                   "Kernel '", node.Name(), "' (", node.OpType(),
