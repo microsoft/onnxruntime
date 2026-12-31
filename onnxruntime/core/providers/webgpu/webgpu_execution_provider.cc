@@ -39,6 +39,7 @@
 #include "core/providers/webgpu/tensor/gather.h"
 #include "core/providers/webgpu/tensor/grid_sample.h"
 #include "core/providers/webgpu/tensor/reshape.h"
+#include "core/providers/webgpu/generator/random.h"
 #include "core/providers/webgpu/generator/range.h"
 #include "core/providers/webgpu/tensor/tile.h"
 #include "core/providers/webgpu/tensor/trilu.h"
@@ -490,6 +491,16 @@ static const BuildKernelCreateInfoFn build_kernel_create_info_function_table[] =
     KERNEL_CREATE_INFO(14, GRU),
 
     BuildKernelCreateInfo<class ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 16, 19, GridSample)>,
+
+    // generator
+    KERNEL_CREATE_INFO_VERSIONED(1, 21, RandomNormal),
+    KERNEL_CREATE_INFO(22, RandomNormal),
+    KERNEL_CREATE_INFO_VERSIONED(1, 21, RandomNormalLike),
+    KERNEL_CREATE_INFO(22, RandomNormalLike),
+    KERNEL_CREATE_INFO_VERSIONED(1, 21, RandomUniform),
+    KERNEL_CREATE_INFO(22, RandomUniform),
+    KERNEL_CREATE_INFO_VERSIONED(1, 21, RandomUniformLike),
+    KERNEL_CREATE_INFO(22, RandomUniformLike),
 };
 
 std::unique_ptr<KernelRegistry> RegisterKernels(bool enable_graph_capture, bool enable_int64) {
