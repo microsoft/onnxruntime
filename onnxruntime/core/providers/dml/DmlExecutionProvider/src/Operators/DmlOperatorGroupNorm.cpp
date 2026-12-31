@@ -350,12 +350,62 @@ public:
         const DML_TENSOR_DATA_TYPE dataType = m_inputTensorDescs[0].GetDmlDataType();
         if (dataType == DML_TENSOR_DATA_TYPE_FLOAT32)
         {
-            SetDmlOperatorDesc(mvnDmlDesc, kernelCreationContext);
+            // MVN's mean of a large group is not exact, and when the variance is close to 0 that error shows up in
+            // the output. Subtract the group mean first, so that MVN only has to remove what is left of it.
+            const std::array<uint32_t, 4> meanShape = {batch, groups, 1, 1};
+            TensorDesc meanTensorDesc(dataType, meanShape);
+            const DML_TENSOR_DESC meanDmlTensorDesc = meanTensorDesc.GetDmlDesc();
+
+            const std::array<uint32_t, 4> meanStrides = {groups, 1, 0, 0};
+            TensorDesc broadcastMeanTensorDesc(dataType, shape, meanStrides);
+            const DML_TENSOR_DESC broadcastMeanDmlTensorDesc = broadcastMeanTensorDesc.GetDmlDesc();
+
+            const std::array<uint32_t, 2> meanAxes = {2, 3};
+            const DML_REDUCE_OPERATOR_DESC meanDesc = {
+                DML_REDUCE_FUNCTION_AVERAGE,
+                &floatDmlTensorDesc,
+                &meanDmlTensorDesc,
+                gsl::narrow_cast<uint32_t>(meanAxes.size()),
+                meanAxes.data(),
+            };
+            const DML_OPERATOR_DESC meanDmlDesc = {DML_OPERATOR_REDUCE, &meanDesc};
+
+            const DML_ELEMENT_WISE_SUBTRACT_OPERATOR_DESC subtractDesc = {
+                &floatDmlTensorDesc,
+                &broadcastMeanDmlTensorDesc,
+                &floatDmlTensorDesc,
+            };
+            const DML_OPERATOR_DESC subtractDmlDesc = {DML_OPERATOR_ELEMENT_WISE_SUBTRACT, &subtractDesc};
+
+            enum NodeIndex : uint32_t
+            {
+                meanIndex,
+                subtractIndex,
+                mvnIndex,
+            };
+
+            const std::array<const DML_OPERATOR_DESC*, 3> opDescs = {&meanDmlDesc, &subtractDmlDesc, &mvnDmlDesc};
+
+            // {GraphInputIndex, ToNodeIndex, ToNodeInputIndex}
+            const std::array<DML_INPUT_GRAPH_EDGE_DESC, 4> inputEdges = {{
+                {0, meanIndex, 0},
+                {0, subtractIndex, 0},
+                {1, mvnIndex, 1},
+                {2, mvnIndex, 2},
+            }};
+
+            // {FromNodeIndex, FromNodeOutputIndex, ToNodeIndex, ToNodeInputIndex}
+            const std::array<DML_INTERMEDIATE_GRAPH_EDGE_DESC, 2> intermediateEdges = {{
+                {meanIndex, 0, subtractIndex, 1},
+                {subtractIndex, 0, mvnIndex, 0},
+            }};
+
+            SetGraph(opDescs, inputEdges, intermediateEdges, mvnIndex, kernelCreationContext);
             return;
         }
 
         // FLOAT16 is computed in FLOAT32 (as the default stash_type asks for): MVN in FLOAT16 is far off
-        // for inputs with a large mean.
+        // for inputs with a large mean. In FLOAT32, MVN alone is accurate enough for FLOAT16 inputs.
         TensorDesc tensorDesc(dataType, shape);
         const DML_TENSOR_DESC dmlTensorDesc = tensorDesc.GetDmlDesc();
 
@@ -385,7 +435,7 @@ public:
             castOutputIndex,
         };
 
-        std::array<const DML_OPERATOR_DESC*, 5> opDescs = {
+        const std::array<const DML_OPERATOR_DESC*, 5> opDescs = {
             &castInputDmlDesc,
             &castScaleBiasDmlDesc,
             &castScaleBiasDmlDesc,
@@ -408,8 +458,29 @@ public:
             {mvnIndex, 0, castOutputIndex, 0},
         }};
 
+        SetGraph(opDescs, inputEdges, intermediateEdges, castOutputIndex, kernelCreationContext);
+    }
+
+protected:
+    // The FLOAT16 graph casts to FLOAT32 for precision, so DML must not compute it in half precision.
+    bool AllowHalfPrecisionComputation() const override
+    {
+        return false;
+    }
+
+private:
+    void SetGraph(
+        gsl::span<const DML_OPERATOR_DESC* const> opDescs,
+        gsl::span<const DML_INPUT_GRAPH_EDGE_DESC> inputEdges,
+        gsl::span<const DML_INTERMEDIATE_GRAPH_EDGE_DESC> intermediateEdges,
+        uint32_t outputNodeIndex,
+        const MLOperatorKernelCreationContext& kernelCreationContext)
+    {
         // {FromNodeIndex, FromNodeOutputIndex, GraphOutputIndex}
-        const DML_OUTPUT_GRAPH_EDGE_DESC outputEdge = {castOutputIndex, 0, 0};
+        const DML_OUTPUT_GRAPH_EDGE_DESC outputEdge = {outputNodeIndex, 0, 0};
+
+        // SetDmlOperatorGraphDesc takes a non-const array of node pointers.
+        std::vector<const DML_OPERATOR_DESC*> nodes(opDescs.begin(), opDescs.end());
 
         MLOperatorGraphDesc operatorGraphDesc = {};
         operatorGraphDesc.inputEdgeCount = gsl::narrow_cast<uint32_t>(inputEdges.size());
@@ -418,16 +489,9 @@ public:
         operatorGraphDesc.intermediateEdges = intermediateEdges.data();
         operatorGraphDesc.outputEdgeCount = 1;
         operatorGraphDesc.outputEdges = &outputEdge;
-        operatorGraphDesc.nodeCount = gsl::narrow_cast<uint32_t>(opDescs.size());
-        operatorGraphDesc.nodes = opDescs.data();
+        operatorGraphDesc.nodeCount = gsl::narrow_cast<uint32_t>(nodes.size());
+        operatorGraphDesc.nodes = nodes.data();
         SetDmlOperatorGraphDesc(std::move(operatorGraphDesc), kernelCreationContext);
-    }
-
-protected:
-    // The FLOAT16 graph casts to FLOAT32 for precision, so DML must not compute it in half precision.
-    bool AllowHalfPrecisionComputation() const override
-    {
-        return false;
     }
 };
 

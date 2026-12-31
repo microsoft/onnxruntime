@@ -257,7 +257,7 @@ TYPED_TEST(GroupNormalizationTypedOpTest, ConstantInput) {
   RunOnCpuAndCuda(test);
   if constexpr (kGroupNormRunsOnDml<TypeParam>) {
     // DML's mean of a constant group is not exact on every GPU.
-    test.SetOutputAbsErr("Y", 1e-3f);
+    test.SetOutputAbsErr("Y", 1e-5f);
     RunOnDml(test);
   }
 }
@@ -286,7 +286,6 @@ TEST(GroupNormalizationNativeOpTest, EmptyBatch) {
   RunOnDml(test);
 }
 
-// Not run on DML: its float32 mean over a group this large is not exact, and with a variance of 0 the error is not small.
 TEST(GroupNormalizationNativeOpTest, LargeConstantGroup) {
   const std::vector<int64_t> dims{1, 8, 256, 256};
   const size_t count = 8 * 256 * 256;
@@ -299,6 +298,7 @@ TEST(GroupNormalizationNativeOpTest, LargeConstantGroup) {
   test.AddOutput<float>("Y", dims, std::vector<float>(count, 0.f));
   test.SetOutputTolerance(1e-5f, 1e-5f);
   RunOnCpuAndCuda(test);
+  RunOnDml(test);
 }
 
 namespace {
