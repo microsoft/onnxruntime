@@ -475,6 +475,54 @@ TEST(GemmOpTest, GemmTransB_f16) {
   }
 }
 
+TEST(GemmOpTest, GemmTransB_f16_AlphaBetaAndBias) {
+  // N and K leave a remainder in the kernels' 8 and 4 wide loops.
+  constexpr int64_t N = 23;
+  constexpr int64_t K = 15;
+
+  auto run_test = [](int64_t M, float alpha, float beta, BiasType bias_type) {
+    SCOPED_TRACE(::testing::Message() << "M=" << M << " alpha=" << alpha << " beta=" << beta
+                                      << " bias_type=" << static_cast<int>(bias_type));
+    const std::vector<float> a = initialize_matrix(M, K);
+    const std::vector<float> b = initialize_matrix(N, K);
+    const auto [c, c_shape] = initialize_bias(bias_type, M, N);
+
+    std::vector<float> y(static_cast<size_t>(M * N));
+    for (int64_t i = 0; i < M; ++i) {
+      for (int64_t j = 0; j < N; ++j) {
+        float sum = 0.0f;
+        for (int64_t k = 0; k < K; ++k) {
+          sum += a[i * K + k] * b[j * K + k];
+        }
+        y[i * N + j] = alpha * sum + beta * get_bias_value(c, bias_type, i, j, N);
+      }
+    }
+
+    OpTester test("Gemm", 13);
+    test.AddAttribute("transB", static_cast<int64_t>(1));
+    test.AddAttribute("alpha", alpha);
+    test.AddAttribute("beta", beta);
+    test.AddInput<MLFloat16>("A", {M, K}, FloatsToMLFloat16s(a));
+    test.AddInput<MLFloat16>("B", {N, K}, FloatsToMLFloat16s(b), true);
+    if (bias_type != BiasType::noBias) {
+      test.AddInput<MLFloat16>("C", c_shape, FloatsToMLFloat16s(c), true);
+    }
+    test.AddOutput<MLFloat16>("Y", {M, N}, FloatsToMLFloat16s(y));
+    test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+  };
+
+  for (int64_t M : {1, 2, 5}) {
+    for (float alpha : {1.0f, 0.5f}) {
+      for (float beta : {0.0f, 1.0f, 2.0f}) {
+        for (BiasType bias_type : {BiasType::noBias, BiasType::ScalarBias, BiasType::MBias,
+                                   BiasType::NBias, BiasType::MNBias}) {
+          run_test(M, alpha, beta, bias_type);
+        }
+      }
+    }
+  }
+}
+
 #if defined(USE_CUDA) || defined(USE_DNNL)
 TEST(GemmOpTest, GemmNoTrans_bfloat16) {
 #ifdef USE_CUDA
