@@ -1714,7 +1714,11 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
         // context and draft blocks; two passes beat CUTLASS there, too.
         constexpr int kMaxPassRows = 32;
         const int max_wide_rows = static_cast<int64_t>(n) * k <= int64_t{16384} * 2048 ? 2 * kMaxPassRows : kMaxPassRows;
-        if (sm_ == 90 && nbits_ == 4 && m > 16 && m <= max_wide_rows && tensor_core_gemv_ && !bias_data &&
+        // Measured on SM 9.0 only. ORT_INT4_TC_GEMV_WIDE_SM120=1 opens the route on SM 12.x for comparisons.
+        static const bool wide_on_sm120 =
+            ParseEnvironmentVariableWithDefault<int>("ORT_INT4_TC_GEMV_WIDE_SM120", 0) != 0;
+        if ((sm_ == 90 || (sm_ >= 120 && wide_on_sm120)) && nbits_ == 4 && m > 16 && m <= max_wide_rows &&
+            tensor_core_gemv_ && !bias_data &&
             !has_zero_points_ && FpAIntBPackingSmForKernel() == 80 && !ctx->GetUseDeterministicCompute()) {
           namespace gemv = onnxruntime::llm::kernels::fpA_intB_gemv;
           gemv::Params params(

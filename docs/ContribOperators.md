@@ -2040,7 +2040,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Canonical value-cache KvFormat specification.</dd>
 </dl>
 
-#### Inputs (11 - 21)
+#### Inputs (11 - 22)
 
 <dl>
 <dt><tt>query</tt> : TQuery</dt>
@@ -2085,6 +2085,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Value-cache scales: FP32 [kv_num_heads * head_size] for an INT8 cache, or the value side plane of a dynamic-scale format (see the operator description).</dd>
 <dt><tt>output_gate</tt> (optional) : T</dt>
 <dd>Optional pre-sigmoid output gate [batch, sequence, num_heads * head_size]. When supplied, the attention output is multiplied elementwise by sigmoid(output_gate) in float32 before rounding to T. CUDA only.</dd>
+<dt><tt>row_offsets</tt> (optional) : M</dt>
+<dd>Optional first row of every request among the batch * sequence rows, shape [batch + 1], starting at 0 and ending at the number of rows. Requests of a decode step then may have different numbers of rows, from 1 to 8, and seqlens_k counts the rows of its own request. Ignored for one request and for more than 8 rows per request. Needs an INT8 cache and the tensor-core decode kernel. Absent: sequence rows each. CUDA only.</dd>
 </dl>
 
 #### Outputs (1 - 6)
@@ -2390,7 +2392,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Rows of state_update.</dd>
 </dl>
 
-#### Inputs (8 - 10)
+#### Inputs (8 - 11)
 
 <dl>
 <dt><tt>streams</tt> : T</dt>
@@ -2413,6 +2415,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Shape (batch, R * H, state_length). Zeros when absent.</dd>
 <dt><tt>tree_parent_ids</tt> (optional) : TI</dt>
 <dd>Shape (batch * length).</dd>
+<dt><tt>row_offsets</tt> (optional) : TI</dt>
+<dd>Optional first row of every request among the batch * length rows, shape (batch + 1), starting at 0 and ending at the number of rows. Requests then may have different numbers of rows, from 1 to state_update_capacity. Ignored for one request and when length exceeds state_update_capacity. Absent: length rows each.</dd>
 </dl>
 
 #### Outputs (2 - 3)
@@ -2434,7 +2438,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>M</tt> : tensor(float)</dt>
 <dd>Constrain the scales to float.</dd>
 <dt><tt>TI</tt> : tensor(int32)</dt>
-<dd>Constrain the tree to 32-bit integers.</dd>
+<dd>Constrain the tree and the row offsets to 32-bit integers.</dd>
 </dl>
 
 
@@ -3141,7 +3145,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>When 1, transpose the (num_heads_qk, num_heads_v / num_heads_qk) grid of value heads in the output and gate positions, as described above. Default is 0.</dd>
 </dl>
 
-#### Inputs (11 - 16)
+#### Inputs (11 - 17)
 
 <dl>
 <dt><tt>projected</tt> : T</dt>
@@ -3176,6 +3180,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Number of leading pending rows to apply to the past states of each request, shape (batch_size). At most state_update_capacity are applied. A negative count turns deferral off for the request.</dd>
 <dt><tt>tree_parent_ids</tt> (optional) : TI</dt>
 <dd>Speculative-tree parents of the rows, shape (batch_size * sequence_length), with the contract of GatedDeltaNet's input: -2 in every row of a linear request, otherwise -1 <= tree_parent_ids[t] < t for local index t, where -1 marks a row that follows the past states. Ignored when sequence_length exceeds 32. An eager run rejects a malformed tree. A replayed CUDA graph gives it NaN outputs, keeps its past recurrent state and captures no transitions.</dd>
+<dt><tt>row_offsets</tt> (optional) : TI</dt>
+<dd>Optional first row of every request among the batch_size * sequence_length rows, shape (batch_size + 1), starting at 0 and ending at the number of rows. Requests then may have different numbers of rows, from 1 to 8, and request b owns the rows row_offsets[b] to row_offsets[b + 1] - 1 of every input and of the output. Ignored for one request and when sequence_length exceeds 8. Absent: sequence_length rows each.</dd>
 </dl>
 
 #### Outputs (3 - 5)
@@ -3203,7 +3209,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>TG</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
 <dd>Decay and beta are float or the element type of projected. Gate arithmetic is float.</dd>
 <dt><tt>TI</tt> : tensor(int32)</dt>
-<dd>Constrain the counts and tree_parent_ids to int32.</dd>
+<dd>Constrain the counts, tree_parent_ids and row_offsets to int32.</dd>
 </dl>
 
 
