@@ -73,7 +73,7 @@ def _expected_routes(lines, row_counts):
 def _reproducible_row_counts():
     """Row counts for which two sessions give the same bits, because the routed experts run the decode kernels. Others,
     which need not round the same way, take over from 11 rows before SM 8.9 and from 64 rows on SM 12.x."""
-    return (1, 5, 8, 20, 40) if _cuda_compute_capability() >= (8, 9) else (1, 5, 8, 10)
+    return [1, 5, 8, 20, 40] if _cuda_compute_capability() >= (8, 9) else [1, 5, 8, 10]
 
 
 def _run_bf16(session, feeds, output_offset):
