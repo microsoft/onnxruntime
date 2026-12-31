@@ -1864,6 +1864,85 @@ static void TestSkipLayerNormFusion(const std::basic_string<ORTCHAR_T>& file_pat
   ASSERT_TRUE(op_to_count["Cast"] == cast_count);
 }
 
+TEST_F(GraphTransformationTests, LayerNormFusionMulSquare) {
+  enum class Pattern {
+    Square,
+    RankOne,
+    InputCast,
+    ExtraConsumer,
+    DifferentInput,
+    SharedCenter,
+    ReversedSub,
+    ReversedDiv,
+  };
+  for (auto pattern : {Pattern::Square, Pattern::RankOne, Pattern::InputCast, Pattern::ExtraConsumer,
+                       Pattern::DifferentInput, Pattern::SharedCenter, Pattern::ReversedSub, Pattern::ReversedDiv}) {
+    SCOPED_TRACE(static_cast<int>(pattern));
+    auto build = [pattern](ModelTestBuilder& builder) {
+      NodeArg* input = nullptr;
+      if (pattern == Pattern::InputCast) {
+        auto* integers = builder.MakeInput<int32_t>({2, 4}, {1, 2, 3, 4, -3, -1, 1, 3});
+        input = builder.MakeIntermediate();
+        builder.AddNode("Cast", {integers}, {input})
+            .AddAttribute("to", static_cast<int64_t>(ONNX_NAMESPACE::TensorProto_DataType_FLOAT));
+      } else if (pattern == Pattern::RankOne) {
+        input = builder.MakeInput<float>({4}, {1.f, 2.f, 3.f, 4.f});
+      } else {
+        input = builder.MakeInput<float>({2, 4}, {1.f, 2.f, 3.f, 4.f, -3.f, -1.f, 1.f, 3.f});
+      }
+      auto* scale = builder.MakeInitializer<float>({4}, {1.f, 2.f, 3.f, 4.f});
+      auto* bias = builder.MakeInitializer<float>({4}, {0.f, 1.f, 0.f, 1.f});
+      auto* eps = builder.MakeScalarInitializer<float>(1e-5f);
+      auto* mean = builder.MakeIntermediate();
+      auto* centered = pattern == Pattern::SharedCenter ? builder.MakeOutput() : builder.MakeIntermediate();
+      auto* squared = builder.MakeIntermediate();
+      auto* variance = builder.MakeIntermediate();
+      auto* adjusted = builder.MakeIntermediate();
+      auto* stddev = builder.MakeIntermediate();
+      auto* normalized = builder.MakeIntermediate();
+      auto* scaled = builder.MakeIntermediate();
+
+      builder.AddNode("ReduceMean", {input}, {mean}).AddAttribute("axes", std::vector<int64_t>{-1});
+      if (pattern == Pattern::ReversedSub) {
+        builder.AddNode("Sub", {mean, input}, {centered});
+      } else {
+        builder.AddNode("Sub", {input, mean}, {centered});
+      }
+      if (pattern == Pattern::ExtraConsumer) {
+        builder.AddNode("Neg", {centered}, {builder.MakeOutput()});
+      }
+      auto* rhs = pattern == Pattern::DifferentInput ? input : centered;
+      builder.AddNode("Mul", {centered, rhs}, {squared});
+      builder.AddNode("ReduceMean", {squared}, {variance}).AddAttribute("axes", std::vector<int64_t>{-1});
+      builder.AddNode("Add", {variance, eps}, {adjusted});
+      builder.AddNode("Sqrt", {adjusted}, {stddev});
+      if (pattern == Pattern::ReversedDiv) {
+        builder.AddNode("Div", {stddev, centered}, {normalized});
+      } else {
+        builder.AddNode("Div", {centered, stddev}, {normalized});
+      }
+      builder.AddNode("Mul", {scale, normalized}, {scaled});
+      builder.AddNode("Add", {bias, scaled}, {builder.MakeOutput()});
+    };
+
+    auto check = [pattern](InferenceSessionWrapper& session) {
+      const bool fused = pattern == Pattern::Square || pattern == Pattern::RankOne || pattern == Pattern::InputCast;
+      auto counts = CountOpsInGraph(session.GetGraph());
+      EXPECT_EQ(counts["Cast"], pattern == Pattern::InputCast ? 1 : 0);
+      EXPECT_EQ(counts["LayerNormalization"], fused ? 1 : 0);
+      EXPECT_EQ(counts["ReduceMean"], fused ? 0 : 2);
+      EXPECT_EQ(counts["Mul"], fused ? 0 : 2);
+    };
+    for (int opset : {13, 17}) {
+      SCOPED_TRACE(opset);
+      const auto level = opset == 13 ? TransformerLevel::Level2 : TransformerLevel::Level1;
+      const InlinedHashSet<std::string_view> compatible_eps = {};
+      TransformerTester(build, check, TransformerLevel::Default, level, opset,
+                        1e-5, 1e-5, std::make_unique<LayerNormFusion>(compatible_eps, level));
+    }
+  }
+}
+
 TEST_F(GraphTransformationTests, LayerNormFusionZeroNormalizedDimension) {
   for (int opset : {10, 17, 18}) {
     for (int64_t axis : {-1, 1}) {
