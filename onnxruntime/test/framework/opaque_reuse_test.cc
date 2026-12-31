@@ -17,6 +17,7 @@
 #include "core/providers/cpu/controlflow/utils.h"
 #include "core/session/IOBinding.h"
 #include "core/session/inference_session.h"
+#include "core/session/onnxruntime_cxx_api.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/unittest_util/framework_test_utils.h"
 #include "test/util/include/asserts.h"
@@ -1450,6 +1451,138 @@ TEST_F(OpaqueReuseTest, OptimizerAllocatesDistinctOwnedObjects) {
   EXPECT_EQ(TestPrng::destroyed.load(), 1);
   retained = OrtValue{};
   EXPECT_EQ(TestPrng::destroyed.load(), 2);
+}
+
+struct PluginCounterState {
+  int created = 0;
+  int released = 0;
+};
+
+void* ORT_API_CALL CreatePluginCounter(void* user_data) {
+  ++static_cast<PluginCounterState*>(user_data)->created;
+  return new int64_t(0);
+}
+
+void ORT_API_CALL ReleasePluginCounter(void* user_data, void* value) {
+  ++static_cast<PluginCounterState*>(user_data)->released;
+  delete static_cast<int64_t*>(value);
+}
+
+Status ToStatus(OrtStatus* status) {
+  Ort::Status ort_status{status};
+  ORT_RETURN_IF_NOT(ort_status.IsOK(), ort_status.GetErrorMessage());
+  return Status::OK();
+}
+
+class MakePluginCounter final : public OpKernel {
+ public:
+  MakePluginCounter(const OpKernelInfo& info, const OrtDataType* type) : OpKernel(info), type_(type) {}
+  Status Compute(OpKernelContext* ctx) const override {
+    void* counter = nullptr;
+    ORT_RETURN_IF_ERROR(ToStatus(Ort::GetEpApi().KernelContext_GetOpaqueOutput(
+        reinterpret_cast<OrtKernelContext*>(ctx), 0, type_, &counter)));
+    *static_cast<int64_t*>(counter) = *ctx->Input<Tensor>(0)->Data<int64_t>();
+    return Status::OK();
+  }
+
+ private:
+  const OrtDataType* type_;
+};
+
+class ReadPluginCounter final : public OpKernel {
+ public:
+  ReadPluginCounter(const OpKernelInfo& info, const OrtDataType* type) : OpKernel(info), type_(type) {}
+  Status Compute(OpKernelContext* ctx) const override {
+    const void* counter = nullptr;
+    ORT_RETURN_IF_ERROR(ToStatus(Ort::GetEpApi().KernelContext_GetOpaqueInput(
+        reinterpret_cast<const OrtKernelContext*>(ctx), 0, type_, &counter)));
+    *ctx->Output(0, TensorShape{})->MutableData<int64_t>() = *static_cast<const int64_t*>(counter);
+    return Status::OK();
+  }
+
+ private:
+  const OrtDataType* type_;
+};
+
+// Kernels in a real execution frame see outputs that are not allocated until requested.
+TEST(PluginOpaqueTypeTest, KernelCreatesUnallocatedOutputInSession) {
+  constexpr char kDomain[] = "ort.test.plugin";
+  PluginCounterState callback_state;
+  const OrtDataType* type = nullptr;
+  ASSERT_STATUS_OK(ToStatus(Ort::GetEpApi().RegisterOpaqueDataType(
+      kDomain, "Counter", sizeof(int64_t), CreatePluginCounter, ReleasePluginCounter, &callback_state, &type)));
+  const auto* ml_type = reinterpret_cast<MLDataType>(type);
+  const std::string type_string = DataTypeImpl::ToString(ml_type);
+
+  {
+    auto registry = std::make_shared<CustomRegistry>();
+    OpSchema make("MakeCounter", __FILE__, __LINE__);
+    make.SetDomain(kDomain).SinceVersion(1);
+    make.Input(0, "seed", "Scalar seed", "tensor(int64)");
+    make.Output(0, "counter", "Plugin counter", "T");
+    make.TypeConstraint("T", {type_string}, "Plugin counter");
+    OpSchema read("ReadCounter", __FILE__, __LINE__);
+    read.SetDomain(kDomain).SinceVersion(1);
+    read.Input(0, "counter", "Plugin counter", "T");
+    read.Output(0, "value", "Counter value", "tensor(int64)");
+    read.TypeConstraint("T", {type_string}, "Plugin counter");
+    std::vector<OpSchema> schemas{make, read};
+    ASSERT_STATUS_OK(registry->RegisterOpSet(schemas, kDomain, 0, 1));
+
+    KernelDefBuilder make_def;
+    make_def.SetName("MakeCounter").SetDomain(kDomain).SinceVersion(1).Provider(kCpuExecutionProvider);
+    make_def.TypeConstraint("T", ml_type);
+    ASSERT_STATUS_OK(registry->RegisterCustomKernel(
+        make_def, [type](FuncManager&, const OpKernelInfo& info, std::unique_ptr<OpKernel>& kernel) {
+          kernel = std::make_unique<MakePluginCounter>(info, type);
+          return Status::OK();
+        }));
+    KernelDefBuilder read_def;
+    read_def.SetName("ReadCounter").SetDomain(kDomain).SinceVersion(1).Provider(kCpuExecutionProvider);
+    read_def.TypeConstraint("T", ml_type);
+    ASSERT_STATUS_OK(registry->RegisterCustomKernel(
+        read_def, [type](FuncManager&, const OpKernelInfo& info, std::unique_ptr<OpKernel>& kernel) {
+          kernel = std::make_unique<ReadPluginCounter>(info, type);
+          return Status::OK();
+        }));
+
+    Model model("PluginOpaque", false, ModelMetaData(), PathString(),
+                IOnnxRuntimeOpSchemaRegistryList{registry->GetOpschemaRegistry()},
+                std::unordered_map<std::string, int>{{kDomain, 1}, {kOnnxDomain, 13}},
+                std::vector<ONNX_NAMESPACE::FunctionProto>{}, DefaultLoggingManager().DefaultLogger());
+    auto& graph = model.MainGraph();
+    TypeProto scalar;
+    scalar.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+    scalar.mutable_tensor_type()->mutable_shape();
+    auto& seed = graph.GetOrCreateNodeArg("seed", &scalar);
+    auto& counter = graph.GetOrCreateNodeArg("counter", ml_type->GetTypeProto());
+    auto& value = graph.GetOrCreateNodeArg("value", &scalar);
+    graph.AddNode("make", "MakeCounter", "", {&seed}, {&counter}, nullptr, kDomain);
+    graph.AddNode("read", "ReadCounter", "", {&counter}, {&value}, nullptr, kDomain);
+    graph.SetOutputs({&value, &counter});
+    ASSERT_STATUS_OK(graph.Resolve());
+
+    SessionOptions options;
+    InferenceSession session(options, GetEnvironment());
+    ASSERT_STATUS_OK(session.RegisterCustomRegistry(registry));
+    std::istringstream stream(model.ToProto().SerializeAsString());
+    ASSERT_STATUS_OK(session.Load(stream));
+    ASSERT_STATUS_OK(session.Initialize());
+
+    OrtValue seed_value;
+    CreateMLValue<int64_t>(CPUAllocator::DefaultInstance(), {}, {42}, &seed_value);
+    std::vector<OrtValue> fetches;
+    NameMLValMap feeds{{"seed", seed_value}};
+    const std::vector<std::string> output_names{"value", "counter"};
+    ASSERT_STATUS_OK(session.Run(RunOptions{}, feeds, output_names, &fetches));
+    ASSERT_EQ(fetches.size(), 2u);
+    EXPECT_EQ(*fetches[0].Get<Tensor>().Data<int64_t>(), 42);
+    EXPECT_EQ(*static_cast<const int64_t*>(fetches[1].GetOpaqueData(ml_type)), 42);
+    EXPECT_EQ(callback_state.created, 1);
+  }
+
+  EXPECT_EQ(callback_state.released, callback_state.created);
+  ASSERT_STATUS_OK(ToStatus(Ort::GetEpApi().UnregisterOpaqueDataType(type)));
 }
 }  // namespace
 }  // namespace test

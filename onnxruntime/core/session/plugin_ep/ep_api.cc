@@ -751,8 +751,9 @@ ORT_API_STATUS_IMPL(KernelContext_GetOpaqueOutput, _Inout_ OrtKernelContext* con
     expected_type = FindPluginOpaqueType(type);
   }
   ORT_ENFORCE(expected_type != nullptr, "Opaque output type is not registered");
-  ORT_ENFORCE(kernel_context->OutputType(static_cast<int>(index)) == expected_type,
-              "Opaque output has an unexpected type");
+  // An output that has not been allocated yet has no type; GetMutableOpaqueData checks it after allocation.
+  const MLDataType current_type = kernel_context->OutputType(static_cast<int>(index));
+  ORT_ENFORCE(current_type == nullptr || current_type == expected_type, "Opaque output has an unexpected type");
   auto* value = kernel_context->GetOrCreateOutputOrtValue(static_cast<int>(index));
   ORT_ENFORCE(value != nullptr, "Opaque output is missing");
   *out = value->GetMutableOpaqueData(expected_type);
