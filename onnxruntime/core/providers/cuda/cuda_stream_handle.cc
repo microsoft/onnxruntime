@@ -3,6 +3,7 @@
 #include "core/providers/cuda/cuda_resource.h"
 #include "core/providers/cuda/cuda_stream_handle.h"
 #include "core/providers/cuda/cuda_common.h"
+#include "core/providers/cuda/cu_inc/stream_launch_order.h"
 #include "core/providers/cuda/cudnn_loader.h"
 #include "core/common/spin_pause.h"
 
@@ -105,8 +106,11 @@ CudaStream::~CudaStream() {
       cudnnDestroy(cudnn_handle_);
     }
     auto* handle = GetHandle();
-    if (handle)
-      cudaStreamDestroy(static_cast<cudaStream_t>(handle));
+    if (handle) {
+      auto* cuda_stream = static_cast<cudaStream_t>(handle);
+      cuda::StreamLaunchOrder::ForgetStream(cuda_stream);
+      cudaStreamDestroy(cuda_stream);
+    }
   }
 #endif
 }

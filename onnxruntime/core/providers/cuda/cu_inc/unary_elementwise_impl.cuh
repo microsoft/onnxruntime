@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include "core/providers/cuda/shared_inc/cuda_utils.h"
 #include "core/providers/cuda/cu_inc/common.cuh"
+#include "core/providers/cuda/cu_inc/programmatic_launch.cuh"
 
 namespace onnxruntime {
 namespace cuda {
@@ -15,11 +16,10 @@ __global__ void _UnaryElementWise(
     OutT* output_data,
     const FuncT functor,
     int64_t N) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   // Kernels launched after this one with programmatic dependent launch (for example the small-M MatMul) only read
   // constant data before they wait for it, so they may start now.
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
+  GridLaunchDependents();
+  GridWait();
   int64_t start = static_cast<int64_t>(NumElementsPerThread) * NumThreadsPerBlock * blockIdx.x + threadIdx.x;
   InT value[NumElementsPerThread];
 
@@ -56,12 +56,10 @@ void UnaryElementWiseImpl(
   ORT_ENFORCE(blocksPerGridSize <= static_cast<size_t>(INT32_MAX), "Grid size exceeds CUDA limits");
   int blocksPerGrid = static_cast<int>(blocksPerGridSize);
   int64_t N = static_cast<int64_t>(count);
-  _UnaryElementWise<InT, OutT, FuncT, GridDim::maxThreadsPerBlock, GridDim::maxElementsPerThread>
-      <<<blocksPerGrid, GridDim::maxThreadsPerBlock, 0, stream>>>(
-          input_data,
-          output_data,
-          func,
-          N);
+  constexpr auto kernel =
+      _UnaryElementWise<InT, OutT, FuncT, GridDim::maxThreadsPerBlock, GridDim::maxElementsPerThread>;
+  CUDA_CALL_THROW(LaunchOverlapped<kernel>(dim3(blocksPerGrid), dim3(GridDim::maxThreadsPerBlock), stream, input_data,
+                                           output_data, func, N));
 }
 
 }  // namespace cuda
