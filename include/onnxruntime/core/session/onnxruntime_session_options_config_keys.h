@@ -854,7 +854,9 @@ static const char* const kOrtEpDynamicOptionsWorkloadType = "ep.dynamic.workload
 // EPs that support the hint must handle this call concurrently with Run.
 //
 // On supporting EPs, an explicit level overrides the inherited QoS until
-// changed or cleared.
+// changed or cleared. When both are set, the QoS level determines processor
+// performance and ep.dynamic.workload_type continues to determine scheduling
+// priority, regardless of the order in which they were set.
 //
 // Values are case-sensitive:
 // - "High": Favor responsiveness over energy efficiency.
