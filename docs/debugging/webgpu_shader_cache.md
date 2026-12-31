@@ -40,6 +40,16 @@ can be run with the diagnostic enabled; no additional operator variant matrix is
 required.
 
 To inspect generated WGSL, enable verbose logging on the ORT environment.
-For native ORT tests, set `ORT_UNIT_TEST_MAIN_LOG_LEVEL=0` and capture the
-test output. Each shader build logs the source, device configuration, and
-cache key between `WebGPU Shader code` markers, even when validation is off.
+Each shader build logs the source, device configuration, and cache key between
+`WebGPU Shader code` markers, even when validation is off. Cache hits do not
+emit these records, so run the test of interest in a fresh process.
+
+For native ORT tests, set `ORT_UNIT_TEST_MAIN_LOG_LEVEL=0` and capture stderr.
+At this level, the WebGPU MatMulNBits tests forward the logs they capture for
+dispatch checks to stderr even when the tests pass.
+
+```powershell
+$env:ORT_UNIT_TEST_MAIN_LOG_LEVEL = '0'
+.\onnxruntime_provider_test.exe --gtest_filter=WebGpuMatMulNBitsTest.FusedMlpDP4AWeightFormatsAndRows 2> shaders.log
+Remove-Item Env:ORT_UNIT_TEST_MAIN_LOG_LEVEL
+```
