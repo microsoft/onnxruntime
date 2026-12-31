@@ -35,8 +35,9 @@ class OpKernelContext {
     return GetInputMLValue(index);
   }
 
-  OrtValue* GetOrCreateOutputOrtValue(int index) {
-    return GetOrCreateOutputMLValue(index);
+  // Reports allocation failures as a Status instead of throwing.
+  Status GetOrCreateOutputOrtValue(int index, OrtValue*& value) {
+    return TryGetOrCreateOutputMLValue(index, value);
   }
 
   template <typename T>
@@ -221,6 +222,11 @@ class OpKernelContext {
   // Session-owned pilot for this kernel; nullptr when unavailable.
   virtual KernelPilot* GetKernelPilot() const { return nullptr; }
 #endif
+
+ protected:
+  // Status-returning form of GetOrCreateOutputMLValue. Derived contexts that override
+  // GetOrCreateOutputMLValue must override this too.
+  virtual Status TryGetOrCreateOutputMLValue(int index, OrtValue*& value);
 
  private:
   ORT_DISALLOW_COPY_AND_ASSIGNMENT(OpKernelContext);

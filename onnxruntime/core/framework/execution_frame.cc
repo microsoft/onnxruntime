@@ -743,8 +743,7 @@ Status ExecutionFrame::AllocateTensorWithPreAllocateBufferHelper(OrtValue& ort_v
 }
 
 static Status AllocateTraditionalMLValue(OrtValue& ort_value, const NonTensorTypeBase& type) {
-  type.CreateOrtValue(ort_value);
-  return Status::OK();
+  return type.CreateOrtValue(ort_value);
 }
 
 static Status AllocateTensorSequence(OrtValue& ort_value) {

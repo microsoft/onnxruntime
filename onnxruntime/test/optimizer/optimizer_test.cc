@@ -135,8 +135,9 @@ class OptimizerOpaqueType final : public NonTensorTypeBase {
     return nullptr;
   }
 
-  void CreateOrtValue(OrtValue& output) const override {
+  Status CreateOrtValue(OrtValue& output) const override {
     output.Init(new int(42), this, static_cast<DeleteFunc>([](void* value) { delete static_cast<int*>(value); }));
+    return Status::OK();
   }
 };
 

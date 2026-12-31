@@ -56,6 +56,8 @@ void* ORT_API_CALL CreateOpaqueValue(void* user_data) {
   return new int(42);
 }
 
+void* ORT_API_CALL CreateNullOpaqueValue(void* /*user_data*/) { return nullptr; }
+
 void ORT_API_CALL ReleaseOpaqueValue(void* user_data, void* value) {
   auto& state = *static_cast<OpaqueValueCallbackState*>(user_data);
   ++state.released;
@@ -66,8 +68,8 @@ class TestOpaqueKernelContext final : public OpKernelContext {
  public:
   TestOpaqueKernelContext(const NonTensorTypeBase* type, const logging::Logger& logger)
       : OpKernelContext(nullptr, logger, nullptr), type_(type) {
-    type_->CreateOrtValue(input_);
-    type_->CreateOrtValue(output_);
+    ORT_THROW_IF_ERROR(type_->CreateOrtValue(input_));
+    ORT_THROW_IF_ERROR(type_->CreateOrtValue(output_));
   }
 
   int InputCount() const override { return 1; }
@@ -78,6 +80,10 @@ class TestOpaqueKernelContext final : public OpKernelContext {
  protected:
   const OrtValue* GetInputMLValue(int /*index*/) const override { return &input_; }
   OrtValue* GetOrCreateOutputMLValue(int /*index*/) override { return &output_; }
+  Status TryGetOrCreateOutputMLValue(int /*index*/, OrtValue*& value) override {
+    value = &output_;
+    return Status::OK();
+  }
 
  private:
   const NonTensorTypeBase* type_;
@@ -1482,11 +1488,17 @@ TEST(PluginExecutionProviderTest, RegisterOpaqueDataType) {
   ASSERT_NE(type, nullptr);
   EXPECT_EQ(DataTypeImpl::GetDataType(type_string), reinterpret_cast<MLDataType>(type));
 
-#if !defined(ORT_NO_EXCEPTIONS)
+  // Validation failures are reported as statuses, including in builds without exceptions.
   const auto is_error = [](OrtStatus* status) { return !Ort::Status{status}.IsOK(); };
   const OrtDataType* duplicate_type = nullptr;
   EXPECT_TRUE(is_error(ep_api.RegisterOpaqueDataType(domain, name, sizeof(int), CreateOpaqueValue,
                                                      ReleaseOpaqueValue, &callback_state, &duplicate_type)));
+  EXPECT_TRUE(is_error(ep_api.RegisterOpaqueDataType("", name, sizeof(int), CreateOpaqueValue,
+                                                     ReleaseOpaqueValue, &callback_state, &duplicate_type)));
+  EXPECT_TRUE(is_error(ep_api.RegisterOpaqueDataType(domain, "Unused", 0, CreateOpaqueValue,
+                                                     ReleaseOpaqueValue, &callback_state, &duplicate_type)));
+  EXPECT_TRUE(is_error(ep_api.RegisterOpaqueDataType(domain, "Unused", sizeof(int), CreateOpaqueValue,
+                                                     ReleaseOpaqueValue, &callback_state, nullptr)));
   EXPECT_EQ(duplicate_type, nullptr);
 
   const OrtDataType* other_type = nullptr;
@@ -1494,7 +1506,6 @@ TEST(PluginExecutionProviderTest, RegisterOpaqueDataType) {
                                                     ReleaseOpaqueValue, &callback_state, &other_type));
   const OrtDataType* float_tensor_type = nullptr;
   ASSERT_ORTSTATUS_OK(ep_api.GetTensorDataType(ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &float_tensor_type));
-#endif
 
   {
     TestOpaqueKernelContext context(reinterpret_cast<const NonTensorTypeBase*>(type),
@@ -1517,7 +1528,6 @@ TEST(PluginExecutionProviderTest, RegisterOpaqueDataType) {
     EXPECT_EQ(cxx_context.GetOpaqueInput(0, type), input_value);
     EXPECT_EQ(cxx_context.GetOpaqueOutput(0, type), output_value);
 
-#if !defined(ORT_NO_EXCEPTIONS)
     const auto* ort_context = reinterpret_cast<OrtKernelContext*>(&context);
     const void* rejected_input = nullptr;
     void* rejected_output = nullptr;
@@ -1528,13 +1538,14 @@ TEST(PluginExecutionProviderTest, RegisterOpaqueDataType) {
     EXPECT_TRUE(is_error(ep_api.KernelContext_GetOpaqueOutput(
         const_cast<OrtKernelContext*>(ort_context), 0, other_type, &rejected_output)));
     EXPECT_TRUE(is_error(ep_api.KernelContext_GetOpaqueInput(ort_context, 0, float_tensor_type, &rejected_input)));
+    EXPECT_TRUE(is_error(ep_api.KernelContext_GetOpaqueInput(ort_context, 0, type, nullptr)));
     EXPECT_EQ(rejected_input, nullptr);
     EXPECT_EQ(rejected_output, nullptr);
-#endif
 
     const auto* expected_type = reinterpret_cast<MLDataType>(type);
     const auto* input = context.GetInputOrtValue(0);
-    auto* output = context.GetOrCreateOutputOrtValue(0);
+    OrtValue* output = nullptr;
+    ASSERT_STATUS_OK(context.GetOrCreateOutputOrtValue(0, output));
     EXPECT_EQ(input->GetOpaqueData(expected_type), input_value);
     EXPECT_EQ(output->GetMutableOpaqueData(expected_type), output_value);
     *static_cast<int*>(output->GetMutableOpaqueData(expected_type)) = 43;
@@ -1565,11 +1576,43 @@ TEST(PluginExecutionProviderTest, RegisterOpaqueDataType) {
   ASSERT_ORTSTATUS_OK(ep_api.UnregisterOpaqueDataType(type));
   EXPECT_EQ(DataTypeImpl::GetDataType(type_string), nullptr);
 
-#if !defined(ORT_NO_EXCEPTIONS)
   EXPECT_TRUE(is_error(ep_api.UnregisterOpaqueDataType(type)));
+  EXPECT_TRUE(is_error(ep_api.UnregisterOpaqueDataType(nullptr)));
   ASSERT_ORTSTATUS_OK(ep_api.UnregisterOpaqueDataType(other_type));
   EXPECT_EQ(callback_state.created, callback_state.released);
-#endif
+}
+
+TEST(PluginExecutionProviderTest, OpaqueDataTypeMatchesDomainAndReportsCreateFailure) {
+  const auto& ep_api = Ort::GetEpApi();
+  OpaqueValueCallbackState callback_state;
+  const OrtDataType* first = nullptr;
+  const OrtDataType* second = nullptr;
+  const OrtDataType* failing = nullptr;
+  ASSERT_ORTSTATUS_OK(ep_api.RegisterOpaqueDataType("com.microsoft.onnxruntime.test.plugin_a", "State", sizeof(int),
+                                                    CreateOpaqueValue, ReleaseOpaqueValue, &callback_state, &first));
+  ASSERT_ORTSTATUS_OK(ep_api.RegisterOpaqueDataType("com.microsoft.onnxruntime.test.plugin_b", "State", sizeof(int),
+                                                    CreateOpaqueValue, ReleaseOpaqueValue, &callback_state, &second));
+  ASSERT_ORTSTATUS_OK(ep_api.RegisterOpaqueDataType(
+      "com.microsoft.onnxruntime.test.plugin_a", "FailingState", sizeof(int),
+      CreateNullOpaqueValue, ReleaseOpaqueValue, &callback_state, &failing));
+
+  // Kernel type constraints match through IsCompatible, so same-name types in other domains must not match.
+  const auto* first_type = reinterpret_cast<MLDataType>(first);
+  const auto* second_type = reinterpret_cast<MLDataType>(second);
+  EXPECT_TRUE(first_type->IsCompatible(*first_type->GetTypeProto()));
+  EXPECT_FALSE(first_type->IsCompatible(*second_type->GetTypeProto()));
+  EXPECT_FALSE(second_type->IsCompatible(*first_type->GetTypeProto()));
+
+  OrtValue value;
+  const Status status = reinterpret_cast<const NonTensorTypeBase*>(failing)->CreateOrtValue(value);
+  EXPECT_FALSE(status.IsOK());
+  EXPECT_THAT(status.ErrorMessage(), ::testing::HasSubstr("create callback returned null"));
+  EXPECT_FALSE(value.IsAllocated());
+  EXPECT_EQ(callback_state.released, 0);
+
+  ASSERT_ORTSTATUS_OK(ep_api.UnregisterOpaqueDataType(failing));
+  ASSERT_ORTSTATUS_OK(ep_api.UnregisterOpaqueDataType(second));
+  ASSERT_ORTSTATUS_OK(ep_api.UnregisterOpaqueDataType(first));
 }
 
 // Tests for the Ort::OpSchema C++ wrapper API and Ort::GetOpSchema free function.

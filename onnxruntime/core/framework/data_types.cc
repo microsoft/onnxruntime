@@ -240,7 +240,7 @@ bool IsCompatible(const ONNX_NAMESPACE::TypeProto_Opaque& opaque_proto,
   bool rhs_domain = utils::HasDomain(rhs);
 
   if ((lhs_domain != rhs_domain) ||
-      (lhs_domain && rhs_domain && lhs.domain() != lhs.domain())) {
+      (lhs_domain && rhs_domain && lhs.domain() != rhs.domain())) {
     return false;
   }
 
@@ -584,8 +584,9 @@ const ONNX_NAMESPACE::TypeProto* NonTensorTypeBase::GetTypeProto() const {
   return impl_->GetProto();
 }
 
-void NonTensorTypeBase::CreateOrtValue(OrtValue& output) const {
+Status NonTensorTypeBase::CreateOrtValue(OrtValue& output) const {
   output.Init(GetCreateFunc()(), this, GetDeleteFunc());
+  return Status::OK();
 }
 
 #if !defined(DISABLE_ML_OPS)

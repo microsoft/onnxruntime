@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <fstream>
+#include <functional>
 #include <sstream>
 
 #include "core/framework/allocation_planner.h"
@@ -1463,6 +1464,8 @@ void* ORT_API_CALL CreatePluginCounter(void* user_data) {
   return new int64_t(0);
 }
 
+void* ORT_API_CALL CreateNullPluginCounter(void* /*user_data*/) { return nullptr; }
+
 void ORT_API_CALL ReleasePluginCounter(void* user_data, void* value) {
   ++static_cast<PluginCounterState*>(user_data)->released;
   delete static_cast<int64_t*>(value);
@@ -1504,13 +1507,16 @@ class ReadPluginCounter final : public OpKernel {
   const OrtDataType* type_;
 };
 
-// Kernels in a real execution frame see outputs that are not allocated until requested.
-TEST(PluginOpaqueTypeTest, KernelCreatesUnallocatedOutputInSession) {
+using PluginCounterCheck =
+    std::function<void(const Status& run_status, const std::vector<OrtValue>& fetches, MLDataType type)>;
+
+// Runs MakeCounter -> ReadCounter in a real session, where kernel outputs are not allocated until requested.
+void RunPluginCounterModel(OrtEpOpaqueTypeCreateFunc create, PluginCounterState& callback_state,
+                           const PluginCounterCheck& check) {
   constexpr char kDomain[] = "ort.test.plugin";
-  PluginCounterState callback_state;
   const OrtDataType* type = nullptr;
   ASSERT_STATUS_OK(ToStatus(Ort::GetEpApi().RegisterOpaqueDataType(
-      kDomain, "Counter", sizeof(int64_t), CreatePluginCounter, ReleasePluginCounter, &callback_state, &type)));
+      kDomain, "Counter", sizeof(int64_t), create, ReleasePluginCounter, &callback_state, &type)));
   const auto* ml_type = reinterpret_cast<MLDataType>(type);
   const std::string type_string = DataTypeImpl::ToString(ml_type);
 
@@ -1574,15 +1580,34 @@ TEST(PluginOpaqueTypeTest, KernelCreatesUnallocatedOutputInSession) {
     std::vector<OrtValue> fetches;
     NameMLValMap feeds{{"seed", seed_value}};
     const std::vector<std::string> output_names{"value", "counter"};
-    ASSERT_STATUS_OK(session.Run(RunOptions{}, feeds, output_names, &fetches));
-    ASSERT_EQ(fetches.size(), 2u);
-    EXPECT_EQ(*fetches[0].Get<Tensor>().Data<int64_t>(), 42);
-    EXPECT_EQ(*static_cast<const int64_t*>(fetches[1].GetOpaqueData(ml_type)), 42);
-    EXPECT_EQ(callback_state.created, 1);
+    check(session.Run(RunOptions{}, feeds, output_names, &fetches), fetches, ml_type);
   }
 
   EXPECT_EQ(callback_state.released, callback_state.created);
   ASSERT_STATUS_OK(ToStatus(Ort::GetEpApi().UnregisterOpaqueDataType(type)));
+}
+
+TEST(PluginOpaqueTypeTest, KernelCreatesUnallocatedOutputInSession) {
+  PluginCounterState callback_state;
+  RunPluginCounterModel(CreatePluginCounter, callback_state,
+                        [](const Status& run_status, const std::vector<OrtValue>& fetches, MLDataType type) {
+                          ASSERT_STATUS_OK(run_status);
+                          ASSERT_EQ(fetches.size(), 2u);
+                          EXPECT_EQ(*fetches[0].Get<Tensor>().Data<int64_t>(), 42);
+                          EXPECT_EQ(*static_cast<const int64_t*>(fetches[1].GetOpaqueData(type)), 42);
+                        });
+  EXPECT_EQ(callback_state.created, 1);
+}
+
+TEST(PluginOpaqueTypeTest, CreateCallbackFailureIsReportedByKernel) {
+  PluginCounterState callback_state;
+  RunPluginCounterModel(CreateNullPluginCounter, callback_state,
+                        [](const Status& run_status, const std::vector<OrtValue>&, MLDataType) {
+                          EXPECT_FALSE(run_status.IsOK());
+                          EXPECT_THAT(run_status.ErrorMessage(),
+                                      testing::HasSubstr("create callback returned null"));
+                        });
+  EXPECT_EQ(callback_state.released, 0);
 }
 }  // namespace
 }  // namespace test

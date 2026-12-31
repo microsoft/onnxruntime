@@ -66,13 +66,17 @@ class PluginOpaqueType final : public NonTensorTypeBase {
     return nullptr;
   }
 
-  void CreateOrtValue(OrtValue& output) const override {
+  Status CreateOrtValue(OrtValue& output) const override {
     const auto release = release_;
     void* user_data = user_data_;
     std::function<void(void*)> deleter = [release, user_data](void* p) { release(user_data, p); };
     void* value = create_(user_data_);
-    ORT_ENFORCE(value != nullptr, "Opaque type create callback returned null");
+    if (value == nullptr) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Opaque type create callback returned null for ",
+                             DataTypeImpl::ToString(this));
+    }
     output.Init(value, this, std::move(deleter));
+    return Status::OK();
   }
 
  private:
@@ -91,6 +95,22 @@ const PluginOpaqueType* FindPluginOpaqueType(const OrtDataType* type) {
                                  return registered_type.get() == type_ptr;
                                });
   return it == opaque_types.end() ? nullptr : it->get();
+}
+
+const PluginOpaqueType* LookUpPluginOpaqueType(const OrtDataType* type) {
+  std::lock_guard<std::mutex> lock(opaque_types_mutex);
+  return FindPluginOpaqueType(type);
+}
+
+OrtStatus* ValidateKernelContextIndex(const void* context, const OrtDataType* type, const void* out, size_t index,
+                                      int count) {
+  if (context == nullptr || type == nullptr || out == nullptr) {
+    return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT, "Opaque kernel context arguments must not be null");
+  }
+  if (index >= static_cast<size_t>(std::max(count, 0))) {
+    return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT, "Opaque kernel context index is out of range");
+  }
+  return nullptr;
 }
 
 }  // namespace
@@ -670,17 +690,23 @@ ORT_API_STATUS_IMPL(RegisterOpaqueDataType, _In_z_ const char* domain, _In_z_ co
                     _In_ OrtEpOpaqueTypeReleaseFunc release, _In_opt_ void* user_data,
                     _Outptr_ const OrtDataType** out) {
   API_IMPL_BEGIN
-  ORT_ENFORCE(domain != nullptr && domain[0] != '\0' && name != nullptr && name[0] != '\0',
-              "Opaque type domain and name are required");
-  ORT_ENFORCE(size != 0 && create != nullptr && release != nullptr,
-              "Opaque type size, create callback, and release callback are required");
-  ORT_ENFORCE(out != nullptr, "Opaque type output is required");
+  if (domain == nullptr || domain[0] == '\0' || name == nullptr || name[0] == '\0') {
+    return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT, "Opaque type domain and name are required");
+  }
+  if (size == 0 || create == nullptr || release == nullptr) {
+    return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT,
+                                 "Opaque type size, create callback, and release callback are required");
+  }
+  if (out == nullptr) {
+    return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT, "Opaque type output is required");
+  }
 
   std::lock_guard<std::mutex> lock(opaque_types_mutex);
   std::string type_string("opaque(");
   type_string.append(domain).append(",").append(name).append(")");
-  ORT_ENFORCE(DataTypeImpl::GetDataType(type_string) == nullptr,
-              "Opaque type is already registered: ", type_string);
+  if (DataTypeImpl::GetDataType(type_string) != nullptr) {
+    return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT, ("Opaque type is already registered: " + type_string).c_str());
+  }
 
   auto type = std::make_unique<PluginOpaqueType>(domain, name, size, create, release, user_data);
   const auto* type_ptr = type.get();
@@ -699,7 +725,9 @@ ORT_API_STATUS_IMPL(RegisterOpaqueDataType, _In_z_ const char* domain, _In_z_ co
 
 ORT_API_STATUS_IMPL(UnregisterOpaqueDataType, _In_ const OrtDataType* type) {
   API_IMPL_BEGIN
-  ORT_ENFORCE(type != nullptr, "Opaque type is required");
+  if (type == nullptr) {
+    return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT, "Opaque type is required");
+  }
 
   std::lock_guard<std::mutex> lock(opaque_types_mutex);
   const auto* type_ptr = reinterpret_cast<const DataTypeImpl*>(type);
@@ -707,7 +735,9 @@ ORT_API_STATUS_IMPL(UnregisterOpaqueDataType, _In_ const OrtDataType* type) {
                                [type_ptr](const auto& registered_type) {
                                  return registered_type.get() == type_ptr;
                                });
-  ORT_ENFORCE(it != opaque_types.end(), "Opaque type is not registered");
+  if (it == opaque_types.end()) {
+    return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT, "Opaque type is not registered");
+  }
   DataTypeImpl::UnregisterDataType(type_ptr);
   opaque_types.erase(it);
   return nullptr;
@@ -717,21 +747,21 @@ ORT_API_STATUS_IMPL(UnregisterOpaqueDataType, _In_ const OrtDataType* type) {
 ORT_API_STATUS_IMPL(KernelContext_GetOpaqueInput, _In_ const OrtKernelContext* context, _In_ size_t index,
                     _In_ const OrtDataType* type, _Outptr_ const void** out) {
   API_IMPL_BEGIN
-  ORT_ENFORCE(context != nullptr && type != nullptr && out != nullptr, "Arguments must not be null");
-  ORT_ENFORCE(index <= static_cast<size_t>(std::numeric_limits<int>::max()),
-              "Opaque input index is out of range");
   const auto* kernel_context = reinterpret_cast<const OpKernelContext*>(context);
-  ORT_ENFORCE(index < static_cast<size_t>(kernel_context->InputCount()), "Opaque input index is out of range");
-  const PluginOpaqueType* expected_type;
-  {
-    std::lock_guard<std::mutex> lock(opaque_types_mutex);
-    expected_type = FindPluginOpaqueType(type);
+  ORT_API_RETURN_IF_ERROR(ValidateKernelContextIndex(context, type, out, index,
+                                                     context == nullptr ? 0 : kernel_context->InputCount()));
+  const PluginOpaqueType* expected_type = LookUpPluginOpaqueType(type);
+  if (expected_type == nullptr) {
+    return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT, "Opaque input type is not registered");
   }
-  ORT_ENFORCE(expected_type != nullptr, "Opaque input type is not registered");
-  ORT_ENFORCE(kernel_context->InputType(static_cast<int>(index)) == expected_type,
-              "Opaque input has an unexpected type");
-  const auto* value = kernel_context->GetInputOrtValue(static_cast<int>(index));
-  ORT_ENFORCE(value != nullptr, "Opaque input is missing");
+  const int input_index = static_cast<int>(index);
+  if (kernel_context->InputType(input_index) != expected_type) {
+    return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT, "Opaque input has an unexpected type");
+  }
+  const auto* value = kernel_context->GetInputOrtValue(input_index);
+  if (value == nullptr || !value->IsAllocated()) {
+    return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT, "Opaque input is missing");
+  }
   *out = value->GetOpaqueData(expected_type);
   return nullptr;
   API_IMPL_END
@@ -740,22 +770,27 @@ ORT_API_STATUS_IMPL(KernelContext_GetOpaqueInput, _In_ const OrtKernelContext* c
 ORT_API_STATUS_IMPL(KernelContext_GetOpaqueOutput, _Inout_ OrtKernelContext* context, _In_ size_t index,
                     _In_ const OrtDataType* type, _Outptr_ void** out) {
   API_IMPL_BEGIN
-  ORT_ENFORCE(context != nullptr && type != nullptr && out != nullptr, "Arguments must not be null");
-  ORT_ENFORCE(index <= static_cast<size_t>(std::numeric_limits<int>::max()),
-              "Opaque output index is out of range");
   auto* kernel_context = reinterpret_cast<OpKernelContext*>(context);
-  ORT_ENFORCE(index < static_cast<size_t>(kernel_context->OutputCount()), "Opaque output index is out of range");
-  const PluginOpaqueType* expected_type;
-  {
-    std::lock_guard<std::mutex> lock(opaque_types_mutex);
-    expected_type = FindPluginOpaqueType(type);
+  ORT_API_RETURN_IF_ERROR(ValidateKernelContextIndex(context, type, out, index,
+                                                     context == nullptr ? 0 : kernel_context->OutputCount()));
+  const PluginOpaqueType* expected_type = LookUpPluginOpaqueType(type);
+  if (expected_type == nullptr) {
+    return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT, "Opaque output type is not registered");
   }
-  ORT_ENFORCE(expected_type != nullptr, "Opaque output type is not registered");
-  // An output that has not been allocated yet has no type; GetMutableOpaqueData checks it after allocation.
-  const MLDataType current_type = kernel_context->OutputType(static_cast<int>(index));
-  ORT_ENFORCE(current_type == nullptr || current_type == expected_type, "Opaque output has an unexpected type");
-  auto* value = kernel_context->GetOrCreateOutputOrtValue(static_cast<int>(index));
-  ORT_ENFORCE(value != nullptr, "Opaque output is missing");
+  const int output_index = static_cast<int>(index);
+  // An output that has not been allocated yet has no type, so its type is checked again after allocation.
+  const MLDataType current_type = kernel_context->OutputType(output_index);
+  if (current_type != nullptr && current_type != expected_type) {
+    return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT, "Opaque output has an unexpected type");
+  }
+  OrtValue* value = nullptr;
+  ORT_API_RETURN_IF_STATUS_NOT_OK(kernel_context->GetOrCreateOutputOrtValue(output_index, value));
+  if (value == nullptr || !value->IsAllocated()) {
+    return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT, "Opaque output is missing");
+  }
+  if (value->Type() != expected_type) {
+    return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT, "Opaque output has an unexpected type");
+  }
   *out = value->GetMutableOpaqueData(expected_type);
   return nullptr;
   API_IMPL_END

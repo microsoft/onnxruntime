@@ -703,7 +703,7 @@ class NonTensorTypeBase : public DataTypeImpl {
 
   virtual CreateFunc GetCreateFunc() const = 0;
 
-  virtual void CreateOrtValue(OrtValue& output) const;
+  virtual common::Status CreateOrtValue(OrtValue& output) const;
 
   const ONNX_NAMESPACE::TypeProto* GetTypeProto() const override;
 

@@ -221,8 +221,7 @@ Status OptimizerExecutionFrame::CreateNodeOutputMLValueImpl(OrtValue& ort_value,
   if (!ml_type->IsTensorType()) {
     assert(ml_type->AsNonTensorType() != nullptr);
     const NonTensorTypeBase* non_tensor_type = static_cast<const NonTensorTypeBase*>(ml_type);
-    non_tensor_type->CreateOrtValue(ort_value);
-    return Status::OK();
+    return non_tensor_type->CreateOrtValue(ort_value);
   }
 
   // tensors

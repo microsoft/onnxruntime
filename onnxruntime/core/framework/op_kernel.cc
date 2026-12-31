@@ -126,11 +126,15 @@ MLDataType OpKernelContext::OutputType(int index) const {
   return p_ml_value ? p_ml_value->Type() : nullptr;
 }
 
-OrtValue* OpKernelContext::GetOrCreateOutputMLValue(int index) {
+Status OpKernelContext::TryGetOrCreateOutputMLValue(int index, OrtValue*& value) {
+  value = nullptr;
   auto output_arg_index = GetOutputArgIndex(index);
+  return execution_frame_->GetOrCreateNodeOutputMLValue(index, output_arg_index, nullptr, value, kernel_->Node());
+}
+
+OrtValue* OpKernelContext::GetOrCreateOutputMLValue(int index) {
   OrtValue* value = nullptr;
-  auto status = execution_frame_->GetOrCreateNodeOutputMLValue(index, output_arg_index, nullptr, value, kernel_->Node());
-  ORT_THROW_IF_ERROR(status);
+  ORT_THROW_IF_ERROR(TryGetOrCreateOutputMLValue(index, value));
   return value;
 }
 

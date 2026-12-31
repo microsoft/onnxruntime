@@ -308,6 +308,11 @@ class StandAloneKernelContext : public OpKernelContext {
     }
   }
 
+  Status TryGetOrCreateOutputMLValue(int index, OrtValue*& value) override {
+    value = GetOrCreateOutputMLValue(index);
+    return Status::OK();
+  }
+
   const OrtValue* const* input_values_;
   const int input_count_;
   OrtValue* const* output_values_;
