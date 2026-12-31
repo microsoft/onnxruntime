@@ -80,27 +80,34 @@ review."
 
 Load the [applicable instructions and skills](#applicable-instructions-and-skills) for the changed paths.
 
-If the user requests a lead-plus-specialists, deep, or orchestrated review and you can launch independent subagents,
-switch to the `orchestrated-code-review` skill.
+### 2. Choose the review type
 
-Otherwise, if the change makes substantial changes in at least three areas, continue with this workflow and recommend
-an orchestrated follow-up in step 3. Areas are parts of the codebase that need different expertise to review, such as
-public API headers, core runtime, an individual execution provider, build and CI, language bindings, tests and test
-tooling, or documentation. A substantial change adds or changes behavior that a reviewer must trace on its own, such
-as new logic, a new component, or a reworked code path, not incidental edits such as plumbing an option through,
-renames, or small call-site updates. A large change confined to one or two areas, and a small change that touches
-several areas lightly, do not need one. An orchestrated review costs several times as much and takes several times as
-long, so do not start one without the user's agreement.
+- If the user requests a lead-plus-specialists, deep, or orchestrated review and you can launch independent
+  subagents, switch to the `orchestrated-code-review` skill.
+- If the user requests one but you cannot launch independent subagents, continue with this workflow and tell the user
+  that an orchestrated review is not available in this environment.
+- Otherwise, if the change makes substantial changes in at least three areas, continue with this workflow and
+  recommend an orchestrated follow-up in step 4.
+- Otherwise, continue with this workflow.
 
-### 2. Analyze changed behavior
+Areas are parts of the codebase that need different expertise to review, such as public API headers, core runtime, an
+individual execution provider, build and CI, language bindings, tests and test tooling, or documentation. A
+substantial change adds or changes behavior that a reviewer must trace on its own, such as new logic, a new component,
+or a reworked code path, not incidental edits such as plumbing an option through, renames, or small call-site updates.
+A large change confined to one or two areas, and a small change that touches several areas lightly, do not need an
+orchestrated follow-up. An orchestrated review costs several times as much and takes several times as long, so do not
+start one without the user's agreement.
+
+### 3. Analyze changed behavior
 
 Analyze the change as described in [Analysis](#analysis).
 
-### 3. Report findings
+### 4. Report findings
 
-Report findings as described in [Findings](#findings) and [Posting comments](#posting-comments).
+Present the findings to the user as described in [Findings](#findings) and [Posting comments](#posting-comments).
 
-If step 1 called for an orchestrated follow-up, start the report with:
+If step 2 called for an orchestrated follow-up, begin your response with the following sentence. Do not include it in
+posted comments.
 
 > This change makes substantial changes in <areas>. I recommend a follow-up review with the
 > `orchestrated-code-review` skill, started in a new session so that it has a fresh context.
