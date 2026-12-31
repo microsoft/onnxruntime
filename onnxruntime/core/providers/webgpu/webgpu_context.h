@@ -196,10 +196,9 @@ struct WebGpuContextConfig {
 #ifndef NDEBUG
       webgpu::ValidationMode::Full  // for debug build, enable full validation by default
 #elif defined(__wasm__)
-      // In WASM release builds, Basic validation runs PushErrorScope/PopErrorScope + WaitAny on
-      // every session run, adding an Asyncify/JSPI suspension and browser GPU IPC round-trip per
-      // inference (matching JSEP which disables per-run validation in production). Callers can
-      // still opt in via the validationMode EP option.
+      // Basic validation adds a PopErrorScope wait to ordinary runs and graph capture, which
+      // suspends WASM execution and incurs a browser GPU IPC round trip. Standalone replay
+      // bypasses the run hooks. Callers can opt in via the validationMode EP option.
       webgpu::ValidationMode::Disabled
 #else
       webgpu::ValidationMode::Basic  // for native release build, enable basic validation by default
