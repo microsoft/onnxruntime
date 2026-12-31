@@ -69,7 +69,7 @@ namespace Dml
             uint32_t minDimensionCount = NchwDimensionCount
             );
 
-        bool AllowHalfPrecisionComputation() const;
+        virtual bool AllowHalfPrecisionComputation() const;
         DML_EXECUTION_FLAGS GetExecutionFlags() const;
 
         void SetDmlOperatorDesc(

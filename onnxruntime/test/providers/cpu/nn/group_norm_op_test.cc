@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include "gtest/gtest.h"
+#include "core/providers/dml/dml_session_options_config_keys.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/common/tensor_op_test_utils.h"
@@ -101,10 +102,15 @@ template <typename T>
 constexpr bool kGroupNormRunsOnDml = std::is_same_v<T, float> || std::is_same_v<T, MLFloat16>;
 
 void RunOnDml(OpTester& test) {
-  if (auto dml_ep = DefaultDmlExecutionProvider()) {
-    SessionOptions options;
-    ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
-    test.Config(options).ConfigEp(std::move(dml_ep)).RunWithConfig();
+  // With graph fusion disabled, the kernel compiles and runs its own DML graph.
+  for (const char* disable_fusion : {"0", "1"}) {
+    SCOPED_TRACE(testing::Message() << "disable_graph_fusion=" << disable_fusion);
+    if (auto dml_ep = DefaultDmlExecutionProvider()) {
+      SessionOptions options;
+      ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+      ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsConfigDisableDmlGraphFusion, disable_fusion));
+      test.Config(options).ConfigEp(std::move(dml_ep)).RunWithConfig();
+    }
   }
 }
 

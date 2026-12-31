@@ -422,6 +422,13 @@ public:
         operatorGraphDesc.nodes = opDescs.data();
         SetDmlOperatorGraphDesc(std::move(operatorGraphDesc), kernelCreationContext);
     }
+
+protected:
+    // The FLOAT16 graph casts to FLOAT32 for precision, so DML must not compute it in half precision.
+    bool AllowHalfPrecisionComputation() const override
+    {
+        return false;
+    }
 };
 
 void CALLBACK QueryGroupNormalization(IMLOperatorSupportQueryContextPrivate* context, /*out*/ bool* isSupported)
