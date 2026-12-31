@@ -1083,8 +1083,10 @@ __global__ void __launch_bounds__(128, (MT == 1) ? 5 : 3) MoeGemvTcNvfp4RowMajor
 // (chunk of up to 8 routes of an expert, tile of MT * 16 columns). Only the device knows how many chunks a decode step
 // has, so a grid with a block per possible item is mostly empty blocks. Here the grid holds one wave of blocks, each of
 // which walks every gridDim.x-th item and loads the first weights of its next item while it computes the last step of
-// the current one.
-template <bool FusedSwiGlu, bool EnableBias, int MT = 2>
+// the current one. A step of one request has up to 64 routes, one of several requests up to 512.
+static constexpr int kDecodeRoutes = 64;
+static constexpr int kMultiRequestRoutes = 512;
+template <bool FusedSwiGlu, bool EnableBias, int MaxRoutes = kDecodeRoutes, int MT = 2>
 __global__ void __launch_bounds__(128, 4) MoeGemvTcNvfp4PersistentKernel(
     const __nv_bfloat16* act, const uint8_t* weight, const uint8_t* block_scales, const float* global_scales,
     const __nv_bfloat16* bias, __nv_bfloat16* out,
@@ -1093,7 +1095,6 @@ __global__ void __launch_bounds__(128, 4) MoeGemvTcNvfp4PersistentKernel(
     cutlass_kernels::ActivationParams activation_params,
     const int* permuted_row_to_source_row, int num_rows, int expanded_num_rows) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
-  constexpr int kMaxRoutes = 64;
   constexpr int kRoutesPerChunk = 8;
   struct Chunk {
     int first_route;
@@ -1101,8 +1102,8 @@ __global__ void __launch_bounds__(128, 4) MoeGemvTcNvfp4PersistentKernel(
     int expert;
     float global_scale;
   };
-  __shared__ Chunk s_chunks[kMaxRoutes];
-  __shared__ int s_source_row[kMaxRoutes];
+  __shared__ Chunk s_chunks[MaxRoutes];
+  __shared__ int s_source_row[MaxRoutes];
   // A padding of the routes would avoid bank conflicts of the sums, but the kernel is 2% slower with it on SM 12.0.
   __shared__ float s_red[2][4][MT * 16][kRoutesPerChunk];
 
@@ -1115,28 +1116,37 @@ __global__ void __launch_bounds__(128, 4) MoeGemvTcNvfp4PersistentKernel(
   const int lane = tid & 31;
 
   // Routes are sorted by expert and followed by -1. A chunk starts at every 8th route of an expert.
-  const int expert_of_route = tid < expanded_num_rows ? permuted_row_to_expert[tid] : -1;
-  const bool valid = expert_of_route >= 0 && expert_of_route < num_experts;
-  int64_t expert_begin = 0, expert_end = 0;
-  float global_scale_of_route = 0.0f;
-  if (valid) {
-    expert_begin = expert_first_token_offset[expert_of_route];
-    expert_end = expert_first_token_offset[expert_of_route + 1];
-    global_scale_of_route = global_scales[expert_of_route];
-    s_source_row[tid] = permuted_row_to_source_row ? permuted_row_to_source_row[tid] % num_rows : tid;
-  }
-  const bool leads = valid && ((tid - static_cast<int>(expert_begin)) % kRoutesPerChunk) == 0;
-  const uint32_t leaders = __ballot_sync(0xffffffffu, leads);
   __shared__ int s_leader_count[4];
-  if (lane == 0) s_leader_count[warp_id] = __popc(leaders);
-  __syncthreads();
-  const int chunk_count = s_leader_count[0] + s_leader_count[1];  // at most kMaxRoutes routes, in warps 0 and 1
-  if (leads) {
-    const int index = (warp_id == 1 ? s_leader_count[0] : 0) + __popc(leaders & ((1u << lane) - 1u));
-    s_chunks[index] = Chunk{tid, min(kRoutesPerChunk, static_cast<int>(expert_end) - tid), expert_of_route,
-                            global_scale_of_route};
+  int chunk_count = 0;
+#pragma unroll 1
+  for (int first = 0; first < min(MaxRoutes, expanded_num_rows); first += 128) {
+    const int route = first + tid;
+    const int expert_of_route = route < expanded_num_rows ? permuted_row_to_expert[route] : -1;
+    const bool valid = expert_of_route >= 0 && expert_of_route < num_experts;
+    int64_t expert_begin = 0, expert_end = 0;
+    float global_scale_of_route = 0.0f;
+    if (valid) {
+      expert_begin = expert_first_token_offset[expert_of_route];
+      expert_end = expert_first_token_offset[expert_of_route + 1];
+      global_scale_of_route = global_scales[expert_of_route];
+      s_source_row[route] = permuted_row_to_source_row ? permuted_row_to_source_row[route] % num_rows : route;
+    }
+    const bool leads = valid && ((route - static_cast<int>(expert_begin)) % kRoutesPerChunk) == 0;
+    const uint32_t leaders = __ballot_sync(0xffffffffu, leads);
+    if (lane == 0) s_leader_count[warp_id] = __popc(leaders);
+    __syncthreads();
+    int index = chunk_count + __popc(leaders & ((1u << lane) - 1u));
+#pragma unroll
+    for (int w = 0; w < (MaxRoutes < 128 ? MaxRoutes / 32 : 4); ++w) {
+      if (w < warp_id) index += s_leader_count[w];
+      chunk_count += s_leader_count[w];
+    }
+    if (leads) {
+      s_chunks[index] = Chunk{route, min(kRoutesPerChunk, static_cast<int>(expert_end) - route), expert_of_route,
+                              global_scale_of_route};
+    }
+    __syncthreads();
   }
-  __syncthreads();
 
   const int tiles = n / (MT * 16);
   const int items = chunk_count * tiles;
@@ -1684,7 +1694,15 @@ void LaunchMoeGemvFp4RawNPacked(
         onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_NVFP4_TC_MIN_ROWS", 16);
     if constexpr (std::is_same_v<T, __nv_bfloat16>) {
       const int64_t max_tiles_64 = (expanded_num_rows / 64) + num_experts;
-      if (enable_nvfp4_tc != 0 && group_size == 16 && sm >= 89 && expanded_num_rows > 64 &&
+      static const bool use_persistent =
+          onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_NVFP4_TC_PERSISTENT", 1) != 0;
+      static const int persistent_max_routes = std::min(
+          kMultiRequestRoutes,
+          onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_NVFP4_TC_PERSISTENT_MAX_ROUTES", kMultiRequestRoutes));
+      const bool persistent_shape = use_persistent && k % 512 == 0 && k <= kDecodeMaxK && n % 32 == 0;
+      // A request has at most 8 rows. With more than 8 experts per row their routes exceed kDecodeRoutes, and the kernel stays.
+      const int64_t max_tc_routes = persistent_shape && num_rows > 8 ? std::max(kDecodeRoutes, persistent_max_routes) : kDecodeRoutes;
+      if (enable_nvfp4_tc != 0 && group_size == 16 && sm >= 89 && expanded_num_rows > max_tc_routes &&
           expanded_num_rows <= std::numeric_limits<int>::max() &&
           num_rows > 0 && num_rows <= std::numeric_limits<int>::max() &&
           max_tiles_64 > 0 && max_tiles_64 <= 65535 &&
@@ -1723,7 +1741,7 @@ void LaunchMoeGemvFp4RawNPacked(
       }
 
       if (enable_nvfp4_tc != 0 && group_size == 16 && sm >= 89 && expanded_num_rows >= nvfp4_tc_min_rows &&
-          expanded_num_rows <= 64 && num_rows > 0 && num_rows <= std::numeric_limits<int>::max() &&
+          expanded_num_rows <= max_tc_routes && num_rows > 0 && num_rows <= std::numeric_limits<int>::max() &&
           k > 0 && k % 128 == 0 && k <= kDecodeMaxK &&
           n > 0 && n <= std::numeric_limits<int>::max() && n % 16 == 0 &&
           expert_first_token_offset != nullptr && permuted_row_to_expert != nullptr &&
@@ -1743,7 +1761,7 @@ void LaunchMoeGemvFp4RawNPacked(
           // discovery overhead; ORT_NVFP4_TC_MT=1 or 2 overrides for A/B benchmarking.
           const bool use_mt2 = (n % 32 == 0) &&
                                (tc_mt_env == 2 || (tc_mt_env == 0 && k <= 512 && n >= 1024));
-          const unsigned max_chunks = static_cast<unsigned>(expanded_num_rows < 64 ? expanded_num_rows : 64);
+          const unsigned max_chunks = static_cast<unsigned>(expanded_num_rows);
           static onnxruntime::cuda::CudaPerDeviceFlag sm90_image;
           const bool use_pdl = programmatic_dependent_launch && Fp4MoeGemvUsePdl() && sm90_image.Get([](int device) {
             return onnxruntime::cuda::DeviceRunsSm90Kernels(device,
@@ -1752,9 +1770,7 @@ void LaunchMoeGemvFp4RawNPacked(
           const auto launch_tc = [&](auto kernel, dim3 grid, auto... args) {
             CUDA_CALL_THROW(onnxruntime::cuda::LaunchKernel(kernel, grid, dim3(128), stream, use_pdl, args...));
           };
-          static const bool use_persistent =
-              onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_NVFP4_TC_PERSISTENT", 1) != 0;
-          if (use_persistent && k % 512 == 0 && n % 32 == 0 && expanded_num_rows <= 64) {
+          if (persistent_shape) {
             // Two blocks per SM keep the memory system busy; more of them end less evenly.
             const unsigned one_wave = 2u * static_cast<unsigned>(onnxruntime::llm::common::getMultiProcessorCount());
             const auto launch_persistent = [&](auto kernel) {
@@ -1764,10 +1780,17 @@ void LaunchMoeGemvFp4RawNPacked(
                         static_cast<int>(k), activation_params, permuted_row_to_source_row, static_cast<int>(num_rows),
                         static_cast<int>(expanded_num_rows));
             };
-            if (bias != nullptr) {
-              launch_persistent(MoeGemvTcNvfp4PersistentKernel<FusedSwiGlu, true>);
+            const auto launch_for_bias = [&](auto max_routes) {
+              if (bias != nullptr) {
+                launch_persistent(MoeGemvTcNvfp4PersistentKernel<FusedSwiGlu, true, decltype(max_routes)::value>);
+              } else {
+                launch_persistent(MoeGemvTcNvfp4PersistentKernel<FusedSwiGlu, false, decltype(max_routes)::value>);
+              }
+            };
+            if (expanded_num_rows > kDecodeRoutes) {
+              launch_for_bias(std::integral_constant<int, kMultiRequestRoutes>{});
             } else {
-              launch_persistent(MoeGemvTcNvfp4PersistentKernel<FusedSwiGlu, false>);
+              launch_for_bias(std::integral_constant<int, kDecodeRoutes>{});
             }
           } else if (use_mt2) {
             const dim3 tc_grid(static_cast<unsigned>(n / 32), max_chunks);

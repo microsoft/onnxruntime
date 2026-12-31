@@ -1509,6 +1509,44 @@ for idx, case in enumerate(json.loads(sys.argv[2])):
         if not cupti_available:
             self.skipTest("CUPTI is unavailable, so the test cannot verify that the persistent kernel ran")
 
+    def test_nvfp4_offline_row_major_gemv_many_routes(self):
+        # The verify steps of several requests have more than 64 routes, up to 512 run the persistent kernel as well. The
+        # prefill kernel that served them before sums in another order.
+        self._skip_if_no_fp4()
+        shape = dict(hidden_size=2048, inter_size=512, use_swiglu=True, input_scale=0.1, top_k=8)
+        cases = [
+            dict(shape, num_experts=num_experts, num_tokens=num_tokens, use_bias=use_bias)
+            for num_experts, num_tokens, use_bias in ((64, 9, False), (64, 33, True), (16, 64, False))
+        ]
+        # 65 tokens are 520 routes: too many for the persistent kernel.
+        cases.append(dict(shape, num_experts=16, num_tokens=65, use_bias=False))
+        runs = {
+            routes: self._run_decode_gemv_subprocess(
+                TensorProto.BFLOAT16, cases, decode_mode=1, extra_env={"ORT_NVFP4_TC_PERSISTENT_MAX_ROUTES": routes}
+            )
+            for routes in ("512", "64")
+        }
+
+        def values(payload):
+            return torch.frombuffer(bytearray(base64.b64decode(payload)), dtype=torch.bfloat16).float()
+
+        def persistent(kernels):
+            return any("MoeGemvTcNvfp4PersistentKernel" in name for name in kernels)
+
+        available = any(persistent(kernels) for _, kernels, _ in runs["512"][1])
+        for case, (_, kernels, output), (_, other_kernels, other_output) in zip(
+            cases, runs["512"][1], runs["64"][1], strict=True
+        ):
+            with self.subTest(**case):
+                if available:
+                    self.assertEqual(persistent(kernels), case["num_tokens"] <= 64, kernels)
+                    self.assertFalse(persistent(other_kernels), other_kernels)
+                want = values(other_output)
+                self.assertGreater(want.abs().max().item(), 0)
+                torch.testing.assert_close(values(output), want, rtol=0, atol=2**-6 * want.abs().max().item())
+        if not available:
+            self.skipTest("the persistent kernel is not available, or CUPTI is not and the test cannot see it")
+
     def test_nvfp4_offline_row_major_gemv_persistent_pdl(self):
         # Programmatic dependent launch only lets a kernel start before its predecessor ends, so the output bits agree
         # with those of plain launches. The first case loads the kernels, which keeps them apart; in the next ones they
