@@ -181,6 +181,10 @@ class ComputeContextBase {
   const WebGpuExecutionProvider& ep_;
   const OpKernel& op_kernel_;
   OpKernelContext* kernel_context_{nullptr};
+
+ private:
+  friend class WebGpuContext;
+  Status RunWithPackedInputs(const ProgramBase& program, uint64_t bindings);
 };
 
 //
@@ -245,6 +249,11 @@ class ComputeContext final : public ComputeContextBase {
     ORT_THROW_IF_ERROR(kernel_context_->GetTempSpaceCPUAllocator(&allocator));
     return {data_type, std::forward<TensorShapeType>(shape), allocator};
   }
+
+  //
+  // Copy data from a tensor to another tensor.
+  //
+  using ComputeContextBase::CopyTensor;
 
   //
   // Fill a GPU tensor with zeros.
