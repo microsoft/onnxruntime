@@ -36,6 +36,7 @@ Do not modify directly.*
   * <a href="#com.microsoft.EPContext">com.microsoft.EPContext</a>
   * <a href="#com.microsoft.EmbedLayerNormalization">com.microsoft.EmbedLayerNormalization</a>
   * <a href="#com.microsoft.EngramGate">com.microsoft.EngramGate</a>
+  * <a href="#com.microsoft.EngramInjection">com.microsoft.EngramInjection</a>
   * <a href="#com.microsoft.ExpandDims">com.microsoft.ExpandDims</a>
   * <a href="#com.microsoft.FastGelu">com.microsoft.FastGelu</a>
   * <a href="#com.microsoft.FastWalshHadamard">com.microsoft.FastWalshHadamard</a>
@@ -2275,6 +2276,96 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dl>
 <dt><tt>T</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
 <dd>Constrain input and output types to float tensors.</dd>
+</dl>
+
+
+### <a name="com.microsoft.EngramInjection"></a><a name="com.microsoft.engraminjection">**com.microsoft.EngramInjection**</a>
+
+  Adds the embeddings of an n-gram table to the streams of a hyper connection. R is num_branches, H the hidden size. memory
+  has a key for every branch and one value: [key_0, .., key_(R-1), value]. Branch r of a row is computed as
+  
+    x         = streams[r] + round_T(post_gate[r] * block_output)                 (x = streams[r] without block_output)
+    score     = sum(round_T(RMSNorm(key_r, key_scale[r]) * RMSNorm(x, query_scale[r])))
+    s         = round_T(round_T(score) / round_T(score_divisor))
+    gate      = sigmoid(sign(s) * sqrt(max(abs(s), round_T(score_epsilon))))
+    v         = round_T(gate * value)
+    n         = RMSNorm(v, value_scale[r])
+    c         = CausalConvWithState(n, conv_weight, past_state, tree_parent_ids) with activation silu
+    output[r] = x + round_T(v + c)
+  
+  RMSNorm is that of BranchwiseRMSNorm, with epsilon. The convolution is depthwise over all R * H channels, and its states
+  and trees are those of CausalConvWithState with channels_last = 1 and state_channels_last = 0: present_state has the last
+  state_length rows of n, state_update the first state_update_capacity rows, zero behind the step. tree_parent_ids has the
+  parent of every row of a speculative tree, -1 for the root, and starts with -2 when the rows are a sequence.
+
+#### Version
+
+This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
+
+#### Attributes
+
+<dl>
+<dt><tt>dilation</tt> : int</dt>
+<dd>Dilation of the convolution.</dd>
+<dt><tt>epsilon</tt> : float</dt>
+<dd>Epsilon of the normalizations.</dd>
+<dt><tt>num_branches</tt> : int (required)</dt>
+<dd>Streams of the hyper connection, R.</dd>
+<dt><tt>score_divisor</tt> : float</dt>
+<dd>Divides the score before its square root.</dd>
+<dt><tt>score_epsilon</tt> : float</dt>
+<dd>Smallest magnitude of the score under the square root.</dd>
+<dt><tt>state_length</tt> : int</dt>
+<dd>Rows of the state, 0 for (kernel_size - 1) * dilation.</dd>
+<dt><tt>state_update_capacity</tt> : int</dt>
+<dd>Rows of state_update.</dd>
+</dl>
+
+#### Inputs (8 - 10)
+
+<dl>
+<dt><tt>streams</tt> : T</dt>
+<dd>Shape (batch, length, R * H).</dd>
+<dt><tt>block_output</tt> (optional) : T</dt>
+<dd>Output of the block before, shape (batch, length, H).</dd>
+<dt><tt>post_gate</tt> (optional) : T</dt>
+<dd>Shape (batch, length, R). Given together with block_output.</dd>
+<dt><tt>memory</tt> : T</dt>
+<dd>Projected n-gram embeddings, shape (batch, length, (R + 1) * H).</dd>
+<dt><tt>key_scale</tt> : M</dt>
+<dd>R * H values.</dd>
+<dt><tt>query_scale</tt> : M</dt>
+<dd>R * H values.</dd>
+<dt><tt>value_scale</tt> : M</dt>
+<dd>R * H values.</dd>
+<dt><tt>conv_weight</tt> : T</dt>
+<dd>Shape (R * H, 1, kernel_size).</dd>
+<dt><tt>past_state</tt> (optional) : T</dt>
+<dd>Shape (batch, R * H, state_length). Zeros when absent.</dd>
+<dt><tt>tree_parent_ids</tt> (optional) : TI</dt>
+<dd>Shape (batch * length).</dd>
+</dl>
+
+#### Outputs (2 - 3)
+
+<dl>
+<dt><tt>output</tt> : T</dt>
+<dd>Shape (batch, length, R * H).</dd>
+<dt><tt>present_state</tt> : T</dt>
+<dd>Shape (batch, R * H, state_length).</dd>
+<dt><tt>state_update</tt> (optional) : T</dt>
+<dd>Shape (batch, state_update_capacity, R * H).</dd>
+</dl>
+
+#### Type Constraints
+
+<dl>
+<dt><tt>T</tt> : tensor(bfloat16), tensor(float16)</dt>
+<dd>Constrain the data type to 16-bit floats.</dd>
+<dt><tt>M</tt> : tensor(float)</dt>
+<dd>Constrain the scales to float.</dd>
+<dt><tt>TI</tt> : tensor(int32)</dt>
+<dd>Constrain the tree to 32-bit integers.</dd>
 </dl>
 
 

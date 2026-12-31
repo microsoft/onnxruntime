@@ -994,6 +994,78 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         }));
 
 ONNX_MS_OPERATOR_SET_SCHEMA(
+    EngramInjection, 1,
+    OpSchema()
+        .SetDoc(R"DOC(
+Adds the embeddings of an n-gram table to the streams of a hyper connection. R is num_branches, H the hidden size. memory
+has a key for every branch and one value: [key_0, .., key_(R-1), value]. Branch r of a row is computed as
+
+  x         = streams[r] + round_T(post_gate[r] * block_output)                 (x = streams[r] without block_output)
+  score     = sum(round_T(RMSNorm(key_r, key_scale[r]) * RMSNorm(x, query_scale[r])))
+  s         = round_T(round_T(score) / round_T(score_divisor))
+  gate      = sigmoid(sign(s) * sqrt(max(abs(s), round_T(score_epsilon))))
+  v         = round_T(gate * value)
+  n         = RMSNorm(v, value_scale[r])
+  c         = CausalConvWithState(n, conv_weight, past_state, tree_parent_ids) with activation silu
+  output[r] = x + round_T(v + c)
+
+RMSNorm is that of BranchwiseRMSNorm, with epsilon. The convolution is depthwise over all R * H channels, and its states
+and trees are those of CausalConvWithState with channels_last = 1 and state_channels_last = 0: present_state has the last
+state_length rows of n, state_update the first state_update_capacity rows, zero behind the step. tree_parent_ids has the
+parent of every row of a speculative tree, -1 for the root, and starts with -2 when the rows are a sequence.
+)DOC")
+        .Attr("num_branches", "Streams of the hyper connection, R.", AttributeProto::INT)
+        .Attr("epsilon", "Epsilon of the normalizations.", AttributeProto::FLOAT, 1e-6f)
+        .Attr("score_divisor", "Divides the score before its square root.", AttributeProto::FLOAT, 1.0f)
+        .Attr("score_epsilon", "Smallest magnitude of the score under the square root.", AttributeProto::FLOAT, 1e-6f)
+        .Attr("dilation", "Dilation of the convolution.", AttributeProto::INT, static_cast<int64_t>(1))
+        .Attr("state_length", "Rows of the state, 0 for (kernel_size - 1) * dilation.", AttributeProto::INT,
+              static_cast<int64_t>(0))
+        .Attr("state_update_capacity", "Rows of state_update.", AttributeProto::INT, static_cast<int64_t>(0))
+        .Input(0, "streams", "Shape (batch, length, R * H).", "T")
+        .Input(1, "block_output", "Output of the block before, shape (batch, length, H).", "T", OpSchema::Optional)
+        .Input(2, "post_gate", "Shape (batch, length, R). Given together with block_output.", "T", OpSchema::Optional)
+        .Input(3, "memory", "Projected n-gram embeddings, shape (batch, length, (R + 1) * H).", "T")
+        .Input(4, "key_scale", "R * H values.", "M")
+        .Input(5, "query_scale", "R * H values.", "M")
+        .Input(6, "value_scale", "R * H values.", "M")
+        .Input(7, "conv_weight", "Shape (R * H, 1, kernel_size).", "T")
+        .Input(8, "past_state", "Shape (batch, R * H, state_length). Zeros when absent.", "T", OpSchema::Optional)
+        .Input(9, "tree_parent_ids", "Shape (batch * length).", "TI", OpSchema::Optional)
+        .Output(0, "output", "Shape (batch, length, R * H).", "T")
+        .Output(1, "present_state", "Shape (batch, R * H, state_length).", "T")
+        .Output(2, "state_update", "Shape (batch, state_update_capacity, R * H).", "T", OpSchema::Optional)
+        .TypeConstraint("T", {"tensor(bfloat16)", "tensor(float16)"}, "Constrain the data type to 16-bit floats.")
+        .TypeConstraint("M", {"tensor(float)"}, "Constrain the scales to float.")
+        .TypeConstraint("TI", {"tensor(int32)"}, "Constrain the tree to 32-bit integers.")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          const int outputs = static_cast<int>(ctx.getNumOutputs());
+          for (int i = 0; i < outputs; ++i) propagateElemTypeFromInputToOutput(ctx, 0, i);
+          if (!hasInputShape(ctx, 0)) return;
+          const auto& streams = getInputShape(ctx, 0);
+          if (streams.dim_size() != 3) fail_shape_inference("streams must have rank 3.");
+          propagateShapeFromInputToOutput(ctx, 0, 0);
+          int64_t state_length = getAttribute(ctx, "state_length", 0);
+          if (state_length == 0 && hasInputShape(ctx, 7) && getInputShape(ctx, 7).dim_size() == 3 &&
+              getInputShape(ctx, 7).dim(2).has_dim_value()) {
+            state_length = (getInputShape(ctx, 7).dim(2).dim_value() - 1) * getAttribute(ctx, "dilation", 1);
+          }
+          if (outputs > 1) {
+            auto* state = getOutputShape(ctx, 1);
+            *state->add_dim() = streams.dim(0);
+            *state->add_dim() = streams.dim(2);
+            auto* rows = state->add_dim();
+            if (state_length > 0) rows->set_dim_value(state_length);
+          }
+          if (outputs > 2) {
+            auto* update = getOutputShape(ctx, 2);
+            *update->add_dim() = streams.dim(0);
+            update->add_dim()->set_dim_value(getAttribute(ctx, "state_update_capacity", 0));
+            *update->add_dim() = streams.dim(2);
+          }
+        }));
+
+ONNX_MS_OPERATOR_SET_SCHEMA(
     GatherPacked, 1,
     OpSchema()
         .SetDoc("Gather rows from a 2D block-packed embedding table and dequantize on the fly.\n"
