@@ -30,13 +30,19 @@ class MatMulBlockQuantizedFp4Weight final : public onnxruntime::cuda::CudaKernel
 
   int64_t block_size_;
   int sm_{0};
+  // activation = "swiglu": the N columns alternate blocks of 4 gate and 4 up columns and the output is [M, N / 2].
+  bool swiglu_{false};
+  // The codes of B are in the order that the decode kernel reads (see the operator schema).
+  bool weight_prepacked_{false};
+  bool weights_are_constant_{false};
   IAllocatorUniquePtr<uint8_t> b_scale_prepacked_;
 };
 
 // Dequantizes NVFP4 (E2M1) weights with per-block E4M3 scales and a global fp32 scale into
 // FP16/BF16. b_packed is [N, K/2] uint8 (two E2M1 values per byte, low nibble first),
 // weight_scale is [N, ceil(K/block_size)] uint8 (raw E4M3 bytes), weight_scale_2 is a device
-// fp32 scalar. Output b_dequant is [N, K] in the activation type (is_bf16 selects BF16 vs FP16).
+// fp32 scalar. Output b_dequant is [N, K] in the activation type (is_bf16 selects BF16 vs FP16). With
+// prepacked, b_packed has the order of weight_prepacked = 1, and N is a multiple of 4 and K of 128.
 Status LaunchDequantizeNvFp4(void* b_dequant,
                              const void* b_packed,
                              const void* weight_scale,
@@ -45,6 +51,7 @@ Status LaunchDequantizeNvFp4(void* b_dequant,
                              int k,
                              int block_size,
                              bool is_bf16,
+                             bool prepacked,
                              cudaStream_t stream);
 
 // Adds a per-column bias of shape [N] to a [M, N] row-major output in place.
