@@ -37,6 +37,13 @@ void CreatePlatformDrmCard(const fs::path& card_path, std::string_view driver) {
   uevent << "DRIVER=" << driver << "\n";
 }
 
+// A GPU described by the device tree: no PCI attributes, but a render node next to its card node.
+void CreateDeviceTreeGpu(const fs::path& card_path, std::string_view driver, std::string_view compatible) {
+  fs::create_directories(card_path / "device" / "drm" / "renderD128");
+  std::ofstream uevent(card_path / "device" / "uevent");
+  uevent << "DRIVER=" << driver << "\nOF_NAME=gpu\nOF_COMPATIBLE_0=" << compatible << "\n";
+}
+
 }  // namespace
 
 TEST_F(DrmDeviceDiscoveryTest, DetectsJetsonGpuAndSkipsOtherPlatformCards) {
@@ -50,7 +57,7 @@ TEST_F(DrmDeviceDiscoveryTest, DetectsJetsonGpuAndSkipsOtherPlatformCards) {
 
   ASSERT_EQ(gpu_paths.size(), 1u);
   EXPECT_EQ(gpu_paths[0].card_idx, 0u);
-  EXPECT_TRUE(gpu_paths[0].is_nvidia_platform_gpu);
+  EXPECT_EQ(gpu_paths[0].platform_gpu_vendor_id, 0x10deu);
 }
 
 TEST_F(DrmDeviceDiscoveryTest, DetectsJetsonOrinPlatformGpu) {
@@ -61,7 +68,7 @@ TEST_F(DrmDeviceDiscoveryTest, DetectsJetsonOrinPlatformGpu) {
 
   ASSERT_EQ(gpu_paths.size(), 1u);
   EXPECT_EQ(gpu_paths[0].card_idx, 1u);
-  EXPECT_TRUE(gpu_paths[0].is_nvidia_platform_gpu);
+  EXPECT_EQ(gpu_paths[0].platform_gpu_vendor_id, 0x10deu);
 }
 
 TEST_F(DrmDeviceDiscoveryTest, CreatesIntegratedNvidiaDeviceForJetsonGpu) {
@@ -80,6 +87,51 @@ TEST_F(DrmDeviceDiscoveryTest, CreatesIntegratedNvidiaDeviceForJetsonGpu) {
   EXPECT_EQ(gpu_device.metadata.Entries().at("card_idx"), "1");
   EXPECT_EQ(gpu_device.metadata.Entries().at("Discrete"), "0");
   EXPECT_EQ(gpu_device.metadata.Entries().find("pci_bus_id"), gpu_device.metadata.Entries().end());
+}
+
+TEST_F(DrmDeviceDiscoveryTest, DetectsDeviceTreeGpuAndSkipsItsDisplayController) {
+  CreateDeviceTreeGpu(temp_dir_ / "card1", "asahi", "apple,agx-g13s");
+  // The display controller is a separate DRM card. It has no render node.
+  CreatePlatformDrmCard(temp_dir_ / "card2", "apple-drm");
+  fs::create_directories(temp_dir_ / "card2" / "device" / "drm" / "card2");
+
+  std::vector<drm_device_discovery::GpuSysfsPathInfo> gpu_paths;
+  ASSERT_STATUS_OK(drm_device_discovery::DetectGpuSysfsPaths(temp_dir_, gpu_paths));
+  ASSERT_EQ(gpu_paths.size(), 1u);
+
+  OrtHardwareDevice gpu_device{};
+  ASSERT_STATUS_OK(drm_device_discovery::GetGpuDeviceFromSysfs(gpu_paths[0], gpu_device));
+
+  EXPECT_EQ(gpu_device.type, OrtHardwareDeviceType_GPU);
+  EXPECT_EQ(gpu_device.vendor_id, 0x106bu);
+  EXPECT_EQ(gpu_device.device_id, 0u);
+  EXPECT_EQ(gpu_device.metadata.Entries().at("card_idx"), "1");
+  EXPECT_EQ(gpu_device.metadata.Entries().at("Discrete"), "0");
+  EXPECT_EQ(gpu_device.metadata.Entries().find("pci_bus_id"), gpu_device.metadata.Entries().end());
+}
+
+TEST_F(DrmDeviceDiscoveryTest, ReportsUnknownVendorForOtherDeviceTreeGpus) {
+  CreateDeviceTreeGpu(temp_dir_ / "card0", "panthor", "arm,mali-valhall-csf");
+
+  std::vector<drm_device_discovery::GpuSysfsPathInfo> gpu_paths;
+  ASSERT_STATUS_OK(drm_device_discovery::DetectGpuSysfsPaths(temp_dir_, gpu_paths));
+  ASSERT_EQ(gpu_paths.size(), 1u);
+
+  OrtHardwareDevice gpu_device{};
+  ASSERT_STATUS_OK(drm_device_discovery::GetGpuDeviceFromSysfs(gpu_paths[0], gpu_device));
+
+  EXPECT_EQ(gpu_device.type, OrtHardwareDeviceType_GPU);
+  EXPECT_EQ(gpu_device.vendor_id, 0u);
+}
+
+TEST_F(DrmDeviceDiscoveryTest, SkipsVirtualDeviceWithRenderNode) {
+  CreatePlatformDrmCard(temp_dir_ / "card0", "vgem");
+  fs::create_directories(temp_dir_ / "card0" / "device" / "drm" / "renderD128");
+
+  std::vector<drm_device_discovery::GpuSysfsPathInfo> gpu_paths;
+  ASSERT_STATUS_OK(drm_device_discovery::DetectGpuSysfsPaths(temp_dir_, gpu_paths));
+
+  EXPECT_TRUE(gpu_paths.empty());
 }
 
 }  // namespace onnxruntime::test

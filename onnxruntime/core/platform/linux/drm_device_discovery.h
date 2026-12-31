@@ -6,7 +6,9 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <vector>
 
 #include "core/common/status.h"
@@ -18,7 +20,8 @@ namespace drm_device_discovery {
 struct GpuSysfsPathInfo {
   size_t card_idx{};
   std::filesystem::path path;
-  bool is_nvidia_platform_gpu{};
+  // Set only for a GPU that is not a PCI device, so sysfs has no IDs for it. 0 means the vendor is not known.
+  std::optional<uint16_t> platform_gpu_vendor_id{};
 };
 
 Status DetectGpuSysfsPaths(const std::filesystem::path& sysfs_class_drm_path,
