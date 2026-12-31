@@ -2175,7 +2175,8 @@ void EndQMoEPrefillDmaPassDequant(int device_id, int pass_idx, cudaStream_t exec
   state.buffered_pass[cur_buf] = -1;
 }
 
-void FinalizeQMoEPrefillAndSeedDecode(int device_id, cudaStream_t stream, const void* caller_scope) {
+void FinalizeQMoEPrefillAndSeedDecode(int device_id, cudaStream_t stream, const void* caller_scope,
+                                      bool decode_follows_prompt) {
   auto& state = DevicePrefillDmaState::ForDevice(device_id);
   std::unique_lock<std::mutex> lock(state.mutex);
   if (caller_scope != nullptr && state.active_session_scope != nullptr &&
@@ -2192,7 +2193,8 @@ void FinalizeQMoEPrefillAndSeedDecode(int device_id, cudaStream_t stream, const 
   const int64_t total_tokens = state.total_prefill_tokens_accum;
   const bool in_warmup = IsInQMoEWarmup(caller_scope);
   auto* run_controls = RunControlsOf(caller_scope);
-  const bool handoff_done = run_controls != nullptr && run_controls->ConsumeHandoffDone();
+  const bool handoff_requested = run_controls != nullptr && run_controls->ConsumeHandoffDone();
+  const bool handoff_done = handoff_requested || decode_follows_prompt;
   const bool aborted_previous_prefill =
       !handoff_done && (stream != nullptr) && (state.prefill_active || !state.lent_layers.empty());
   bool is_new_turn_reset = aborted_previous_prefill && !in_warmup;
@@ -4759,6 +4761,14 @@ void QMoEOffload::InitializeNvfp4Offload(const OpKernelInfo& info) {
         static_cast<int>(info.GetAttrOrDefault<int64_t>("stream_rows", default_stream_rows)), 0, 8192);
     if (is_int_bank && stream_rows_ > 0 && min_resident_slots >= num_experts_) {
       stream_rows_ = 0;
+      // Every expert stays on the GPU, so prompts take the tiles of the synchronous path. The grouped GEMM needs many
+      // routes per expert, more than the default for calls that compute experts on the CPU gives it.
+      int64_t explicit_attr = 0;
+      if (GetEnvironmentVar("ORT_QMOE_MAX_SYNC_TILE_TOKENS").empty() &&
+          !info.GetAttr<int64_t>("max_sync_tile_tokens", &explicit_attr).IsOK()) {
+        max_sync_tile_tokens_ = std::max(max_sync_tile_tokens_, 2048);
+        max_routes_ = SafeInt<int>(std::max(max_sync_tile_tokens_, async_max_tokens_)) * k_;
+      }
     }
   }
   prefill_chunk_tokens_ = static_cast<int>(
@@ -6418,7 +6428,7 @@ bool QMoEOffload::TryPrepareCrossLayerPromotion(CrossLayerPromoRequest* out_req)
 
   // Protect the top 75% of static initial experts when running without a separate host RAM cache.
   const int min_evict_slot = (host_cache_bytes_ == 0 && !host_complement_mode_)
-                                 ? ((base_resident_slots_ * 3) / 4)
+                                 ? LimitToPermanentCore((base_resident_slots_ * 3) / 4)
                                  : 0;
   int active_residents = 0;
   int target_slot = -1;
@@ -6720,7 +6730,8 @@ Status QMoEOffload::StepBetweenRuns(cudaStream_t stream) const {
       const int next_prompt_tokens = QMoEPrefillTotalTokens(session_controller_.get(), 0);
       g_step_prefill_remaining_tokens.store(std::max(0, next_prompt_tokens), std::memory_order_release);
     }
-    FinalizeQMoEPrefillAndSeedDecode(device_id_, stream, session_controller_.get());
+    FinalizeQMoEPrefillAndSeedDecode(device_id_, stream, session_controller_.get(),
+                                     !new_turn_env && !deterministic_replay_);
   }
   const int64_t rem_prefill = g_step_prefill_remaining_tokens.load(std::memory_order_acquire);
   const bool in_step_prefill = (rem_prefill > 0);
@@ -6924,6 +6935,53 @@ Status QMoEOffload::TryEvictElasticBytes(size_t min_bytes_to_free, size_t& out_f
     InlinedVector<int> next_expert_slot = expert_slot_;
 
     const int new_res_cap = std::max(0, static_cast<int>(target_phys) - spare_slots_ - dummy_slots_);
+    const bool keep_most_used = !deterministic_replay_ && !host_complement_mode_;
+    if (keep_most_used && resident_slab_ != nullptr) {
+      // Promotions put the experts that are in use now into the tail. Before it goes, they take the place of less used
+      // ones that stay.
+      InlinedVector<int> kept;
+      InlinedVector<int> leaving;
+      for (int s = 0; s < physical_slots_; ++s) {
+        if (slot_expert_[s] >= 0 && slot_expert_[s] < num_experts_) {
+          (s < target_phys ? kept : leaving).push_back(s);
+        }
+      }
+      const auto score = [&](int s) noexcept { return expert_score_[slot_expert_[s]]; };
+      std::stable_sort(kept.begin(), kept.end(), [&](int a, int b) noexcept { return score(a) < score(b); });
+      std::stable_sort(leaving.begin(), leaving.end(), [&](int a, int b) noexcept { return score(a) > score(b); });
+      const float margin = static_cast<float>(resident_margin_percent_) / 100.0f;
+      uint8_t* slab = resident_slab_.get();
+      bool moved_any = false;
+      for (size_t i = 0; i < std::min(kept.size(), leaving.size()); ++i) {
+        const int from = leaving[i];
+        const int to = kept[i];
+        if (score(from) <= score(to) * margin) break;
+        bool copied = true;
+        for (size_t bank = 0; bank < resident_bank_bytes_.size() && copied; ++bank) {
+          const size_t bytes = resident_bank_bytes_[bank];
+          if (bytes == 0) continue;
+          uint8_t* base = slab + resident_bank_offsets_[bank];
+          const size_t to_off = SafeInt<size_t>(to) * bytes;
+          const size_t from_off = SafeInt<size_t>(from) * bytes;
+          copied = cudaMemcpyAsync(base + to_off, base + from_off, bytes, cudaMemcpyDeviceToDevice, nullptr) ==
+                   cudaSuccess;
+        }
+        moved_any = true;
+        // No kernel runs now and the slot table reaches the device below, so nothing reads a slot that is half written.
+        next_expert_slot[slot_expert_[to]] = -1;
+        next_expert_slot[slot_expert_[from]] = copied ? to : -1;
+        next_slot_expert[to] = copied ? slot_expert_[from] : -1;
+        next_slot_expert[from] = -1;
+        if (!copied) break;
+      }
+      if (moved_any) {
+        dev_sync_err = cudaDeviceSynchronize();
+        if (dev_sync_err != cudaSuccess) {
+          return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "QMoEOffload device sync failed after moving experts: ",
+                                 cudaGetErrorString(dev_sync_err));
+        }
+      }
+    }
     for (int s = target_phys; s < physical_slots_; ++s) {
       const int exp = next_slot_expert[s];
       if (exp >= 0 && exp < num_experts_) {
@@ -6939,7 +6997,7 @@ Status QMoEOffload::TryEvictElasticBytes(size_t min_bytes_to_free, size_t& out_f
     while (occupied > new_res_cap) {
       int victim_s = -1;
       float worst_score = std::numeric_limits<float>::infinity();
-      for (int s = std::max(0, core_resident_slots_); s < target_phys; ++s) {
+      for (int s = keep_most_used ? 0 : std::max(0, core_resident_slots_); s < target_phys; ++s) {
         const int exp = next_slot_expert[s];
         if (exp >= 0 && exp < num_experts_) {
           const float sc = expert_score_[exp];
@@ -8697,9 +8755,10 @@ Status QMoEOffload::PromoteResident(cudaStream_t stream, const InlinedVector<Inl
       if (candidate < 0) break;
 
       const int min_evict_slot = (host_cache_bytes_ == 0 && !host_complement_mode_)
-                                     ? ((resident_slots_ > base_resident_slots_)
-                                            ? base_resident_slots_
-                                            : (resident_slots_ >= 16 ? ((resident_slots_ * 3) / 4) : 0))
+                                     ? LimitToPermanentCore(
+                                           (resident_slots_ > base_resident_slots_)
+                                               ? base_resident_slots_
+                                               : (resident_slots_ >= 16 ? ((resident_slots_ * 3) / 4) : 0))
                                      : 0;
       int target_slot = -1;
       for (int idx = min_evict_slot; idx < resident_slots_ + spare_slots_; ++idx) {
@@ -9003,9 +9062,10 @@ Status QMoEOffload::PromoteResident(cudaStream_t stream, const InlinedVector<Inl
     if (candidate < 0) break;
 
     const int min_evict_slot = (host_cache_bytes_ == 0 && !host_complement_mode_)
-                                   ? ((resident_slots_ > base_resident_slots_)
-                                          ? base_resident_slots_
-                                          : (resident_slots_ >= 16 ? ((resident_slots_ * 3) / 4) : 0))
+                                   ? LimitToPermanentCore(
+                                         (resident_slots_ > base_resident_slots_)
+                                             ? base_resident_slots_
+                                             : (resident_slots_ >= 16 ? ((resident_slots_ * 3) / 4) : 0))
                                    : 0;
     int target_slot = -1;
     int evicted = -1;
@@ -12544,7 +12604,12 @@ Status QMoEOffload::ComputeSharedAsync(OpKernelContext* context, const Tensor* i
       MaybeTrimPostWarmupWorkingSet(session_controller_.get());
     }
     if (g_prefill_dma_active.load(std::memory_order_acquire)) {
-      FinalizeQMoEPrefillAndSeedDecode(device_id_, stream, session_controller_.get());
+      // A decode Run right after a prompt is the hand-off, whether or not the application announced it. Taking it for an
+      // aborted prompt would reset the experts on the GPU to the initial ones after every prompt.
+      const bool new_turn = !IsInQMoEWarmup(session_controller_.get()) &&
+                            ConsumeQMoEPrefillNewTurn(session_controller_.get());
+      FinalizeQMoEPrefillAndSeedDecode(device_id_, stream, session_controller_.get(),
+                                       !new_turn && !deterministic_replay_);
     } else if (!IsInQMoEWarmup(session_controller_.get()) &&
                ConsumeQMoEPrefillNewTurn(session_controller_.get())) {
       FinalizeQMoEPrefillAndSeedDecode(device_id_, stream, session_controller_.get());

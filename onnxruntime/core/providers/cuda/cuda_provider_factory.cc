@@ -1182,4 +1182,32 @@ uint64_t
 OrtCudaMoeSetDeviceElasticReclaimBytes(int device_id, uint64_t reclaim_bytes) noexcept {
   return onnxruntime::cuda::QMoESessionController::SetDeviceElasticReclaimBytes(device_id, reclaim_bytes);
 }
+
+#if !defined(_WIN32)
+__attribute__((visibility("default")))
+#endif
+OrtErrorCode
+OrtCudaMoeEnsureFreeVram(int device_id, uint64_t min_free_bytes, uint64_t* out_evicted_bytes) noexcept {
+  uint64_t evicted = 0;
+  const auto st =
+      onnxruntime::cuda::QMoESessionController::TryEnsureDeviceFreeBytes(device_id, min_free_bytes, evicted);
+  if (out_evicted_bytes != nullptr) {
+    *out_evicted_bytes = evicted;
+  }
+  return static_cast<OrtErrorCode>(st.Code());
+}
+
+#if !defined(_WIN32)
+__attribute__((visibility("default")))
+#endif
+OrtErrorCode
+OrtCudaMoeRestoreVram(int device_id, uint64_t keep_free_bytes, uint64_t* out_evicted_bytes) noexcept {
+  uint64_t evicted = 0;
+  const auto st =
+      onnxruntime::cuda::QMoESessionController::TryRestoreDeviceExperts(device_id, keep_free_bytes, evicted);
+  if (out_evicted_bytes != nullptr) {
+    *out_evicted_bytes = evicted;
+  }
+  return static_cast<OrtErrorCode>(st.Code());
+}
 }

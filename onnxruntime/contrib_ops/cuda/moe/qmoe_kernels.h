@@ -690,8 +690,9 @@ void EndQMoEPrefillDmaPassDequant(
     int device_id, int pass_idx, cudaStream_t exec_stream);
 
 void OnQMoEDeviceArenasShrunk(int device_id, const void* session_scope) noexcept;
+// `decode_follows_prompt`: the caller is a decode Run of the same turn, so the prompt was not aborted.
 void FinalizeQMoEPrefillAndSeedDecode(int device_id, cudaStream_t stream = nullptr,
-                                      const void* caller_scope = nullptr);
+                                      const void* caller_scope = nullptr, bool decode_follows_prompt = false);
 
 // NVFP4 weight dequantization: E2M1 4-bit weights with Float8E4M3FN block scales
 // (block size 16) and per-expert float32 global scales. Weight layout [E, K, N/2],

@@ -112,7 +112,7 @@ session creation with `ORT_INVALID_ARGUMENT`.
 | `session.moe.offload.device_expert_bytes` | `"auto"` or integer bytes | `"auto"` | Maximum GPU HBM bytes for all MoE resident + spare expert slabs and lookup tables in the session. `"auto"` uses `usable_free_vram - reserve_device_bytes - device_working_bytes`. |
 | `session.moe.offload.host_expert_bytes` | `"auto"` or integer bytes | `"auto"` | Maximum host RAM bytes for cold experts. `"auto"` uses direct `MAP_SHARED` `mmap` over the external weight files (or cgroup-bounded cache when host RAM is constrained). A finite value smaller than total expert bytes enables the bounded `FileExpertStore` LRU host cache and evicts `mmap` source pages via `madvise(MADV_DONTNEED)`. |
 | `session.moe.offload.reserve_device_bytes` | `"auto"` or integer bytes | `0` | GPU VRAM bytes reserved for post-initialization KV/GDN caches, child sessions (`mtp.onnx`), and CUDA Graph pools when `device_expert_bytes="auto"`. |
-| `session.moe.offload.elastic_reclaim_bytes` | Non-negative integer bytes | `0` | Optional CUDA VMM elastic expert tail budget on the primary GPU that can be unmapped on demand (`OrtCudaMoeSetDeviceElasticReclaimBytes`) as KV physical pages grow and restored on `Reset()`. |
+| `session.moe.offload.elastic_reclaim_bytes` | Non-negative integer bytes | `0` | Optional CUDA VMM elastic expert tail budget on the primary GPU that can be unmapped on demand (`OrtCudaMoeSetDeviceElasticReclaimBytes`, `OrtCudaMoeEnsureFreeVram`, `OrtCudaMoeRestoreVram`) as KV physical pages grow and restored on `Reset()`; see §5.7. |
 | `session.moe.offload.peer_device_ids` | `"disabled"`, `"auto"`, or `"d1[,d2,...,d7]"` | `"disabled"` | Optional parallel peer CUDA device ordinals (`1..7` peer GPUs = up to `8` GPUs total; `ORT_MOE_OFFLOAD_PEER_DEVICES` fallback) hosting globally disjoint Tier-1..7 MoE slabs and parallel prefill waves; see [moe_parallel_multi_gpu.md](./moe_parallel_multi_gpu.md). |
 | `session.moe.offload.peer_device_expert_bytes` | `"auto"` or integer bytes | `"auto"` | Per-peer GPU expert slab byte budget (`ORT_MOE_OFFLOAD_PEER_EXPERT_BYTES` fallback). |
 | `session.moe.offload.peer_reserve_device_bytes` | `"auto"` or integer bytes | `268435456` (`256 MiB`) | Unallocated VRAM headroom reserved on each peer GPU when `peer_device_expert_bytes="auto"`. |
@@ -336,10 +336,16 @@ consumes another session's signals, and the library never calls `setenv` while o
 | `ep.cuda.qmoe_in_warmup` | `"0"`, `"1"` | This `Run()` only | `"1"` marks a warm-up run: it does not feed expert scores, route statistics, or promotions. |
 | `ep.cuda.qmoe_prefill_new_turn` | `"0"`, `"1"` | This `Run()` only; consumed once, by layer 0 | `"1"` marks the first run of a new conversation turn: prefill state left over from the previous turn is finalized and reset once. |
 | `ep.cuda.qmoe_prefill_total_tokens` | Non-negative 32-bit integer | Sticky: stays on the session until a later run supplies a new value | Total prompt tokens of the turn being prefilled. |
-| `ep.cuda.qmoe_prefill_handoff_done` | `"0"`, `"1"` | Armed only when the run completes successfully; consumed once | `"1"` marks the last prefill run of a turn. After it completes successfully, the hand-off to decode stays pending until the next prefill-to-decode finalization consumes it. A failed run never arms it. |
+| `ep.cuda.qmoe_prefill_handoff_done` | `"0"`, `"1"` | Armed only when the run completes successfully; consumed once | `"1"` explicitly marks the last prefill run of a turn. After it completes successfully, the hand-off to decode stays pending until the next prefill-to-decode finalization consumes it. A failed run never arms it. Even when omitted, a decode `Run()` immediately following prefill in the same turn (without `ep.cuda.qmoe_prefill_new_turn="1"` or deterministic replay) is treated as the prefill-to-decode hand-off so adaptive resident placements are preserved. |
 
 - An entry that is not supplied takes its default (`"0"`) for that run, so a run never inherits the flags of an
   earlier run.
+- **Decode-as-handoff behavior**: When a decode `Run()` (eager `ComputeSharedAsync` or CUDA-graph `StepBetweenRuns`)
+  follows a prefill on the same turn, `FinalizeQMoEPrefillAndSeedDecode` treats it as a completed hand-off even if the
+  caller did not attach `ep.cuda.qmoe_prefill_handoff_done="1"`. This preserves adaptive GPU expert placements learned
+  before and during the prompt instead of resetting every layer back to its initial experts. Explicit new-turn signals
+  (`ep.cuda.qmoe_prefill_new_turn="1"`) and deterministic replay (`ORT_QMOE_DETERMINISTIC_REPLAY=1` /
+  `ORT_FORCE_DETERMINISTIC_MOE=1`) continue to reset to the initial placement.
 - A malformed value (a flag other than `"0"`/`"1"`, or a negative or non-numeric token count) fails that run with
   `ORT_INVALID_ARGUMENT` before any QMoE node executes, applies none of the entries, and leaves the session usable.
 - The process environment variables `ORT_QMOE_IN_WARMUP`, `ORT_QMOE_PREFILL_NEW_TURN`,
@@ -426,3 +432,70 @@ its routes for the current step, so a promotion request is published only when a
 - The target's placement epoch still equals the epoch the request was planned against. If the target changed its
   own placement in the meantime, the request is cancelled (after its staged copy completes) instead of landing in a
   reused slot.
+
+### 5.7 Elastic VRAM Reclaim API, Adaptive Placement with Elastic Tails & Full-GPU INT4 Prompt Tiles
+
+#### Elastic VRAM Reclaim & Restoration API ([cuda_moe_elastic_api.h](../../include/onnxruntime/core/providers/cuda/cuda_moe_elastic_api.h))
+
+Both the bundled CUDA EP (`onnxruntime_providers_cuda`) and the CUDA plugin EP export four C entry points for managing
+CUDA VMM elastic expert tails across all active MoE offload sessions on a device:
+
+```c
+OrtErrorCode OrtCudaMoeTrySetDeviceElasticReclaimBytes(int device_id, uint64_t reclaim_bytes,
+                                                       uint64_t* out_evicted_bytes);
+uint64_t     OrtCudaMoeSetDeviceElasticReclaimBytes(int device_id, uint64_t reclaim_bytes);
+OrtErrorCode OrtCudaMoeEnsureFreeVram(int device_id, uint64_t min_free_bytes,
+                                      uint64_t* out_evicted_bytes);
+OrtErrorCode OrtCudaMoeRestoreVram(int device_id, uint64_t keep_free_bytes,
+                                   uint64_t* out_evicted_bytes);
+```
+
+- **`OrtCudaMoeSetDeviceElasticReclaimBytes` / `OrtCudaMoeTrySetDeviceElasticReclaimBytes`** take the **absolute total
+  number of bytes to keep evicted** across active offload sessions on `device_id` (`0` restores all evicted pages). A
+  caller sharing the GPU with other sessions or allocations cannot derive that total from a local allocation shortfall
+  without knowing how much is already evicted.
+- **`OrtCudaMoeEnsureFreeVram(device_id, min_free_bytes, &out_evicted_bytes)`** queries platform usable free VRAM
+  (`QueryPlatformUsableDeviceMemory`) and evicts elastic expert pages incrementally only while usable free VRAM is below
+  `min_free_bytes`. "Usable" excludes the same safety margin used during admission (e.g., the 640 MiB NVML/WDDM margin
+  and DXGI local-budget headroom on Windows, or the driver reserve on Linux). Returns:
+  - `ORT_OK` (`0`) when usable VRAM already satisfies or reaches `min_free_bytes` (evicting nothing if already
+    satisfied);
+  - `ORT_INVALID_ARGUMENT` (`2`) for an invalid or unavailable `device_id` (writing `0` to `*out_evicted_bytes` when
+    non-null);
+  - `ORT_FAIL` (`1`) when no active session/elastic slab can free enough memory to reach `min_free_bytes`
+    (`*out_evicted_bytes` still reports the actual bytes currently evicted).
+- **`OrtCudaMoeRestoreVram(device_id, keep_free_bytes, &out_evicted_bytes)`** brings previously evicted elastic experts
+  back into usable VRAM beyond `keep_free_bytes`, writing the remaining evicted bytes to `*out_evicted_bytes` (when
+  non-null). Restoration is performed per layer as a whole, so the last restored layer may consume part of
+  `keep_free_bytes`. Returns `ORT_OK` immediately when nothing is evicted or usable VRAM is at most `keep_free_bytes`.
+
+#### Adaptive Promotion & Hot-Expert Preservation with Elastic Tails
+
+When a layer uses a CUDA VMM elastic slab (`session.moe.offload.elastic_reclaim_bytes > 0`), its physical slots are
+laid out as:
+
+1. `[0, core_resident_slots)` — permanent core slots (never unmapped by elastic reclaim);
+2. `[core_resident_slots, core_resident_slots + spare_slots)` — free spare slots used by adaptive promotions;
+3. `[core_resident_slots + spare_slots, physical_slots)` — elastic tail slots (unmapped from the top down during
+   reclaim).
+
+Two invariants keep adaptive placement effective across elastic tails:
+
+- **Promotion slot bounds with large elastic tails**: Without a separate host RAM cache, promotions normally protect the
+  first 75% of resident slots from eviction. With an elastic slab, that protection floor is clamped to
+  `core_resident_slots` (`LimitToPermanentCore`), so spare slots immediately following the permanent core remain
+  reachable even when the elastic tail exceeds 25% of total resident slots.
+- **Hot-expert preservation during elastic eviction**: Because adaptive promotions place newly hot experts into the
+  elastic tail, `TryEvictElasticBytes` compares leaving tail experts against kept experts in `[0, target_phys)` before
+  unmapping (when deterministic replay and host-complement mode are disabled). Whenever a leaving expert outscores a
+  kept expert by `resident_margin_percent`, its banks are copied device-to-device into the kept slot and the slot table
+  is updated atomically before unmapping the tail, keeping the hottest experts GPU-resident while colder experts move to
+  CPU.
+
+#### Full-GPU Integer-Bank Prompt Tiles
+
+When every integer-bank (INT4 / INT3 / INT2) expert is permanently GPU-resident (`min_resident_slots >= num_experts`),
+cold-expert streaming is disabled (`stream_rows = 0`) and prompts run on the synchronous GPU path. Unless overridden by
+`max_sync_tile_tokens` or `ORT_QMOE_MAX_SYNC_TILE_TOKENS`, `max_sync_tile_tokens` defaults to at least `2048` tokens (up
+from `256`) so grouped GEMM launches accumulate enough routes per expert during long prompts while still shrinking
+automatically if `device_working_bytes` or `pinned_bytes` requires smaller tiles.
