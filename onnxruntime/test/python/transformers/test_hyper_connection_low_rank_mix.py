@@ -111,7 +111,7 @@ def make_initializer(name, io_elem, tensor):
     return helper.make_tensor(name, io_elem, list(tensor.shape), raw, raw=True)
 
 
-def build_model(io_elem, C, H, R, prologue, attrs, weights=None, dynamic=()):
+def build_model(io_elem, C, H, R, prologue, attrs, weights=None, dynamic=(), include_streams_out=True):
     """Graph with float32 inputs/outputs; Casts move the activations to the type under test.
 
     With `weights`, the weights not named in `dynamic` are initializers of the type under test."""
@@ -125,7 +125,7 @@ def build_model(io_elem, C, H, R, prologue, attrs, weights=None, dynamic=()):
     if prologue:
         node_inputs += ["prev_block_output_t", "prev_post_gate_t"]
         graph_inputs += [("prev_block_output", ["rows", H]), ("prev_post_gate", ["rows", C])]
-    outputs = ["pre_output", "post_gate", "streams_out"]
+    outputs = ["pre_output", "post_gate", "streams_out"] if include_streams_out else ["pre_output", "post_gate"]
 
     nodes = [helper.make_node("Cast", [n], [n + "_t"], to=io_elem, name=n + "/cast") for n, _ in graph_inputs]
     node_inputs[0] = "streams_t"
@@ -140,15 +140,17 @@ def build_model(io_elem, C, H, R, prologue, attrs, weights=None, dynamic=()):
         )
     )
     nodes += [helper.make_node("Cast", [n + "_t"], [n], to=F, name=n + "/castback") for n in outputs]
+    graph_outputs = [
+        helper.make_tensor_value_info("pre_output", F, ["rows", H]),
+        helper.make_tensor_value_info("post_gate", F, ["rows", C]),
+    ]
+    if include_streams_out:
+        graph_outputs.append(helper.make_tensor_value_info("streams_out", F, ["rows", K]))
     graph = helper.make_graph(
         nodes,
         "hc_low_rank_mix",
         [helper.make_tensor_value_info(n, F, shape) for n, shape in graph_inputs],
-        [
-            helper.make_tensor_value_info("pre_output", F, ["rows", H]),
-            helper.make_tensor_value_info("post_gate", F, ["rows", C]),
-            helper.make_tensor_value_info("streams_out", F, ["rows", K]),
-        ],
+        graph_outputs,
         initializer=initializers,
     )
     model = helper.make_model(
@@ -582,6 +584,93 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
         model = build_model(HALF_TYPES[0], C, H, R, True, ATTRS, weights=weights)
         with self.assertRaisesRegex(Exception, "ep.cuda.hyper_connection_hc8"):
             ort.InferenceSession(model.SerializeToString(), so, providers=["CUDAExecutionProvider"])
+
+    def test_hc8_decode_rank256(self):
+        """Rows = 8, C = 4, H = 2048, R = 256 decode: covers SM 8.x split hc8 kernels and FP16/BF16 fused variants.
+
+        Checks both packed hc8 (down + up fused, and single-weight dynamic fallback) and unpacked fused decode across
+        prologue modes and optional streams_out presence.
+        """
+        C, H, R = 4, 2048, 256
+        rows = 8
+        weight_names = ("norm_scale", "down_weight", "up_weight", "inject_weight")
+        for io_elem in HALF_TYPES:
+            dtype = DTYPES[io_elem]
+            rtol, atol = tolerances(io_elem)
+            weights = make_inputs(dtype, 1, C, H, R, False, seed=17)
+            weights = {k: weights[k] for k in weight_names}
+            for prologue in (False, True):
+                inputs = {**make_inputs(dtype, rows, C, H, R, prologue, seed=31 + int(prologue)), **weights}
+                for include_streams_out in (True, False):
+                    for dynamic in ((), ("down_weight",), ("up_weight",)):
+                        if dynamic and not include_streams_out:
+                            continue
+                        with self.subTest(
+                            io_elem=io_elem,
+                            prologue=prologue,
+                            include_streams_out=include_streams_out,
+                            dynamic=dynamic,
+                        ):
+                            model = build_model(
+                                io_elem,
+                                C,
+                                H,
+                                R,
+                                prologue,
+                                ATTRS,
+                                weights=weights,
+                                dynamic=dynamic,
+                                include_streams_out=include_streams_out,
+                            ).SerializeToString()
+                            so_hc8 = ort.SessionOptions()
+                            so_hc8.log_severity_level = 3
+                            so_hc8.add_session_config_entry("ep.cuda.hyper_connection_hc8", "1")
+                            hc8_sess = ort.InferenceSession(model, so_hc8, providers=["CUDAExecutionProvider"])
+                            feeds = {k: v.numpy() for k, v in inputs.items() if k not in weight_names or k in dynamic}
+                            outputs = hc8_sess.run(None, feeds)
+
+                            fused = not dynamic
+
+                            def _ref_for(
+                                round_weights,
+                                inputs=inputs,
+                                dynamic=dynamic,
+                                weights=weights,
+                                dtype=dtype,
+                                include_streams_out=include_streams_out,
+                            ):
+                                ref_in = dict(inputs)
+                                for name in ("down_weight", "up_weight"):
+                                    if name not in dynamic:
+                                        value = hc8_dequantized(weights[name])
+                                        ref_in[name] = value.to(dtype).float() if round_weights else value
+                                exp = reference(ref_in, dtype, C, H, ATTRS)
+                                return exp if include_streams_out else exp[:2]
+
+                            if fused and io_elem == TP.BFLOAT16:
+                                exp_rounded = _ref_for(True)
+                                exp_fp32 = _ref_for(False)
+                                for actual, ref_r, ref_f in zip(outputs, exp_rounded, exp_fp32, strict=True):
+                                    if not np.allclose(actual, ref_r.numpy(), rtol=rtol, atol=atol):
+                                        np.testing.assert_allclose(actual, ref_f.numpy(), rtol=rtol, atol=atol)
+                            else:
+                                for actual, expected in zip(outputs, _ref_for(not fused), strict=True):
+                                    np.testing.assert_allclose(actual, expected.numpy(), rtol=rtol, atol=atol)
+
+                            # Repeat run must be bit-identical (deterministic reduction order).
+                            for first, second in zip(outputs, hc8_sess.run(None, feeds), strict=True):
+                                np.testing.assert_array_equal(first, second)
+
+                            if not dynamic:
+                                so_plain = ort.SessionOptions()
+                                so_plain.log_severity_level = 3
+                                plain_sess = ort.InferenceSession(model, so_plain, providers=["CUDAExecutionProvider"])
+                                plain_out = plain_sess.run(None, feeds)
+                                exp_plain = reference(inputs, dtype, C, H, ATTRS)
+                                exp_plain = exp_plain if include_streams_out else exp_plain[:2]
+                                for actual, expected in zip(plain_out, exp_plain, strict=True):
+                                    np.testing.assert_allclose(actual, expected.numpy(), rtol=rtol, atol=atol)
+                                self.assertFalse(np.array_equal(outputs[0], plain_out[0]))
 
     def test_hc8_fused_up_prefill(self):
         """ep.cuda.hyper_connection_hc8_fused_up opts prefill rows (>= 64) into the fused hc8 up kernel.

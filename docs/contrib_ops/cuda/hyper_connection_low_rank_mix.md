@@ -27,6 +27,39 @@ accumulation semantics are identical for both.
   8-byte aligned `inject_weight`, otherwise a one-row kernel tiled over groups of
   eight branches (so `num_branches > 8` is supported).
 
+## Opt-in HC8 decode
+
+With `ep.cuda.hyper_connection_hc8=1`, eligible constant down and up weights are
+packed in INT8 with one FP16 scale per 32 rows. For `rows = 8`, `num_branches = 4`,
+BF16, and `(hidden, rank)` of `(2560, 320)` or `(2048, 256)`:
+
+* **SM 9.0+ (Hopper / Blackwell)**: uses the cluster-fused `HcDownHc8Tc8Kernel` +
+  `HcUpPreHc8Tc8Kernel` pair when the device and loaded image support 8-CTA clusters
+  (otherwise falls back to the non-cluster `Tc8Hc8` pair, or when
+  `ORT_HC8_NONCLUSTER=1`).
+* **SM 8.x (Ampere / Ada), `rows = 8, num_branches = 4, hidden = 2048, rank = 256`**:
+  SM 8.x has no thread block clusters, and the non-cluster `Tc8Hc8` kernels are
+  bottlenecked by per-SM L2 traffic (every down block reads an entire branch of
+  `streams` and `prev_block_output` to normalize half of it, and every up block
+  re-reads all K-slice partial sums). Instead, SM 8.x dispatches a three-kernel
+  split hc8 path (requiring 4-byte aligned `pre_output`):
+  1. `HcDownSplitKernel` (`grid = (9, 16)`): each block reads only one quarter of a
+     branch (512 features, 16 slices across 4 branches), writes `streams_out` when the
+     prologue is present, and emits unnormalized FP32 partial sums and per-slice
+     squared sums (`sum_sq`).
+  2. `HcReduceSplitKernel` (`grid = 17, block = 32`): sums the 4 pieces per branch,
+     computes `inv_rms`, scales each branch's partial sum by `inv_rms`, writes
+     `post_gate` and `inv_rms`, and writes the BF16 ScaledSiLU-activated `[8, 256]`
+     input once.
+  3. `HcUpSplitKernel` (`grid = 128, block = 256`): loads the compact `[8, 256]`
+     activated input, runs the `m16n8k16` Tensor-Core up projection (16 features per
+     block), and completes the sigmoid + PreMix epilogue.
+
+  Scratch size is `34,464` floats (~135 KiB) for `partial[8][16][260]`,
+  `sum_sq[8][16]`, `activated[8][256]` (BF16), and `inv_rms[8][4]`. On RTX 4090
+  (SM 8.9) with cold weights, this lowers per-node latency from `14.2 µs` to
+  `11.9 µs` (81 nodes per decode step in Qwen4-35B-A3B).
+
 ## Opt-in HC8 prefill
 
 With `ep.cuda.hyper_connection_hc8=1`, eligible constant down and up weights are

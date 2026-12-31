@@ -308,7 +308,7 @@ std::vector<float> QuantizeHc8AlongRows(const std::vector<float>& src, int64_t r
 // the hc8-rounded weights.
 class Hc8Tester : public OpTester {
  public:
-  Hc8Tester(int64_t rows, int64_t H, int64_t R, bool prologue, unsigned seed);
+  Hc8Tester(int64_t rows, int64_t H, int64_t R, bool prologue, unsigned seed, bool request_streams_out = true);
 
   // Checks the outputs.
   void Run() {
@@ -339,7 +339,7 @@ class Hc8Tester : public OpTester {
   SessionOptions options_;
 };
 
-Hc8Tester::Hc8Tester(int64_t rows, int64_t H, int64_t R, bool prologue, unsigned seed)
+Hc8Tester::Hc8Tester(int64_t rows, int64_t H, int64_t R, bool prologue, unsigned seed, bool request_streams_out)
     : OpTester("HyperConnectionLowRankMix", 1, kMSDomain) {
   constexpr int64_t C = 4;
   const int64_t K = C * H;
@@ -370,15 +370,19 @@ Hc8Tester::Hc8Tester(int64_t rows, int64_t H, int64_t R, bool prologue, unsigned
   }
   AddOutput<BFloat16>("pre_output", {rows, H}, ToTensorType<BFloat16>(e.pre));
   AddOutput<BFloat16>("post_gate", {rows, C}, ToTensorType<BFloat16>(e.gate));
-  AddOutput<BFloat16>("streams_out", {rows, K}, ToTensorType<BFloat16>(e.streams));
+  if (request_streams_out) {
+    AddOutput<BFloat16>("streams_out", {rows, K}, ToTensorType<BFloat16>(e.streams));
+  } else {
+    AddOptionalOutputEdge<BFloat16>();
+  }
   SetOutputTolerance(kBf16Tol, kBf16Tol);
 
   ORT_THROW_IF_ERROR(options_.config_options.AddConfigEntry("ep.cuda.hyper_connection_hc8", "1"));
 }
 
-void RunHc8Problem(int64_t rows, int64_t H, int64_t R, bool prologue, unsigned seed) {
+void RunHc8Problem(int64_t rows, int64_t H, int64_t R, bool prologue, unsigned seed, bool request_streams_out = true) {
   if (!DefaultCudaExecutionProvider()) GTEST_SKIP() << "HyperConnectionLowRankMix is only implemented for CUDA";
-  Hc8Tester(rows, H, R, prologue, seed).Run();
+  Hc8Tester(rows, H, R, prologue, seed, request_streams_out).Run();
 }
 
 constexpr std::pair<int64_t, int64_t> kHc8DecodeShapes[] = {{2560, 320}, {2048, 256}};  // hidden size, rank
@@ -403,7 +407,9 @@ TEST(HyperConnectionLowRankMixTest, FusedBFloat16Hc8DecodeRank256) {
     GTEST_SKIP() << "BFloat16 requires CUDA compute capability 8.0 or higher";
   }
   for (bool prologue : {false, true}) {
-    RunHc8Problem(8, 2048, 256, prologue, prologue ? 79u : 73u);
+    for (bool request_streams_out : {true, false}) {
+      RunHc8Problem(8, 2048, 256, prologue, prologue ? 79u : 73u, request_streams_out);
+    }
   }
 }
 
