@@ -197,12 +197,16 @@ DEFINE_4BIT_UNPACK_TENSOR_WITH_RAW_DATA_IMPL(Float4E2M1x2, CalcNumFloat4Pairs)
 #endif
 
 // Read external data for tensor in unint8_t* form and return Status::OK() if the data is read successfully.
-// Uses the tensor_proto_dir to construct the full path for external data. If tensor_proto_dir == nullptr
+// Uses the tensor_proto_dir to construct the full path for external data. If tensor_proto_dir is empty
 // then uses the current directory instead.
+// The external data location must resolve to a file under the model directory. When model_path is provided it is
+// used for validation (allowing symlinked model layouts), otherwise the location is validated against
+// tensor_proto_dir.
 // This function does not unpack string_data of an initializer tensor
 Status ReadExternalDataForTensor(const ONNX_NAMESPACE::TensorProto& tensor_proto,
                                  const std::filesystem::path& tensor_proto_dir,
-                                 std::vector<uint8_t>& unpacked_tensor) {
+                                 std::vector<uint8_t>& unpacked_tensor,
+                                 const std::filesystem::path* model_path = nullptr) {
   ORT_RETURN_IF(utils::HasString(tensor_proto), "This function does not support string data");
   PathString external_file_path;
   onnxruntime::FileOffsetType file_offset;
@@ -227,6 +231,14 @@ Status ReadExternalDataForTensor(const ONNX_NAMESPACE::TensorProto& tensor_proto
     auto dst_span = gsl::make_span(reinterpret_cast<unsigned char*>(unpacked_tensor.data()), tensor_byte_size);
 
     return onnxruntime::utils::ReadLittleEndian(element_size, src_span, dst_span);
+  }
+
+  {
+    std::unique_ptr<onnxruntime::ExternalDataInfo> external_data_info;
+    ORT_RETURN_IF_ERROR(onnxruntime::ExternalDataInfo::Create(tensor_proto.external_data(), external_data_info));
+    const auto& location = external_data_info->GetRelPath();
+    ORT_RETURN_IF_ERROR(model_path != nullptr ? utils::ValidateExternalDataPath(*model_path, location)
+                                              : utils::ValidateExternalDataPathFromDir(tensor_proto_dir, location));
   }
 
   // Validate that the external file is large enough before allocating.
@@ -367,14 +379,16 @@ Status TensorProtoWithExternalDataToTensorProto(
     // ReadExternalDataForTensor expects a directory. Preserve existing behavior for callers that
     // already pass a directory, and only use parent_path() when model_path is a confirmed file.
     std::filesystem::path external_data_path = model_path;
+    const std::filesystem::path* model_file_path = nullptr;
     std::error_code ec;
     if (std::filesystem::is_regular_file(model_path, ec)) {
       external_data_path = model_path.parent_path();
+      model_file_path = &model_path;
     } else if (ec) {
       ec.clear();
     }
 
-    ORT_RETURN_IF_ERROR(ReadExternalDataForTensor(ten_proto, external_data_path, unpacked_data));
+    ORT_RETURN_IF_ERROR(ReadExternalDataForTensor(ten_proto, external_data_path, unpacked_data, model_file_path));
     // Set the raw data in the new tensor
     onnxruntime::utils::SetRawDataInTensorProto(result, unpacked_data.data(), unpacked_data.size());
   }
@@ -1071,12 +1085,12 @@ static void NormalizeBoolBytes(uint8_t* bool_bytes, size_t num_elements) {
 #if !defined(ORT_MINIMAL_BUILD)
 
 static Status UnpackTensorWithExternalDataImpl(const ONNX_NAMESPACE::TensorProto& tensor,
-                                               const std::filesystem::path& tensor_proto_dir,
+                                               const std::filesystem::path& model_path,
                                                size_t expected_num_elements, size_t element_size,
                                                /*out*/ unsigned char* p_data) {
   ORT_RETURN_IF(nullptr == p_data, "nullptr == p_data");
   std::vector<uint8_t> unpacked_tensor;
-  ORT_RETURN_IF_ERROR(ReadExternalDataForTensor(tensor, tensor_proto_dir, unpacked_tensor));
+  ORT_RETURN_IF_ERROR(ReadExternalDataForTensor(tensor, model_path.parent_path(), unpacked_tensor, &model_path));
 
   ORT_RETURN_IF_NOT(expected_num_elements * element_size == unpacked_tensor.size(), "Unexpected amount of data");
   // ReadExternalDataForTensor returns data in native endian, no need to byteswap here
@@ -1087,11 +1101,11 @@ static Status UnpackTensorWithExternalDataImpl(const ONNX_NAMESPACE::TensorProto
 
 template <typename T>
 Status UnpackTensorWithExternalData(const ONNX_NAMESPACE::TensorProto& tensor,
-                                    const std::filesystem::path& tensor_proto_dir, size_t expected_num_elements,
+                                    const std::filesystem::path& model_path, size_t expected_num_elements,
                                     /*out*/ T* p_data) {
   static_assert(std::is_trivially_copyable<T>::value, "T must be trivially copyable");
 
-  return UnpackTensorWithExternalDataImpl(tensor, tensor_proto_dir, expected_num_elements, sizeof(T),
+  return UnpackTensorWithExternalDataImpl(tensor, model_path, expected_num_elements, sizeof(T),
                                           reinterpret_cast<unsigned char*>(p_data));
 }
 
@@ -1100,9 +1114,9 @@ Status UnpackTensorWithExternalData(const ONNX_NAMESPACE::TensorProto& tensor,
 // normalize them (see NormalizeBoolBytes).
 template <>
 Status UnpackTensorWithExternalData(const ONNX_NAMESPACE::TensorProto& tensor,
-                                    const std::filesystem::path& tensor_proto_dir, size_t expected_num_elements,
+                                    const std::filesystem::path& model_path, size_t expected_num_elements,
                                     /*out*/ bool* p_data) {
-  ORT_RETURN_IF_ERROR(UnpackTensorWithExternalDataImpl(tensor, tensor_proto_dir, expected_num_elements, sizeof(bool),
+  ORT_RETURN_IF_ERROR(UnpackTensorWithExternalDataImpl(tensor, model_path, expected_num_elements, sizeof(bool),
                                                        reinterpret_cast<unsigned char*>(p_data)));
   NormalizeBoolBytes(reinterpret_cast<uint8_t*>(p_data), expected_num_elements);
   return Status::OK();
@@ -1111,13 +1125,13 @@ Status UnpackTensorWithExternalData(const ONNX_NAMESPACE::TensorProto& tensor,
 #define DEFINE_4BIT_UNPACK_TENSOR_WITH_EXT_DATA_IMPL(FOUR_BIT_TYPE, CalcPairFun)                                    \
   template <>                                                                                                       \
   Status UnpackTensorWithExternalData<FOUR_BIT_TYPE>(const ONNX_NAMESPACE::TensorProto& tensor,                     \
-                                                     const std::filesystem::path& tensor_proto_dir,                 \
+                                                     const std::filesystem::path& model_path,                       \
                                                      size_t expected_num_elements, /*out*/ FOUR_BIT_TYPE* p_data) { \
     static_assert(std::is_trivially_copyable<FOUR_BIT_TYPE>::value, "T must be trivially copyable");                \
                                                                                                                     \
     ORT_RETURN_IF(nullptr == p_data, "nullptr == p_data");                                                          \
     std::vector<uint8_t> unpacked_tensor;                                                                           \
-    ORT_RETURN_IF_ERROR(ReadExternalDataForTensor(tensor, tensor_proto_dir, unpacked_tensor));                      \
+    ORT_RETURN_IF_ERROR(ReadExternalDataForTensor(tensor, model_path.parent_path(), unpacked_tensor, &model_path)); \
                                                                                                                     \
     size_t num_packed_pairs = FOUR_BIT_TYPE::CalcPairFun(expected_num_elements);                                    \
     ORT_RETURN_IF_NOT(num_packed_pairs == unpacked_tensor.size(), "Unexpected number of packed int4 pairs");        \
@@ -1172,7 +1186,7 @@ INSTANTIATE_UNPACK_EXTERNAL_TENSOR(Float8E8M0)
 
 template <>
 Status UnpackTensorWithExternalData(const ONNX_NAMESPACE::TensorProto& /*tensor*/,
-                                    const std::filesystem::path& /*tensor_proto_dir*/, size_t /*expected_num_elements*/,
+                                    const std::filesystem::path& /*model_path*/, size_t /*expected_num_elements*/,
                                     /*out*/ std::string* /*p_data*/) {
   return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "External data type cannot be STRING.");
 }
@@ -1644,8 +1658,7 @@ Status UnpackTensor(const ONNX_NAMESPACE::TensorProto& tensor, const std::filesy
                     /*out*/ T* p_data, size_t expected_num_elements) {
 #if !defined(ORT_MINIMAL_BUILD)
   if (HasExternalData(tensor)) {
-    return UnpackTensorWithExternalData(tensor, model_path.parent_path(),
-                                        expected_num_elements, p_data);
+    return UnpackTensorWithExternalData(tensor, model_path, expected_num_elements, p_data);
   }
 #else
   ORT_UNUSED_PARAMETER(model_path);
@@ -3593,7 +3606,8 @@ Status UnpackInitializerData(const onnx::TensorProto& initializer,
     ORT_RETURN_IF_ERROR(ReadExternalDataForTensor(
         initializer,
         model_path.parent_path(),
-        unpacked_tensor));
+        unpacked_tensor,
+        &model_path));
     return Status::OK();
   }
 
