@@ -2217,6 +2217,8 @@ TEST(MoETest, QMoETest_CUDA_SharedExpertRejectsInvalidShapes) {
 
 // INT4 block-wise (group 32) QMoE with shared expert at decode rows (rows * k >= 33): exercises the INT4 fused
 // shared-expert decode path on SM90+ as well as its opt-out via ORT_QMOE_INT4_FUSED_DECODE=0.
+// BFloat16 INT4 MoE runners are excluded from ORT_QUICK_BUILD.
+#if !defined(ORT_QUICK_BUILD)
 TEST(MoETest, QMoETest_CUDA_SharedExpertInt4Decode) {
   if (!HasCudaEnvironment(800)) {
     GTEST_SKIP() << "CUDA device with compute capability 8.0 or newer is required.";
@@ -2292,6 +2294,7 @@ TEST(MoETest, QMoETest_CUDA_SharedExpertInt4Decode) {
     test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
   }
 }
+#endif  // !defined(ORT_QUICK_BUILD)
 #endif
 
 // CPU-specific QMoE tests
