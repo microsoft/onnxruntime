@@ -1336,6 +1336,7 @@
       "add_int32.jsonc",
       "add_zero-sized.jsonc",
       //"and.jsonc",
+      "argminmax.jsonc",
       "asin.jsonc",
       "attention.jsonc",
       "batch-norm.jsonc",
