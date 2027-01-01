@@ -894,7 +894,11 @@ TEST(MatMulBlockQuantizedFp4WeightOpTest, DecodeLargeScales) {
       } else {
         test.AddOutput<BFloat16>("Y", {m, n}, FloatsToBFloat16s(expected));
       }
-      test.SetOutputTolerance(1e-5f, 1.0f / 128);
+      // The outputs reach hundreds, and the order in which the float sums run depends on the tiles of the device: an output that
+      // cancels to near zero can differ by far more than 1e-5. Bound the absolute error relative to the size of the outputs.
+      double square_sum = 0.0;
+      for (const double y : product) square_sum += y * y;
+      test.SetOutputTolerance(static_cast<float>(std::sqrt(square_sum / product.size()) / 65536), 1.0f / 128);
 
       std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
       execution_providers.push_back(DefaultCudaExecutionProvider());
