@@ -12,7 +12,7 @@ from onnxruntime.quantization.calibrate import CalibrationDataReader, Calibratio
 
 class OnnxModelCalibrationDataReader(CalibrationDataReader):
     def __init__(self, model_path):
-        self.model_dir = os.path.dirname(model_path)
+        self.model_dir = os.path.dirname(model_path) or "."
         data_dirs = [
             os.path.join(self.model_dir, a) for a in os.listdir(self.model_dir) if a.startswith("test_data_set_")
         ]
@@ -205,7 +205,7 @@ def main():
     }
     activation_type = arg2quant_type[args.activation_type]
     weight_type = arg2quant_type[args.weight_type]
-    qdq_op_type_per_channel_support_to_axis = dict(args.op_per_channel_axis)
+    qdq_op_type_per_channel_support_to_axis = {op_type: int(axis) for op_type, axis in args.op_per_channel_axis}
     extra_options = {
         "EnableSubgraph": args.enable_subgraph,
         "ForceQuantizeNoInputCheck": args.force_quantize_no_input_check,
