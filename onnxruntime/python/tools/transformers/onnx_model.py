@@ -949,18 +949,6 @@ class OnnxModel:
                     subgraph_nodes_inputs.update(child_node.input)
         return subgraph_nodes_inputs
 
-    def _get_subgraph_nodes_and_inputs(self, ops_with_graph_attrs):
-        """
-        Get input names to all nodes in all subgraphs where subgraphs are
-        graph attributes of a node in the main graph
-        """
-        subgraph_nodes = list(filter(lambda node: node.op_type in ops_with_graph_attrs, self.model.graph.node))
-        subgraph_nodes_inputs = set()
-        for parent_node in subgraph_nodes:
-            subgraph_inputs_of_parent_node = self._get_subgraph_inputs_of_node(parent_node)
-            subgraph_nodes_inputs.update(subgraph_inputs_of_parent_node)
-        return subgraph_nodes, subgraph_nodes_inputs
-
     def prune_graph(self, outputs=None, allow_remove_graph_inputs=True):
         """
         Prune graph to keep only required outputs. It removes unnecessary nodes that are not linked
@@ -973,7 +961,7 @@ class OnnxModel:
             allow_remove_graph_inputs (bool): allow remove graph inputs.
         """
 
-        keep_outputs = [output.name for output in self.model.graph.output] if outputs is None else list(outputs)
+        keep_outputs = [output.name for output in self.model.graph.output] if outputs is None else outputs
 
         # Only nodes of the main graph are pruned. An If node may share its output names with nodes in its branches.
         output_name_to_node = self.output_name_to_node(exclude_subgraphs=True)
@@ -983,26 +971,10 @@ class OnnxModel:
                 return node.output[0]
             return next(iter([o for o in node.output if o]), None)
 
-        if len(self.graphs()) > 1:
-            # Get input names for all nodes in all subgraphs
-            subgraph_nodes, subgraph_nodes_inputs = self._get_subgraph_nodes_and_inputs(
-                ops_with_graph_attrs={"Loop", "Scan", "If"}
-            )
-            if len(subgraph_nodes) == 0:
-                # TODO: support other ops such as `BeamSearch` that have subgraphs as op attributes
-                logger.debug("Skip prune_graph since graph has subgraph")
-                return
-
-            # For graphs with subgraphs, add parent graph outputs read by a subgraph to list of outputs to keep
-            for node in self.model.graph.node:
-                # TODO: This keeps the outputs read by the subgraphs of every Loop/Scan/If node, even if
-                # that node is pruned.
-
-                # Check if node output is an input of a subgraph node. It may also be an input to a node in the main
-                # graph, but that node could be pruned.
-                for output in node.output:
-                    if output in subgraph_nodes_inputs:
-                        keep_outputs += [output]
+        if len(self.graphs()) > 1 and not any(node.op_type in {"Loop", "Scan", "If"} for node in self.model.graph.node):
+            # TODO: support other ops such as `BeamSearch` that have subgraphs as op attributes
+            logger.debug("Skip prune_graph since graph has subgraph")
+            return
 
         # Keep track of nodes to keep. The key is first output of node, and the value is the node.
         output_to_node = {}
@@ -1017,7 +989,9 @@ class OnnxModel:
             first_output = get_first_output(node)
             if first_output and (first_output not in output_to_node):
                 output_to_node[first_output] = node
-                for name in node.input:
+                # Subgraphs can also read tensors of the main graph. Only follow those of nodes that are kept, so that
+                # a pruned node does not keep anything alive.
+                for name in itertools.chain(node.input, self._get_subgraph_inputs_of_node(node)):
                     if len(name) > 0 and (name in output_name_to_node) and (name not in output_to_node):
                         dq.appendleft(output_name_to_node[name])
 

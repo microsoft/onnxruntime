@@ -139,6 +139,53 @@ class TestModelOptimization(unittest.TestCase):
                 self.assertEqual([o.name for o in model.model.graph.output], outputs or ["y", "hidden"])
                 checker.check_model(model.model)
 
+    def test_prune_graph_removes_unused_if(self):
+        # The branches read a tensor of their own, which may have the same name as the output of If.
+        for local_name in ("hidden", "logits"):
+            with self.subTest(local_name=local_name):
+
+                def make_branch(name, op_type, local_name=local_name):
+                    return helper.make_graph(
+                        [
+                            helper.make_node(op_type, ["y_abs"], [local_name]),
+                            helper.make_node("Abs", [local_name], ["result"]),
+                        ],
+                        name,
+                        [],
+                        [helper.make_tensor_value_info("result", TensorProto.FLOAT, ["batch", 4])],
+                    )
+
+                graph = helper.make_graph(
+                    [
+                        helper.make_node("Identity", ["x"], ["keep"]),
+                        helper.make_node("Abs", ["y"], ["y_abs"]),
+                        helper.make_node(
+                            "If",
+                            ["cond"],
+                            ["logits"],
+                            then_branch=make_branch("then", "Relu"),
+                            else_branch=make_branch("else", "Neg"),
+                        ),
+                    ],
+                    "graph",
+                    [
+                        helper.make_tensor_value_info("x", TensorProto.FLOAT, ["batch", 4]),
+                        helper.make_tensor_value_info("y", TensorProto.FLOAT, ["batch", 4]),
+                        helper.make_tensor_value_info("cond", TensorProto.BOOL, []),
+                    ],
+                    [
+                        helper.make_tensor_value_info("keep", TensorProto.FLOAT, ["batch", 4]),
+                        helper.make_tensor_value_info("logits", TensorProto.FLOAT, ["batch", 4]),
+                    ],
+                )
+                model = OnnxModel(helper.make_model(graph))
+
+                model.prune_graph(["keep"])
+
+                self.assertEqual([node.op_type for node in model.model.graph.node], ["Identity"])
+                self.assertEqual([i.name for i in model.model.graph.input], ["x"])
+                checker.check_model(model.model)
+
     def test_gpt2_past(self):
         for enable_skip_layer_norm_fusion in [False, True]:
             input_path = _get_test_model_path("gpt2_past")
