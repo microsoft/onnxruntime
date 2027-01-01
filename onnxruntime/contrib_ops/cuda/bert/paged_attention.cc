@@ -1412,8 +1412,8 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
     // causality flag directly.
     // A prompt that the INT8 kernel serves, which shares the query fold and the epilogue of the GQA decode path.
     const bool gqa_prefill =
-        int8_prefill_ && kIsInt8Cache && gqa_shape_eligible && !use_cudnn_paged && !kv_append_only &&
-        parameters.is_causal && has_metadata_bounds && max_query_len_bound > 1 &&
+        int8_prefill_ && !disable_paged_decode_ && kIsInt8Cache && gqa_shape_eligible && !use_cudnn_paged &&
+        !kv_append_only && parameters.is_causal && has_metadata_bounds && max_query_len_bound > 1 &&
         PagedGqaPrefillSupported(parameters.batch_size, parameters.token_count, parameters.num_heads,
                                  parameters.kv_num_heads, parameters.head_size, parameters.block_size,
                                  device_prop.major * 10 + device_prop.minor);

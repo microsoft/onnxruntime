@@ -1387,8 +1387,10 @@ The INT8 tensor cores of an RTX 5090 multiply at four times the rate of the BF16
 `ep.cuda.paged_attention_int8_prefill` = `1`, `paged_gqa_prefill.cu` runs causal prompts of one sequence
 on them, straight from the paged cache: at least 65 tokens, BF16 queries, an INT8 cache with
 per-channel scales, 16 query heads of 128 channels per KV head, block size a multiple of 128, no tree,
-softcap or attention sink (sliding window and sigmoid `output_gate` are supported), SM 12.0. Dispatch
-telemetry reports `GqaMma=int8-prefill`.
+softcap or attention sink (sliding window and sigmoid `output_gate` are supported), SM 12.0 or 12.1,
+with a kernel image compiled for SM 8.0 or newer. The decoder-attention backend must be enabled
+(`ORT_DISABLE_DECODER_ATTENTION` and `sdpa_kernel` can disable it). Dispatch telemetry reports
+`GqaMma=int8-prefill`.
 
 - A block serves four consecutive tokens and one KV head, a warp the 16 query heads of a token. All
   warps read the same keys and values, which arrive in shared memory while the 128 keys before them
@@ -1397,10 +1399,10 @@ telemetry reports `GqaMma=int8-prefill`.
   scale of K is folded into Q, and that of V is applied to the result.
 - The probabilities of 128 keys are rounded to 8 bits relative to their maximum, and a row is
   normalized by the sum of the rounded ones. The maximum, the sums and the result are kept in FP32
-  between units. A unit in which no row has a probability above 2^-24 of its maximum is skipped.
+  between units. A unit is skipped only when its weight is zero for every row of the warp.
 
-4096 tokens of one global layer over 64K keys: 10.2 ms (210 T multiply-adds per second). Prompts of
-Muse Glimmer 1.5 30B with the option off and on:
+Original RTX 5090 measurements: 4096 tokens of one global layer over 64K keys took 10.2 ms
+(210 T multiply-adds per second). Prompts of Muse Glimmer 1.5 30B with the option off and on:
 
 | Package | 32K tokens | 100K tokens |
 |---|---:|---:|
@@ -1410,8 +1412,8 @@ Muse Glimmer 1.5 30B with the option off and on:
 KL divergence from the BF16 model on 316K tokens: 0.0495 -> 0.0497 for replies after such a prompt,
 0.0767 -> 0.0768 when the replies themselves are fed as a prompt. The option is off by default because
 the result is not that of the BF16 kernels. `PagedAttention.Cuda_GqaInt8Prefill` compares it with an
-FP32 reference, and `PagedAttention.Cuda_GqaInt8PrefillGuardsAndOption` checks option validation,
-default-off dispatch, and fallback guards.
+FP32 reference. `PagedAttention.Cuda_GqaInt8PrefillDispatch` checks option precedence and fallback
+guards; `PagedAttention.Cuda_GqaInt8PrefillInvalidOption` checks option validation.
 
 ## 9. Feature: Sliding Window Attention
 

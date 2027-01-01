@@ -702,7 +702,7 @@ static const char* const kOrtSessionOptionsCudaPagedAttentionEnableXqaNativeKv =
     "ep.cuda.paged_attention_enable_xqa_native_kv";
 
 /// "1" lets causal PagedAttention nodes with an INT8 cache, per-channel scales and 16 query heads of 128 channels per KV
-/// head run prompts of one sequence on the integer tensor cores of SM 12.0, with INT8 queries and 8-bit probabilities.
+/// head run prompts of one sequence on the integer tensor cores of SM 12.0/12.1, with INT8 queries and 8-bit probabilities.
 /// Decoding and the verification of drafts keep their precision. Default "0". Overrides ORT_PAGED_ATTENTION_INT8_PREFILL.
 /// Resolved at kernel creation; accepts only "0" or "1", and invalid values fail session initialization.
 static const char* const kOrtSessionOptionsCudaPagedAttentionInt8Prefill = "ep.cuda.paged_attention_int8_prefill";

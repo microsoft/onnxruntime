@@ -123,6 +123,10 @@ __global__ void __launch_bounds__(kThreads, 2) PagedGqaPrefillKernel(const Paged
   // g + 8, and K step kt of a product takes 32 t + 8 kt + {0 .. 7} from each lane.
   uint32_t qc[4][4];
   float q_scale[2];
+  int scale_exp = 0, mult_exp = 0;
+  const float scale_mantissa = frexpf(p.scale, &scale_exp);
+  const float mult_mantissa = frexpf(p.qk_scale_mult != nullptr ? *p.qk_scale_mult : 1.0f, &mult_exp);
+  const float log2_scale_mantissa = scale_mantissa * mult_mantissa * (kLog2E / 127.0f);
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
     const int64_t row = static_cast<int64_t>(range.token) * p.num_heads + hk * kRows + g + 8 * r;
@@ -141,16 +145,20 @@ __global__ void __launch_bounds__(kThreads, 2) PagedGqaPrefillKernel(const Paged
 #pragma unroll
     for (int i = 0; i < 32; ++i) amax = fmaxf(amax, fabsf(qf[i]));
     amax = RowMax(amax);
-    const float to_code = amax > 0.0f ? 127.0f / amax : 0.0f;
-    q_scale[r] = amax * (1.0f / 127.0f) * p.scale * (p.qk_scale_mult != nullptr ? *p.qk_scale_mult : 1.0f) * kLog2E;
+    // Keep the reciprocal bounded even when the K-scale fold leaves Q near the BF16 underflow limit.
+    const int query_exp = amax > 0.0f && isfinite(amax) ? max(-126, min(126, ilogbf(amax) + 1)) : 0;
+    const float normalize = ldexpf(1.0f, -query_exp);
+    const float query_mantissa = amax * normalize;
+    const float to_code = query_mantissa > 0.0f ? 127.0f / query_mantissa : 0.0f;
+    q_scale[r] = ldexpf(query_mantissa * log2_scale_mantissa, query_exp + scale_exp + mult_exp);
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
       const float* x = qf + 4 * i;
-      qc[i >> 1][2 * (i & 1) + r] = PackLowBytes(x[0] * to_code + kFloatBase, x[1] * to_code + kFloatBase,
-                                                 x[2] * to_code + kFloatBase, x[3] * to_code + kFloatBase);
+      qc[i >> 1][2 * (i & 1) + r] = PackLowBytes(
+          (x[0] * normalize) * to_code + kFloatBase, (x[1] * normalize) * to_code + kFloatBase,
+          (x[2] * normalize) * to_code + kFloatBase, (x[3] * normalize) * to_code + kFloatBase);
     }
   }
-  const float s_offset[2] = {-kFloatBase * q_scale[0], -kFloatBase * q_scale[1]};
 
   float m[2] = {-INFINITY, -INFINITY};  // the maximum that l and o are relative to, in the log2 domain
   float l[2] = {0.0f, 0.0f};
@@ -170,7 +178,7 @@ __global__ void __launch_bounds__(kThreads, 2) PagedGqaPrefillKernel(const Paged
     const uint8_t* v = values[unit & 1];
     const int key0 = unit * kUnitKeys;
 
-    // s = q_scale * (Q K), as a float times q_scale plus s_offset.
+    // Remove the accumulator bias before scaling so the bias cannot overflow for large K scales.
     float s[16][4];
 #pragma unroll
     for (int nt = 0; nt < 16; ++nt) {
@@ -183,7 +191,7 @@ __global__ void __launch_bounds__(kThreads, 2) PagedGqaPrefillKernel(const Paged
       MmaInt8<false>(d, qc[2][0], qc[2][1], qc[2][2], qc[2][3], k1.x, k1.y);
       MmaInt8<false>(d, qc[3][0], qc[3][1], qc[3][2], qc[3][3], k1.z, k1.w);
 #pragma unroll
-      for (int i = 0; i < 4; ++i) s[nt][i] = __int_as_float(d[i]) * q_scale[i >> 1] + s_offset[i >> 1];
+      for (int i = 0; i < 4; ++i) s[nt][i] = (__int_as_float(d[i]) - kFloatBase) * q_scale[i >> 1];
     }
     if (!mapped || key0 < lo || key0 + kUnitKeys > hi) {
 #pragma unroll
@@ -208,8 +216,8 @@ __global__ void __launch_bounds__(kThreads, 2) PagedGqaPrefillKernel(const Paged
       shift[r] = x == -INFINITY ? 0.0f : -x;
       m[r] = top;
     }
-    // Below 2^-24 of the largest probability, a unit does not change a row. It is skipped when that holds for all 16.
-    if (!__any_sync(0xffffffffu, weight[0] > 6e-8f || weight[1] > 6e-8f)) continue;
+    // Many units with individually tiny weights can still have significant combined mass.
+    if (!__any_sync(0xffffffffu, weight[0] > 0.0f || weight[1] > 0.0f)) continue;
 
     // The first fragments of the second product: K step ks takes the keys 32 ks + 8 i + 2 t + {0, 1} of a lane, i = 0 .. 3.
     uint32_t pc[4][4];
@@ -286,10 +294,14 @@ __global__ void __launch_bounds__(kThreads, 2) PagedGqaPrefillKernel(const Paged
 
 bool PagedGqaPrefillSupported(int batch, int tokens, int num_heads, int kv_heads, int head_size, int block_size,
                               int device_sm) {
-  // One sequence: the tokens of a block share their keys. Measured on SM 12.0; SM 9.x has faster ways to run a prompt.
+  // One sequence: the tokens of a block share their keys. SM 9.x has faster ways to run a prompt.
   constexpr int kMinTokens = 65;
-  return device_sm == 120 && batch == 1 && tokens >= kMinTokens && kv_heads > 0 && num_heads == kRows * kv_heads &&
-         head_size == kHead && block_size % kUnitKeys == 0;
+  if ((device_sm != 120 && device_sm != 121) || batch != 1 || tokens < kMinTokens ||
+      kv_heads <= 0 || num_heads != kRows * kv_heads || head_size != kHead || block_size % kUnitKeys != 0) {
+    return false;
+  }
+  static onnxruntime::cuda::CudaPerDeviceFlag image;
+  return image.Get([](int) { return onnxruntime::cuda::KernelImagesAtLeast(80, PagedGqaPrefillKernel); });
 }
 
 Status LaunchPagedGqaPrefill(const PagedGqaDecodeParams& params, cudaStream_t stream) {

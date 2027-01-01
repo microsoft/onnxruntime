@@ -12,6 +12,7 @@
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -83,6 +84,11 @@ struct EndToEndCase {
   std::vector<int32_t> block_table;
 };
 
+enum class Int8PrefillRegression { None,
+                                   LongContext,
+                                   TinyQuery,
+                                   LargeAccumulatorBias };
+
 struct IoBindingCase {
   int batch_size = 1;
   int token_count = 0;  // 0 means one token per batch entry
@@ -117,6 +123,7 @@ struct IoBindingCase {
   std::vector<std::vector<int32_t>> replay_tree_parent_ids;
   std::string skip_input_sanitizer;
   std::string int8_prefill;
+  Int8PrefillRegression int8_prefill_regression = Int8PrefillRegression::None;
   std::string expected_error;
   bool allow_malformed_sequence_metadata = false;
   bool skip_reference_check = false;
@@ -395,6 +402,14 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
       k_scale_data[i] = cache_scale * (1 + i % 2);
       v_scale_data[i] = cache_scale * (2 - i % 2);
     }
+  }
+  const auto regression = c.int8_prefill_regression;
+  if (regression != Int8PrefillRegression::None) {
+    const float k_scale = regression == Int8PrefillRegression::TinyQuery              ? 0x1p125f
+                          : regression == Int8PrefillRegression::LargeAccumulatorBias ? 0x1p120f
+                                                                                      : 1.0f;
+    std::fill(k_scale_data.begin(), k_scale_data.end(), k_scale);
+    std::fill(v_scale_data.begin(), v_scale_data.end(), 1.0f);
   }
 
   ASSERT_FALSE(c.int8_cache && c.fp8_cache);
@@ -796,6 +811,16 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
     for (const auto value : query_data) query_data_bf16.emplace_back(value.ToFloat());
     for (const auto value : key_data) key_data_bf16.emplace_back(value.ToFloat());
     for (const auto value : value_data) value_data_bf16.emplace_back(value.ToFloat());
+    if (regression != Int8PrefillRegression::None) {
+      std::fill(query_data_bf16.begin(), query_data_bf16.end(), BFloat16(0.0f));
+      const BFloat16 q(regression == Int8PrefillRegression::TinyQuery ? 0x1p-125f : 1.0f);
+      for (size_t i = 0; i < query_data_bf16.size(); i += head_size) query_data_bf16[i] = q;
+      std::fill(key_data_bf16.begin(), key_data_bf16.end(), BFloat16(0.0f));
+      const float v = regression == Int8PrefillRegression::LongContext ? 127.0f
+                      : regression == Int8PrefillRegression::TinyQuery ? 0.0f
+                                                                       : 1.0f;
+      std::fill(value_data_bf16.begin(), value_data_bf16.end(), BFloat16(v));
+    }
   }
   auto query_value = c.bf16_query
                          ? make_gpu(query_data_bf16, TensorShape({token_count, hidden_size}))
@@ -818,17 +843,30 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
   OrtValue key_cache_value;
   OrtValue value_cache_value;
   if (c.int8_cache) {
-    key_cache_int8.reserve(key_cache_data.size());
-    value_cache_int8.reserve(value_cache_data.size());
-    for (size_t i = 0; i < key_cache_data.size(); ++i) {
-      const size_t scale_index = c.per_channel_scales ? i % scale_elements : 0;
-      key_cache_int8.push_back(
-          static_cast<int8_t>(std::round(key_cache_data[i].ToFloat() / k_scale_data[scale_index])));
-    }
-    for (size_t i = 0; i < value_cache_data.size(); ++i) {
-      const size_t scale_index = c.per_channel_scales ? i % scale_elements : 0;
-      value_cache_int8.push_back(
-          static_cast<int8_t>(std::round(value_cache_data[i].ToFloat() / v_scale_data[scale_index])));
+    if (regression == Int8PrefillRegression::None) {
+      key_cache_int8.reserve(key_cache_data.size());
+      value_cache_int8.reserve(value_cache_data.size());
+      for (size_t i = 0; i < key_cache_data.size(); ++i) {
+        const size_t scale_index = c.per_channel_scales ? i % scale_elements : 0;
+        key_cache_int8.push_back(
+            static_cast<int8_t>(std::round(key_cache_data[i].ToFloat() / k_scale_data[scale_index])));
+      }
+      for (size_t i = 0; i < value_cache_data.size(); ++i) {
+        const size_t scale_index = c.per_channel_scales ? i % scale_elements : 0;
+        value_cache_int8.push_back(
+            static_cast<int8_t>(std::round(value_cache_data[i].ToFloat() / v_scale_data[scale_index])));
+      }
+    } else {
+      // Use raw codes: the dequantized keys in the tiny-query case do not fit in FP16.
+      const bool long_context = regression == Int8PrefillRegression::LongContext;
+      const bool tiny_query = regression == Int8PrefillRegression::TinyQuery;
+      key_cache_int8.assign(cache_elems, 0);
+      value_cache_int8.assign(cache_elems, long_context ? 127 : tiny_query ? 0
+                                                                           : 1);
+      if (long_context || tiny_query) {
+        key_cache_int8[0] = 1;
+        std::fill_n(value_cache_int8.begin(), head_size, long_context ? 0 : 1);
+      }
     }
     key_cache_value = make_gpu(key_cache_int8, TensorShape({num_blocks, block_size, kv_num_heads, head_size}));
     value_cache_value = make_gpu(value_cache_int8, TensorShape({num_blocks, block_size, kv_num_heads, head_size}));
@@ -1052,6 +1090,23 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
     Tensor cpu_output(c.bf16_query ? DataTypeImpl::GetType<BFloat16>() : DataTypeImpl::GetType<MLFloat16>(),
                       TensorShape({token_count, hidden_size}), cpu_alloc);
     ORT_THROW_IF_ERROR(execution_provider_ptr->GetDataTransfer()->CopyTensor(output_value.Get<Tensor>(), cpu_output));
+    if (regression != Int8PrefillRegression::None) {
+      // All heads share a single distinguished key at position 0, so the reference is O(tokens)
+      // even for the long-context case. The other visible keys have score zero.
+      for (int token = 0; token < token_count; ++token) {
+        const double other_keys = initial_past_seqlens[0] + token;
+        const double expected = regression == Int8PrefillRegression::LongContext
+                                    ? 127.0 * other_keys / (std::exp(16.75) + other_keys)
+                                : regression == Int8PrefillRegression::TinyQuery
+                                    ? std::exp(1.0) / (std::exp(1.0) + other_keys)
+                                    : 1.0;
+        for (const auto value : cpu_output.DataAsSpan<BFloat16>().subspan(
+                 static_cast<size_t>(token) * hidden_size, hidden_size)) {
+          ASSERT_NEAR(value.ToFloat(), expected, 4e-3) << "token=" << token;
+        }
+      }
+      return;
+    }
     if (c.captured_output != nullptr && !c.bf16_query && run_index + 1 == run_count) {
       const auto output_span = cpu_output.DataAsSpan<MLFloat16>();
       c.captured_output->assign(output_span.begin(), output_span.end());
@@ -2155,19 +2210,53 @@ TEST_P(PagedAttentionGqaDecodeH128Bf16Int8Test, FragmentedUnevenCausal) {
   RunGqaDecodeCase(c, wgmma ? "0" : "-1", wgmma);
 }
 
-// Prompts of one sequence over an INT8 cache on the INT8 tensor cores (SM 12.0, an option). 65 tokens are its minimum and
+static bool IsInt8PrefillDevice() {
+  const int arch = GetCudaArchitecture();
+  return arch == 1200 || arch == 1210;
+}
+
+static IoBindingCase MakeInt8PrefillCase(int tokens, int past, int num_heads = 16) {
+  IoBindingCase c;
+  c.token_count = tokens;
+  c.cumulative_seqlens_q = {0, tokens};
+  c.num_heads = num_heads;
+  c.head_size = 128;
+  c.block_size = 128;
+  c.num_blocks = c.max_num_blocks_per_seq = (past + tokens + c.block_size - 1) / c.block_size;
+  c.past_seqlens = {past};
+  c.bf16_query = true;
+  c.int8_cache = true;
+  c.per_channel_scales = true;
+  c.attention_metadata = {tokens, past + tokens, past + tokens};
+  return c;
+}
+
+static void RunInt8PrefillCase(const IoBindingCase& c, bool expect_prefill, int sdpa_kernel = 0) {
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{onnxruntime::contrib::attention::kEnableAttentionKernelDebugInfo, "1"},
+                {"ORT_ENABLE_XQA", "1"},
+                {"ORT_ENABLE_XQA_PER_CHANNEL_KV", "1"},
+                {"ORT_PAGED_GQA_DECODE", "1"}}};
+  OrtCUDAProviderOptionsV2 provider_options{};
+  provider_options.sdpa_kernel = sdpa_kernel;
+  testing::internal::CaptureStdout();
+  RunIoBindingCase(CudaExecutionProviderWithOptions(&provider_options), kCudaExecutionProvider, true, false, c);
+  const std::string debug_output = testing::internal::GetCapturedStdout();
+  EXPECT_NE(debug_output.find("Operator=PagedAttention"), std::string::npos) << debug_output;
+  EXPECT_EQ(debug_output.find("GqaMma=int8-prefill") != std::string::npos, expect_prefill) << debug_output;
+}
+
+// Prompts of one sequence over an INT8 cache on the INT8 tensor cores. 65 tokens are its minimum and
 // not a multiple of the tokens of a block; the contexts start and end inside, at and across units of 128 keys. A page
 // without a block and a window that starts in the middle of a unit mask keys.
 TEST(PagedAttention, Cuda_GqaInt8Prefill) {
   ScopedEnvironmentVariables scoped_env_vars{
-      EnvVarMap{{onnxruntime::contrib::attention::kEnableAttentionKernelDebugInfo, "1"},
-                {"ORT_ENABLE_XQA", "1"},
-                {"ORT_PAGED_GQA_DECODE", "1"}}};
+      EnvVarMap{{onnxruntime::contrib::attention::kDisableDecoderAttention, "0"}}};
   if (DefaultCudaExecutionProvider() == nullptr) {
     GTEST_SKIP() << "CUDA EP not available.";
   }
-  if (GetCudaArchitecture() != 1200) {
-    GTEST_SKIP() << "The INT8 prompt kernel runs on compute capability 12.0.";
+  if (!IsInt8PrefillDevice()) {
+    GTEST_SKIP() << "The INT8 prompt kernel requires compute capability 12.0 or 12.1.";
   }
 
   struct Case {
@@ -2206,10 +2295,65 @@ TEST(PagedAttention, Cuda_GqaInt8Prefill) {
     c.attention_metadata = {t.tokens, t.past + t.tokens, t.past + t.tokens};
     c.int8_prefill = "1";
 
-    testing::internal::CaptureStdout();
-    RunIoBindingCase(DefaultCudaExecutionProvider(), kCudaExecutionProvider, true, false, c);
-    const std::string debug_output = testing::internal::GetCapturedStdout();
-    EXPECT_NE(debug_output.find("GqaMma=int8-prefill"), std::string::npos) << debug_output;
+    RunInt8PrefillCase(c, true);
+  }
+}
+
+TEST(PagedAttention, Cuda_GqaInt8PrefillDispatch) {
+  if (DefaultCudaExecutionProvider() == nullptr || GetCudaArchitecture() < 800) {
+    GTEST_SKIP() << "CUDA EP with BF16 support required.";
+  }
+  using onnxruntime::contrib::attention::AttentionBackend;
+  constexpr int kWithoutDecoder = static_cast<int>(AttentionBackend::FLASH_ATTENTION) |
+                                  static_cast<int>(AttentionBackend::EFFICIENT_ATTENTION);
+  const bool supported_device = IsInt8PrefillDevice();
+  struct Case {
+    const char* name;
+    std::optional<std::string> env;
+    const char* session;
+    int tokens = 65;
+    int num_heads = 16;
+    bool disable_decoder = false;
+    int sdpa_kernel = 0;
+    bool eligible = false;
+  };
+  for (const Case& t : {
+           Case{"default off", std::nullopt, ""},
+           Case{"environment enables", "1", "", 65, 16, false, 0, true},
+           Case{"session disables", "1", "0"},
+           Case{"session enables", "0", "1", 65, 16, false, 0, true},
+           Case{"64-token boundary", "1", "", 64},
+           Case{"unsupported GQA ratio", "1", "", 65, 8},
+           Case{"decoder disabled by environment", "1", "", 65, 16, true},
+           Case{"decoder excluded by mask", "1", "", 65, 16, false, kWithoutDecoder},
+       }) {
+    SCOPED_TRACE(t.name);
+    ScopedEnvironmentVariables scoped_env_vars{
+        EnvVarMap{{onnxruntime::contrib::attention::kDisableDecoderAttention, t.disable_decoder ? "1" : "0"},
+                  {"ORT_PAGED_ATTENTION_INT8_PREFILL", t.env}}};
+    auto c = MakeInt8PrefillCase(t.tokens, 8, t.num_heads);
+    c.int8_prefill = t.session;
+    c.irregular_layout = true;
+    c.discriminating_attention = true;
+    RunInt8PrefillCase(c, t.eligible && supported_device, t.sdpa_kernel);
+  }
+}
+
+TEST(PagedAttention, Cuda_GqaInt8PrefillNumerics) {
+  if (DefaultCudaExecutionProvider() == nullptr || !IsInt8PrefillDevice()) {
+    GTEST_SKIP() << "The INT8 prompt kernel requires compute capability 12.0 or 12.1.";
+  }
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{onnxruntime::contrib::attention::kDisableDecoderAttention, "0"}}};
+  using Regression = Int8PrefillRegression;
+  for (const auto regression : {Regression::LongContext, Regression::TinyQuery, Regression::LargeAccumulatorBias}) {
+    SCOPED_TRACE(static_cast<int>(regression));
+    const bool long_context = regression == Regression::LongContext;
+    auto c = MakeInt8PrefillCase(65, long_context ? 100 * 1024 : 1);
+    c.int8_prefill = "1";
+    c.scale = long_context ? 16.75f : 1.0f;
+    c.int8_prefill_regression = regression;
+    RunInt8PrefillCase(c, true);
   }
 }
 
