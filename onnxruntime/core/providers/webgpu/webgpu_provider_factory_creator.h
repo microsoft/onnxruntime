@@ -31,6 +31,8 @@ struct WebGpuExecutionProviderTestOptions {
 
 struct WebGpuProviderFactoryCreator {
   static std::shared_ptr<IExecutionProviderFactory> Create(const ConfigOptions& config_options);
+  static std::shared_ptr<IExecutionProviderFactory> Create(const ConfigOptions& config_options,
+                                                           std::optional<uint64_t> adapter_luid);
   static std::shared_ptr<IExecutionProviderFactory> CreateForTesting(
       const ConfigOptions& config_options, const WebGpuExecutionProviderTestOptions& test_options);
 };

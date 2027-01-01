@@ -12,6 +12,10 @@
 
 #include <gsl/util>
 
+#if defined(_WIN32) && defined(DAWN_ENABLE_D3D12)
+#include <windows.h>
+#endif
+
 #if defined(_WIN32) && defined(ENABLE_D3D12_FILE_LOADING)
 #include <d3d12.h>
 #include <dxgi1_6.h>
@@ -64,7 +68,7 @@
 namespace onnxruntime {
 namespace webgpu {
 
-#if defined(_WIN32) && defined(ENABLE_D3D12_FILE_LOADING)
+#if defined(_WIN32) && defined(DAWN_ENABLE_D3D12)
 namespace {
 
 struct RequestAdapterOptionsLuid : wgpu::ChainedStruct {
@@ -75,6 +79,7 @@ struct RequestAdapterOptionsLuid : wgpu::ChainedStruct {
   LUID adapter_luid{};
 };
 
+#if defined(ENABLE_D3D12_FILE_LOADING)
 common::Status SelectWeightLoadingD3D12Device(
     wgpu::PowerPreference power_preference,
     LUID& selected_adapter_luid,
@@ -182,6 +187,7 @@ void ConfigureWeightLoadingAdapterOptions(
   }
 }
 
+#endif  // ENABLE_D3D12_FILE_LOADING
 }  // namespace
 #endif
 
@@ -241,6 +247,15 @@ void WebGpuContext::Initialize(const WebGpuContextConfig& config, bool uses_bund
       ConfigureWeightLoadingAdapterOptions(
           config, weight_load_acceleration_mode_, req_adapter_options,
           luid_options, weight_loading_d3d12_device_);
+#elif defined(_WIN32) && defined(DAWN_ENABLE_D3D12)
+      // Keep adapterIndex relative to the original enumeration. Check its result below.
+      RequestAdapterOptionsLuid luid_options{};
+      if (config.adapter_luid && !config.adapter_index) {
+        luid_options.adapter_luid.LowPart = static_cast<DWORD>(*config.adapter_luid);
+        luid_options.adapter_luid.HighPart = static_cast<LONG>(*config.adapter_luid >> 32);
+        luid_options.nextInChain = req_adapter_options.nextInChain;
+        req_adapter_options.nextInChain = &luid_options;
+      }
 #endif
 
       wgpu::Adapter adapter;
@@ -550,6 +565,24 @@ void WebGpuContext::Initialize(const WebGpuContextConfig& config, bool uses_bund
       query_type_ = TimestampQueryType::None;
     }
   });
+
+#if defined(_WIN32) && defined(DAWN_ENABLE_D3D12)
+  // Check every session, including external devices and reuse of an already initialized context.
+  if (config.adapter_luid) {
+    ORT_ENFORCE(device_ && adapter_info_.backendType == wgpu::BackendType::D3D12,
+                "Cannot verify the selected WebGPU D3D12 adapter LUID ", *config.adapter_luid, ".");
+    wgpu::AdapterPropertiesD3D properties;
+    wgpu::AdapterInfo info;
+    info.nextInChain = &properties;
+    ORT_ENFORCE(device_.GetAdapterInfo(&info) == wgpu::Status::Success,
+                "Unable to query the WebGPU device adapter LUID.");
+    const uint64_t actual = (static_cast<uint64_t>(properties.adapterLUIDHighPart) << 32) |
+                            properties.adapterLUIDLowPart;
+    ORT_ENFORCE(actual == *config.adapter_luid, "Selected WebGPU adapter LUID ", *config.adapter_luid,
+                " conflicts with device LUID ", actual, " for context ", config.context_id,
+                ". Check adapterIndex, the external device and other sessions using this context.");
+  }
+#endif
 
   ORT_ENFORCE(config.clock_calibration.has_value() == clock_calibration_callback_.has_value() &&
                   (!config.clock_calibration ||

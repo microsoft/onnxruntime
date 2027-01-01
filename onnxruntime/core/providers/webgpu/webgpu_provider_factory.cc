@@ -544,7 +544,8 @@ WebGpuContextConfig ParseWebGpuContextConfig(
 }  // namespace
 
 static std::shared_ptr<IExecutionProviderFactory> CreateWebGpuProviderFactory(
-    const ConfigOptions& config_options, const WebGpuExecutionProviderTestOptions& test_options) {
+    const ConfigOptions& config_options, const WebGpuExecutionProviderTestOptions& test_options,
+    std::optional<uint64_t> adapter_luid = std::nullopt) {
   const auto weight_load_acceleration_mode =
       ResolveWeightLoadAccelerationMode(config_options);
 
@@ -556,6 +557,7 @@ static std::shared_ptr<IExecutionProviderFactory> CreateWebGpuProviderFactory(
   // prepare WebGpuContextConfig
   WebGpuContextConfig config =
       ParseWebGpuContextConfig(config_options, weight_load_acceleration_mode);
+  config.adapter_luid = adapter_luid;
   if (test_options.reuse_default_device && config.context_id == 0 && !config.compile_only) {
     config.preserve_device = true;
     config.test_only_default_device = true;
@@ -574,6 +576,11 @@ static std::shared_ptr<IExecutionProviderFactory> CreateWebGpuProviderFactory(
 
 std::shared_ptr<IExecutionProviderFactory> WebGpuProviderFactoryCreator::Create(const ConfigOptions& config_options) {
   return CreateWebGpuProviderFactory(config_options, {});
+}
+
+std::shared_ptr<IExecutionProviderFactory> WebGpuProviderFactoryCreator::Create(
+    const ConfigOptions& config_options, std::optional<uint64_t> adapter_luid) {
+  return CreateWebGpuProviderFactory(config_options, {}, adapter_luid);
 }
 
 std::shared_ptr<IExecutionProviderFactory> WebGpuProviderFactoryCreator::CreateForTesting(

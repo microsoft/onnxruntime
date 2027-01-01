@@ -224,6 +224,7 @@ struct WebGpuContextConfig {
   uint32_t max_storage_buffers_per_shader_stage{0};
   WebGpuBufferCacheConfig buffer_cache_config{};
   std::optional<uint32_t> adapter_index;
+  std::optional<uint64_t> adapter_luid;
   int power_preference{static_cast<int>(WGPUPowerPreference_HighPerformance)};
   int backend_type{
 #ifdef _WIN32
