@@ -662,13 +662,13 @@ TEST(MatMulNBits, BFloat16_Int8_LargeM_DequantGemm_Cuda) {
 }
 
 #if USE_FPA_INTB_GEMM
-// The W8A8 INT8 prefill path (M >= ORT_FPA_INTB_W8A8_MIN_M) rounds activations to INT8, so it must only run for
-// accuracy_level 4 and for K small enough that the INT32 accumulator cannot overflow (K <= 133144). Rows with a large
-// outlier lose their other elements when rounded to INT8, so a tight tolerance on them shows a run kept 16-bit
-// activations; the cases on the W8A8 side use ordinary activations and a looser tolerance.
+// The W8A8 INT8 prefill path (M >= ORT_FPA_INTB_W8A8_MIN_M, which turns it on for every device) rounds activations to
+// INT8, so it must only run for accuracy_level 4 and for K small enough that the INT32 accumulator cannot overflow
+// (K <= 133144). Rows with a large outlier lose their other elements when rounded to INT8, so a tight tolerance on them
+// shows a run kept 16-bit activations; the cases on the W8A8 side use ordinary activations and a looser tolerance.
 TEST(MatMulNBits, Fp16_Int8_W8A8Prefill_Cutoffs_Cuda) {
-  if (!HasCudaEnvironment(1200) && GetCudaArchitecture() != 890) {
-    GTEST_SKIP() << "W8A8 prefill dispatch is tested on SM120+ and SM 8.9";
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "Skipping W8A8 prefill dispatch tests on CUDA < 8.0";
   }
 
   ScopedEnvironmentVariables scoped_env_vars{

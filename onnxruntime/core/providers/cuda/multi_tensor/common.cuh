@@ -93,7 +93,6 @@ void launch_multi_tensor_functor(
   // Tensor count per group.
   const int group_size = static_cast<int>(grouped_tensor_pointers[0].size());
   int tensor_group_index = 0;
-  int block_index = 0;
 
   ORT_ENFORCE(grouped_tensor_pointers.size() == tensor_sizes.size());
   ORT_ENFORCE(group_size == ACTUAL_TENSOR_GROUP_SIZE[TensorGroupSize]);
@@ -103,6 +102,14 @@ void launch_multi_tensor_functor(
 
   // Handle multiple tensors per CUDA kernel call.
   ChunkGroup<TensorGroupSize> chunk_group;
+  // A chunk can fill both limits. Only launch chunks that are still pending.
+  auto launch_pending = [&]() {
+    if (chunk_group.chunk_count != 0) {
+      multipleTensorKernel(stream, chunk_group, std::forward<TFunctorParams>(kernelParams)...);
+      chunk_group.chunk_count = 0;
+    }
+  };
+
   for (int i = 0; i < group_count; ++i) {
     // Add pointers to one group of tensors into chunk_group.
     for (int j = 0; j < group_size; ++j) {
@@ -117,34 +124,24 @@ void launch_multi_tensor_functor(
 
     // Process all chunks in this tensor group.
     for (int chunk_index = 0; chunk_index < chunk_count; ++chunk_index) {
+      const int block_index = chunk_group.chunk_count++;
       chunk_group.block_index_to_tensor_group_index[block_index] = tensor_group_index;
       chunk_group.block_index_to_chunk_start_index[block_index] = chunk_index * chunk_size;
-      // After ++block_index, block_index becomes the count of chunks in chunk_group.
-      ++block_index;
-      chunk_group.chunk_count = block_index;
 
-      if (block_index == chunk_group.max_block_count) {
-        multipleTensorKernel(stream, chunk_group, std::forward<TFunctorParams>(kernelParams)...);
-        block_index = 0;
+      if (chunk_group.chunk_count == chunk_group.max_block_count) {
+        launch_pending();
       }
     }
 
     // After ++tensor_group_index, tensor_group_index becomes the count of tensor group in chunk_group.
     ++tensor_group_index;
     if (tensor_group_index == chunk_group.max_tensor_group_count) {
-      multipleTensorKernel(stream, chunk_group, std::forward<TFunctorParams>(kernelParams)...);
-      block_index = 0;
+      launch_pending();
       tensor_group_index = 0;
     }
   }
 
-  // This round of processing tensor group is finished.
-  // All the groups remain in chunk group should be processed right now.
-  if (block_index != 0) {
-    multipleTensorKernel(stream, chunk_group, std::forward<TFunctorParams>(kernelParams)...);
-    block_index = 0;
-    tensor_group_index = 0;
-  }
+  launch_pending();
 }
 
 }  // namespace cuda

@@ -176,7 +176,10 @@ async function main() {
       globalEnvFlags: args.globalEnvFlags,
     },
   });
-  npmlog.info('TestRunnerCli', 'Tests completed successfully');
+  npmlog.info(
+    'TestRunnerCli',
+    process.env.ORT_WEB_TEST_PREPARE_DIR ? 'Prepared browser test bundle' : 'Tests completed successfully',
+  );
 
   function validateTestList() {
     for (const backend of DEFAULT_BACKENDS) {
@@ -573,11 +576,15 @@ async function main() {
       npmlog.info('TestRunnerCli.Run', '(4/4) Running mocha... DONE');
     } else {
       // STEP 5. use Karma to run test
-      npmlog.info('TestRunnerCli.Run', '(4/4) Running karma to start test runner...');
+      const output = process.env.ORT_WEB_TEST_PREPARE_DIR;
+      npmlog.info(
+        'TestRunnerCli.Run',
+        output ? '(4/4) Saving browser test bundle...' : '(4/4) Running karma to start test runner...',
+      );
       const webgpu = args.backends.indexOf('webgpu') > -1;
       const webnn = args.backends.indexOf('webnn') > -1;
       const browser = getBrowserNameFromEnv(args.env);
-      const karmaArgs = ['karma', 'start', `--browsers ${browser}`];
+      const karmaArgs = ['karma', 'start', '--browsers', browser];
       const chromiumFlags = ['--enable-features=SharedArrayBuffer', ...args.chromiumFlags];
       if (args.bundleMode === 'dev' && !args.debug) {
         // use headless for 'test' mode (when 'perf' and 'debug' are OFF)
@@ -606,13 +613,28 @@ async function main() {
         chromiumFlags.push('--enable-features=WebMachineLearningNeuralNetwork');
       }
       if (process.argv.includes('--karma-debug')) {
-        karmaArgs.push('--log-level debug');
+        karmaArgs.push('--log-level', 'debug');
       }
       karmaArgs.push(`--bundle-mode=${args.bundleMode}`);
       if (args.userDataDir) {
         karmaArgs.push(`--user-data-dir="${args.userDataDir}"`);
       }
       karmaArgs.push(...chromiumFlags.map((flag) => `--chromium-flags=${flag}`));
+      // CI prepares one bundle per suite because the test configuration is embedded in ort.test.js.
+      if (output) {
+        if (args.env !== 'chrome' || args.bundleMode !== 'dev' || args.debug || args.userDataDir) {
+          throw new Error('Prebuilt CI suites require the Chrome dev bundle in single-run mode.');
+        }
+        fs.ensureDirSync(output);
+        fs.copyFileSync(path.join(DIST_ROOT, 'ort.all.js'), path.join(output, 'ort.all.js'));
+        fs.copyFileSync(path.join(TEST_ROOT, 'ort.test.js'), path.join(output, 'ort.test.js'));
+        for (const url of fileCacheUrls) {
+          const file = path.basename(url);
+          fs.copyFileSync(path.join(TEST_ROOT, file), path.join(output, file));
+        }
+        fs.writeJSONSync(path.join(output, 'karma-args.json'), karmaArgs.slice(1));
+        return;
+      }
       if (browser.startsWith('Edge')) {
         // There are currently 2 Edge browser launchers:
         //  - karma-edge-launcher: used to launch the old Edge browser

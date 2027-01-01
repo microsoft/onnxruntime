@@ -829,7 +829,11 @@ Status WebGpuContext::Run(ComputeContextBase& context, const ProgramBase& progra
 
   std::vector<uint32_t> inputs_segments;
   std::vector<uint32_t> outputs_segments;
-  ORT_RETURN_IF_ERROR(program_mgr_->CalculateSegmentsForInputsAndOutputs(program, inputs_segments, outputs_segments));
+  const uint64_t bindings =
+      program_mgr_->CalculateSegmentsForInputsAndOutputs(program, inputs_segments, outputs_segments);
+  if (bindings > DeviceLimits().maxStorageBuffersPerShaderStage) {
+    return context.RunWithPackedInputs(program, bindings);
+  }
 
   uint32_t x = program.DispatchGroupSizeX();
   uint32_t y = program.DispatchGroupSizeY();

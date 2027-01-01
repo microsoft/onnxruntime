@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -574,6 +575,51 @@ TEST(ContribOpLinearAttentionTest, CPUAllowsZeroBatchWithPositiveHeadDimensions)
   tester.AddOptionalInputEdge<float>();
   tester.AddOutput<float>("output", {0, 2, 4}, {});
   tester.AddOutput<float>("present_state", {0, 2, 2, 2}, {});
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  tester.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
+TEST(ContribOpLinearAttentionTest, CPURejectsBatchSizeAboveIntMax) {
+  // A batch of 2^32 + 1 would wrap to 1 if narrowed to int; T = 0 keeps the inputs empty.
+  constexpr int64_t batch_size = (int64_t{1} << 32) + 1;
+  OpTester tester("LinearAttention", 1, onnxruntime::kMSDomain);
+  tester.AddShapeToTensorData(false);
+  tester.AddAttribute<std::string>("update_rule", "linear");
+  tester.AddAttribute<int64_t>("q_num_heads", 1);
+  tester.AddAttribute<int64_t>("kv_num_heads", 1);
+  tester.AddInput<float>("query", {batch_size, 0, 1}, {});
+  tester.AddInput<float>("key", {batch_size, 0, 1}, {});
+  tester.AddInput<float>("value", {batch_size, 0, 1}, {});
+  tester.AddOptionalInputEdge<float>();
+  tester.AddOptionalInputEdge<float>();
+  tester.AddOptionalInputEdge<float>();
+  tester.AddOutput<float>("output", {batch_size, 0, 1}, {});
+  tester.AddOutput<float>("present_state", {1, 1, 1, 1}, {0.0f});
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  tester.Run(OpTester::ExpectResult::kExpectFailure, "batch size must be <= INT_MAX", {}, nullptr,
+             &execution_providers);
+}
+
+TEST(ContribOpLinearAttentionTest, CPUAllowsZeroBatchWithSequenceLengthAboveIntMax) {
+  // B = 0 keeps the inputs and outputs empty, so T = INT_MAX + 1 is never narrowed.
+  constexpr int64_t seq_len = int64_t{std::numeric_limits<int>::max()} + 1;
+  OpTester tester("LinearAttention", 1, onnxruntime::kMSDomain);
+  tester.AddShapeToTensorData(false);
+  tester.AddAttribute<std::string>("update_rule", "linear");
+  tester.AddAttribute<int64_t>("q_num_heads", 1);
+  tester.AddAttribute<int64_t>("kv_num_heads", 1);
+  tester.AddInput<float>("query", {0, seq_len, 1}, {});
+  tester.AddInput<float>("key", {0, seq_len, 1}, {});
+  tester.AddInput<float>("value", {0, seq_len, 1}, {});
+  tester.AddOptionalInputEdge<float>();
+  tester.AddOptionalInputEdge<float>();
+  tester.AddOptionalInputEdge<float>();
+  tester.AddOutput<float>("output", {0, seq_len, 1}, {});
+  tester.AddOutput<float>("present_state", {0, 1, 1, 1}, {});
 
   std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
   execution_providers.push_back(DefaultCpuExecutionProvider());

@@ -1,0 +1,19 @@
+{
+  "cases": [
+    {
+      "id": "ai.onnx.Concat.opset13.exporter_golden",
+      "operator": "Concat",
+      "opset": 13,
+      "attributes": {"axis": {"type": "int", "value": 0}},
+      "inputs": [
+        {"name": "A", "shape": [2], "values": [-0.0, 7.0385307e-26]},
+        {"name": "B", "shape": [2], "values": [1.5, -2], "initializer": true}
+      ],
+      "outputs": [
+        {"name": "Y", "shape": [4], "values": [-0.0, 7.0385307e-26, 1.5, -2]}
+      ],
+      "comparison": {"atol": 0.0},
+      "migrated_from": {"suite": "EpOpConformanceExportTest", "test": "MatchesGoldenDefinition"}
+    }
+  ]
+}

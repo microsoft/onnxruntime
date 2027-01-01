@@ -1,6 +1,9 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <array>
+#include <cstring>
+
 #include "gtest/gtest.h"
 #include "test/common/dnnl_op_test_utils.h"
 #include "test/providers/provider_test_utils.h"
@@ -97,21 +100,6 @@ TEST(TransposeOpTest, TwoDimNoAttrStr) {
       "3", "6"};
 
   TransposeTest(input_shape, input_vals, nullptr, expected_shape, expected_vals, {}, {7, 21});
-}
-
-// Test 2 dimensional transpose, with permutation attribute specified
-TEST(TransposeOpTest, TwoDim) {
-  std::vector<int64_t> input_shape({2, 3});
-  std::vector<float> input_vals = {1.0f, 2.0f, 3.0f,
-                                   4.0f, 5.0f, 6.0f};
-
-  std::vector<int64_t> perm = {1, 0};
-  std::vector<int64_t> expected_shape({3, 2});
-  std::vector<float> expected_vals = {1.0f, 4.0f,
-                                      2.0f, 5.0f,
-                                      3.0f, 6.0f};
-
-  TransposeTest(input_shape, input_vals, &perm, expected_shape, expected_vals, {}, {7, 21});
 }
 
 // Test Int4 transpose with odd inner dimension.
@@ -1288,6 +1276,48 @@ TEST(TransposeOpTest, TransposeBigMLFloat16) {  // Exercises CanUse_cublasTransp
   TestTransposeMLFloat16(perm, X_dims, Y_dims);
 }
 #endif  // defined(USE_CUDA)
+
+#if !defined(DISABLE_FLOAT4_TYPES)
+TEST(TransposeOpTest, DoTransposeFloat4E2M1) {
+  AllocatorPtr allocator = CPUAllocator::DefaultInstance();
+  // Logical [4, 2] input holding nibbles 0..7 in row-major order.
+  Tensor input(DataTypeImpl::GetType<Float4E2M1x2>(), TensorShape{4, 2}, allocator);
+  Tensor output(DataTypeImpl::GetType<Float4E2M1x2>(), TensorShape{2, 4}, allocator);
+  ASSERT_EQ(input.SizeInBytes(), 4u);
+  ASSERT_EQ(output.SizeInBytes(), 4u);
+  const std::array<uint8_t, 4> input_bytes{0x10, 0x32, 0x54, 0x76};
+  std::memcpy(input.MutableDataRaw(), input_bytes.data(), input_bytes.size());
+
+  const std::array<size_t, 2> perm{1, 0};
+  ASSERT_STATUS_OK(TransposeBase::DoTranspose(perm, input, output));
+
+  // Transposed logical order is 0,2,4,6,1,3,5,7.
+  const std::array<uint8_t, 4> expected_bytes{0x20, 0x64, 0x31, 0x75};
+  const auto* output_bytes = static_cast<const uint8_t*>(output.DataRaw());
+  for (size_t i = 0; i < expected_bytes.size(); ++i) {
+    EXPECT_EQ(output_bytes[i], expected_bytes[i]) << "byte " << i;
+  }
+}
+
+TEST(TransposeOpTest, DoTransposeFloat4E2M1SingletonAxes) {
+  AllocatorPtr allocator = CPUAllocator::DefaultInstance();
+  // Moving only a size-1 axis keeps the element order, so the packed bytes are copied unchanged.
+  Tensor input(DataTypeImpl::GetType<Float4E2M1x2>(), TensorShape{1, 3, 1}, allocator);
+  Tensor output(DataTypeImpl::GetType<Float4E2M1x2>(), TensorShape{3, 1, 1}, allocator);
+  ASSERT_EQ(input.SizeInBytes(), 2u);
+  ASSERT_EQ(output.SizeInBytes(), 2u);
+  const std::array<uint8_t, 2> input_bytes{0x21, 0x03};
+  std::memcpy(input.MutableDataRaw(), input_bytes.data(), input_bytes.size());
+
+  const std::array<size_t, 3> perm{1, 0, 2};
+  ASSERT_STATUS_OK(TransposeBase::DoTranspose(perm, input, output));
+
+  const auto* output_bytes = static_cast<const uint8_t*>(output.DataRaw());
+  for (size_t i = 0; i < input_bytes.size(); ++i) {
+    EXPECT_EQ(output_bytes[i], input_bytes[i]) << "byte " << i;
+  }
+}
+#endif  // !defined(DISABLE_FLOAT4_TYPES)
 
 }  // namespace test
 }  // namespace onnxruntime

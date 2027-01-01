@@ -24,12 +24,42 @@
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/details.h"
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/fp8_prefill.cuh"
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/int8_dequant.cuh"
+#include "contrib_ops/cuda/llm/fpA_intB_gemv/overlap_launch.cuh"
+#include "core/providers/cuda/cu_inc/pdl.cuh"
 
 namespace onnxruntime::llm {
 namespace kernels {
 namespace fpA_intB_gemv {
 
+namespace {
+
+// Launched to find out whether the driver accepts the attribute of programmatic dependent launch. It has a parameter because
+// cudaLaunchKernelEx puts the arguments into an array, and MSVC rejects an empty one.
+__global__ void OverlapProbeKernel(int /*unused*/) {}
+
+}  // namespace
+
+bool OverlapAvailable() {
+  static onnxruntime::cuda::CudaPerDeviceFlag available;
+  return available.Get([](int device) {
+    if (!onnxruntime::cuda::DensePdlEnabled() ||
+        !onnxruntime::cuda::DeviceRunsSm90Kernels(device, OverlapProbeKernel)) {
+      return false;
+    }
+    cudaStream_t stream = nullptr;
+    if (cudaStreamCreate(&stream) != cudaSuccess) {
+      static_cast<void>(cudaGetLastError());
+      return false;
+    }
+    const bool accepted = TryLaunchOverlapping(OverlapProbeKernel, dim3(1), dim3(1), stream, 0);
+    static_cast<void>(cudaStreamDestroy(stream));
+    return accepted;
+  });
+}
+
 void kernel_launcher(int kernel_arch, Params& params, cudaStream_t s) {
+  params.overlapped = false;
+
 #define EXEC(KType, A, B, Layout, ConverterInterleave)                                                       \
   if (params.type == KType) {                                                                                \
     select_gs<kernel_type_traits<KType>::isGroupwise, KernelDetails<A, B, Layout, ConverterInterleave, 64>>( \

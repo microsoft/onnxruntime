@@ -64,6 +64,25 @@ constexpr int kDefaultProfileMaxM = 2048;
 float GetWeightOnlyGemmSelectionTime(int m, size_t weight_bytes, size_t l2_cache_bytes,
                                      bool is_cuda_kernel, float time);
 
+// What decides whether the profiler streams the weights of a node from DRAM.
+struct WeightStreamingTraits {
+  KernelType kernel_type = KernelType::FP16Int4Groupwise;  // activation type and weight bits
+  int group_size = 0;
+  bool sm80_layout = false;  // false for the SM90 weight layout
+  bool has_zero_points = false;
+  bool has_bias = false;
+  int device_sm = 0;
+  bool tensor_core_gemv = false;  // not disabled by ep.cuda.disable_fpa_intb_gemv_tc
+  size_t l2_cache_bytes = 0;
+};
+
+// L2 capacity that the profiled weights must overflow, or 0 to replay one weight matrix. Decode streams every weight
+// matrix from DRAM once per step, so small-M candidates are timed on rotating weight copies instead of an L2-resident
+// matrix. INT8 weights up to twice the L2 size rotate as well: a matrix slightly above L2 replays mostly from L2.
+// The profiler and the partition-time memory estimate both call this, so that a node is charged for the copies exactly
+// when the profiler allocates them.
+size_t GetProfilerStreamingL2Bytes(const WeightStreamingTraits& traits, int m);
+
 // Computes the single temporary CUDA allocation used while profiling tactics.
 // `packed_n` is the number of 16-bit elements that hold one packed weight row.
 // The last buffer receives the activated rows of a staged SwiGLU and is empty without `swiglu`.
@@ -161,6 +180,9 @@ class WeightOnlyGroupwiseQuantGemmPluginProfiler
   void setSwiGlu(bool enabled) { mSwiGlu = enabled; }
   // Times the tensor-core GEMV with the one-FMA dequantization that a node with short scales runs.
   void setShortScales(bool short_scales) { mShortScales = short_scales; }
+  // Times the GEMV like the node launches it: overlapping the previous launch or not. The fastest GEMV tactic depends on
+  // that, so the ID of the problem must tell the two apart (GemmIdCore::overlapped).
+  void setProgrammaticLaunch(bool enabled) { mProgrammaticLaunch = enabled; }
 
   void setWaveAwareGemv(bool enabled) {
     mWaveAwareGemv = enabled;
@@ -174,6 +196,12 @@ class WeightOnlyGroupwiseQuantGemmPluginProfiler
            !mHasBiases && !mHasZeros &&
            (mCudaKernelType == KernelType::FP16Int4Groupwise ||
             mCudaKernelType == KernelType::BF16Int4Groupwise);
+  }
+
+  size_t streamingL2Bytes(int m) const {
+    return GetProfilerStreamingL2Bytes({mCudaKernelType, mGroupSize, /*sm80_layout=*/mDecodeInterleave == 4, mHasZeros,
+                                        mHasBiases, mDeviceSm, mTensorCoreGemv, mL2CacheBytes},
+                                       m);
   }
 
   // The BF16 / FP16 INT4 tensor-core GEMV (fpA_intB_gemv/int4_tc_gemv.cuh) also serves M = 16, the row count of a
@@ -237,6 +265,7 @@ class WeightOnlyGroupwiseQuantGemmPluginProfiler
   bool mTensorCoreGemv = true;
   bool mSwiGlu = false;
   bool mShortScales = false;
+  bool mProgrammaticLaunch = true;
   std::vector<int> mProfileMOverride;
 };
 

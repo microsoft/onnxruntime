@@ -744,7 +744,8 @@ __global__ void VarlenCausalConvBodyKernel(
   for (; b < batch_size; ++b) {
     const int32_t start = cu_seqlens[b];
     const int32_t end = cu_seqlens[b + 1];
-    if (start < 0 || start >= end || end > total_tokens || end <= packed_begin) {
+    // An empty row is valid and must not end the tile: it has t_end == 0 below, so the loop moves on to the next row.
+    if (start < 0 || start > end || end > total_tokens || end <= packed_begin) {
       return;
     }
     if (start >= packed_end) {

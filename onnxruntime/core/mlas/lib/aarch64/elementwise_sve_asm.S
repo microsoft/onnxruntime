@@ -40,11 +40,11 @@ KAI_ASM_FUNCTION_LABEL(MlasSveErfKernelImpl)
     KAI_ASM_INST(0x910003eb)  // mov	x11, sp
     KAI_ASM_INST(0x0423e3ec)  // cntb	x12, all, mul #4
     KAI_ASM_INST(0x9101018c)  // add	x12, x12, #0x40
-    KAI_ASM_INST(0xf1403d9f)  // cmp	x12, #0xf, lsl #12
+    KAI_ASM_INST(0xf130019f)  // cmp	x12, #0xc00
     KAI_ASM_INST(0x540000ab)  // b.lt	24 <.SVLPEND0>
-    KAI_ASM_INST(0xd1403fff)  // sub	sp, sp, #0xf, lsl #12
+    KAI_ASM_INST(0xd13003ff)  // sub	sp, sp, #0xc00
     KAI_ASM_INST(0xf90003ff)  // str	xzr, [sp]
-    KAI_ASM_INST(0xd1403d8c)  // sub	x12, x12, #0xf, lsl #12
+    KAI_ASM_INST(0xd130018c)  // sub	x12, x12, #0xc00
     KAI_ASM_INST(0x17fffffb)  // b	c <.SVLPSPL0>
     KAI_ASM_INST(0xcb2c63ff)  // sub	sp, sp, x12
     KAI_ASM_INST(0x6d0027e8)  // stp	d8, d9, [sp]
@@ -227,7 +227,9 @@ KAI_ASM_FUNCTION_LABEL(MlasSveTanhKernelImpl)
     KAI_ASM_INST(0x854ac076)  // ld1rw	{z22.s}, p0/z, [x3, #40]
     KAI_ASM_INST(0x854bc077)  // ld1rw	{z23.s}, p0/z, [x3, #44]
     KAI_ASM_INST(0x854cc078)  // ld1rw	{z24.s}, p0/z, [x3, #48]
-    KAI_ASM_INST(0xb4000362)  // cbz	x2, a4 <MlasSveTanhKernelImpl+0xa4>
+    KAI_ASM_INST(0x854dc079)  // ld1rw	{z25.s}, p0/z, [x3, #52]
+    KAI_ASM_INST(0x854ec07a)  // ld1rw	{z26.s}, p0/z, [x3, #56]
+    KAI_ASM_INST(0xb40003a2)  // cbz	x2, b4 <MlasSveTanhKernelImpl+0xb4>
     KAI_ASM_INST(0xd2800003)  // mov	x3, #0x0
     KAI_ASM_INST(0x04a0e3e4)  // cntw	x4
     KAI_ASM_INST(0xd503201f)  // nop
@@ -250,10 +252,12 @@ KAI_ASM_FUNCTION_LABEL(MlasSveTanhKernelImpl)
     KAI_ASM_INST(0x65b48020)  // fmad	z0.s, p0/m, z1.s, z20.s
     KAI_ASM_INST(0x65828040)  // fmul	z0.s, p0/m, z0.s, z2.s
     KAI_ASM_INST(0x658d8060)  // fdiv	z0.s, p0/m, z0.s, z3.s
+    KAI_ASM_INST(0x65868320)  // fmax	z0.s, p0/m, z0.s, z25.s
+    KAI_ASM_INST(0x65878340)  // fmin	z0.s, p0/m, z0.s, z26.s
     KAI_ASM_INST(0xe5434020)  // st1w	{z0.s}, p0, [x1, x3, lsl #2]
     KAI_ASM_INST(0x8b040063)  // add	x3, x3, x4
     KAI_ASM_INST(0xeb03005f)  // cmp	x2, x3
-    KAI_ASM_INST(0x54fffd48)  // b.hi	48 <MlasSveTanhKernelImpl+0x48>
+    KAI_ASM_INST(0x54fffd08)  // b.hi	50 <MlasSveTanhKernelImpl+0x50>
     KAI_ASM_INST(0xd65f03c0)  // ret
     KAI_ASM_FUNCTION_END(MlasSveTanhKernelImpl)
 

@@ -593,7 +593,7 @@ PackedAttentionWorkspaceStatus ComputeWorkspaceRecipe(size_t element_size,
       break;
     case PackedAttentionBackend::MemoryEfficient:
       // Keep this in parity with MemoryEfficientAttentionParams::need_workspace.
-      if (v_head_size > 128 && element_size != sizeof(float)) {
+      if ((qk_head_size > 128 || v_head_size > 128) && element_size != sizeof(float)) {
         status = CheckedMultiplyMany(sizeof(float), b, s, n, hv, result.backend_workspace_bytes);
         if (!status.IsOK()) {
           return status;

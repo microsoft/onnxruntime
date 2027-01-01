@@ -292,6 +292,11 @@ common::Status ValidateEmbeddedTensorProtoDataSizeAndShape(const ONNX_NAMESPACE:
 
 common::Status ValidateEmbeddedTensorProtoDataSizeAndShape(const ONNX_NAMESPACE::TensorProto& tensor_proto);
 
+/// Checks that a STRING TensorProto supplies one string_data entry per element of its declared shape, so callers
+/// can reject a mismatch before allocating a std::string per declared element. Does not apply a size limit.
+/// Returns OK for non-string tensors.
+common::Status ValidateStringTensorProtoElementCount(const ONNX_NAMESPACE::TensorProto& tensor_proto);
+
 /**
 Special marker used to indicate an existing memory buffer contains the TensorProto external data.
 If the 'location' field of the external data info is set to this marker, the 'offset' field should contain the

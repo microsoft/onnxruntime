@@ -400,6 +400,7 @@ Status PackedSparseAttentionIndexer<T, TState>::ComputeQsa(OpKernelContext* cont
   params.epsilon = epsilon_;
   params.scale = has_scale_ ? scale_ : 1.0f / std::sqrt(static_cast<float>(head_size));
   params.block_topk = static_cast<int>(token_budget_ / compress_ratio_);
+  params.prompt_scorer = GetQsaPromptScorer<CudaT, CudaStateT>(params);
   params.state_update_capacity = static_cast<int>(state_update_capacity_);
   // A batch-1 verify window only needs the selections of the rows the MoE offload computes; DynamicSparseAttention
   // skips the same rows under the same switch (see PackedSparseAttentionIndexerParams::active_rows).

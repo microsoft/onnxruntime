@@ -25,6 +25,7 @@ struct RotaryParameters {
   int rotary_embedding_dim;  // Rotary embedding dimension.
   int num_heads;             // num_heads = hidden_size / head_size
   int max_sequence_length;   // Sequence length used by cos/sin cache
+  int cache_stride;          // Elements between consecutive rows of cos_cache and sin_cache
   int head_stride;           // Head stride
   int seq_stride;            // Sequence stride
   int batch_stride;          // Batch stride
@@ -42,8 +43,8 @@ Status CheckInputs(const T* input,
                    void* parameters) {
   //    input        : (batch_size, sequence_length, hidden_size)
   //    position ids : (1) or (batch_size, sequence_length)
-  //    cos cache    : (max_sequence_length, rotary_embedding_dim / 2)
-  //    sin cache    : (max_sequence_length, rotary_embedding_dim / 2)
+  //    cos/sin cache: (max_sequence_length, cache_width)
+  //    cache_width  : head_size / 2 or rotary_embedding_dim / 2
 
   // Check input
   const auto& input_dims = input->Shape().GetDims();
@@ -112,10 +113,9 @@ Status CheckInputs(const T* input,
   }
   int max_sequence_length = 0;
   ORT_RETURN_IF_ERROR(detail::NarrowNonNegativeToInt32(cos_cache_dims[0], "max_sequence_length", max_sequence_length));
+  int cache_width = 0;
+  ORT_RETURN_IF_ERROR(detail::NarrowNonNegativeToInt32(cos_cache_dims[1], "cache_width", cache_width));
   if (rotary_embedding_dim == 0) {
-    int cache_width = 0;
-    ORT_RETURN_IF_ERROR(detail::NarrowNonNegativeToInt32(cos_cache_dims[1], "cache_width", cache_width));
-
     int effective_rotary_dim = 0;
     ORT_RETURN_IF_ERROR(detail::CheckedMulToInt32(cache_width, 2, "effective_rotary_dim", effective_rotary_dim));
 
@@ -175,8 +175,7 @@ Status CheckInputs(const T* input,
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "Input 'cos_cache' dimension 0 should be same as ",
                            "max_sequence_length, got ", cos_cache_dims[0]);
   }
-  if ((head_size / 2) != static_cast<int>(cos_cache_dims[1]) &&
-      (rotary_embedding_dim <= 0 || (rotary_embedding_dim / 2) != static_cast<int>(cos_cache_dims[1]))) {
+  if (cache_width != head_size / 2 && (rotary_embedding_dim <= 0 || cache_width != rotary_embedding_dim / 2)) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "Input 'cos_cache' dimension 1 should be same as ",
                            "head_size / 2 or rotary_embedding_dim / 2, got ", cos_cache_dims[1]);
   }
@@ -224,6 +223,7 @@ Status CheckInputs(const T* input,
     output_parameters->head_size = head_size;
     output_parameters->num_heads = num_heads;
     output_parameters->max_sequence_length = max_sequence_length;
+    output_parameters->cache_stride = cache_width;
     output_parameters->head_stride = head_stride;
     output_parameters->seq_stride = seq_stride;
     output_parameters->batch_stride = batch_stride;

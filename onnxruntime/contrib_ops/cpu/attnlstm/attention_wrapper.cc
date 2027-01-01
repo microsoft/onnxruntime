@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include "attention_wrapper.h"
+#include "core/common/safeint.h"
 #include "core/providers/cpu/rnn/rnn_helpers.h"
 
 #include <stdexcept>
@@ -35,7 +36,9 @@ AttentionWrapper<T>::AttentionWrapper(AllocatorPtr alloc, const logging::Logger&
   prev_alignments_ = Allocate(allocator_, batch_size_ * mem_max_steps, prev_alignments_ptr_, true);
   alignments_ = Allocate(allocator_, batch_size_ * mem_max_steps, alignments_ptr_, true);
   attn_context_ = Allocate(allocator_, batch_size_ * attn_context_depth, attn_context_ptr_, true);
-  attn_states_ = (has_attn_layer_) ? Allocate(allocator_, batch_size_ * attn_layer_depth_, attn_states_ptr_, true) : attn_context_;
+  attn_states_ = (has_attn_layer_)
+                     ? Allocate(allocator_, SafeInt<size_t>(batch_size_) * attn_layer_depth_, attn_states_ptr_, true)
+                     : attn_context_;
 }
 
 // rnn_cell_output is of [batch_size, rnn_cell_hidden_size]
@@ -79,8 +82,8 @@ void AttentionWrapper<T>::SetWeights(const gsl::span<const T>& wrapper_weights) 
 
   if (has_attn_layer_) {
     // cell weight size and attn weight size in the attn layer
-    size_t cws = inner_cell_hidden_size_ * attn_layer_depth_;
-    size_t aws = attn_context_depth_ * attn_layer_depth_;
+    size_t cws = SafeInt<size_t>(inner_cell_hidden_size_) * attn_layer_depth_;
+    size_t aws = SafeInt<size_t>(attn_context_depth_) * attn_layer_depth_;
     attn_layer_cell_weights_ = wrapper_weights.subspan(0, cws);
     attn_layer_attn_weights_ = wrapper_weights.subspan(cws, aws);
   }

@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 #include <algorithm>
+#include <cmath>
 #include <mutex>
 #include "gtest/gtest.h"
 #include "core/common/common.h"
@@ -692,6 +693,59 @@ void GetPackedMultiHeadAttentionData_Batch2_HeadSize8_BroadcastAttnBias(PackedAt
 
   LoadTensor("PackedMultiHeadAttentionData_Batch2_HeadSize8_BroadcastAttnBias.fp16_output_data",
              data.fp16_output_data);
+}
+
+void GetPackedMultiHeadAttentionData_Batch3_QKHeadSize192_VHeadSize128(PackedAttentionTestData& data) {
+  constexpr int kQKHeadSize = 192;
+  constexpr int kVHeadSize = 128;
+  constexpr int kTileKeys = 128;
+  const std::vector<int> sequence_lengths = {40, 200, 300};
+
+  data.num_heads = 2;
+  data.hidden_size = data.num_heads * kQKHeadSize;
+  data.v_hidden_size = data.num_heads * kVHeadSize;
+  data.batch_size = static_cast<int>(sequence_lengths.size());
+  data.sequence_length = 300;
+  data.kv_sequence_length = 300;
+
+  // The memory-efficient kernel accumulates the output over tiles of 128 keys. The logit and the value of a key depend on
+  // its tile, so that dropping, repeating or not rescaling the partial result of a tile changes the output. Q and K are
+  // nonzero only beyond the V head size, and an offset of the values tells the sequences and heads apart.
+  const auto tile_value = [](int key) { return static_cast<float>(key / kTileKeys + 1) / 2.0f; };
+  const float scale = 1.0f / std::sqrt(static_cast<float>(kQKHeadSize));
+  std::vector<int32_t> padding_offset;
+  data.cumulative_sequence_length = {0};
+  for (int b = 0; b < data.batch_size; ++b) {
+    const int length = sequence_lengths[b];
+    data.cumulative_sequence_length.push_back(data.cumulative_sequence_length.back() + length);
+    for (int s = 0; s < data.sequence_length; ++s) {
+      (s < length ? data.token_offset : padding_offset).push_back(b * data.sequence_length + s);
+    }
+
+    for (int s = 0; s < length; ++s) {
+      for (int n = 0; n < data.num_heads; ++n) {
+        const float q = static_cast<float>(1 + (s + n) % 4) / 16.0f;
+        const float offset = static_cast<float>(b + 2 * n) / 8.0f;
+        for (int h = 0; h < kQKHeadSize; ++h) {
+          data.query_data.push_back(h < kVHeadSize ? 0.0f : q);
+          data.key_data.push_back(h < kVHeadSize ? 0.0f : static_cast<float>(s / kTileKeys));
+        }
+        data.value_data.insert(data.value_data.end(), kVHeadSize, tile_value(s) + offset);
+
+        double weight_sum = 0.0;
+        double weighted_value = 0.0;
+        for (int key = 0; key < length; ++key) {
+          const double weight = std::exp(scale * (kQKHeadSize - kVHeadSize) * q * (key / kTileKeys));
+          weight_sum += weight;
+          weighted_value += weight * tile_value(key);
+        }
+        data.fp16_output_data.insert(data.fp16_output_data.end(), kVHeadSize,
+                                     static_cast<float>(weighted_value / weight_sum) + offset);
+      }
+    }
+  }
+  data.token_count = data.cumulative_sequence_length.back();
+  data.token_offset.insert(data.token_offset.end(), padding_offset.begin(), padding_offset.end());
 }
 
 bool SkipAttentionKernel(AttentionTestData& data, AttentionKernelType kernel_type) {

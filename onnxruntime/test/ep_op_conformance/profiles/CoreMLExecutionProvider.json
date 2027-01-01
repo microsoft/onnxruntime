@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "kind": "builtin",
+  "ep_name": "CoreMLExecutionProvider",
+  "skips": [
+    {"domain": "ai.onnx", "operator": "Transpose", "reason": "CoreML EP leaves partitions of only trivial ops, such as Transpose, to CPU"}
+  ]
+}

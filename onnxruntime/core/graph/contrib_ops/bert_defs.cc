@@ -5744,7 +5744,7 @@ state_update_capacity) pending input values (slots [0, n) of pending_state_updat
 initial_state window. When state_update is produced and clamp(capture_count[b], 0,
 state_update_capacity) equals the request's sequence length, final_state for that request holds
 this post-pending window, before the request's own tokens; the caller is expected to supply the
-captured values as the next call's pending updates. pending_state_update must not share memory with state_update. Empty requests still shift in their pending values. Otherwise final_state is the state after the
+captured values as the next call's pending updates. pending_state_update must not share memory with final_state or state_update. Empty requests still shift in their pending values. Otherwise final_state is the state after the
 request's final token. Pending updates require the basic (non-dynamic, unpacked) mode; the WebGPU
 implementation rejects them.
 )DOC";
@@ -6467,7 +6467,7 @@ Deferred state updates. The optional inputs `pending_state_update` (same layout 
 runs its tokens from that state. When `state_update` is produced and capture is active and covers every token of
 request b (`min(capture_count[b], C) == sequence_length > 0`), `final_state` holds the state after the pending
 transitions but before the request's tokens; the caller commits a prefix of the tokens by passing
-the captured `state_update` as the next call's `pending_state_update`, which must not share memory with `state_update`. Without the `state_update` output no request is
+the captured `state_update` as the next call's `pending_state_update`, which must not share memory with `final_state` or `state_update`. Without the `state_update` output no request is
 deferred. For a CUDA graph replay with an active row count (`ep.cuda.decode_active_rows_ptr`), sequence_length is
 the number of active tokens. Other requests write the state
 after their last token as usual. This lets a speculative-decoding verifier keep any accepted prefix
@@ -6983,6 +6983,18 @@ recurrent_state_update is (batch_size, state_update_capacity * (num_heads_v + nu
 num_heads_v * head_size_v)). An implementation may sum the recurrence in another order than GatedDeltaNet, so its
 float results, and through them the rounded outputs, can differ from the composition by rounding errors.
 
+Deferred state updates. pending_conv_state_update, pending_recurrent_state_update and pending_count are given together
+and hold the state updates an earlier call captured. Request b with pending_count[b] >= 0 first applies its first
+min(pending_count[b], state_update_capacity) pending rows to its past states, then runs its tokens from there. When
+capture_count[b] also covers all of its tokens and the node has both state update outputs, the present states of the
+request are the ones before its tokens: the caller commits any prefix of them by passing this call's state updates as
+the pending ones of the next call, without a separate replay of the states. Other requests, and all requests with a
+negative pending_count, get the states after their last token, and a negative pending_count applies nothing. With an
+active row count (ep.cuda.decode_active_rows_ptr) the tokens of a request are its active ones.
+
+past_conv_state and present_conv_state may be the same buffer, and so may past_recurrent_state and
+present_recurrent_state. No other input may share memory with an output.
+
 The CUDA implementation computes a sequence of at most 8 tokens with head sizes 128, a 4-tap convolution and 16-bit T
 in one kernel on sm_90 and newer, with the arithmetic of the staged decode kernel of GatedDeltaNet (which GatedDeltaNet
 runs for 16 query/key heads and 48 value heads at batch size 1); other shapes run the composition's kernels.
@@ -7048,6 +7060,17 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "device to [0, min(state_update_capacity, sequence_length)]. Required exactly when "
                "state_update_capacity is positive.",
                "TI", OpSchema::Optional)
+        .Input(12, "pending_conv_state_update",
+               "Deferred convolution rows of an earlier call, shaped as conv_state_update. Provided together with "
+               "pending_recurrent_state_update and pending_count.",
+               "T", OpSchema::Optional)
+        .Input(13, "pending_recurrent_state_update",
+               "Deferred transitions of an earlier call, shaped as recurrent_state_update.",
+               "TS", OpSchema::Optional)
+        .Input(14, "pending_count",
+               "Number of leading pending rows to apply to the past states of each request, shape (batch_size). At "
+               "most state_update_capacity are applied. A negative count turns deferral off for the request.",
+               "TI", OpSchema::Optional)
         .Output(0, "output",
                 "Normalized and gated recurrence output, shape (batch_size, sequence_length, num_heads_v * head_size_v).",
                 "T")
@@ -7068,7 +7091,7 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .TypeConstraint("TS", {"tensor(float)"}, "The recurrent state, its updates and the gate parameters are float.")
         .TypeConstraint("TG", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
                         "Decay and beta are float or the element type of projected. Gate arithmetic is float.")
-        .TypeConstraint("TI", {"tensor(int32)"}, "Constrain capture_count to int32.")
+        .TypeConstraint("TI", {"tensor(int32)"}, "Constrain capture_count and pending_count to int32.")
         .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
           propagateElemTypeFromInputToOutput(ctx, 0, 0);
           propagateElemTypeFromInputToOutput(ctx, 0, 1);
@@ -7523,7 +7546,8 @@ up = cast_T(hidden @ up_weight), g = cast_T(sigmoid(up)), pre_output = cast_T(re
 inject = cast_T(hn @ inject_weight), post_gate = cast_T(cast_T(sigmoid(cast_T(inject / gate_div))) * gate_mul).
 sigmoid is evaluated in float32 with expf and rounded once to T; it does not reproduce a Sigmoid kernel that
 rounds to T after every elementary operation. The accumulation order of the matrix products is fixed, so the
-results are deterministic, but they are not bitwise identical to cuBLAS.
+results are deterministic, but they are not bitwise identical to cuBLAS. A kernel that fuses several steps may keep
+their intermediate results in float32 and approximate the sigmoid to a relative error of 1e-5 (0 below 2^-126).
 )DOC";
 
 ONNX_MS_OPERATOR_SET_SCHEMA(

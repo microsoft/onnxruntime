@@ -128,6 +128,20 @@ __global__ void __launch_bounds__(kThreads)
   reinterpret_cast<uint4*>(o1)[1] = make_uint4(hi1[0], hi1[1], hi1[2], hi1[3]);
 }
 
+// Scales the values of a row or column whose largest magnitude is `maximum` to [-127, 127]. 127 / maximum overflows for
+// BF16 maxima below 2^-121, so small maxima and their values are multiplied by 2^64 first, which is exact. inverse is 0
+// without a finite nonzero maximum.
+struct Int8Range {
+  bool small;
+  float inverse;
+
+  __device__ __forceinline__ explicit Int8Range(float maximum)
+      : small(maximum < 0x1p-64f),
+        inverse(maximum > 0.0f && isfinite(maximum) ? 127.0f / Enlarge(maximum) : 0.0f) {}
+  __device__ __forceinline__ float Enlarge(float value) const { return small ? value * 0x1p64f : value; }
+  __device__ __forceinline__ float operator()(float value) const { return Enlarge(value) * inverse; }
+};
+
 __device__ __forceinline__ int8_t QuantizeFloatToInt8(float x) {
   const int v = __float2int_rn(x);
   return static_cast<int8_t>(v < -127 ? -127 : (v > 127 ? 127 : v));
@@ -231,8 +245,8 @@ __global__ void __launch_bounds__(128)
     w_scales[2 * pair] = isfinite(rounded0) ? row_max0 * (1.0f / 127.0f) : rounded0;
     w_scales[2 * pair + 1] = isfinite(rounded1) ? row_max1 * (1.0f / 127.0f) : rounded1;
   }
-  const float inv0 = row_max0 > 0.0f && isfinite(row_max0) ? (127.0f / row_max0) : 0.0f;
-  const float inv1 = row_max1 > 0.0f && isfinite(row_max1) ? (127.0f / row_max1) : 0.0f;
+  const Int8Range range0(row_max0);
+  const Int8Range range1(row_max1);
 
   int8_t* o0_base = w_i8 + static_cast<int64_t>(2 * pair) * k;
   int8_t* o1_base = o0_base + k;
@@ -258,9 +272,9 @@ __global__ void __launch_bounds__(128)
       s1 = Convert<T>::ToFloat(static_cast<uint16_t>(scale_pair >> 16));
     }
     *reinterpret_cast<uint4*>(o0_base + static_cast<int64_t>(chunk) * kChunkK) =
-        RequantChunkToInt8x16(q0, inv0 != 0.0f ? s0 * inv0 : 0.0f);
+        RequantChunkToInt8x16(q0, range0.inverse != 0.0f ? range0(s0) : 0.0f);
     *reinterpret_cast<uint4*>(o1_base + static_cast<int64_t>(chunk) * kChunkK) =
-        RequantChunkToInt8x16(q1, inv1 != 0.0f ? s1 * inv1 : 0.0f);
+        RequantChunkToInt8x16(q1, range1.inverse != 0.0f ? range1(s1) : 0.0f);
   }
 }
 
@@ -307,7 +321,7 @@ __global__ void __launch_bounds__(256)
   }
   __syncthreads();
   const float row_max = __uint_as_float(sm[0]);
-  const float inv = row_max > 0.0f ? (127.0f / row_max) : 0.0f;
+  const Int8Range range(row_max);
 
   uint2* out_row = reinterpret_cast<uint2*>(a_i8 + static_cast<int64_t>(row) * k);
   if (!isfinite(row_max)) {
@@ -320,8 +334,8 @@ __global__ void __launch_bounds__(256)
     const uint4 raw = a_row[v];
     const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
     auto q2 = [&](uint32_t w, int8_t& q0, int8_t& q1) {
-      q0 = QuantizeFloatToInt8(Convert<T>::ToFloat(static_cast<uint16_t>(w & 0xFFFFu)) * inv);
-      q1 = QuantizeFloatToInt8(Convert<T>::ToFloat(static_cast<uint16_t>(w >> 16)) * inv);
+      q0 = QuantizeFloatToInt8(range(Convert<T>::ToFloat(static_cast<uint16_t>(w & 0xFFFFu))));
+      q1 = QuantizeFloatToInt8(range(Convert<T>::ToFloat(static_cast<uint16_t>(w >> 16))));
     };
     int8_t b0, b1, b2, b3, b4, b5, b6, b7;
     q2(words[0], b0, b1);
@@ -358,6 +372,20 @@ __device__ __noinline__ float ProjectNonFinite(const T* a, const uint8_t* weight
   return acc;
 }
 
+// sum * row_scale * column_scale in FP32 for finite scales. |sum| < 2^31, so sum * row_scale can only overflow from
+// row_scale = 2^97 on. Such a scale is multiplied last: then the products overflow only if the result does. They lose
+// no bits below the normal range either, because sum is an integer.
+struct RowScale {
+  float first;
+  float last;
+
+  __device__ __forceinline__ explicit RowScale(float row_scale)
+      : first(row_scale < 0x1p96f ? row_scale : 1.0f), last(row_scale < 0x1p96f ? 1.0f : row_scale) {}
+  __device__ __forceinline__ float operator()(int32_t sum, float column_scale) const {
+    return static_cast<float>(sum) * first * column_scale * last;
+  }
+};
+
 // Vectorized epilogue for finite rows/columns, with a floating-point projection for exceptional outputs.
 template <typename T>
 __global__ void __launch_bounds__(256)
@@ -374,8 +402,9 @@ __global__ void __launch_bounds__(256)
   const int4 acc = reinterpret_cast<const int4*>(c_i32)[idx];
   const float sa = __ldg(&a_scales[row]);
   const float4 sw = __ldg(reinterpret_cast<const float4*>(w_scales) + col4);
+  const RowScale scale_sum(sa);
   const auto project = [&](int lane, int32_t sum, float s) {
-    if (isfinite(sa) && isfinite(s)) return static_cast<float>(sum) * sa * s;
+    if (isfinite(sa) && isfinite(s)) return scale_sum(sum, s);
     if (isnan(sa)) return sa;
     if (isnan(s)) return s;
     return ProjectNonFinite(a + static_cast<int64_t>(row) * k, weight, scales, 4 * col4 + lane, n, k, group_size);

@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -171,6 +172,7 @@ class Int4TensorCoreGemvTest : public ::testing::Test {
     params.tensor_core = tensor_core;
     params.swiglu = swiglu;
     params.short_scales = p.short_scales;
+    params.programmatic_launch = overlap_;
     params.debug = log != nullptr;
     // Start from a NaN pattern so that an output that is never written cannot match by accident.
     CheckCuda(cudaMemsetAsync(p.d_out.data(), 0xFF, p.d_out.bytes(), stream_));
@@ -188,6 +190,7 @@ class Int4TensorCoreGemvTest : public ::testing::Test {
       } else {
         wo::kernel_launcher(kPackingArch, params, stream_);
       }
+      EXPECT_EQ(params.overlapped, overlap_ && MustOverlap());
       CheckCuda(cudaGetLastError());
       CheckCuda(cudaStreamSynchronize(stream_));
     } catch (...) {
@@ -205,6 +208,15 @@ class Int4TensorCoreGemvTest : public ::testing::Test {
   }
 
   static bool UsedTensorCore(const std::string& log) { return log.find("int4 tensor_core=1") != std::string::npos; }
+
+  // Whether the launches that ask for it must overlap the previous kernel here.
+  bool MustOverlap() const {
+#ifdef HAS_SM90_OR_LATER
+    return prop_.major >= 9;
+#else
+    return false;
+#endif
+  }
 
   // The scalar kernel's output for rows [0, rows), launched eight rows at a time (it serves at most 15 rows).
   template <typename T>
@@ -267,6 +279,12 @@ class Int4TensorCoreGemvTest : public ::testing::Test {
     std::string log;
     const std::vector<T> out = Run(p, rows, 0, true, kTensorCoreSm, &log);
     ASSERT_TRUE(rows > 16 || UsedTensorCore(log)) << log;
+    ExpectOutputMatchesReference(p, w, rows, out);
+  }
+
+  template <typename T>
+  void ExpectOutputMatchesReference(const ProblemT<T>& p, const std::vector<float>& w, int rows,
+                                    const std::vector<T>& out) {
     int bad = 0;
     for (int t = 0; t < rows; ++t) {
       const T* a = &p.act[static_cast<size_t>(t) * p.k];
@@ -290,8 +308,37 @@ class Int4TensorCoreGemvTest : public ::testing::Test {
     ASSERT_EQ(bad, 0) << "rows=" << rows;
   }
 
+  // Whether the short GEMM must overlap the previous kernel here if that is requested: with up to 16 rows, and only if its
+  // blocks of 16 columns fit on the device at once (three per SM with up to eight rows, else two).
+  bool ShortGemmMustOverlap(int rows, int n) const {
+    return MustOverlap() && rows <= 16 && n / 16 <= (rows <= 8 ? 3 : 2) * prop_.multiProcessorCount;
+  }
+
+  // The BF16 short GEMM that MatMulNBits launches on SM 12.x runs on any SM 8.0+ device. `act` is [rows][p.k].
+  void LaunchShortGemm(Problem& p, const void* act, void* out, int rows, int prefetch_steps, bool overlap) {
+    wo::Params params(act, nullptr, p.d_weight.data(), p.d_scales.data(), nullptr, nullptr, out, 1.f, rows, p.n, p.k,
+                      kGroupSize, Act<bf16>::kType);
+    params.device_sm = prop_.major * 10 + prop_.minor;
+    params.device_sm_count = prop_.multiProcessorCount;
+    params.programmatic_launch = overlap;
+    params.prefetch_steps = prefetch_steps;
+    if (!wo::LaunchBf16Int4ShortGemm(params, stream_, /*max_m=*/32)) {
+      throw std::runtime_error("the short GEMM did not launch");
+    }
+    CheckCuda(cudaGetLastError());
+    EXPECT_EQ(params.overlapped, overlap && ShortGemmMustOverlap(rows, p.n)) << "rows=" << rows << " n=" << p.n;
+  }
+
+  std::vector<bf16> Download(const DeviceBuffer& buffer, size_t count) {
+    CheckCuda(cudaStreamSynchronize(stream_));
+    std::vector<bf16> out(count);
+    CheckCuda(cudaMemcpy(out.data(), buffer.data(), count * sizeof(bf16), cudaMemcpyDeviceToHost));
+    return out;
+  }
+
   cudaDeviceProp prop_{};
   cudaStream_t stream_ = nullptr;
+  bool overlap_ = true;  // whether Run() asks for launches that overlap the previous kernel
 };
 
 }  // namespace
@@ -478,6 +525,85 @@ TEST_F(Int4TensorCoreGemvTest, WideRowCountsMatchReference) {
   }
   Problem p(32, 512, 1024, 15);
   EXPECT_THROW(Run(p, 32, 0, true), std::runtime_error);  // K is below 2048: left to CUTLASS
+}
+
+// Every route overlaps the previous kernel on request, with the same output: the scalar kernel, one and two row tiles,
+// the K split over clusters and the wide row counts. Run() checks how each launch was made.
+TEST_F(Int4TensorCoreGemvTest, EveryRouteOverlapsOnRequest) {
+  struct Route {
+    int rows, n, k;
+    bool tensor_core;
+  };
+  for (const Route& r : {Route{1, 512, 2048, false}, Route{8, 512, 2048, true}, Route{16, 512, 2048, true},
+                         Route{8, 512, 16384, true}, Route{24, 512, 4224, true}}) {
+    SCOPED_TRACE(testing::Message() << "rows=" << r.rows << " k=" << r.k);
+    Problem p(r.rows, r.n, r.k, 18);
+    overlap_ = false;
+    const std::vector<bf16> plain = Run(p, r.rows, 0, r.tensor_core);
+    overlap_ = true;
+    const std::vector<bf16> overlapping = Run(p, r.rows, 0, r.tensor_core);
+    EXPECT_EQ(std::memcmp(overlapping.data(), plain.data(), plain.size() * sizeof(bf16)), 0);
+  }
+}
+
+// The short GEMM shares the MMA steps of the tensor-core GEMV: one, two and four row tiles, eight and four K-split warps,
+// and K steps that do not fill the pipeline of every warp. Launches that overlap the previous kernel run another depth of
+// that pipeline than plain launches, with the same output.
+TEST_F(Int4TensorCoreGemvTest, ShortGemmMatchesReference) {
+  const int sms = prop_.multiProcessorCount;
+  const int eight_rows_overlap_n = 64 * (sms / 2 + 1);  // two to three 16-column tiles per SM
+  const int never_overlaps_n = 64 * (3 * sms / 4 + 1);  // more than three
+  for (const Shape& shape : {Shape{256, 128}, Shape{256, 2432}, Shape{eight_rows_overlap_n, 384},
+                             Shape{never_overlaps_n, 1408}}) {
+    Problem p(32, shape.n, shape.k, 16);
+    const std::vector<float> w = ProbeWeights(p);
+    for (int rows : {1, 8, 9, 16, 17, 32}) {
+      const auto run = [&](int prefetch_steps, bool overlap) {
+        CheckCuda(cudaMemsetAsync(p.d_out.data(), 0xFF, p.d_out.bytes(), stream_));
+        LaunchShortGemm(p, p.d_act.data(), p.d_out.data(), rows, prefetch_steps, overlap);
+        return Download(p.d_out, static_cast<size_t>(rows) * p.n);
+      };
+      SCOPED_TRACE(testing::Message() << "n=" << p.n << " k=" << p.k);
+      const std::vector<bf16> plain = run(0, /*overlap=*/false);
+      ASSERT_NO_FATAL_FAILURE(ExpectOutputMatchesReference(p, w, rows, plain));
+      for (int prefetch_steps : {0, 4, -1, std::numeric_limits<int>::max()}) {
+        const std::vector<bf16> overlapping = run(prefetch_steps, /*overlap=*/true);
+        ASSERT_EQ(std::memcmp(overlapping.data(), plain.data(), plain.size() * sizeof(bf16)), 0)
+            << "rows=" << rows << " prefetch_steps=" << prefetch_steps;
+      }
+    }
+  }
+}
+
+// A short GEMM may start while the one that computes its activations still runs. Activations read before that one has
+// finished are the NaN pattern of the buffer.
+TEST_F(Int4TensorCoreGemvTest, OverlappingShortGemmsReadFinishedActivations) {
+  if (prop_.major < 9) {
+    GTEST_SKIP() << "Programmatic dependent launch needs SM 9.0 or newer";
+  }
+  // One to two 16-column tiles per SM. With 16 rows, they need all blocks of an SM, and the kernel releases its successor
+  // at the start. With eight rows, it does that at the end. With 32 rows, all launches are plain.
+  const int width = 128 * (prop_.multiProcessorCount / 8 + 1);
+  Problem p(32, width, width, 17);
+  DeviceBuffer d_second(p.d_out.bytes());
+  for (int rows : {8, 16, 32}) {
+    const auto run_chain = [&](bool first_overlaps, bool second_overlaps) {
+      CheckCuda(cudaMemsetAsync(p.d_out.data(), 0xFF, p.d_out.bytes(), stream_));
+      CheckCuda(cudaMemsetAsync(d_second.data(), 0xFF, d_second.bytes(), stream_));
+      LaunchShortGemm(p, p.d_act.data(), p.d_out.data(), rows, /*prefetch_steps=*/0, first_overlaps);
+      LaunchShortGemm(p, p.d_out.data(), d_second.data(), rows, /*prefetch_steps=*/0, second_overlaps);
+      return Download(d_second, static_cast<size_t>(rows) * p.n);
+    };
+    const std::vector<bf16> expected = run_chain(false, false);
+    ASSERT_TRUE(std::isfinite(Act<bf16>::ToFloat(expected[0])));
+    for (int run = 0; run < 30; ++run) {
+      const bool first_overlaps = run % 3 != 2;
+      const bool second_overlaps = run % 3 != 1;
+      const std::vector<bf16> out = run_chain(first_overlaps, second_overlaps);
+      ASSERT_EQ(std::memcmp(out.data(), expected.data(), out.size() * sizeof(bf16)), 0)
+          << "rows=" << rows << " first_overlaps=" << first_overlaps << " second_overlaps=" << second_overlaps;
+    }
+  }
 }
 
 // The large-M MatMulNBits route dequantizes the INT4 weights into [n_cols][k] column slices (dequantize_int4_interleaved)

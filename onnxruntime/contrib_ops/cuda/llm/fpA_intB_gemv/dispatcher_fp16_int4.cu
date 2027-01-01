@@ -105,11 +105,11 @@ bool LaunchFp16ShortGemm(const Params& p, cudaStream_t stream) {
 
 }  // namespace
 
-bool LaunchFp16Int4TcGemv(const Params& p, cudaStream_t stream) {
+bool LaunchFp16Int4TcGemv(Params& p, cudaStream_t stream) {
   return int4_tc::LaunchInt4TcGemv<half>(p, KernelType::FP16Int4Groupwise, stream);
 }
 
-bool LaunchFp16Int4TcGemvWide(const Params& p, cudaStream_t stream) {
+bool LaunchFp16Int4TcGemvWide(Params& p, cudaStream_t stream) {
   return int4_tc::LaunchInt4TcGemvWide<half>(p, KernelType::FP16Int4Groupwise, stream);
 }
 

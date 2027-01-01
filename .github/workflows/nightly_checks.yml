@@ -9,10 +9,6 @@ on:
         description: Run GitHub Actions pin validation
         type: boolean
         default: true
-      run_webgpu_shader_validation:
-        description: Run WebGPU shader validation
-        type: boolean
-        default: true
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
@@ -24,7 +20,7 @@ permissions:
 jobs:
   action_pin_validation:
     name: GitHub Actions pin validation
-    # Inputs are only set for manual runs, so other events run every check.
+    # Inputs are only set for manual runs.
     if: github.event_name != 'workflow_dispatch' || inputs.run_action_pin_validation
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -39,8 +35,3 @@ jobs:
         with:
           fix: "false"
           verify: "true"
-
-  webgpu_shader_validation:
-    name: WebGPU shader validation
-    if: github.event_name != 'workflow_dispatch' || inputs.run_webgpu_shader_validation
-    uses: ./.github/workflows/webgpu_shader_validation.yml

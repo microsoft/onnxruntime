@@ -8,6 +8,8 @@
 #include "core/providers/cuda/cuda_type_conversion.h"
 #include "core/providers/cuda/shared_inc/cuda_utils.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <limits>
 
 namespace onnxruntime {
@@ -262,9 +264,13 @@ Status VarlenCausalConvWithState<T>::ComputeInternal(OpKernelContext* context) c
                   "VarlenCausalConvWithState tree_parent_ids requires basic mode with dilation=1 and kernel_size<=8");
     ORT_RETURN_IF_NOT(tree_parent_ids_tensor->Shape() == TensorShape({total_tokens_64}),
                       "VarlenCausalConvWithState tree_parent_ids must have shape (", total_tokens_64, ")");
+    bool has_tree_rows = true;
     ORT_RETURN_IF_ERROR(ValidateTreeParentIdsCuda(
         Stream(context), "VarlenCausalConvWithState", tree_parent_ids_tensor->Data<int32_t>(),
-        cu_seqlens_tensor->Data<int32_t>(), batch_size_64, total_tokens_64));
+        cu_seqlens_tensor->Data<int32_t>(), batch_size_64, total_tokens_64, /*uniform_seq_len=*/0, &has_tree_rows));
+    // An eager step whose sequences are all linear (-2), e.g. a prefill chunk of a tree-capable graph, runs the
+    // linear kernels, including the split prefix/body launch of long rows.
+    if (!has_tree_rows) tree_parent_ids_tensor = nullptr;
   }
 
   Tensor* output_tensor = context->Output(0, input_shape);
@@ -275,11 +281,21 @@ Status VarlenCausalConvWithState<T>::ComputeInternal(OpKernelContext* context) c
   }
   if (pending_state_update_tensor != nullptr && state_update_tensor != nullptr) {
     // state_update is cleared before the pending values are read, so the two must not share memory.
-    const auto* pending_begin = static_cast<const char*>(pending_state_update_tensor->DataRaw());
-    const auto* update_begin = static_cast<const char*>(state_update_tensor->DataRaw());
-    ORT_RETURN_IF(pending_begin < update_begin + state_update_tensor->SizeInBytes() &&
-                      update_begin < pending_begin + pending_state_update_tensor->SizeInBytes(),
+    const auto pending_begin = reinterpret_cast<uintptr_t>(pending_state_update_tensor->DataRaw());
+    const auto pending_end = pending_begin + pending_state_update_tensor->SizeInBytes();
+    const auto update_begin = reinterpret_cast<uintptr_t>(state_update_tensor->DataRaw());
+    const auto update_end = update_begin + state_update_tensor->SizeInBytes();
+    ORT_RETURN_IF(std::max(pending_begin, update_begin) < std::min(pending_end, update_end),
                   "VarlenCausalConvWithState: pending_state_update must not share memory with state_update");
+  }
+  if (pending_state_update_tensor != nullptr && final_state_tensor != nullptr) {
+    // Threads write final_state while other threads still read pending values.
+    const auto pending_begin = reinterpret_cast<uintptr_t>(pending_state_update_tensor->DataRaw());
+    const auto pending_end = pending_begin + pending_state_update_tensor->SizeInBytes();
+    const auto state_begin = reinterpret_cast<uintptr_t>(final_state_tensor->DataRaw());
+    const auto state_end = state_begin + final_state_tensor->SizeInBytes();
+    ORT_RETURN_IF(std::max(pending_begin, state_begin) < std::min(pending_end, state_end),
+                  "VarlenCausalConvWithState: pending_state_update must not share memory with final_state");
   }
   if (!use_extended && state_update_capacity_ > 0 && state_update_tensor != nullptr) {
     const size_t count = SafeInt<size_t>(batch_size) * state_update_capacity_ * out_state_channels;
