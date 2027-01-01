@@ -4990,6 +4990,15 @@ static constexpr OrtApi ort_api_1_to_29 = {
 
     &OrtApis::EpDevice_GetMemoryCapacity,
     // End of Version 32 - DO NOT MODIFY ABOVE (see above text for more information)
+
+    &OrtApis::CreateGraphSerializationOptions,
+    &OrtApis::ReleaseGraphSerializationOptions,
+    &OrtApis::GraphSerializationOptions_SetExternalInitializerPolicy,
+    &OrtApis::GraphSerializationOptions_SetMinimumExternalInitializerSize,
+    &OrtApis::GraphSerializationOptions_SetInitializerLocationFunc,
+    &OrtApis::GraphSerializationOptions_SetMaximumWriteChunkSize,
+    &OrtApis::Graph_SerializeToOnnxModelWithWriteFunc,
+    &OrtApis::Graph_SerializeToOnnxModel,
 };
 
 // OrtApiBase can never change as there is no way to know what version of OrtApiBase is returned by OrtGetApiBase.
