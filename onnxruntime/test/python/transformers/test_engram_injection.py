@@ -8,7 +8,7 @@ import unittest
 
 import numpy as np
 from onnx import TensorProto, helper, numpy_helper
-from test_gated_delta_net_mixer import _has_cuda, _round
+from test_gated_delta_net_mixer import _cuda_sm, _has_cuda, _round
 
 import onnxruntime
 
@@ -21,14 +21,15 @@ def _node(op, inputs, outputs, domain=_MS, **attributes):
     return helper.make_node(op, inputs, outputs, domain=domain, **attributes)
 
 
-def _fused_nodes(feeds, capacity, score_divisor=_DIVISOR):
+def _fused_nodes(feeds, capacity, score_divisor=_DIVISOR, include_state_update=True):
     names = ["streams", "block_output", "post_gate", "memory", "key_scale", "query_scale", "value_scale", "conv_weight"]
     names += ["past_state", "tree_parent_ids"]
+    outputs = ["output", "present_state", "state_update" if include_state_update else ""]
     return [
         _node(
             "EngramInjection",
             [name if name in feeds else "" for name in names],
-            ["output", "present_state", "state_update"],
+            outputs,
             num_branches=_BRANCHES,
             epsilon=1e-6,
             score_divisor=score_divisor,
@@ -116,7 +117,16 @@ def _separate_nodes(feeds, capacity, hidden, score_divisor=_DIVISOR):
     return nodes, [numpy_helper.from_array(value, name) for name, value in constants.items()]
 
 
-def _run(nodes, initializers, feeds, elem_type, constant_weights):
+def _run(
+    nodes,
+    initializers,
+    feeds,
+    elem_type,
+    constant_weights,
+    include_state_update=True,
+    enable_cuda_graph=False,
+    replay_count=1,
+):
     inputs, casts, run_feeds, initializers = [], [], {}, list(initializers)
     for name, value in feeds.items():
         weight = name.endswith("_scale") or name == "conv_weight"
@@ -137,7 +147,7 @@ def _run(nodes, initializers, feeds, elem_type, constant_weights):
             inputs.append(helper.make_tensor_value_info(name + "_f32", TensorProto.FLOAT, value.shape))
             casts.append(helper.make_node("Cast", [name + "_f32"], [name], to=elem_type))
             run_feeds[name + "_f32"] = value
-    outputs = ["output", "present_state", "state_update"]
+    outputs = ["output", "present_state"] + (["state_update"] if include_state_update else [])
     casts_back = [helper.make_node("Cast", [name], [name + "_f32"], to=TensorProto.FLOAT) for name in outputs]
     graph = helper.make_graph(
         casts + nodes + casts_back,
@@ -151,8 +161,16 @@ def _run(nodes, initializers, feeds, elem_type, constant_weights):
     options = onnxruntime.SessionOptions()
     options.log_severity_level = 3
     options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
-    session = onnxruntime.InferenceSession(model.SerializeToString(), options, providers=["CUDAExecutionProvider"])
-    return session.run(None, run_feeds)
+    provider = (
+        ("CUDAExecutionProvider", {"enable_cuda_graph": "1", "min_num_runs_before_cuda_graph_capture": "2"})
+        if enable_cuda_graph
+        else "CUDAExecutionProvider"
+    )
+    session = onnxruntime.InferenceSession(model.SerializeToString(), options, providers=[provider])
+    results = None
+    for _ in range(replay_count):
+        results = session.run(None, run_feeds)
+    return results
 
 
 @unittest.skipUnless(_has_cuda(), "CUDA execution provider is not available")
@@ -219,24 +237,61 @@ class TestEngramInjection(unittest.TestCase):
         }
         got = _run(_fused_nodes(feeds, 0), [], feeds, elem_type, constant_weights=False)
         self.assertEqual(got[2].shape, (1, 0, channels))
+        omitted = _run(
+            _fused_nodes(feeds, 0, include_state_update=False),
+            [],
+            feeds,
+            elem_type,
+            constant_weights=False,
+            include_state_update=False,
+        )
+        self.assertEqual(len(omitted), 2)
 
     def test_nan_score_matches_separate_operators_when_half_divisor_underflows(self):
-        elem_type = TensorProto.FLOAT16
         hidden = 4
         channels = _BRANCHES * hidden
-        feeds = {
-            "streams": np.zeros((1, 1, channels), np.float16),
-            "memory": np.zeros((1, 1, channels + hidden), np.float16),
-            "conv_weight": np.zeros((channels, 1, 4), np.float16),
-            "key_scale": np.ones(channels, np.float32),
-            "query_scale": np.ones(channels, np.float32),
-            "value_scale": np.ones(channels, np.float32),
-        }
-        divisor = 1e-8
-        want = _run(*_separate_nodes(feeds, 1, hidden, divisor), feeds, elem_type, constant_weights=False)
-        got = _run(_fused_nodes(feeds, 1, divisor), [], feeds, elem_type, constant_weights=False)
-        for actual, expected in zip(got, want, strict=True):
-            np.testing.assert_array_equal(np.isnan(actual), np.isnan(expected))
+        for elem_type, divisor in ((TensorProto.FLOAT16, 1e-8), (TensorProto.BFLOAT16, 1e-41)):
+            feeds = {
+                "streams": np.zeros((1, 1, channels), np.float32),
+                "memory": np.zeros((1, 1, channels + hidden), np.float32),
+                "conv_weight": np.zeros((channels, 1, 4), np.float32),
+                "key_scale": np.ones(channels, np.float32),
+                "query_scale": np.ones(channels, np.float32),
+                "value_scale": np.ones(channels, np.float32),
+            }
+            want = _run(*_separate_nodes(feeds, 1, hidden, divisor), feeds, elem_type, constant_weights=False)
+            got = _run(_fused_nodes(feeds, 1, divisor), [], feeds, elem_type, constant_weights=False)
+            for actual, expected in zip(got, want, strict=True):
+                np.testing.assert_array_equal(np.isnan(actual), np.isnan(expected))
+
+    def test_producer_chain_cuda_graph_replay(self):
+        rng = np.random.default_rng(3)
+        hidden = 4
+        channels = _BRANCHES * hidden
+        for elem_type in (TensorProto.FLOAT16, TensorProto.BFLOAT16):
+            feeds = {
+                "streams": rng.standard_normal((1, 1, channels)).astype(np.float32),
+                "block_output": rng.standard_normal((1, 1, hidden)).astype(np.float32),
+                "post_gate": rng.standard_normal((1, 1, _BRANCHES)).astype(np.float32),
+                "memory": rng.standard_normal((1, 1, channels + hidden)).astype(np.float32),
+                "conv_weight": rng.standard_normal((channels, 1, 4)).astype(np.float32),
+                "key_scale": np.ones(channels, np.float32),
+                "query_scale": np.ones(channels, np.float32),
+                "value_scale": np.ones(channels, np.float32),
+                "past_state": rng.standard_normal((1, channels, _STATE)).astype(np.float32),
+            }
+            expected = _run(_fused_nodes(feeds, 2), [], feeds, elem_type, constant_weights=True)
+            replayed = _run(
+                _fused_nodes(feeds, 2),
+                [],
+                feeds,
+                elem_type,
+                constant_weights=True,
+                enable_cuda_graph=True,
+                replay_count=4,
+            )
+            for actual, want in zip(replayed, expected, strict=True):
+                np.testing.assert_array_equal(actual, want)
 
 
 if __name__ == "__main__":
