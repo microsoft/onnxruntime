@@ -827,7 +827,7 @@ void dispatcher(Params& params, cudaStream_t s) {
     const bool tensor_core_rows = params.device_sm == 89
                                       ? (params.m >= 1 && params.m <= 8)
                                       : (params.device_sm >= 90 && params.device_sm < 100 && params.m >= 2);
-    if (params.tensor_core && tensor_core_rows &&
+    if (params.decode_variant == 0 && params.tensor_core && tensor_core_rows &&
         (kBf16 ? LaunchBf16Int4TcGemv(params, s) : LaunchFp16Int4TcGemv(params, s))) {
       if (params.debug) {
         std::printf("[fpA_intB_debug] GEMV launch: int4 tensor_core=1 M=%d overlap=%d\n", params.m,
