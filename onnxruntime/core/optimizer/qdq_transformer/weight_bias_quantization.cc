@@ -101,6 +101,12 @@ Status WeightBiasQuantization::ApplyImpl(Graph& graph, bool& modified, int graph
         continue;
       }
 
+      // The bias is quantized with ops in its own type. A float16 bias / (input_scale * weight_scale) can overflow
+      // to inf before the cast to int32, so support float32 bias only.
+      if (bias_arg->TypeAsProto()->tensor_type().elem_type() != ONNX_NAMESPACE::TensorProto_DataType_FLOAT) {
+        continue;
+      }
+
       bias_size = bias_shape->dim(0).dim_value();
     }
 
