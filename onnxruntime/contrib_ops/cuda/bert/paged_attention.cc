@@ -359,6 +359,13 @@ PagedAttention<T, TK, TV>::PagedAttention(const OpKernelInfo& info)
   enable_gqa_decode_ = enable_xqa_ && (ParseEnvironmentVariableWithDefault<int>("ORT_PAGED_GQA_DECODE", 1) != 0);
   // KV capacity from which global multi-token GQA steps take the SM 9.0 wgmma kernel; -1 keeps the mma.sync kernel.
   gqa_wgmma_min_kv_len_ = ParseEnvironmentVariableWithDefault<int>("ORT_PAGED_GQA_WGMMA_MIN_KV", 6144);
+  const std::string int8_prefill =
+      info.GetConfigOptions()
+          .GetConfigEntry(kOrtSessionOptionsCudaPagedAttentionInt8Prefill)
+          .value_or(ParseEnvironmentVariableWithDefault<std::string>("ORT_PAGED_ATTENTION_INT8_PREFILL", "0"));
+  ORT_ENFORCE(int8_prefill == "0" || int8_prefill == "1", "Invalid INT8 prefill option '", int8_prefill,
+              "': expected 0 or 1.");
+  int8_prefill_ = int8_prefill == "1";
   enable_vectorized_qk_prologue_ = ParseEnvironmentVariableWithDefault<int>("ORT_PAGED_QK_PROLOGUE_VEC", 1) != 0;
   xqa_shared_memory_limit_for_test_ =
       ParseEnvironmentVariableWithDefault<int>("ORT_TEST_ONLY_PAGED_ATTENTION_XQA_SHARED_MEMORY_LIMIT", -1);
@@ -1403,11 +1410,19 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
 
     // cuDNN paged SDPA is causal-only. FlashAttention, paged decode, and CUTLASS all consume the
     // causality flag directly.
+    // A prompt that the INT8 kernel serves, which shares the query fold and the epilogue of the GQA decode path.
+    const bool gqa_prefill =
+        int8_prefill_ && !disable_paged_decode_ && kIsInt8Cache && gqa_shape_eligible && !use_cudnn_paged &&
+        !kv_append_only && parameters.is_causal && has_metadata_bounds && max_query_len_bound > 1 &&
+        PagedGqaPrefillSupported(parameters.batch_size, parameters.token_count, parameters.num_heads,
+                                 parameters.kv_num_heads, parameters.head_size, parameters.block_size,
+                                 device_prop.major * 10 + device_prop.minor);
     bool use_paged_decode =
-        !use_cudnn_paged &&
-        decode_eligible &&
-        ((decode_shaped && (kIsQuantizedCache || fp16_xqa_eligible || !flash_eligible)) ||
-         xqa_spec_dec_candidate || portable_spec_dec_candidate);
+        gqa_prefill ||
+        (!use_cudnn_paged &&
+         decode_eligible &&
+         ((decode_shaped && (kIsQuantizedCache || fp16_xqa_eligible || !flash_eligible)) ||
+          xqa_spec_dec_candidate || portable_spec_dec_candidate));
     bool use_flash_attention = flash_eligible && !use_paged_decode && !use_cudnn_paged;
     bool use_memory_efficient_attention =
         mea_eligible && !use_paged_decode && !use_cudnn_paged;
@@ -1539,9 +1554,9 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
     }
 
     bool use_xqa_spec_dec = xqa_spec_dec_candidate && max_query_len > 1;
-    bool use_xqa_decode = (xqa_candidate && max_query_len == 1) || use_xqa_spec_dec;
+    bool use_xqa_decode = (xqa_candidate && max_query_len == 1) || use_xqa_spec_dec || gqa_prefill;
     // A step only the GQA kernel serves launches no XQA kernel, so it has no XQA shared-memory requirement to probe.
-    const bool gqa_only_step = gqa_without_xqa || (gqa_without_spec_xqa && use_xqa_spec_dec) ||
+    const bool gqa_only_step = gqa_prefill || gqa_without_xqa || (gqa_without_spec_xqa && use_xqa_spec_dec) ||
                                (gqa_tree_step && use_xqa_spec_dec);
     if (use_xqa_decode && !gqa_only_step) {
       // The kernel's dynamic shared-memory request is fixed at compile time for its target SM and
@@ -1583,7 +1598,7 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
     bool use_gqa_decode = false;
     PagedGqaDecodePlan gqa_decode_plan;
     if constexpr (std::is_same_v<T, BFloat16> && (kIsInt8Cache || std::is_same_v<TCACHE, uint8_t>)) {
-      use_gqa_decode = use_xqa_decode && enable_gqa_decode_ &&
+      use_gqa_decode = use_xqa_decode && !gqa_prefill && enable_gqa_decode_ &&
                        (use_xqa_spec_dec ? (parameters.is_causal && max_query_len_bound <= 16) : max_query_len == 1) &&
                        (tree_parent_ids == nullptr || gqa_tree_step) && parameters.softcap == 0.0f &&
                        !parameters.use_smooth_softmax &&
@@ -1598,6 +1613,10 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
             parameters.max_num_blocks_per_seq * parameters.block_size, parameters.local_window_size,
             std::is_same_v<TCACHE, uint8_t>, device_prop.major * 10 + device_prop.minor,
             device_prop.multiProcessorCount, wgmma_min_kv_len);
+      }
+      if (gqa_prefill) {
+        use_gqa_decode = true;
+        gqa_decode_plan.prefill = true;
       }
     }
     if (gqa_only_step && !use_gqa_decode) {
@@ -1949,7 +1968,9 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
       } else if (use_gqa_decode) {
         debug_info.num_splits = gqa_decode_plan.num_splits;
         debug_info.gqa_tc_mma =
-            gqa_decode_plan.wgmma ? "wgmma" : (PagedGqaWgmmaBuilt() ? "mma.sync" : "mma.sync-only");
+            gqa_decode_plan.prefill ? "int8-prefill"
+            : gqa_decode_plan.wgmma ? "wgmma"
+                                    : (PagedGqaWgmmaBuilt() ? "mma.sync" : "mma.sync-only");
       }
       debug_info.gqa_group_size = parameters.num_heads / parameters.kv_num_heads;
       debug_info.effective_kv_length_bound =
@@ -2013,6 +2034,7 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
     data.use_gqa_decode = use_gqa_decode;
     data.gqa_decode_splits = gqa_decode_plan.num_splits;
     data.gqa_decode_wgmma = gqa_decode_plan.wgmma;
+    data.gqa_decode_prefill = gqa_decode_plan.prefill;
     data.gqa_partial_o = reinterpret_cast<float*>(gqa_partial_o_buffer.get());
     data.gqa_partial_ml = reinterpret_cast<float*>(gqa_partial_ml_buffer.get());
     data.k_scale_constant = k_scale_constant_;

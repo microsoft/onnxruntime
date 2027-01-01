@@ -30,7 +30,8 @@ struct AttentionKernelDebugInfo {
   std::optional<bool> use_latent_attention = std::nullopt;
   std::optional<bool> use_xqa = std::nullopt;
   std::optional<bool> use_gqa_tc_decode = std::nullopt;
-  // The kernel of GQA_TC_DECODE: "wgmma", "mma.sync", or "mma.sync-only" when the build has no wgmma kernel.
+  // The kernel of GQA_TC_DECODE: "wgmma", "mma.sync", or "mma.sync-only" when the build has no wgmma kernel, and
+  // "int8-prefill" for prompts.
   const char* gqa_tc_mma = nullptr;
   std::optional<bool> use_flash_attention = std::nullopt;
   std::optional<bool> use_lean_attention = std::nullopt;

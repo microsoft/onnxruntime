@@ -66,7 +66,8 @@ struct PagedGqaDecodeParams {
   // the step and its own ancestors in the step, and its sliding window is measured from position past + depth.
   // Sequences whose first entry is -2 stay linear (causal).
   const int32_t* tree_parent_ids = nullptr;
-  bool wgmma = false;  // PagedGqaDecodePlan::wgmma
+  bool wgmma = false;    // PagedGqaDecodePlan::wgmma
+  bool prefill = false;  // PagedGqaDecodePlan::prefill
 };
 
 // Query tokens per block and keys per tile of the SM 9.0 verify kernel (paged_gqa_verify_sm90.cu).
@@ -75,7 +76,8 @@ constexpr int kPagedGqaVerifyTileKeys = 128;
 
 struct PagedGqaDecodePlan {
   int num_splits = 1;
-  bool wgmma = false;  // the SM 9.0 warpgroup-MMA verify kernel instead of the mma.sync kernel
+  bool wgmma = false;    // the SM 9.0 warpgroup-MMA verify kernel instead of the mma.sync kernel
+  bool prefill = false;  // the INT8 prompt kernel (paged_gqa_prefill.cu), without splits
 };
 
 inline bool PagedGqaDecodeAligned(const void* p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0; }
@@ -95,6 +97,12 @@ size_t PagedGqaDecodePartialOutBytes(int tokens, int kv_heads, int splits);
 size_t PagedGqaDecodePartialMlBytes(int tokens, int kv_heads, int splits);
 
 Status LaunchPagedGqaDecode(const PagedGqaDecodeParams& params, cudaStream_t stream);
+
+// Prompts: causal attention of many consecutive tokens of one sequence over an INT8 cache, with INT8 queries and 8-bit
+// probabilities on the integer tensor cores. The result differs from the kernels above within that precision.
+bool PagedGqaPrefillSupported(int batch, int tokens, int num_heads, int kv_heads, int head_size, int block_size,
+                              int device_sm);
+Status LaunchPagedGqaPrefill(const PagedGqaDecodeParams& params, cudaStream_t stream);
 
 // The split pass of the wgmma plan; LaunchPagedGqaDecode calls it and merges the splits.
 Status LaunchPagedGqaVerifySm90(const PagedGqaDecodeParams& params, cudaStream_t stream);

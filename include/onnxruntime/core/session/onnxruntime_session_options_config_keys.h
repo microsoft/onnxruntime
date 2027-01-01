@@ -701,6 +701,12 @@ static const char* const kOrtSessionOptionsCudaPagedAttentionEnableXqa = "ep.cud
 static const char* const kOrtSessionOptionsCudaPagedAttentionEnableXqaNativeKv =
     "ep.cuda.paged_attention_enable_xqa_native_kv";
 
+/// "1" lets causal PagedAttention nodes with an INT8 cache, per-channel scales and 16 query heads of 128 channels per KV
+/// head run prompts of one sequence on the integer tensor cores of SM 12.0/12.1, with INT8 queries and 8-bit probabilities.
+/// Decoding and the verification of drafts keep their precision. Default "0". Overrides ORT_PAGED_ATTENTION_INT8_PREFILL.
+/// Resolved at kernel creation; accepts only "0" or "1", and invalid values fail session initialization.
+static const char* const kOrtSessionOptionsCudaPagedAttentionInt8Prefill = "ep.cuda.paged_attention_int8_prefill";
+
 /// Maximum query (not KV) sequence length for CUDA GroupQueryAttention to use cuDNN SDPA.
 /// Default "0" means no limit; "1" restricts cuDNN to single-token queries. Applies to both automatic and explicit
 /// cuDNN selection. Above the limit another eligible backend must be available. Must be an integer in [0, INT_MAX].
