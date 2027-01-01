@@ -8,7 +8,7 @@ import unittest
 
 import numpy as np
 from onnx import TensorProto, helper, numpy_helper
-from test_gated_delta_net_mixer import _has_cuda, _round
+from test_gated_delta_net_mixer import _cuda_sm, _has_cuda, _round
 
 import onnxruntime
 
@@ -24,11 +24,25 @@ def _reference(feeds, top_k, elem_type):
     anchors = feeds["input_ids"].reshape(batch, -1)[:, 0]
     previous = np.concatenate([np.repeat(anchors[:, None, None], top_k, axis=2), ids[:, :-1]], axis=1)
     hidden = feeds["hidden"].reshape(batch, drafts, 1, -1)
-    left = _round((feeds["predecessors"][previous] * hidden).astype(np.float32), elem_type).astype(np.float64)
-    pairs = left @ feeds["successors"][ids].astype(np.float64).transpose(0, 1, 3, 2)
+
+    def gather(codebook, indices):
+        indices = indices.copy()
+        negative = indices < 0
+        indices[negative] += len(codebook)
+        valid = (indices >= 0) & (indices < len(codebook))
+        rows = np.zeros((*indices.shape, codebook.shape[1]), dtype=codebook.dtype)
+        rows[valid] = codebook[indices[valid]]
+        return rows
+
+    left = _round((gather(feeds["predecessors"], previous) * hidden).astype(np.float32), elem_type).astype(np.float64)
+    right = gather(feeds["successors"], ids).astype(np.float64)
+    pairs = left @ right.transpose(0, 1, 3, 2)
     pairs = _round(pairs.astype(np.float32), elem_type)
     pair_scale, unary_scale = (feeds[name].reshape(1, drafts, 1, 1) for name in ("pair_scale", "unary_scale"))
-    return ids, pairs * pair_scale + values * unary_scale
+    output_ids = np.where(
+        (ids >= np.iinfo(np.int32).min) & (ids <= np.iinfo(np.int32).max), ids, -1
+    ).astype(np.int32)
+    return output_ids, pairs * pair_scale + values * unary_scale
 
 
 def _run(feeds, top_k, elem_type):
@@ -70,7 +84,7 @@ def _run(feeds, top_k, elem_type):
     return session.run(None, run_feeds)
 
 
-@unittest.skipUnless(_has_cuda(), "CUDA execution provider is not available")
+@unittest.skipUnless(_has_cuda() and _cuda_sm() >= 80, "DraftCandidateScores requires an SM80+ CUDA device")
 class TestDraftCandidateScores(unittest.TestCase):
     def test_matches_reference(self):
         rng = np.random.default_rng(0)
@@ -106,6 +120,48 @@ class TestDraftCandidateScores(unittest.TestCase):
                     np.testing.assert_allclose(scores, want_scores, rtol=0, atol=ulp * np.abs(want_scores).max())
                     # The product is exact but for the order of the additions.
                     self.assertGreater(np.mean(np.isclose(scores, want_scores, rtol=1e-6, atol=1e-6)), 0.98)
+
+    def test_threshold_overflow_keeps_stable_topk_order(self):
+        rng = np.random.default_rng(1)
+        batch, drafts, vocab, codes, rank, top_k = 1, 1, 4096, 64, 16, 32
+        logits = np.zeros((batch * drafts, vocab), np.float16)
+        logits[:, :512] = 1
+        feeds = {
+            "logits": logits,
+            "hidden": _round(rng.standard_normal((batch * drafts, rank)).astype(np.float32), TensorProto.FLOAT16),
+            "input_ids": np.array([0, 1], np.int64),
+            "predecessors": _round(rng.standard_normal((codes, rank)).astype(np.float32), TensorProto.FLOAT16),
+            "successors": _round(rng.standard_normal((codes, rank)).astype(np.float32), TensorProto.FLOAT16),
+            "unary_scale": np.ones((1, drafts, 1, 1), np.float32),
+            "pair_scale": np.ones((1, drafts, 1, 1), np.float32),
+        }
+        got_ids, got_scores = _run(feeds, top_k, TensorProto.FLOAT16)
+        want_ids, want_scores = _reference(feeds, top_k, TensorProto.FLOAT16)
+        np.testing.assert_array_equal(got_ids, want_ids)
+        np.testing.assert_allclose(got_scores, want_scores, rtol=0, atol=2**-10 * np.abs(want_scores).max())
+
+    def test_invalid_token_ids_use_zero_codebook_rows(self):
+        rng = np.random.default_rng(2)
+        batch, drafts, vocab, codes, rank, top_k = 1, 2, 64, 40, 16, 16
+        logits = np.zeros((batch * drafts, vocab), np.float16)
+        logits[:, :top_k] = 4
+        token_ids = np.arange(vocab, dtype=np.int64) % codes
+        token_ids[:top_k] = codes + np.arange(top_k)
+        token_ids[0] = np.iinfo(np.int64).max
+        feeds = {
+            "logits": logits,
+            "hidden": _round(rng.standard_normal((batch * drafts, rank)).astype(np.float32), TensorProto.FLOAT16),
+            "input_ids": np.array([codes + 1, 0, 1], np.int64),
+            "predecessors": _round(rng.standard_normal((codes, rank)).astype(np.float32), TensorProto.FLOAT16),
+            "successors": _round(rng.standard_normal((codes, rank)).astype(np.float32), TensorProto.FLOAT16),
+            "unary_scale": np.ones((1, drafts, 1, 1), np.float32),
+            "pair_scale": np.ones((1, drafts, 1, 1), np.float32),
+            "token_ids": token_ids,
+        }
+        got_ids, got_scores = _run(feeds, top_k, TensorProto.FLOAT16)
+        want_ids, want_scores = _reference(feeds, top_k, TensorProto.FLOAT16)
+        np.testing.assert_array_equal(got_ids, want_ids)
+        np.testing.assert_allclose(got_scores, want_scores, rtol=0, atol=2**-10 * np.abs(want_scores).max())
 
 
 if __name__ == "__main__":

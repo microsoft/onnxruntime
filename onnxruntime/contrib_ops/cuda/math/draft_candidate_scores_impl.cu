@@ -4,11 +4,12 @@
 // DraftCandidateScores in two kernels: the top-k of slices of the logits, a block per slice, and a kernel with a block
 // per draft that merges them, looks up the codebooks and multiplies them on tensor cores.
 //
-// A decode step runs these kernels once, between gigabytes of weights that replace the contents of the L2 cache. The
-// kernels therefore fetch their instructions from device memory, which takes longer than running them. So the code is
-// short, and a block runs it twice: first while it waits for the kernel in front of it, without storing anything.
+// The kernels can start before their predecessor finishes, but wait before reading any inputs written by it. This lets
+// the launch overlap work in the previous kernel without reading incomplete logits or scratch data.
 
 #include "contrib_ops/cuda/math/draft_candidate_scores_impl.h"
+
+#include <limits>
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -93,53 +94,47 @@ __global__ void __launch_bounds__(kThreads, 2) DraftTopKKernel(Args<T> a) {
   const int64_t slice = blockIdx.x;
   const uint16_t* logits = reinterpret_cast<const uint16_t*>(a.logits) + blockIdx.y * a.vocab + slice * kSlice;
   const int64_t left = a.vocab - slice * kSlice;
+  GridLaunchDependents();
+  GridWait();
+  // A thread takes consecutive elements, so its loads are one request.
+  uint32_t value[kPerThread];
+  uint32_t best = 0;
+#pragma unroll
+  for (int i = 0; i < kPerThread; ++i) {
+    const int at = tid * kPerThread + i;
+    value[i] = at < left ? logits[at] : 0u;
+  }
+#pragma unroll
+  for (int i = 0; i < kPerThread; ++i) {
+    const int at = tid * kPerThread + i;
+    value[i] = at < left ? (OrderKey(value[i]) << 12) | static_cast<uint32_t>(kSlice - 1 - at) : 0u;
+    best = max(best, value[i]);
+  }
+  // The k-th largest of the threads' maxima bounds that of the slice from below. Few elements are above the bound.
+  // When they are too many to keep, those that were kept raise the bound.
+  bool complete = false;
 #pragma unroll 1
-  for (int pass = 0; pass < 2; ++pass) {
-    if (pass == 1) {
-      // In this order the next kernel starts only when everything before this one has finished.
-      GridWait();
-      GridLaunchDependents();
-    }
-    // A thread takes consecutive elements, so its loads are one request.
-    uint32_t value[kPerThread];
-    uint32_t best = 0;
+  while (true) {
+    best = MergeBlock(SortWarp(best), shared, kWarps);
+    if (complete) break;
+    if (tid == 0) hit_count = 0;
+    if (tid == a.top_k - 1) shared_threshold = best > 0 ? best - 1 : 0;
+    __syncthreads();
+    const uint32_t threshold = shared_threshold;
 #pragma unroll
     for (int i = 0; i < kPerThread; ++i) {
-      const int at = tid * kPerThread + i;
-      value[i] = at < left ? logits[at] : 0u;
-    }
-#pragma unroll
-    for (int i = 0; i < kPerThread; ++i) {
-      const int at = tid * kPerThread + i;
-      value[i] = at < left ? (OrderKey(value[i]) << 12) | static_cast<uint32_t>(kSlice - 1 - at) : 0u;
-      best = max(best, value[i]);
-    }
-    // The k-th largest of the threads' maxima bounds that of the slice from below. Few elements are above the bound.
-    // When they are too many to keep, those that were kept raise the bound.
-    bool complete = false;
-#pragma unroll 1
-    while (true) {
-      best = MergeBlock(SortWarp(best), shared, kWarps);
-      if (complete) break;
-      if (tid == 0) hit_count = 0;
-      if (tid == a.top_k - 1) shared_threshold = best > 0 ? best - 1 : 0;
-      __syncthreads();
-      const uint32_t threshold = shared_threshold;
-#pragma unroll
-      for (int i = 0; i < kPerThread; ++i) {
-        if (value[i] > threshold) {
-          const int slot = atomicAdd(&hit_count, 1);
-          if (slot < kThreads) hits[slot] = value[i];
-        }
+      if (value[i] > threshold) {
+        const int slot = atomicAdd(&hit_count, 1);
+        if (slot < kThreads) hits[slot] = value[i];
       }
-      __syncthreads();
-      complete = hit_count <= kThreads;
-      best = tid < hit_count ? hits[tid] : 0u;
-      __syncthreads();
     }
-    if (pass == 1 && tid < a.top_k) {
-      a.partial[(static_cast<int64_t>(blockIdx.y) * a.slices + slice) * a.top_k + tid] = best;
-    }
+    __syncthreads();
+    complete = hit_count <= kThreads;
+    best = tid < hit_count ? hits[tid] : 0u;
+    __syncthreads();
+  }
+  if (tid < a.top_k) {
+    a.partial[(static_cast<int64_t>(blockIdx.y) * a.slices + slice) * a.top_k + tid] = best;
   }
 }
 
@@ -199,6 +194,7 @@ __global__ void __launch_bounds__(kThreads) DraftScoresKernel(Args<T> a) {
   __shared__ float unary[kTopK];
   __shared__ float partial[kWarps][kTopK * kTopK];
   GridLaunchDependents();
+  GridWait();
   const int row = blockIdx.x;
   const int draft = row % a.drafts;
   const int tid = static_cast<int>(threadIdx.x);
@@ -211,93 +207,98 @@ __global__ void __launch_bounds__(kThreads) DraftScoresKernel(Args<T> a) {
   const int steps = a.rank / kRankTile;
   const int entries = a.slices * kTopK;
 #pragma unroll 1
-  for (int pass = 0; pass < 2; ++pass) {
-    if (pass == 1) GridWait();
+  for (int i = tid; i < 2 * entries; i += kThreads) {
+    const int which = i < entries ? 0 : 1;
+    const int entry = i - which * entries;
+    lists[i] = draft >= which ? a.partial[static_cast<int64_t>(row - which) * entries + entry] : 0u;
+  }
+  __syncthreads();
+  // The first half of the warps merges the slices of this draft, the other half those of the draft before it. A key
+  // of the merge has the position in the lists instead of the one in the slice.
+  const int which = warp < kHalf ? 0 : 1;
+  uint32_t best = 0;
 #pragma unroll 1
-    for (int i = tid; i < 2 * entries; i += kThreads) {
-      const int which = i < entries ? 0 : 1;
-      const int entry = i - which * entries;
-      lists[i] = draft >= which ? a.partial[static_cast<int64_t>(row - which) * entries + entry] : 0u;
+  for (int slice = warp % kHalf; slice < a.slices; slice += kHalf) {
+    const int entry = slice * kTopK + lane;
+    const uint32_t value = lane < kTopK ? lists[which * entries + entry] : 0u;
+    best = MergeWarps(best, value != 0 ? ((value >> 12) << 16) | static_cast<uint32_t>(0xffff - entry) : 0u);
+  }
+  best = MergeBlock(best, merged, kHalf);
+  if (warp % kHalf == 0 && lane < kTopK) {
+    const int entry = min(static_cast<int>(0xffffu - (best & 0xffffu)), entries - 1);
+    const int in_slice = kSlice - 1 - static_cast<int>(lists[which * entries + entry] & (kSlice - 1));
+    const int64_t index = min(static_cast<int64_t>(entry / kTopK) * kSlice + in_slice, a.vocab - 1);
+    int64_t id = which == 1 && draft == 0 ? anchor : a.token_ids != nullptr ? a.token_ids[index]
+                                                                            : index;
+    if (which == 0) {
+      a.candidate_ids[static_cast<int64_t>(row) * kTopK + lane] =
+          id >= std::numeric_limits<int32_t>::min() && id <= std::numeric_limits<int32_t>::max()
+              ? static_cast<int32_t>(id)
+              : -1;
+      unary[lane] = __fmul_rn(ValueOf<T>(best >> 16), unary_scale);
     }
-    __syncthreads();
-    // The first half of the warps merges the slices of this draft, the other half those of the draft before it. A key
-    // of the merge has the position in the lists instead of the one in the slice.
-    const int which = warp < kHalf ? 0 : 1;
-    uint32_t best = 0;
-#pragma unroll 1
-    for (int slice = warp % kHalf; slice < a.slices; slice += kHalf) {
-      const int entry = slice * kTopK + lane;
-      const uint32_t value = lane < kTopK ? lists[which * entries + entry] : 0u;
-      best = MergeWarps(best, value != 0 ? ((value >> 12) << 16) | static_cast<uint32_t>(0xffff - entry) : 0u);
-    }
-    best = MergeBlock(best, merged, kHalf);
-    if (warp % kHalf == 0 && lane < kTopK) {
-      const int entry = min(static_cast<int>(0xffffu - (best & 0xffffu)), entries - 1);
-      const int in_slice = kSlice - 1 - static_cast<int>(lists[which * entries + entry] & (kSlice - 1));
-      const int64_t index = min(static_cast<int64_t>(entry / kTopK) * kSlice + in_slice, a.vocab - 1);
-      int64_t id = which == 1 && draft == 0 ? anchor : a.token_ids != nullptr ? a.token_ids[index]
-                                                                              : index;
-      if (which == 0) {
-        if (pass == 1) a.candidate_ids[static_cast<int64_t>(row) * kTopK + lane] = static_cast<int32_t>(id);
-        unary[lane] = __fmul_rn(ValueOf<T>(best >> 16), unary_scale);
-      }
-      if (id < 0) id += a.ids;
-      ids[which][lane] = id >= 0 && id < a.ids ? id : 0;
-    }
-    __syncthreads();
+    int64_t codebook_id = id;
+    if (codebook_id < 0 && codebook_id >= -a.ids) codebook_id += a.ids;
+    ids[which][lane] = codebook_id >= 0 && codebook_id < a.ids ? codebook_id : -1;
+  }
+  __syncthreads();
 
-    // scores[i][j] = sum over r of (predecessor of i)[r] * hidden[r] * (successor j)[r]
-    float d[kRowTiles][kColumnTiles][4] = {};
+  // scores[i][j] = sum over r of (predecessor of i)[r] * hidden[r] * (successor j)[r]
+  float d[kRowTiles][kColumnTiles][4] = {};
 #pragma unroll 1
-    for (int step = warp; step < steps; step += kWarps) {
-      const int from = step * kRankTile + 2 * t;
-      uint32_t lhs[kRowTiles][4], rhs[kColumnTiles][2];
+  for (int step = warp; step < steps; step += kWarps) {
+    const int from = step * kRankTile + 2 * t;
+    uint32_t lhs[kRowTiles][4], rhs[kColumnTiles][2];
 #pragma unroll
-      for (int half = 0; half < 2; ++half) {
-        const int at = from + half * 8;
-        const Pair<T> factor = Unpack<T>(LoadPair(a.hidden + static_cast<int64_t>(row) * a.rank + at));
+    for (int half = 0; half < 2; ++half) {
+      const int at = from + half * 8;
+      const Pair<T> factor = Unpack<T>(LoadPair(a.hidden + static_cast<int64_t>(row) * a.rank + at));
 #pragma unroll
-        for (int i = 0; i < 2 * kRowTiles; ++i) {  // the rows g + 8 * i
-          const Pair<T> v = Unpack<T>(LoadPair(a.predecessors + ids[1][8 * i + g] * a.rank + at));
-          lhs[i / 2][i % 2 + 2 * half] =
-              Pack<T>(static_cast<T>(static_cast<float>(v.v[0]) * static_cast<float>(factor.v[0])),
-                      static_cast<T>(static_cast<float>(v.v[1]) * static_cast<float>(factor.v[1])));
+      for (int i = 0; i < 2 * kRowTiles; ++i) {  // the rows g + 8 * i
+        Pair<T> v{};
+        if (ids[1][8 * i + g] >= 0) {
+          v = Unpack<T>(LoadPair(a.predecessors + ids[1][8 * i + g] * a.rank + at));
         }
-#pragma unroll
-        for (int j = 0; j < kColumnTiles; ++j) {
-          rhs[j][half] = LoadPair(a.successors + ids[0][8 * j + g] * a.rank + at);
-        }
+        lhs[i / 2][i % 2 + 2 * half] =
+            Pack<T>(static_cast<T>(static_cast<float>(v.v[0]) * static_cast<float>(factor.v[0])),
+                    static_cast<T>(static_cast<float>(v.v[1]) * static_cast<float>(factor.v[1])));
       }
 #pragma unroll
-      for (int i = 0; i < kRowTiles; ++i) {
-#pragma unroll
-        for (int j = 0; j < kColumnTiles; ++j) Product<T>(d[i][j], lhs[i], rhs[j][0], rhs[j][1]);
+      for (int j = 0; j < kColumnTiles; ++j) {
+        rhs[j][half] = ids[0][8 * j + g] >= 0
+                           ? LoadPair(a.successors + ids[0][8 * j + g] * a.rank + at)
+                           : 0u;
       }
     }
 #pragma unroll
     for (int i = 0; i < kRowTiles; ++i) {
 #pragma unroll
-      for (int j = 0; j < kColumnTiles; ++j) {
-        float* cell = &partial[warp][(16 * i + g) * kTopK + 8 * j + 2 * t];
-        cell[0] = d[i][j][0];
-        cell[1] = d[i][j][1];
-        cell[8 * kTopK] = d[i][j][2];
-        cell[8 * kTopK + 1] = d[i][j][3];
-      }
+      for (int j = 0; j < kColumnTiles; ++j) Product<T>(d[i][j], lhs[i], rhs[j][0], rhs[j][1]);
     }
-    __syncthreads();
-#pragma unroll 1
-    for (int cell = tid; cell < kTopK * kTopK; cell += kThreads) {
-      float sum = 0.0f;
-#pragma unroll
-      for (int w = 0; w < kWarps; ++w) sum += partial[w][cell];
-      // Rounded one by one, as separate operators do.
-      const float score =
-          __fadd_rn(__fmul_rn(static_cast<float>(static_cast<T>(sum)), pair_scale), unary[cell % kTopK]);
-      if (pass == 1) a.scores[static_cast<int64_t>(row) * kTopK * kTopK + cell] = score;
-    }
-    __syncthreads();
   }
+#pragma unroll
+  for (int i = 0; i < kRowTiles; ++i) {
+#pragma unroll
+    for (int j = 0; j < kColumnTiles; ++j) {
+      float* cell = &partial[warp][(16 * i + g) * kTopK + 8 * j + 2 * t];
+      cell[0] = d[i][j][0];
+      cell[1] = d[i][j][1];
+      cell[8 * kTopK] = d[i][j][2];
+      cell[8 * kTopK + 1] = d[i][j][3];
+    }
+  }
+  __syncthreads();
+#pragma unroll 1
+  for (int cell = tid; cell < kTopK * kTopK; cell += kThreads) {
+    float sum = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) sum += partial[w][cell];
+    // Rounded one by one, as separate operators do.
+    const float score =
+        __fadd_rn(__fmul_rn(static_cast<float>(static_cast<T>(sum)), pair_scale), unary[cell % kTopK]);
+    a.scores[static_cast<int64_t>(row) * kTopK * kTopK + cell] = score;
+  }
+  __syncthreads();
 }
 
 template <auto kKernel, typename T>

@@ -35,8 +35,7 @@ REGISTER_KERNEL_TYPED(MLFloat16)
 template <typename T>
 DraftCandidateScores<T>::DraftCandidateScores(const OpKernelInfo& info) : CudaKernel(info) {
   top_k_ = info.GetAttrOrDefault<int64_t>("top_k", 0);
-  ORT_ENFORCE(top_k_ > 0 && top_k_ <= draft_scores::kMaxTopK && top_k_ % 16 == 0,
-              "DraftCandidateScores supports a top_k of 16 and 32, got ", top_k_);
+  ORT_ENFORCE(top_k_ == 16 || top_k_ == 32, "DraftCandidateScores supports a top_k of 16 or 32, got ", top_k_);
 }
 
 template <typename T>
@@ -59,6 +58,7 @@ Status DraftCandidateScores<T>::ComputeInternal(OpKernelContext* context) const 
   ORT_RETURN_IF_NOT(shape.NumDimensions() == 2 && shape[0] % drafts == 0, "logits must have shape (batch * D, V)");
   const int64_t rows = shape[0], vocab = shape[1], batch = rows / drafts;
   constexpr int64_t kMaxVocab = int64_t{draft_scores::kMaxSlices} * draft_scores::kSlice;
+  ORT_RETURN_IF_NOT(rows < 65536, "DraftCandidateScores supports at most 65535 rows");
   ORT_RETURN_IF_NOT(vocab >= top_k_ && vocab <= kMaxVocab, "DraftCandidateScores supports ", top_k_, " to ", kMaxVocab,
                     " logits per row, got ", vocab);
   ORT_RETURN_IF_NOT(hidden->Shape().NumDimensions() == 2 && hidden->Shape()[0] == rows,

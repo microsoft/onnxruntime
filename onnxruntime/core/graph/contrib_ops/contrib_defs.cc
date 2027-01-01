@@ -998,7 +998,9 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
     OpSchema()
         .SetDoc(R"DOC(
 The draft candidates of a DFlash2 drafter and the scores of all pairs of consecutive ones. Every batch has D drafts, one
-row of logits and of hidden each. K is top_k, R the rank of the codebooks.
+row of logits and of hidden each. K is top_k, R the rank of the codebooks. K must be 16 or 32, V must be at most
+1,048,576, and batch * D must be at most 65,535. A codebook ID in [-N, N) selects a row (negative IDs count from the
+end); any other ID contributes a zero codebook vector. Candidate IDs outside the int32 range are represented by -1.
 
   values, rows            = TopK(logits, K), largest first, the lower index first among equal values
   candidate_ids[b, d, k]  = token_ids[rows[b, d, k]]                                          (rows without token_ids)
@@ -1007,7 +1009,7 @@ row of logits and of hidden each. K is top_k, R the rank of the codebooks.
                               round_T(predecessors[previous[b, d, i], r] * hidden[b, d, r]) * successors[candidate_ids[b, d, j], r])
   scores[b, d, i, j]      = pair[b, d, i, j] * pair_scale[d] + values[b, d, j] * unary_scale[d]
 )DOC")
-        .Attr("top_k", "Candidates per draft, K.", AttributeProto::INT)
+        .Attr("top_k", "Candidates per draft, K. Must be 16 or 32.", AttributeProto::INT)
         .Input(0, "logits", "Shape (batch * D, V).", "T")
         .Input(1, "hidden", "Projected hidden states of the drafts, shape (batch * D, R).", "T")
         .Input(2, "input_ids", "The tokens of the draft blocks, (batch * block_length) values.", "tensor(int64)")
@@ -1024,7 +1026,7 @@ row of logits and of hidden each. K is top_k, R the rank of the codebooks.
           updateOutputElemType(ctx, 0, ONNX_NAMESPACE::TensorProto::INT32);
           updateOutputElemType(ctx, 1, ONNX_NAMESPACE::TensorProto::FLOAT);
           const int64_t top_k = getAttribute(ctx, "top_k", 0);
-          if (top_k <= 0) fail_shape_inference("top_k must be positive.");
+          if (top_k != 16 && top_k != 32) fail_shape_inference("top_k must be 16 or 32.");
           int64_t drafts = 0, batch = 0;
           if (hasInputShape(ctx, 5)) {
             drafts = 1;
@@ -1033,6 +1035,13 @@ row of logits and of hidden each. K is top_k, R the rank of the codebooks.
           if (hasInputShape(ctx, 0)) {
             const auto& logits = getInputShape(ctx, 0);
             if (logits.dim_size() != 2) fail_shape_inference("logits must have rank 2.");
+            if (logits.dim(0).has_dim_value() && logits.dim(0).dim_value() >= 65536) {
+              fail_shape_inference("batch * D must be at most 65535.");
+            }
+            if (logits.dim(1).has_dim_value() &&
+                (logits.dim(1).dim_value() < top_k || logits.dim(1).dim_value() > 1048576)) {
+              fail_shape_inference("V must be between top_k and 1048576.");
+            }
             if (drafts > 0 && logits.dim(0).has_dim_value()) {
               if (logits.dim(0).dim_value() % drafts != 0) fail_shape_inference("logits must have batch * D rows.");
               batch = logits.dim(0).dim_value() / drafts;

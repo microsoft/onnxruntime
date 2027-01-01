@@ -1768,7 +1768,11 @@ This version of the operator has been available since version 1 of the 'com.micr
 ### <a name="com.microsoft.DraftCandidateScores"></a><a name="com.microsoft.draftcandidatescores">**com.microsoft.DraftCandidateScores**</a>
 
   The draft candidates of a DFlash2 drafter and the scores of all pairs of consecutive ones. Every batch has D drafts, one
-  row of logits and of hidden each. K is top_k, R the rank of the codebooks.
+  row of logits and of hidden each. K is top_k, R the rank of the codebooks. K must be 16 or 32, V must be at most
+  1,048,576, and batch * D must be at most 65,535. A codebook ID in [-N, N) selects a row (negative IDs count from the
+  end); any other ID contributes a zero codebook vector. Candidate IDs outside the int32 range are represented by -1. K must be 16 or 32, V must be at most
+  1,048,576, and batch * D must be at most 65,535. A codebook ID in [-N, N) selects a row (negative IDs count from the
+  end); any other ID contributes a zero codebook vector. Candidate IDs outside the int32 range are represented by -1.
   
     values, rows            = TopK(logits, K), largest first, the lower index first among equal values
     candidate_ids[b, d, k]  = token_ids[rows[b, d, k]]                                          (rows without token_ids)
