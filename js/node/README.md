@@ -34,7 +34,7 @@ The following table lists the supported versions of ONNX Runtime Node.js binding
 
 - \[1]: WebGPU support is currently experimental.
 - \[2]: WebGPU support is not available on Linux arm64 yet in the pre-built binaries.
-- \[3]: CUDA v12. See [CUDA EP Installation](#cuda-ep-installation) for details.
+- \[3]: CUDA 13 (default) or CUDA 12. See [CUDA EP Installation](#cuda-ep-installation) for details.
 
 To use on platforms without pre-built binaries, you can build Node.js binding from source and consume it by `npm install <onnxruntime_repo_root>/js/node/`. See also [instructions](https://onnxruntime.ai/docs/build/inferencing.html#apis-and-language-bindings) for building ONNX Runtime Node.js binding locally.
 
@@ -50,13 +50,15 @@ Right now, the Windows version supports WebGPU execution provider and DML execut
 
 ## CUDA EP Installation
 
-To use CUDA EP, you need to install the CUDA EP binaries. By default, the CUDA EP binaries are installed automatically when you install the package. If you want to skip the installation, you can pass the `--onnxruntime-node-install=skip` flag to the installation command.
+On Linux x64, the installer downloads the CUDA 13 and TensorRT execution provider binaries by default. To select CUDA 12, set `ONNXRUNTIME_NODE_INSTALL` during installation.
 
-```
-npm install onnxruntime-node --onnxruntime-node-install=skip
+```sh
+ONNXRUNTIME_NODE_INSTALL=cuda12 npm install onnxruntime-node
 ```
 
-~~You can also use this flag to specify the version of the CUDA: (v11 or v12)~~ CUDA v11 is no longer supported since v1.22.
+The CUDA 12 build requires CUDA 12.8 or later in the 12.x series and cuDNN 9. See the [CUDA EP requirements](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#requirements). Installation fails if the [CUDA 12 NuGet feed](https://aiinfra.pkgs.visualstudio.com/PublicPackages/_packaging/onnxruntime-cuda-12/nuget/v3/index.json) lacks the matching package version.
+
+Use `ONNXRUNTIME_NODE_INSTALL=cuda13` to request CUDA 13 explicitly. To skip the download, set `ONNXRUNTIME_NODE_INSTALL=skip` or pass `--onnxruntime-node-install=skip`. The deprecated `ONNXRUNTIME_NODE_INSTALL_CUDA=v12` setting also selects CUDA 12. CUDA 11 support ended in v1.22.
 
 ## License
 

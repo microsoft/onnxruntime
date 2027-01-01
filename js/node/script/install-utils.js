@@ -5,82 +5,62 @@
 
 const fs = require('fs');
 const https = require('https');
+const { pipeline } = require('stream/promises');
 const { execFileSync } = require('child_process');
 const path = require('path');
 const os = require('os');
 const AdmZip = require('adm-zip'); // Use adm-zip instead of spawn
 
-async function downloadFile(url, dest) {
-  return new Promise((resolve, reject) => {
-    const file = fs.createWriteStream(dest);
-    https
-      .get(url, (res) => {
-        if (res.statusCode !== 200) {
-          file.close();
-          fs.unlinkSync(dest);
-          reject(new Error(`Failed to download from ${url}. HTTP status code = ${res.statusCode}`));
-          return;
-        }
+// Azure Artifacts redirects NuGet downloads to a signed blob URL.
+async function getResponse(url) {
+  let target = new URL(url);
+  for (let redirects = 0; redirects <= 5; redirects++) {
+    if (target.protocol !== 'https:' || target.username || target.password) {
+      throw new Error('Expected an HTTPS URL without credentials.');
+    }
+    const response = await new Promise((resolve, reject) => {
+      https.get(target.href, resolve).on('error', reject);
+    });
+    if (![301, 302, 303, 307, 308].includes(response.statusCode) || !response.headers.location) {
+      return response;
+    }
+    response.resume();
+    target = new URL(response.headers.location, target);
+  }
+  throw new Error(`Too many redirects downloading from ${url}`);
+}
 
-        res.pipe(file);
-        file.on('finish', () => {
-          file.close();
-          resolve();
-        });
-        file.on('error', (err) => {
-          fs.unlinkSync(dest);
-          reject(err);
-        });
-      })
-      .on('error', (err) => {
-        fs.unlinkSync(dest);
-        reject(err);
-      });
-  });
+async function downloadFile(url, dest) {
+  const response = await getResponse(url);
+  if (response.statusCode !== 200) {
+    response.resume();
+    throw new Error(`Failed to download from ${url}. HTTP status code = ${response.statusCode}`);
+  }
+  await pipeline(response, fs.createWriteStream(dest));
 }
 
 async function downloadJson(url) {
-  return new Promise((resolve, reject) => {
-    https
-      .get(url, (res) => {
-        const { statusCode } = res;
-        const contentType = res.headers['content-type'];
+  const response = await getResponse(url);
+  const { statusCode } = response;
+  const contentType = response.headers['content-type'];
+  if (statusCode !== 200) {
+    response.resume();
+    if (statusCode >= 400 && statusCode < 500) {
+      return null;
+    }
+    throw new Error(`Failed to download build list. HTTP status code = ${statusCode}`);
+  }
+  if (!contentType || !/^application\/json/.test(contentType)) {
+    response.resume();
+    throw new Error(`unexpected content type: ${contentType}`);
+  }
 
-        if (!statusCode) {
-          reject(new Error('No response statud code from server.'));
-          return;
-        }
-        if (statusCode >= 400 && statusCode < 500) {
-          resolve(null);
-          return;
-        } else if (statusCode !== 200) {
-          reject(new Error(`Failed to download build list. HTTP status code = ${statusCode}`));
-          return;
-        }
-        if (!contentType || !/^application\/json/.test(contentType)) {
-          reject(new Error(`unexpected content type: ${contentType}`));
-          return;
-        }
-        res.setEncoding('utf8');
-        let rawData = '';
-        res.on('data', (chunk) => {
-          rawData += chunk;
-        });
-        res.on('end', () => {
-          try {
-            resolve(JSON.parse(rawData));
-          } catch (e) {
-            reject(e);
-          }
-        });
-        res.on('error', (err) => {
-          reject(err);
-        });
-      })
-      .on('error', (err) => {
-        reject(err);
-      });
-  });
+  response.setEncoding('utf8');
+  let rawData = '';
+  for await (const chunk of response) {
+    rawData += chunk;
+  }
+  return JSON.parse(rawData);
 }
 
 async function installPackages(packages, manifests, feeds) {
@@ -125,8 +105,8 @@ async function resolvePackage(type, index, packageName, version) {
 
     // STEP.3 - get the package version info
     const packageInfo = await downloadJson(`${packageBaseUrl}${packageName.toLowerCase()}/index.json`);
-    if (!packageInfo.versions.includes(version.toLowerCase())) {
-      throw new Error(`Failed to find specific package versions for ${packageName} in ${index}`);
+    if (!packageInfo?.versions.includes(version.toLowerCase())) {
+      throw new Error(`Failed to find ${packageName} ${version} in ${index}`);
     }
 
     // STEP.4 - generate the package URL
@@ -207,8 +187,6 @@ async function resolvePackage(type, index, packageName, version) {
 }
 
 function tryGetCudaVersion() {
-  // Should only return 11 or 12.
-
   // try to get the CUDA version from the system ( `nvcc --version` )
   let ver = 12;
   try {
@@ -216,7 +194,7 @@ function tryGetCudaVersion() {
     const match = nvccVersion.match(/release (\d+)/);
     if (match) {
       ver = parseInt(match[1]);
-      if (ver !== 11 && ver !== 12) {
+      if (ver !== 11 && ver !== 12 && ver !== 13) {
         throw new Error(`Unsupported CUDA version: ${ver}`);
       }
     }
@@ -259,8 +237,8 @@ function parseInstallFlag() {
       if (flag === 11) {
         throw new Error('CUDA 11 is no longer supported. Please consider using CPU or upgrade to CUDA 12.');
       }
-      if (flag === 12) {
-        return 'cuda12';
+      if (flag === 12 || flag === 13) {
+        return `cuda${flag}`;
       }
       return undefined;
     }
@@ -268,6 +246,7 @@ function parseInstallFlag() {
       if (!flag || typeof flag !== 'string') {
         throw new Error(`Invalid value for --onnxruntime-node-install: ${flag}`);
       }
+      return flag;
   }
 }
 
@@ -292,6 +271,8 @@ function parseInstallCudaFlag() {
       return 11;
     case 'v12':
       return 12;
+    case 'v13':
+      return 13;
     case 'skip':
     case undefined:
       return flag;
