@@ -183,7 +183,7 @@ class TestBatchRowOffsets(unittest.TestCase):
         attributes |= {"dilation": 3, "state_length": state, "state_update_capacity": 8}
         all_offsets = _offsets(_WIDTHS)
 
-        def run(widths, row_offsets, which):
+        def run(widths, row_offsets, which, capacity=8):
             pick = np.concatenate([np.arange(all_offsets[b], all_offsets[b + 1]) for b in which])
             feeds = {name: value[pick] for name, value in rows.items()}
             for name in ("streams", "block_output", "post_gate", "memory"):
@@ -191,10 +191,12 @@ class TestBatchRowOffsets(unittest.TestCase):
             feeds |= {"past_state": past[list(which)]} | shared
             if row_offsets is not None:
                 feeds["row_offsets"] = row_offsets
-            return _run("EngramInjection", inputs, outputs, attributes, feeds)
+            return _run("EngramInjection", inputs, outputs, attributes | {"state_update_capacity": capacity}, feeds)
 
         names = ["present_state", "state_update"]
         self._check(run, ["output"], names, _WIDTHS, dict.fromkeys(["output", *names], 0))
+        with self.assertRaisesRegex(Exception, "state_update_capacity of at most 32"):
+            run(_WIDTHS, all_offsets, range(batch), capacity=40)
 
     def test_sparse_attention(self):
         rng = np.random.default_rng(3)
@@ -247,7 +249,7 @@ class TestBatchRowOffsets(unittest.TestCase):
         attributes |= {"qk_norm_epsilon": 1e-6}
         config = {"ep.cuda.dsa_decode_int8_tc": "1"}
 
-        def run(widths, row_offsets, which, positions=True, config=config):
+        def run(widths, row_offsets, which, positions=True, config=config, status=0):
             which = list(which)
             pick = np.concatenate([np.arange(all_offsets[b], all_offsets[b + 1]) for b in which])
             feeds = {name: value[pick] for name, value in rows.items()}
@@ -262,7 +264,9 @@ class TestBatchRowOffsets(unittest.TestCase):
             if row_offsets is not None:
                 feeds["row_offsets"] = row_offsets
             result = _run("DynamicSparseAttention", inputs, outputs, attributes, feeds, config)
-            self.assertEqual(result.pop("status").item(), 0)
+            code = result.pop("status").item()
+            if status is not None:
+                self.assertEqual(code, status)
             return result
 
         # The kernel may split the candidates of a row differently for another number of rows.
@@ -271,6 +275,14 @@ class TestBatchRowOffsets(unittest.TestCase):
         together = run(_WIDTHS, all_offsets, range(batch))
         for name, value in run(_WIDTHS, all_offsets, range(batch), positions=False).items():
             np.testing.assert_array_equal(value, together[name], err_msg=f"{name} without position_ids")
+        # Padding rows that the offsets leave out belong to the last request: nobody else's cache changes.
+        short = [8, 1, 5, 0]
+        padded = run(_WIDTHS, _offsets(short), range(batch), status=None)
+        for name in ("present_key", "present_value"):
+            np.testing.assert_array_equal(padded[name][:3], together[name][:3], err_msg=f"{name} with padding rows")
+        np.testing.assert_allclose(
+            padded["output"].reshape(total, -1)[:14], together["output"].reshape(total, -1)[:14], rtol=0, atol=2e-2
+        )
         with self.assertRaisesRegex(Exception, "row_offsets need the tensor-core decode kernel"):
             run(_WIDTHS, all_offsets, range(batch), config={"ep.cuda.dsa_decode_int8_tc": "0"})
 

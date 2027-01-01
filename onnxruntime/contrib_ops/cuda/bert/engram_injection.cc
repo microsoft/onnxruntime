@@ -103,6 +103,8 @@ Status EngramInjection<T>::ComputeInternal(OpKernelContext* context) const {
     ORT_RETURN_IF_NOT(row_offsets->Shape() == TensorShape({batch + 1}), "row_offsets must have shape (batch + 1)");
     // One request, or prompts: every request has `length` rows.
     if (batch == 1 || length > state_update_capacity_) row_offsets = nullptr;
+    ORT_RETURN_IF(row_offsets != nullptr && tree_parents != nullptr && state_update_capacity_ > engram::kMaxTreeRows,
+                  "row_offsets with tree_parent_ids need a state_update_capacity of at most ", engram::kMaxTreeRows);
   }
   // As in CausalConvWithState: a longer step is a prompt chunk, never a tree.
   if (length > engram::kMaxTreeRows) tree_parents = nullptr;

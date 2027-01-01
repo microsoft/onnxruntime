@@ -404,7 +404,7 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
   int batch = row / sequence_length;
   int s = row - batch * sequence_length;
   if constexpr (kSplitK) {
-    if (row_offsets != nullptr) LocateRow(row_offsets, row, batch, s, sequence_length);
+    if (row_offsets != nullptr) LocateRow(row_offsets, static_cast<int>(gridDim.x) / sequence_length, row, batch, s, sequence_length);
   }
   if constexpr (!kSplitK) {
     if (union_tile_counts != nullptr) {

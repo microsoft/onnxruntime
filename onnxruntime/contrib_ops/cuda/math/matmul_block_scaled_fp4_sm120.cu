@@ -172,7 +172,6 @@ constexpr int MultiplyStageBytes(int terms) { return kWeightStageBytes + terms *
 
 template <typename T, int Terms, bool SwiGlu>
 __global__ void __launch_bounds__(kThreads, 1) MultiplyKernel(const __grid_constant__ CUtensorMap weight_map, const KernelArgs p) {
-#if __CUDA_ARCH__ == 1200  // the routes need SM 12.0, and ptxas before CUDA 13.5 rejects this much shared memory for SM 12.1
   constexpr int kStages = MultiplyStages(Terms);
   constexpr int kStageBytes = MultiplyStageBytes(Terms);
   extern __shared__ __align__(128) uint8_t staging[];
@@ -277,7 +276,6 @@ __global__ void __launch_bounds__(kThreads, 1) MultiplyKernel(const __grid_const
     const int r = i / (kOutColumns / 8), c = i % (kOutColumns / 8) * 8, row = row_tile * kTileRows + r;
     if (row < p.m && c < columns) *reinterpret_cast<uint4*>(static_cast<uint16_t*>(p.out) + static_cast<size_t>(row) * width + first + c) = *reinterpret_cast<const uint4*>(tile + r * kOutColumns + c);
   }
-#endif
 }
 
 // ---- 2 to 64 rows, the verification of draft trees ----

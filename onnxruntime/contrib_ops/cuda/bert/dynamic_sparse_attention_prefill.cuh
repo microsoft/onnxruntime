@@ -49,11 +49,12 @@ struct DecodeSplitPlan {
 };
 
 // Requests of a decode step may have different numbers of rows: request b owns the rows row_offsets[b] to
-// row_offsets[b + 1] - 1. Finds the request of a row, the row within it, and how many rows it has. A request has at
-// least one row, so the search ends at request `row` whatever the offsets hold.
-__device__ __forceinline__ void LocateRow(const int32_t* row_offsets, int row, int& batch, int& local_row, int& rows) {
+// row_offsets[b + 1] - 1. Finds the request of a row, the row within it, and how many rows it has. Rows past the last
+// offset count as rows of the last request.
+__device__ __forceinline__ void LocateRow(const int32_t* row_offsets, int batch_size, int row, int& batch, int& local_row,
+                                          int& rows) {
   batch = 0;
-  while (batch < row && row >= row_offsets[batch + 1]) ++batch;
+  while (batch + 1 < batch_size && row >= row_offsets[batch + 1]) ++batch;
   local_row = row - row_offsets[batch];
   rows = row_offsets[batch + 1] - row_offsets[batch];
 }

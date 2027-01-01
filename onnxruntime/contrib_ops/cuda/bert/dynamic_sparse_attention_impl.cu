@@ -138,7 +138,7 @@ __global__ void ValidateInputsKernel(const int32_t* selected_indices,
   if (b >= batch_size) {
     return;
   }
-  if (row_offsets != nullptr) dsa_prefill::LocateRow(row_offsets, row, b, s, sequence_length);
+  if (row_offsets != nullptr) dsa_prefill::LocateRow(row_offsets, batch_size, row, b, s, sequence_length);
   // Rows past the active count of a batch-1 verify window are not computed (their selections are not produced),
   // so they are not validated either.
   if (row >= dsa_prefill::ActiveRows(active_rows, row_count)) {
@@ -348,7 +348,7 @@ __global__ void PrepareQueryKernel(const T* query,
   }
   int b = row / sequence_length;
   int s = row - b * sequence_length;
-  if (row_offsets != nullptr) dsa_prefill::LocateRow(row_offsets, row, b, s, sequence_length);
+  if (row_offsets != nullptr) dsa_prefill::LocateRow(row_offsets, block_count / num_heads / sequence_length, row, b, s, sequence_length);
   const int h = static_cast<int>(threadIdx.x);
 
   extern __shared__ unsigned char shared_bytes[];
@@ -469,7 +469,7 @@ __global__ void AppendKvKernel(const T* query,
   }
   int b = row / sequence_length;
   int s = row - b * sequence_length;
-  if (row_offsets != nullptr) dsa_prefill::LocateRow(row_offsets, row, b, s, sequence_length);
+  if (row_offsets != nullptr) dsa_prefill::LocateRow(row_offsets, block_count / kv_num_heads / sequence_length, row, b, s, sequence_length);
   const int64_t destination_sequence_64 =
       static_cast<int64_t>(seqlens_k[b]) + 1 - sequence_length + s;
   if (destination_sequence_64 < 0 || destination_sequence_64 >= cache_capacity) {
@@ -3255,6 +3255,7 @@ Status LaunchDynamicSparseAttention(
                     "DynamicSparseAttention: head_size exceeds the CUDA thread-block limit.");
 
   if (data.dynamic_kv_mode != DsaDynamicKvMode::kNone) {
+    ORT_RETURN_IF(data.row_offsets != nullptr, "DynamicSparseAttention: row_offsets need an INT8 KV cache.");
     // The dynamic-KV kernels attend over the selected main-cache tokens only.
     if (parameters.attention_mode != DynamicSparseAttentionMode::kSelectedOnly ||
         parameters.selected_kv_source != DynamicSparseAttentionKvSource::kMain) {

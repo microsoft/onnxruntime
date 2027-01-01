@@ -529,7 +529,7 @@ bool LaunchInt4TcGemv(const Params& p, KernelType type, cudaStream_t stream) {
 // little work per activation and stays with CUTLASS. False without launching when the shape or the parameters are unsupported.
 template <typename T>
 bool LaunchInt4TcGemvWide(const Params& p, KernelType type, cudaStream_t stream) {
-  if (!SupportedInt4TcGemv(p, type) || p.device_sm != 90 || p.m <= 16 || p.m > 32 || p.n % 64 || p.k < 2048) return false;
+  if (!SupportedInt4TcGemv(p, type) || p.device_sm < 90 || p.m <= 16 || p.m > 32 || p.n % 64 || p.k < 2048) return false;
   const bool three_tiles = p.m <= 24;
   // The feature projection of a drafter, 53248 to 2048, in four parts: 54.7 / 61.3, unsplit 84.5 / 103.5.
   if (p.k >= 32768 && p.n <= 4096 &&

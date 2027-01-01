@@ -1700,7 +1700,8 @@ void LaunchMoeGemvFp4RawNPacked(
           kMultiRequestRoutes,
           onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_NVFP4_TC_PERSISTENT_MAX_ROUTES", kMultiRequestRoutes));
       const bool persistent_shape = use_persistent && k % 512 == 0 && k <= kDecodeMaxK && n % 32 == 0;
-      const int64_t max_tc_routes = persistent_shape ? std::max(kDecodeRoutes, persistent_max_routes) : kDecodeRoutes;
+      // A request has at most 8 rows. With more than 8 experts per row their routes exceed kDecodeRoutes, and the kernel stays.
+      const int64_t max_tc_routes = persistent_shape && num_rows > 8 ? std::max(kDecodeRoutes, persistent_max_routes) : kDecodeRoutes;
       if (enable_nvfp4_tc != 0 && group_size == 16 && sm >= 89 && expanded_num_rows > max_tc_routes &&
           expanded_num_rows <= std::numeric_limits<int>::max() &&
           num_rows > 0 && num_rows <= std::numeric_limits<int>::max() &&
