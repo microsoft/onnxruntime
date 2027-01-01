@@ -10,7 +10,9 @@
 #include "contrib_ops/cuda/bert/hyper_connection_low_rank_mix_impl.h"
 #include "contrib_ops/cuda/quantization/q8_prefill_weight_range.h"
 #include "contrib_ops/cuda/moe/decode_l2_prefetch.h"
+#include "core/providers/cuda/cu_inc/stream_launch_order.h"
 #include "core/providers/cuda/cuda_type_conversion.h"
+#include "core/providers/cuda/qmoe_session_controller.h"
 #include "core/platform/env_var_utils.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 
@@ -45,6 +47,20 @@ HyperConnectionLowRankMix<T>::HyperConnectionLowRankMix(const OpKernelInfo& info
   up_weight_is_constant_ = info.TryGetConstantInput(3, &constant_input);
   weights_are_constant_ = info.TryGetConstantInput(1, &constant_input) && down_weight_is_constant_ &&
                           up_weight_is_constant_ && info.TryGetConstantInput(4, &constant_input);
+  if (const auto controller = GetQMoESessionController(); controller != nullptr) {
+    const auto from_mix = [&](size_t input) {
+#ifdef BUILD_CUDA_EP_AS_PLUGIN
+      // KernelInfo exposes names, not graph-scoped NodeArg identities.
+      static_cast<void>(input);
+      return false;
+#else
+      const auto& inputs = info.node().InputDefs();
+      return input < inputs.size() && inputs[input]->Exists() &&
+             controller->IsHyperConnectionOutput(inputs[input]);
+#endif
+    };
+    prologue_from_mix_ = from_mix(0) && from_mix(6);
+  }
   // hc8 halves the weight traffic of the decode kernels but rounds the weights to INT8 (one FP16 scale per 32 rows),
   // so it is opt-in: session config ep.cuda.hyper_connection_hc8 ("0" or "1"), else ORT_HYPER_CONNECTION_HC8 (default
   // off).
@@ -281,6 +297,28 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
   }
   tensors.pre_output = reinterpret_cast<CudaT*>(pre_output->MutableData<T>());
   tensors.post_gate = reinterpret_cast<CudaT*>(post_gate->MutableData<T>());
+  cudaStream_t const launch_stream = Stream(context);
+  const auto& device_prop = GetDeviceProp();
+#ifdef BUILD_CUDA_EP_AS_PLUGIN
+  constexpr bool kSupportsEarlyPrologue = false;
+#else
+  constexpr bool kSupportsEarlyPrologue = std::is_same_v<T, BFloat16>;
+#endif
+  const bool track_prologue =
+      kSupportsEarlyPrologue && device_prop.major >= 9 && enable_hc8_ && !hc8_noncluster_;
+  if (track_prologue) {
+    using onnxruntime::cuda::StreamLaunchOrder;
+    tensors.prologue_is_written =
+        has_prologue && prologue_from_mix_ &&
+        StreamLaunchOrder::WriterFinished(launch_stream, tensors.streams) &&
+        StreamLaunchOrder::WriterFinished(launch_stream, tensors.prev_post_gate);
+  }
+  const auto note_outputs = gsl::finally([&]() {
+    if (!track_prologue) return;
+    using onnxruntime::cuda::StreamLaunchOrder;
+    if (streams_out != nullptr) StreamLaunchOrder::NoteWriter(launch_stream, streams_out->DataRaw());
+    StreamLaunchOrder::NoteWriter(launch_stream, post_gate->DataRaw());
+  });
 
   // The fused kernels use 16-byte vector accesses on every tensor.
   auto aligned16 = [](const void* ptr) { return ptr == nullptr || reinterpret_cast<uintptr_t>(ptr) % 16 == 0; };
@@ -291,7 +329,6 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
                        aligned16(tensors.inject_weight) && aligned16(tensors.prev_block_output) &&
                        aligned16(tensors.streams_out);
 
-  const auto& device_prop = GetDeviceProp();
   // With prepacked hc8 weights the 16-bit weights are gone, so the fused path must run both matrices as hc8.
   const bool has_hc8 = tensors.down_q8 != nullptr || tensors.up_q8 != nullptr;
   const bool fused_weights_ok =

@@ -21,6 +21,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #if defined(_WIN32)
@@ -1006,6 +1007,18 @@ class QMoESessionController {
 
   std::shared_ptr<QMoESessionLandingRing> LandingRing() const { return landing_ring_; }
   MoeSharedExpertBridge& SharedExpertBridge() noexcept { return shared_expert_bridge_; }
+
+  // NodeArg identities avoid matching a same-named value from a different graph.
+  void AddHyperConnectionOutput(const void* node_arg) {
+    if (node_arg == nullptr) return;
+    std::lock_guard<std::mutex> lock(hyper_connection_outputs_mutex_);
+    hyper_connection_outputs_.insert(node_arg);
+  }
+  bool IsHyperConnectionOutput(const void* node_arg) const {
+    std::lock_guard<std::mutex> lock(hyper_connection_outputs_mutex_);
+    return hyper_connection_outputs_.count(node_arg) != 0;
+  }
+
   const std::shared_ptr<CudaDeviceMemoryBudget>& PinnedBudget() const noexcept { return pinned_budget_; }
   int DeviceId() const noexcept { return device_id_; }
 
@@ -3254,6 +3267,8 @@ class QMoESessionController {
 
  private:
   MoeSharedExpertBridge shared_expert_bridge_;
+  mutable std::mutex hyper_connection_outputs_mutex_;
+  std::unordered_set<const void*> hyper_connection_outputs_;
   struct PeerCapturedGraphEntry {
     std::vector<std::pair<onnxruntime::moe_offload::IMoeOffloadNode*, int>> sequence;
     cudaGraphExec_t exec = nullptr;
