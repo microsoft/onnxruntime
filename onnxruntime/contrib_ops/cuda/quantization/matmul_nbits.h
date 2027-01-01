@@ -188,7 +188,7 @@ inline int ComputeMatMulNBitsW8A8MinM(int min_m_env, int device_sm, int packing_
 
 // Rows of A per INT8 GEMM launch of the W8A8 route; the INT32 output chunk stays within kW8A8MaxCBytes.
 inline int64_t MatMulNBitsW8A8ChunkRows(int64_t m, int64_t n) {
-  const int64_t max_c_rows = std::max<int64_t>(256, kW8A8MaxCBytes / (n * static_cast<int64_t>(sizeof(int32_t))));
+  const int64_t max_c_rows = kW8A8MaxCBytes / (n * static_cast<int64_t>(sizeof(int32_t)));
   return std::min(m, max_c_rows);
 }
 

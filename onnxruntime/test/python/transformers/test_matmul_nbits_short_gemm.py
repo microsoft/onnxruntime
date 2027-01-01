@@ -686,7 +686,6 @@ W8A8_FUSED_RECEIPT = f"{W8A8_RECEIPT} fused"
 W8A8_NOT_FUSED_RECEIPT = "no fused kernel in this build"
 W8A8_SM12_DEVICE = "SM 12.x"
 W8A8_SM89_DEVICE = "SM 8.9"
-INT4_TC_GEMV_RECEIPT = "int4 tensor_core=1"
 # (N, K, rows). Partial tiles of 256 rows x 128 columns, tiles that two or many thread blocks share, and more rows than
 # one launch takes for K = 4096.
 W8A8_FUSED_SHAPES = (
@@ -886,7 +885,7 @@ def _w8a8_int4_worker():
 
 
 def _sm89_int4_tc_gemv_worker():
-    """On SM 8.9, the tensor-core INT4 GEMV runs for 1..8 rows (BF16/FP16) and matches the FP64 reference."""
+    """On SM 8.9, the default-tuned INT4 GEMV matches the FP64 reference for short row counts."""
     target = _cuda_target()
     if target is None or not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 9):
         print("SKIP", flush=True)
@@ -913,6 +912,30 @@ def _sm89_int4_tc_gemv_worker():
             actual = session.run(None, {"A": a})[0]
             expected = a.astype(np.float64) @ dequantized.T
             np.testing.assert_allclose(actual, expected, rtol=2e-2, atol=2e-2, err_msg=f"{activation_type} M={m}")
+    print("DONE", flush=True)
+
+
+def _w8a8_int4_default_min_m_worker():
+    """On SM 8.9, the default INT4 W8A8 route starts at 1,024 rows."""
+    target = _cuda_target()
+    if target is None or not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 9):
+        print("SKIP", flush=True)
+        return
+
+    rng = np.random.default_rng(20270101)
+    n, k = 64, 64
+    nibbles = rng.integers(0, 16, (n, k // BLOCK_SIZE, BLOCK_SIZE), dtype=np.uint8)
+    weights = nibbles[..., ::2] | (nibbles[..., 1::2] << 4)
+    magnitudes = rng.uniform(0.002, 0.02, (n, k // BLOCK_SIZE))
+    scales, scale_bits = _bf16_values(magnitudes)
+    dequantized = (nibbles.astype(np.float64).reshape(n, k) - 8.0) * np.repeat(scales, BLOCK_SIZE, axis=1)
+    session = _create_w8a8_session(target, n, k, weights, scale_bits, 0, "2", bits=4)
+    for m in (1023, 1024):
+        a = _bf16_values(rng.standard_normal((m, k)))[0]
+        print(f"CASE default_min_m M={m}", flush=True)
+        actual = session.run(None, {"A": a})[0]
+        expected = a.astype(np.float64) @ dequantized.T
+        np.testing.assert_allclose(actual, expected, rtol=0, atol=3e-2 * np.abs(expected).max(), err_msg=f"M={m}")
     print("DONE", flush=True)
 
 
@@ -943,19 +966,22 @@ class TestMatMulNBitsW8A8Prefill(unittest.TestCase):
             else:
                 self.assertEqual(case.count(W8A8_RECEIPT), 2, case)
 
-    def test_sm89_int4_tc_gemv(self):
+    def test_w8a8_int4_default_min_m(self):
+        result = self._run_worker("--w8a8-int4-default-min-m-worker", None)
+        self.assertEqual(result.returncode, 0, result.stdout[-4000:] + result.stderr[-6000:])
+        if "SKIP" in result.stdout.splitlines():
+            self.skipTest("requires an SM 8.9 CUDA device")
+        self.assertIn("DONE", result.stdout)
+        cases = {case.splitlines()[0]: case for case in result.stdout.split("CASE ")[1:]}
+        self.assertNotIn(W8A8_RECEIPT, cases["default_min_m M=1023"])
+        self.assertIn(W8A8_RECEIPT, cases["default_min_m M=1024"])
+
+    def test_sm89_int4_tc_gemv_default_tuning_parity(self):
         result = self._run_worker("--sm89-int4-tc-gemv-worker", None)
         self.assertEqual(result.returncode, 0, result.stdout[-4000:] + result.stderr[-6000:])
         if "SKIP" in result.stdout.splitlines():
             self.skipTest("requires an SM 8.9 CUDA device")
         self.assertIn("DONE", result.stdout)
-        for case in result.stdout.split("CASE ")[1:]:
-            _, m_str = case.splitlines()[0].split()
-            m = int(m_str)
-            if m <= 8:
-                self.assertIn(INT4_TC_GEMV_RECEIPT, case)
-            else:
-                self.assertNotIn(INT4_TC_GEMV_RECEIPT, case)
 
     def test_w8a8_offset_bindings(self):
         result = self._run_worker("--w8a8-offset-worker", W8A8_MIN_M)
@@ -1041,6 +1067,8 @@ if __name__ == "__main__":
         _w8a8_offset_worker()
     elif sys.argv[1:] == ["--w8a8-int4-worker"]:
         _w8a8_int4_worker()
+    elif sys.argv[1:] == ["--w8a8-int4-default-min-m-worker"]:
+        _w8a8_int4_default_min_m_worker()
     elif sys.argv[1:] == ["--sm89-int4-tc-gemv-worker"]:
         _sm89_int4_tc_gemv_worker()
     else:

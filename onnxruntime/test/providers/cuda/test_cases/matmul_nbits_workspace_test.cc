@@ -60,8 +60,10 @@ using onnxruntime::contrib::cuda::kMatMulNBitsWeightPrepackedSm90;
 using onnxruntime::contrib::cuda::MatMulNBits;
 using onnxruntime::contrib::cuda::MatMulNBitsFpAIntBMaxRowsPerLaunch;
 using onnxruntime::contrib::cuda::MatMulNBitsFpAIntBRowsPerLaunch;
+using onnxruntime::contrib::cuda::MatMulNBitsW8A8ChunkRows;
 using onnxruntime::contrib::cuda::SelectW8A8Kernel;
 using onnxruntime::contrib::cuda::W8A8Kernel;
+using onnxruntime::contrib::cuda::kW8A8MaxCBytes;
 using onnxruntime::llm::kernels::cutlass_kernels::ComputeFpAIntBGemmWorkspaceSize;
 using onnxruntime::llm::kernels::weight_only::ComputeWeightOnlyGemmProfilerScratchSize;
 using onnxruntime::llm::kernels::weight_only::GetProfileTimedRuns;
@@ -609,6 +611,16 @@ TEST(MatMulNBitsWorkspace, W8A8MinimumRowsByDevice) {
     EXPECT_EQ(min_m(/*min_m_env*/ 100, device_sm, 4, "2"), device_sm == 89 ? 100 : 0);
     EXPECT_EQ(min_m(/*min_m_env*/ 0, device_sm, 4, "2"), 0);
   }
+}
+
+TEST(MatMulNBitsWorkspace, W8A8ChunkRowsRespectOutputScratchLimit) {
+  constexpr int64_t kM = 1024;
+  constexpr int64_t kN = 262144;
+  const int64_t chunk_rows = MatMulNBitsW8A8ChunkRows(kM, kN);
+  const size_t output_scratch_bytes = static_cast<size_t>(chunk_rows) * static_cast<size_t>(kN) * sizeof(int32_t);
+
+  EXPECT_EQ(chunk_rows, 128);
+  EXPECT_LE(output_scratch_bytes, static_cast<size_t>(kW8A8MaxCBytes));
 }
 
 // Tensors that are not aligned enough for the fused kernel take the cuBLAS route for 8-bit weights; on SM 12.x
