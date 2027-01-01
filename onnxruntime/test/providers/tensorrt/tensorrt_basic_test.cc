@@ -1687,5 +1687,100 @@ TEST(TensorrtExecutionProviderTest, EPContextNode_NoSourceAttribute_BackwardComp
   std::filesystem::remove(model_path);
 }
 
+// Regression test for https://github.com/microsoft/onnxruntime/issues/34543:
+// a Reshape shape input may be multidimensional (e.g. [1, 3] holding
+// [1, 2, 6]). The EP must pass all of its elements to TensorRT when
+// creating the optimization profile and when binding the shape input,
+// not just the first dimension's worth.
+void RunReshapeMultidimensionalShapeInput(bool use_explicit_profile) {
+    onnxruntime::Model model("reshape_multidimensional_shape_input", false, DefaultLoggingManager().DefaultLogger());
+    auto& graph = model.MainGraph();
+    ONNX_NAMESPACE::TypeProto float_tensor;
+    float_tensor.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+    float_tensor.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(-1);
+    auto& input_arg = graph.GetOrCreateNodeArg("X", &float_tensor);
+    ONNX_NAMESPACE::TypeProto shape_tensor;
+    shape_tensor.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+    shape_tensor.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(1);
+    shape_tensor.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(3);
+    auto& shape_arg = graph.GetOrCreateNodeArg("S", &shape_tensor);
+
+  // Reshape requires a rank-1 shape input, so Squeeze first removes the
+  // size-1 dimension from S, giving the rank-1 shape tensor [3].
+    ONNX_NAMESPACE::TypeProto squeezed_shape_tensor;
+    squeezed_shape_tensor.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+    squeezed_shape_tensor.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(3);
+    auto& squeezed_shape_arg = graph.GetOrCreateNodeArg("S_squeezed", &squeezed_shape_tensor);
+    ONNX_NAMESPACE::TypeProto output_tensor;
+    output_tensor.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+    output_tensor.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(1);
+    output_tensor.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(2);
+    output_tensor.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(6);
+    auto& output_arg = graph.GetOrCreateNodeArg("Y", &output_tensor);
+    std::vector<onnxruntime::NodeArg*> inputs = {&shape_arg};
+    std::vector<onnxruntime::NodeArg*> outputs = {&squeezed_shape_arg};
+    graph.AddNode("squeeze", "Squeeze", "Squeeze multidimensional shape input.", inputs, outputs);
+
+    inputs = {&input_arg, &squeezed_shape_arg};
+    outputs = {&output_arg};
+    graph.AddNode("reshape", "Reshape", "Reshape with multidimensional shape input.", inputs, outputs);
+    ASSERT_STATUS_OK(graph.Resolve());
+    PathString model_file_name = ORT_TSTR("trt_execution_provider_reshape_shape_input_test.onnx");
+    if (use_explicit_profile) {
+      model_file_name = ORT_TSTR("trt_execution_provider_reshape_shape_input_explicit_profile_test.onnx");
+    }
+    ASSERT_STATUS_OK(onnxruntime::Model::Save(model, model_file_name));
+    SessionOptions so;
+    so.session_logid = "TensorrtExecutionProviderTest.ReshapeMultidimensionalShapeInput";
+  if (use_explicit_profile) {
+      so.session_logid = "TensorrtExecutionProviderTest.ReshapeMultidimensionalShapeInputExplicitProfile";
+  }
+    RunOptions run_options;
+    run_options.run_tag = so.session_logid;
+    InferenceSession session_object{so, GetEnvironment()};
+    auto cuda_provider = DefaultCudaExecutionProvider();
+    auto cpu_allocator = cuda_provider->CreatePreferredAllocators()[1];
+    std::vector<int64_t> dims_x = {12};
+    std::vector<float> values_x = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f, 9.0f, 10.0f, 11.0f, 12.0f};
+    OrtValue ml_value_x;
+    CreateMLValue<float>(cpu_allocator, dims_x, values_x, &ml_value_x);
+    std::vector<int64_t> dims_s = {1, 3};
+    std::vector<int64_t> values_s = {1, 2, 6};
+    OrtValue ml_value_s;
+    CreateMLValue<int64_t>(cpu_allocator, dims_s, values_s, &ml_value_s);
+    NameMLValMap feeds;
+    feeds.insert(std::make_pair("X", ml_value_x));
+    feeds.insert(std::make_pair("S", ml_value_s));
+    std::vector<std::string> output_names;
+    output_names.push_back("Y");
+    std::vector<int64_t> expected_dims_y = {1, 2, 6};
+    std::unique_ptr<IExecutionProvider> execution_provider;
+    // With explicit profile shapes, profile creation does not read S, so binding
+    // must copy all 3 int64 values of the [1, 3] shape input.
+    if (use_explicit_profile) {
+        OrtTensorRTProviderOptionsV2 params;
+        params.trt_profile_min_shapes = "X:12,S:1x2x6";
+        params.trt_profile_max_shapes = "X:12,S:1x2x6";
+        params.trt_profile_opt_shapes = "X:12,S:1x2x6";
+        execution_provider = TensorrtExecutionProviderWithOptions(&params);
+    } else {
+        execution_provider = DefaultTensorrtExecutionProvider();
+    }
+    EXPECT_TRUE(session_object.RegisterExecutionProvider(std::move(execution_provider)).IsOK());
+    ASSERT_STATUS_OK(session_object.Load(model_file_name));
+    ASSERT_STATUS_OK(session_object.Initialize());
+    // First run creates the profile from the input tensors; second run reuses it.
+    RunSession(session_object, run_options, feeds, output_names, expected_dims_y, values_x);
+    RunSession(session_object, run_options, feeds, output_names, expected_dims_y, values_x);
+}
+
+TEST(TensorrtExecutionProviderTest, ReshapeMultidimensionalShapeInput) {
+  RunReshapeMultidimensionalShapeInput(false);
+}
+
+TEST(TensorrtExecutionProviderTest, ReshapeMultidimensionalShapeInputExplicitProfile) {
+  RunReshapeMultidimensionalShapeInput(true);
+}
+
 }  // namespace test
 }  // namespace onnxruntime

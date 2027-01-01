@@ -637,7 +637,7 @@ Status ApplyProfileShapesFromInputTensorValue(std::vector<nvinfer1::IOptimizatio
     if (i > 0) {
       if (input->isShapeTensor()) {
         // shape tensor
-        int shape_size = nb_dims == 0 ? 1 : static_cast<int>(tensor_shapes[0]);
+        int shape_size = static_cast<int>(tensor_info.GetElementCount());
 #if (NV_TENSORRT_MAJOR == 10 && NV_TENSORRT_MINOR > 10) || NV_TENSORRT_MAJOR > 10
         std::vector<int64_t> shapes_min(shape_size), shapes_opt(shape_size), shapes_max(shape_size);
         for (int j = 0; j < shape_size; j++) {
@@ -676,8 +676,8 @@ Status ApplyProfileShapesFromInputTensorValue(std::vector<nvinfer1::IOptimizatio
     if (input->isShapeTensor()) {
       // Get shape values for shape tensor input
       const auto tensor_type = tensor_info.GetElementType();
-      // The shape of the "shape tensor" is either zero dimension (scalar) or 1-dimension
-      int shape_size = dims.nbDims == 0 ? 1 : static_cast<int>(tensor_shapes[0]);
+      // A shape tensor may be multidimensional (e.g. [1, 3]); its element count is the number of shape values
+      int shape_size = static_cast<int>(tensor_info.GetElementCount());
       // For setting TRT optimization profile. (Note: the min/opt/max profile values are still int32 even though int64 is supported after TRT 10)
       std::vector<int32_t> values(shape_size);
 
@@ -912,8 +912,8 @@ Status BindContextInput(Ort::KernelContext& ctx,
   if (trt_engine->isShapeInferenceIO(input_name)) {
     // Bind "shape tensor" input buffer
 
-    // The shape of the "shape tensor" is either zero dimension (scalar) or 1-dimension
-    int shape_size = trt_engine->getTensorShape(input_name).nbDims == 0 ? 1 : static_cast<int>(tensor_shapes[0]);
+    // A shape tensor may be multidimensional (e.g. [1, 3]); its element count is the number of shape values
+    int shape_size = static_cast<int>(elem_cnt);
     switch (tensor_type) {
       case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32: {
         // get shape tensor value if not present
