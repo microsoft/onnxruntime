@@ -218,12 +218,12 @@ class FusionUtils:
         # Zero point should be constant and should have a value of 0
         zero_point = model.get_constant_value(node.input[2])
 
-        # Zero point and scale should have same number of dims
-        if scale.ndim != zero_point.ndim:
+        # Zero point is not constant
+        if zero_point is None:
             return False
 
-        # Zero point is not constant or zero point is not zero
-        if zero_point is None:
+        # Zero point and scale should have same number of dims
+        if scale.ndim != zero_point.ndim:
             return False
 
         return numpy.all(zero_point == 0)
