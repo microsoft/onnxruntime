@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import logging
 import pathlib
+import tempfile
 import unittest
 
+from onnx import TensorProto, helper
 from testfixtures import LogCapture
 
 from ..usability_checker import analyze_model
@@ -111,6 +113,21 @@ class TestAnalyzer(unittest.TestCase):
                     "INFO",
                     "Model should perform well with CoreML MLProgram if modified to have fixed input shapes: NO",
                 ),
+            )
+
+    def test_transpose_with_default_permutation(self):
+        graph = helper.make_graph(
+            [helper.make_node("Transpose", ["X"], ["Y"])],
+            "default_transpose",
+            [helper.make_tensor_value_info("X", TensorProto.FLOAT, [2, 3])],
+            [helper.make_tensor_value_info("Y", TensorProto.FLOAT, [3, 2])],
+        )
+        with tempfile.TemporaryDirectory() as directory, LogCapture() as logs:
+            path = pathlib.Path(directory) / "model.onnx"
+            path.write_bytes(helper.make_model(graph).SerializeToString())
+            analyze_model(path, skip_optimize=True, logger=_create_logger())
+            logs.check_present(
+                ("default", "INFO", "1 partitions with a total of 1/1 nodes can be handled by the NNAPI EP.")
             )
 
     def test_multi_partitions(self):
