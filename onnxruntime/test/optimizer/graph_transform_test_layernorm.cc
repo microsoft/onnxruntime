@@ -2070,9 +2070,11 @@ TEST_F(GraphTransformationTests, SkipLayerNormFusionOptionalBias) {
         }
         auto* output = builder.MakeOutput();
         if (empty_bias) {
-          builder.AddNode("LayerNormalization", {ln_input, gamma, builder.MakeEmptyInput()}, {output});
+          builder.AddNode("LayerNormalization", {ln_input, gamma, builder.MakeEmptyInput()}, {output})
+              .AddAttribute("epsilon", 1e-5f);
         } else {
-          builder.AddNode("LayerNormalization", {ln_input, gamma}, {output});
+          builder.AddNode("LayerNormalization", {ln_input, gamma}, {output})
+              .AddAttribute("epsilon", 1e-5f);
         }
       };
 
