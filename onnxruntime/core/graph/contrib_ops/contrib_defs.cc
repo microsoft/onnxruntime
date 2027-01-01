@@ -4114,9 +4114,21 @@ The output columns `N` and the contraction dimension `K` are derived from the we
 `N = B.shape[0]` and `K = 2 * B.shape[1]`. `K` must therefore be even.)DOC")
         .Attr("block_size", "Number of consecutive K values that share one E4M3 weight scale. Default 16.",
               AttributeProto::INT, static_cast<int64_t>(16))
+        .Attr("activation",
+              "Activation applied to the product. \"swiglu\": the N rows of B alternate blocks of 4 gate and 4 up projections "
+              "and the output is SiLU(gate) * up with shape [..., N / 2] (no bias; N a multiple of 8). Empty (default): none.",
+              AttributeProto::STRING, std::string())
+        .Attr("weight_prepacked",
+              "Order of the codes in B. 0 (default): row by row, low nibble first. 1: the order that the CUDA decode kernels read "
+              "fastest; needs block_size 16, N a multiple of 16 and K of 128. B then is a [N / 4, K / 128, 4, 64] byte array "
+              "reshaped to [N, K / 2]: for 4 rows and 128 K values the 64 bytes of each row. In each of their little-endian 32-bit "
+              "words the 2-bit fields of the two halves alternate: fields 2 i and 2 i + 1 are fields i and i + 8 of the word in the "
+              "default order. weight_scale keeps its order and must not have negative values.",
+              AttributeProto::INT, static_cast<int64_t>(0))
         .Input(0, "A", "Row-major FP16/BF16 activation of shape [..., K].", "T")
         .Input(1, "B",
-               "Packed NVFP4 weight of shape [N, K/2] stored as uint8 (two E2M1 values per byte, low nibble first).",
+               "Packed NVFP4 weight of shape [N, K/2] stored as uint8 (two E2M1 values per byte, low nibble first; see "
+               "weight_prepacked).",
                "T1")
         .Input(2, "weight_scale",
                "Per-block E4M3 weight scales of shape [N, ceil(K / block_size)] stored as raw uint8 bytes.", "T2")
@@ -4126,7 +4138,7 @@ The output columns `N` and the contraction dimension `K` are derived from the we
                "it is a no-op on the weight-only FP16/BF16 path and is reserved for the native NVFP4 path on Blackwell.",
                "T3", OpSchema::Optional)
         .Input(5, "bias", "Optional bias of shape [N].", "T", OpSchema::Optional)
-        .Output(0, "Y", "Output of shape [..., N] in the activation type.", "T")
+        .Output(0, "Y", "Output of shape [..., N], or [..., N / 2] with activation, in the activation type.", "T")
         .TypeConstraint("T", {"tensor(float16)", "tensor(bfloat16)"},
                         "Constrain activation, bias and output to FP16 or BF16.")
         .TypeConstraint("T1", {"tensor(uint8)"}, "Constrain packed NVFP4 weight to uint8.")
@@ -4152,7 +4164,12 @@ The output columns `N` and the contraction dimension `K` are derived from the we
           for (int i = 0; i < a_shape.dim_size() - 1; ++i) {
             *output_shape.add_dim() = a_shape.dim(i);
           }
-          *output_shape.add_dim() = b_shape.dim(0);
+          auto* columns = output_shape.add_dim();
+          if (getAttribute(ctx, "activation", "").empty()) {
+            *columns = b_shape.dim(0);
+          } else if (b_shape.dim(0).has_dim_value()) {
+            columns->set_dim_value(b_shape.dim(0).dim_value() / 2);
+          }
           updateOutputShape(ctx, 0, output_shape);
         }));
 
