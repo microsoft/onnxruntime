@@ -530,6 +530,7 @@ attention_metadata : (2,) or (3,) int32, OrtMemTypeCPUInput
 - CUDA accepts `max_kv_len_lower_bound == -2` as an append-only sentinel for causal and non-causal
   nodes alike: the step only normalizes/rotates K and appends K/V to the paged cache, skips
   attention, and zero-fills `output`. Use it only when no consumer reads `output` for that step.
+  Append-only steps do not plan split-KV GQA or allocate its partial buffers.
   Like the other bounds, the sentinel is read on the host when the node runs, so under CUDA graphs it
   is fixed when the graph is captured: replays repeat the recorded append-only (or attention) launches
   whatever `attention_metadata` then holds. Switching a step to or from append-only needs its own

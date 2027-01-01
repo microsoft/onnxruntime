@@ -1588,7 +1588,7 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
     bool use_gqa_decode = false;
     PagedGqaDecodePlan gqa_decode_plan;
     if constexpr (std::is_same_v<T, BFloat16> && (kIsInt8Cache || std::is_same_v<TCACHE, uint8_t>)) {
-      use_gqa_decode = use_xqa_decode && enable_gqa_decode_ &&
+      use_gqa_decode = !kv_append_only && use_xqa_decode && enable_gqa_decode_ &&
                        (use_xqa_spec_dec ? (parameters.is_causal && (gqa_tree_step || max_query_len_bound <= 16))
                                          : max_query_len == 1) &&
                        (tree_parent_ids == nullptr || gqa_tree_step) && parameters.softcap == 0.0f &&

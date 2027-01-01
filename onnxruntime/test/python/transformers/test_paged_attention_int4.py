@@ -1160,6 +1160,36 @@ class TestPagedAttentionInt4(unittest.TestCase):
                 self.check_gqa_matches_portable(model, feeds)
 
     @unittest.skipUnless(has_sm80_cuda(), "The GQA decode kernel requires an SM80 or newer GPU")
+    def test_bf16_gqa_tc_decode_tree_append_only(self):
+        with patch.dict(os.environ, {"ORT_ENABLE_XQA": "1", "ORT_PAGED_GQA_DECODE": "1"}):
+            for tree_width in (17, 32):
+                with self.subTest(tree_width=tree_width):
+                    model, feeds, expected = make_case(
+                        width=128,
+                        heads=16,
+                        kv_heads=1,
+                        lengths=(tree_width,),
+                        past=(513,),
+                        block_size=128,
+                        activation_dtype=ml_dtypes.bfloat16,
+                        cache_dtype=np.int8,
+                    )
+                    node = model.graph.node[0]
+                    node.input.extend([""] * (24 - len(node.input)))
+                    node.input[23] = "tree_parent_ids"
+                    parents = np.array([-1, *(offset // 2 for offset in range(tree_width - 1))], dtype=np.int32)
+                    replace_input(model, feeds, "tree_parent_ids", parents)
+                    feeds["attention_metadata"][2] = -2
+
+                    results, kernels, debug_output = observe_kernels(model, feeds)
+                    self.assertNotIn("GQA_TC_DECODE", kernels, debug_output)
+                    self.assertNotIn("NumSplits=", debug_output)
+                    actual = results[0]
+                    np.testing.assert_array_equal(actual["output"], np.zeros_like(actual["output"]))
+                    for name in ("key_cache_out", "value_cache_out"):
+                        np.testing.assert_array_equal(actual[name], expected[name])
+
+    @unittest.skipUnless(has_sm80_cuda(), "The GQA decode kernel requires an SM80 or newer GPU")
     def test_bf16_gqa_tc_decode_query_beyond_fp16_range(self):
         # The kernel multiplies in FP16: one query head is finite in BF16 only, the others must keep their precision.
         for cache_dtype in (np.uint8, np.int8):
