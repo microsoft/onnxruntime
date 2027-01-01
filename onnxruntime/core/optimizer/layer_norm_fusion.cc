@@ -614,12 +614,22 @@ Status LayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_level,
       continue;
     }
 
-    // Scale and bias must have the same shape.
+    // The fused op preserves X's shape. The affine inputs must not expand a normalized dimension.
     bool same_dim = true;
     for (int i = 0; i < scale->Shape()->dim_size(); i++) {
-      if (scale->Shape()->dim(i).dim_value() != bias->Shape()->dim(i).dim_value()) {
+      const auto& scale_dim = scale->Shape()->dim(i);
+      const auto& bias_dim = bias->Shape()->dim(i);
+      if (scale_dim.dim_value() != bias_dim.dim_value()) {
         same_dim = false;
         break;
+      }
+      if (input_shape != nullptr) {
+        const auto& x_dim = input_shape->dim(static_cast<int>(rank + axes_values[i]));
+        if (x_dim.has_dim_value() && (scale_dim.has_dim_value() || x_dim.dim_value() == 1) &&
+            x_dim.dim_value() != scale_dim.dim_value()) {
+          same_dim = false;
+          break;
+        }
       }
     }
     if (!same_dim)
@@ -640,7 +650,7 @@ Status LayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_level,
 
     const NodeArg* epsilon_input = GetOtherAddInput(add2_node, *reduce_mean2_node.MutableOutputDefs()[0]);
     double epsilon = 0.0;
-    if (epsilon_input == nullptr ||
+    if (epsilon_input == nullptr || !PreservesRank(graph, *epsilon_input, *x_input) ||
         !TryGetScalarInitializerOrFloatCastAsDouble(graph, *epsilon_input, epsilon) ||
         static_cast<double>(static_cast<float>(epsilon)) != epsilon) {
       continue;

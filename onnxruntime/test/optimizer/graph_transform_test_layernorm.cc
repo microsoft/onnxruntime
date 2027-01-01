@@ -1869,13 +1869,17 @@ TEST_F(GraphTransformationTests, LayerNormFusionMulSquare) {
     Square,
     RankOne,
     InputCast,
+    RankExpandingEpsilon,
+    ExpandingScale,
+    ExpandingScalePow,
     ExtraConsumer,
     DifferentInput,
     SharedCenter,
     ReversedSub,
     ReversedDiv,
   };
-  for (auto pattern : {Pattern::Square, Pattern::RankOne, Pattern::InputCast, Pattern::ExtraConsumer,
+  for (auto pattern : {Pattern::Square, Pattern::RankOne, Pattern::InputCast, Pattern::RankExpandingEpsilon,
+                       Pattern::ExpandingScale, Pattern::ExpandingScalePow, Pattern::ExtraConsumer,
                        Pattern::DifferentInput, Pattern::SharedCenter, Pattern::ReversedSub, Pattern::ReversedDiv}) {
     SCOPED_TRACE(static_cast<int>(pattern));
     auto build = [pattern](ModelTestBuilder& builder) {
@@ -1887,12 +1891,16 @@ TEST_F(GraphTransformationTests, LayerNormFusionMulSquare) {
             .AddAttribute("to", static_cast<int64_t>(ONNX_NAMESPACE::TensorProto_DataType_FLOAT));
       } else if (pattern == Pattern::RankOne) {
         input = builder.MakeInput<float>({4}, {1.f, 2.f, 3.f, 4.f});
+      } else if (pattern == Pattern::ExpandingScale || pattern == Pattern::ExpandingScalePow) {
+        input = builder.MakeInput<float>({1}, {2.f});
       } else {
         input = builder.MakeInput<float>({2, 4}, {1.f, 2.f, 3.f, 4.f, -3.f, -1.f, 1.f, 3.f});
       }
       auto* scale = builder.MakeInitializer<float>({4}, {1.f, 2.f, 3.f, 4.f});
       auto* bias = builder.MakeInitializer<float>({4}, {0.f, 1.f, 0.f, 1.f});
-      auto* eps = builder.MakeScalarInitializer<float>(1e-5f);
+      auto* eps = pattern == Pattern::RankExpandingEpsilon
+                      ? builder.MakeInitializer<float>({1, 1, 1}, {1e-5f})
+                      : builder.MakeScalarInitializer<float>(1e-5f);
       auto* mean = builder.MakeIntermediate();
       auto* centered = pattern == Pattern::SharedCenter ? builder.MakeOutput() : builder.MakeIntermediate();
       auto* squared = builder.MakeIntermediate();
@@ -1911,8 +1919,13 @@ TEST_F(GraphTransformationTests, LayerNormFusionMulSquare) {
       if (pattern == Pattern::ExtraConsumer) {
         builder.AddNode("Neg", {centered}, {builder.MakeOutput()});
       }
-      auto* rhs = pattern == Pattern::DifferentInput ? input : centered;
-      builder.AddNode("Mul", {centered, rhs}, {squared});
+      if (pattern == Pattern::ExpandingScalePow) {
+        auto* two = builder.MakeScalarInitializer<float>(2.f);
+        builder.AddNode("Pow", {centered, two}, {squared});
+      } else {
+        auto* rhs = pattern == Pattern::DifferentInput ? input : centered;
+        builder.AddNode("Mul", {centered, rhs}, {squared});
+      }
       builder.AddNode("ReduceMean", {squared}, {variance}).AddAttribute("axes", std::vector<int64_t>{-1});
       builder.AddNode("Add", {variance, eps}, {adjusted});
       builder.AddNode("Sqrt", {adjusted}, {stddev});
@@ -1931,7 +1944,9 @@ TEST_F(GraphTransformationTests, LayerNormFusionMulSquare) {
       EXPECT_EQ(counts["Cast"], pattern == Pattern::InputCast ? 1 : 0);
       EXPECT_EQ(counts["LayerNormalization"], fused ? 1 : 0);
       EXPECT_EQ(counts["ReduceMean"], fused ? 0 : 2);
-      EXPECT_EQ(counts["Mul"], fused ? 0 : 2);
+      const bool uses_pow = pattern == Pattern::ExpandingScalePow;
+      EXPECT_EQ(counts["Pow"], uses_pow ? 1 : 0);
+      EXPECT_EQ(counts["Mul"], fused ? 0 : (uses_pow ? 1 : 2));
     };
     for (int opset : {13, 17}) {
       SCOPED_TRACE(opset);
