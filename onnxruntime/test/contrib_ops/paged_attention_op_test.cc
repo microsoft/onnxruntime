@@ -36,6 +36,10 @@
 #include "test/util/include/scoped_env_vars.h"
 #include "test/util/include/test_environment.h"
 
+#if defined(USE_CUDA) && !defined(USE_CUDA_MINIMAL)
+#include "contrib_ops/cuda/bert/paged_gqa_decode.h"
+#endif
+
 #if defined(USE_WEBGPU) && !defined(ORT_USE_EP_API_ADAPTERS)
 #include "core/providers/webgpu/math/subgroup_matrix_config.h"
 #include "core/providers/webgpu/webgpu_context.h"
@@ -2330,6 +2334,17 @@ TEST(PagedAttention, GqaDecodeOfSeveralRequestsKeepsMmaSyncKernel) {
   c.attention_metadata = {1, 382, 382};
   RunGqaDecodeCase(c, /*wgmma_min_kv=*/"0", /*expect_wgmma=*/false);
 }
+
+#if defined(USE_CUDA) && !defined(USE_CUDA_MINIMAL)
+TEST(PagedAttention, GqaDecodePlanBoundsPartialScratchForLargeCapacity) {
+  const auto plan = onnxruntime::contrib::cuda::PlanPagedGqaDecode(
+      16, 16, 1, 128, 1 << 20, 0, false, 90, 132, 0);
+  const size_t scratch_bytes =
+      onnxruntime::contrib::cuda::PagedGqaDecodePartialOutBytes(16, 1, plan.num_splits) +
+      onnxruntime::contrib::cuda::PagedGqaDecodePartialMlBytes(16, 1, plan.num_splits);
+  EXPECT_LE(scratch_bytes, onnxruntime::contrib::cuda::kPagedGqaDecodePartialScratchBudgetBytes);
+}
+#endif
 
 // A graph captured on one tree step replays every later step with a new tree, a chain, or a malformed tree (NaN rows,
 // no K/V stored) on the GQA kernel: the backend is chosen from the shapes, not from the parent values.

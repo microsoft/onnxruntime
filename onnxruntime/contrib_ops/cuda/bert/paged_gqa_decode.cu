@@ -28,6 +28,15 @@ constexpr int kWarpKeys = 32;        // keys of one warp tile
 constexpr int kVStride = kHead + 8;  // FP16 elements per shared V row (16-byte rows stay ldmatrix conflict free)
 constexpr int kMaxSplits = 64;
 
+int MaxSplitsForScratchBudget(int tokens, int kv_heads) {
+  if (tokens <= 0 || kv_heads <= 0) return kMaxSplits;
+  constexpr size_t kBytesPerTokenHeadSplit = static_cast<size_t>(kRows) * (kHead + 2) * sizeof(float);
+  size_t max_splits = kPagedGqaDecodePartialScratchBudgetBytes / kBytesPerTokenHeadSplit;
+  max_splits /= static_cast<size_t>(tokens);
+  max_splits /= static_cast<size_t>(kv_heads);
+  return std::clamp(static_cast<int>(std::min(max_splits, static_cast<size_t>(kMaxSplits))), 1, kMaxSplits);
+}
+
 // Warp tiles of one split: a multiple of the CTA's four warps.
 __device__ __forceinline__ void SplitRange(const RequestRange& r, int splits, int split, int& begin, int& end) {
   const int first = r.lo / kWarpKeys;
@@ -449,8 +458,10 @@ bool PagedGqaDecodeSupported(int num_heads, int kv_heads, int head_size, int blo
 
 PagedGqaDecodePlan PlanPagedGqaDecode(int tokens, int num_heads, int kv_heads, int block_size, int max_kv_len,
                                       int local_window, bool int4, int device_sm, int sm_count, int wgmma_min_kv_len) {
+  const int max_splits = MaxSplitsForScratchBudget(tokens, kv_heads);
 #if defined(COMPILE_HOPPER_TMA_GEMMS)  // defined when the 90a-only sources are built
-  if (device_sm == 90 && !int4 && local_window <= 0 && tokens > 1 && num_heads == kRows * kv_heads &&
+  if (max_splits >= 2 && device_sm == 90 && !int4 && local_window <= 0 && tokens > 1 &&
+      num_heads == kRows * kv_heads &&
       block_size % kPagedGqaVerifyTileKeys == 0 && wgmma_min_kv_len >= 0 && max_kv_len >= wgmma_min_kv_len) {
     // One block per SM, or two once every split has at least eight tiles (H200, Muse Glimmer; us with the merge, against
     // the mma.sync kernel): 16 tokens 23.0 (29.7) at 8K keys, 42.4 (76.7) at 32K and 95.0 (210.8) at 100K; 8 tokens
@@ -459,7 +470,7 @@ PagedGqaDecodePlan PlanPagedGqaDecode(int tokens, int num_heads, int kv_heads, i
     const int tiles = std::max(1, max_kv_len / kPagedGqaVerifyTileKeys);
     const int one_per_sm = std::max(1, sm_count / blocks);
     const int splits = tiles >= 8 * one_per_sm ? std::max(1, 2 * sm_count / blocks) : one_per_sm;
-    return {std::clamp(std::min(splits, tiles), 2, kMaxSplits), true};
+    return {std::clamp(std::min(splits, tiles), 2, max_splits), true};
   }
 #else
   static_cast<void>(num_heads);
@@ -474,7 +485,7 @@ PagedGqaDecodePlan PlanPagedGqaDecode(int tokens, int num_heads, int kv_heads, i
   const int cta_tiles = std::max(1, (bound + kWarps * kWarpKeys - 1) / (kWarps * kWarpKeys));
   const int ctas = std::max(1, tokens * kv_heads);
   const int by_device = std::max(1, (2 * sm_count) / ctas);
-  return {std::clamp(std::min(cta_tiles, by_device), 1, kMaxSplits), false};
+  return {std::clamp(std::min(cta_tiles, by_device), 1, max_splits), false};
 }
 
 size_t PagedGqaDecodePartialOutBytes(int tokens, int kv_heads, int splits) {
