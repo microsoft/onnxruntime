@@ -1021,7 +1021,7 @@ batch and length + max(state_length, state_update_capacity) must each be less th
         .Attr("score_divisor", "Divides the score before its square root.", AttributeProto::FLOAT, 1.0f)
         .Attr("score_epsilon", "Smallest magnitude of the score under the square root.", AttributeProto::FLOAT, 1e-6f)
         .Attr("dilation", "Dilation of the convolution.", AttributeProto::INT, static_cast<int64_t>(1))
-        .Attr("state_length", "Rows of the state, 0 for (kernel_size - 1) * dilation.", AttributeProto::INT,
+        .Attr("state_length", "Rows of the state, 0 for 3 * dilation.", AttributeProto::INT,
               static_cast<int64_t>(0))
         .Attr("state_update_capacity", "Rows of state_update.", AttributeProto::INT, static_cast<int64_t>(0))
         .Input(0, "streams", "Shape (batch, length, R * H).", "T")
@@ -1031,7 +1031,7 @@ batch and length + max(state_length, state_update_capacity) must each be less th
         .Input(4, "key_scale", "R * H values.", "M")
         .Input(5, "query_scale", "R * H values.", "M")
         .Input(6, "value_scale", "R * H values.", "M")
-        .Input(7, "conv_weight", "Shape (R * H, 1, kernel_size).", "T")
+        .Input(7, "conv_weight", "Shape (R * H, 1, 4).", "T")
         .Input(8, "past_state", "Shape (batch, R * H, state_length). Zeros when absent.", "T", OpSchema::Optional)
         .Input(9, "tree_parent_ids", "Shape (batch * length).", "TI", OpSchema::Optional)
         .Output(0, "output", "Shape (batch, length, R * H).", "T")
@@ -1046,11 +1046,48 @@ batch and length + max(state_length, state_update_capacity) must each be less th
           if (!hasInputShape(ctx, 0)) return;
           const auto& streams = getInputShape(ctx, 0);
           if (streams.dim_size() != 3) fail_shape_inference("streams must have rank 3.");
+          const int64_t branches = getAttribute(ctx, "num_branches", 0);
+          if (branches <= 0) fail_shape_inference("num_branches must be positive.");
+          if (streams.dim(2).has_dim_value()) {
+            const int64_t channels = streams.dim(2).dim_value();
+            if (channels <= 0 || channels % branches != 0) {
+              fail_shape_inference("streams channels must be a positive multiple of num_branches.");
+            }
+            const int64_t hidden = channels / branches;
+            if (hidden % 4 != 0 || hidden > 2048) {
+              fail_shape_inference("EngramInjection supports a hidden size that is a multiple of 4 up to 2048.");
+            }
+          }
+          if (hasInputShape(ctx, 7)) {
+            const auto& weight = getInputShape(ctx, 7);
+            if (weight.dim_size() != 3) fail_shape_inference("conv_weight must have rank 3.");
+            if (weight.dim(1).has_dim_value() && weight.dim(1).dim_value() != 1) {
+              fail_shape_inference("conv_weight must have one channel per group.");
+            }
+            if (weight.dim(2).has_dim_value() && weight.dim(2).dim_value() != 4) {
+              fail_shape_inference("conv_weight must have exactly four taps.");
+            }
+          }
           propagateShapeFromInputToOutput(ctx, 0, 0);
+          const int64_t dilation = getAttribute(ctx, "dilation", 1);
+          if (dilation <= 0 || dilation > 21845) fail_shape_inference("dilation must be in [1, 21845].");
+          const int64_t min_state_length = 3 * dilation;
           int64_t state_length = getAttribute(ctx, "state_length", 0);
-          if (state_length == 0 && hasInputShape(ctx, 7) && getInputShape(ctx, 7).dim_size() == 3 &&
-              getInputShape(ctx, 7).dim(2).has_dim_value()) {
-            state_length = (getInputShape(ctx, 7).dim(2).dim_value() - 1) * getAttribute(ctx, "dilation", 1);
+          if (state_length < 0) fail_shape_inference("state_length must be non-negative.");
+          if (state_length == 0) {
+            state_length = min_state_length;
+          } else if (state_length < min_state_length) {
+            fail_shape_inference("state_length must be at least 3 * dilation.");
+          }
+          const int64_t state_update_capacity = getAttribute(ctx, "state_update_capacity", 0);
+          if (state_update_capacity < 0) fail_shape_inference("state_update_capacity must be non-negative.");
+          const int64_t state_rows = state_length > state_update_capacity ? state_length : state_update_capacity;
+          if (state_rows >= 65536) fail_shape_inference("EngramInjection has too many state rows.");
+          if (streams.dim(0).has_dim_value() && streams.dim(0).dim_value() >= 65536) {
+            fail_shape_inference("EngramInjection batch must be less than 65536.");
+          }
+          if (streams.dim(1).has_dim_value() && streams.dim(1).dim_value() >= 65536 - state_rows) {
+            fail_shape_inference("EngramInjection has too many positions.");
           }
           if (outputs > 1) {
             auto* state = getOutputShape(ctx, 1);
@@ -1062,7 +1099,7 @@ batch and length + max(state_length, state_update_capacity) must each be less th
           if (outputs > 2) {
             auto* update = getOutputShape(ctx, 2);
             *update->add_dim() = streams.dim(0);
-            update->add_dim()->set_dim_value(getAttribute(ctx, "state_update_capacity", 0));
+            update->add_dim()->set_dim_value(state_update_capacity);
             *update->add_dim() = streams.dim(2);
           }
         }));

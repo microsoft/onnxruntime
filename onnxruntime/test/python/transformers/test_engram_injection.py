@@ -175,6 +175,20 @@ def _run(
 
 @unittest.skipUnless(_has_cuda(), "CUDA execution provider is not available")
 class TestEngramInjection(unittest.TestCase):
+    def test_schema_rejects_non_four_tap_convolution(self):
+        hidden = 4
+        channels = _BRANCHES * hidden
+        feeds = {
+            "streams": np.zeros((1, 1, channels), np.float16),
+            "memory": np.zeros((1, 1, channels + hidden), np.float16),
+            "conv_weight": np.zeros((channels, 1, 3), np.float16),
+            "key_scale": np.ones(channels, np.float32),
+            "query_scale": np.ones(channels, np.float32),
+            "value_scale": np.ones(channels, np.float32),
+        }
+        with self.assertRaisesRegex(Exception, "exactly four taps"):
+            _run(_fused_nodes(feeds, 0), [], feeds, TensorProto.FLOAT16, constant_weights=False)
+
     def test_matches_separate_operators(self):
         rng = np.random.default_rng(0)
         chain = np.arange(-1, 7, dtype=np.int32)

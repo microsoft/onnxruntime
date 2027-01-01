@@ -2318,7 +2318,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>score_epsilon</tt> : float</dt>
 <dd>Smallest magnitude of the score under the square root.</dd>
 <dt><tt>state_length</tt> : int</dt>
-<dd>Rows of the state, 0 for (kernel_size - 1) * dilation.</dd>
+<dd>Rows of the state, 0 for 3 * dilation.</dd>
 <dt><tt>state_update_capacity</tt> : int</dt>
 <dd>Rows of state_update.</dd>
 </dl>
@@ -2341,7 +2341,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>value_scale</tt> : M</dt>
 <dd>R * H values.</dd>
 <dt><tt>conv_weight</tt> : T</dt>
-<dd>Shape (R * H, 1, kernel_size).</dd>
+<dd>Shape (R * H, 1, 4).</dd>
 <dt><tt>past_state</tt> (optional) : T</dt>
 <dd>Shape (batch, R * H, state_length). Zeros when absent.</dd>
 <dt><tt>tree_parent_ids</tt> (optional) : TI</dt>
