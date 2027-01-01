@@ -1754,13 +1754,15 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
                                          : KernelType::BF16Int2Groupwise;
       }
 
+      const int chunk_m = static_cast<int>(FpAIntBRowsPerLaunch(m));
       if constexpr (std::is_same_v<T, BFloat16> || std::is_same_v<T, MLFloat16>) {
         // 17..32 rows: the tensor-core GEMV's three- and four-row-tile kernels beat every CUTLASS tactic there, and the tactic
         // profiler only weighs the GEMV up to 16 rows. The small projections of a drafter get up to 64 rows with several requests,
         // context and draft blocks; two passes beat CUTLASS there, too.
         constexpr int kMaxPassRows = 32;
         const int max_wide_rows = static_cast<int64_t>(n) * k <= int64_t{16384} * 2048 ? 2 * kMaxPassRows : kMaxPassRows;
-        if (sm_ == 90 && nbits_ == 4 && m > 16 && m <= max_wide_rows && tensor_core_gemv_ && !bias_data &&
+        if (sm_ == 90 && nbits_ == 4 && m > 16 && m <= max_wide_rows && chunk_m >= std::min(m, kMaxPassRows) &&
+            tensor_core_gemv_ && !bias_data &&
             !has_zero_points_ && FpAIntBPackingSmForKernel() == 80 && !ctx->GetUseDeterministicCompute()) {
           namespace gemv = onnxruntime::llm::kernels::fpA_intB_gemv;
           gemv::Params params(
@@ -1881,7 +1883,6 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
 
       // Rows of A are independent, so a large M runs as row chunks. The workspace and any lazily
       // profiled M bucket are then bounded by the chunk instead of the full M.
-      const int chunk_m = static_cast<int>(FpAIntBRowsPerLaunch(m));
       const auto profile_capture_fallback = [&]() {
         if (graph_capture_enabled_) {
           // Warmup takes a scratch-based route, but capture needs CUTLASS tactics and cannot profile them.

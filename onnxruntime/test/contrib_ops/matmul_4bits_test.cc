@@ -1709,14 +1709,22 @@ TEST(MatMulNBits, BFloat16_Int4_BlockSize32_FpAIntB) {
   }
 
   constexpr float abs_error = 0.5f;
-  constexpr bool zp_is_4bit = true;
 
   ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{{"ORT_FPA_INTB_GEMM", "1"}}};
 
-  for (auto has_zeropoint : {false, true}) {
-    RunTest<BFloat16>(1, 256, 1024, 32, has_zeropoint, zp_is_4bit, abs_error);
-    RunTest<BFloat16>(32, 1024, 2048, 32, has_zeropoint, zp_is_4bit, abs_error);
-    RunTest<BFloat16>(45, 1024, 2048, 32, has_zeropoint, zp_is_4bit, abs_error);
+  for (bool has_zeropoint : {false, true}) {
+    for (int64_t m : {1, 32, 45}) {
+      TestOptions opts;
+      opts.M = m;
+      opts.N = m == 1 ? 256 : 1024;
+      opts.K = m == 1 ? 1024 : 2048;
+      opts.has_zero_point = has_zeropoint;
+      opts.output_abs_error = abs_error;
+      opts.disable_cpu_ep_fallback = true;
+      std::vector<std::unique_ptr<IExecutionProvider>> eps;
+      eps.push_back(DefaultCudaExecutionProvider());
+      RunTest<BFloat16>(opts, std::move(eps));
+    }
   }
 }
 

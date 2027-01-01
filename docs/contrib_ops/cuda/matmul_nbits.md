@@ -1121,6 +1121,8 @@ keeps the scalar kernel's tuned variants.
   runs in two rounds where the shared memory of a block would exceed 48 KB. A
   deep and narrow projection (K >= 32768, N <= 4096) splits K over a cluster of
   four blocks. Projections of up to 32M weights take 33..64 rows in two passes.
+  If the active row-chunk limit (§6.2) is smaller than a wide pass, the node
+  uses the regular chunked path instead.
   CUTLASS keeps `K < 2048`, `N % 64 != 0`, LM heads (`N >= 65536`) above 24 rows
   and `N > 8192` with `2048 < K <= 4096` above 24 rows. H200, all projections of
   a Muse Glimmer layer: 213 -> 134 us at 24 rows and 230 -> 169 us at 32 rows.

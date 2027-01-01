@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <string>
@@ -816,34 +817,39 @@ void CopyTacticsForSwiGlu(const std::filesystem::path& from, const std::filesyst
 //
 // The profiler times the two nodes separately and may pick kernels that round a projection differently. So the SwiGLU
 // node first runs the unfused node's tactic, handed over in a tactic cache file, for a strict comparison, then its own.
+// The wide route bypasses the tactic profiler, so it can be compared directly and must report its dispatch.
 template <typename T>
-void ExpectInt4SwiGluMatchesUnfusedProjection(const char* paired_k, std::initializer_list<int64_t> row_counts) {
-  constexpr int64_t kSwiGluN = 4224, kSwiGluK = 1024, kBlock = 32, kBlocks = kSwiGluK / kBlock;
+void ExpectInt4SwiGluMatchesUnfusedProjection(const char* paired_k, std::initializer_list<int64_t> row_counts,
+                                              bool wide = false) {
+  constexpr int64_t kSwiGluN = 4224, kBlock = 32;
+  const int64_t k = wide ? 2048 : 1024;
+  const int64_t blocks = k / kBlock;
   std::mt19937 rng(20261219u);
-  std::vector<uint8_t> b(static_cast<size_t>(kSwiGluN * kBlocks * kBlock / 2));
+  std::vector<uint8_t> b(static_cast<size_t>(kSwiGluN * k / 2));
   for (auto& byte : b) byte = static_cast<uint8_t>(rng() & 0xFFu);
-  std::vector<T> scales(static_cast<size_t>(kSwiGluN * kBlocks));
+  std::vector<T> scales(static_cast<size_t>(kSwiGluN * blocks));
   for (auto& sc : scales) {
     sc = T(((rng() & 1u) ? 1.0f : -1.0f) * (0.002f + 0.001f * static_cast<float>(rng() % 15)));
   }
 
   struct Result {
     std::vector<T> y;
-    std::string kernel;
+    std::string debug_output;
   };
-  const auto run = [&](int64_t m, const std::vector<T>& a, bool swiglu, const std::filesystem::path& tactics) {
+  const auto run = [&](int64_t m, const std::vector<T>& a, bool swiglu, const std::filesystem::path& tactics,
+                       const char* chunk_size = "0") {
     const int64_t n_out = swiglu ? kSwiGluN / 2 : kSwiGluN;
     OpTester tester("MatMulNBits", 1, kMSDomain);
-    tester.AddAttribute<int64_t>("K", kSwiGluK);
+    tester.AddAttribute<int64_t>("K", k);
     tester.AddAttribute<int64_t>("N", kSwiGluN);
     tester.AddAttribute<int64_t>("bits", 4);
     tester.AddAttribute<int64_t>("block_size", kBlock);
     if (swiglu) {
       tester.AddAttribute<std::string>("activation", "swiglu");
     }
-    tester.AddInput<T>("A", {m, kSwiGluK}, a);
-    tester.AddInput<uint8_t>("B", {kSwiGluN, kBlocks, kBlock / 2}, b, /*is_initializer=*/true);
-    tester.AddInput<T>("scales", {kSwiGluN, kBlocks}, scales, /*is_initializer=*/true);
+    tester.AddInput<T>("A", {m, k}, a);
+    tester.AddInput<uint8_t>("B", {kSwiGluN, blocks, kBlock / 2}, b, /*is_initializer=*/true);
+    tester.AddInput<T>("scales", {kSwiGluN, blocks}, scales, /*is_initializer=*/true);
     tester.AddOutput<T>("Y", {m, n_out}, std::vector<T>(static_cast<size_t>(m * n_out)));
     Result result;
     tester.SetCustomOutputVerifier([&](const std::vector<OrtValue>& fetches, const std::string&) {
@@ -863,37 +869,70 @@ void ExpectInt4SwiGluMatchesUnfusedProjection(const char* paired_k, std::initial
     set_option(kOrtSessionOptionsCudaFpAIntBProfileM, std::to_string(m));
     set_option(kOrtSessionOptionsCudaFpAIntBGemvPairedK, swiglu ? paired_k : "0");
     set_option(kOrtSessionOptionsCudaFpAIntBShortGemm, "0");  // an SM 12.x kernel without a fused epilogue
+    EnvVarMap env_vars{{"ORT_FPA_INTB_DEBUG", "1"}};
+    if (wide) {
+      set_option(kOrtSessionOptionsCudaDisableFpAIntBGemvTc, "0");
+      set_option(kOrtSessionOptionsCudaMatMulNBitsMChunkSize, chunk_size);
+      env_vars.emplace("ORT_MATMULNBITS_FORCE_CHUNKED", "1");
+    }
     if (!tactics.empty()) {
       set_option("ep.cuda.gemm_tactic_cache_prefix", PathToUTF8String(tactics.native()));
     }
-    ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{{"ORT_FPA_INTB_DEBUG", "1"}}};
+    ScopedEnvironmentVariables scoped_env_vars{env_vars};
     testing::internal::CaptureStdout();
     tester.Run(so, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
-    result.kernel = SelectedFpAIntBKernel(testing::internal::GetCapturedStdout());
+    result.debug_output = testing::internal::GetCapturedStdout();
     return result;
   };
 
+  std::optional<TemporaryDirectory> directory;
+  if (!wide) {
+    directory.emplace(std::is_same_v<T, BFloat16> ? ORT_TSTR("matmul_nbits_swiglu_tactics_bf16")
+                                                  : ORT_TSTR("matmul_nbits_swiglu_tactics_fp16"));
+  }
   // A tactic cache outlives its session, so no two pairs of runs may share a file name.
-  TemporaryDirectory directory{std::is_same_v<T, BFloat16> ? ORT_TSTR("matmul_nbits_swiglu_tactics_bf16")
-                                                           : ORT_TSTR("matmul_nbits_swiglu_tactics_fp16")};
   static int next_pair = 0;
   for (int64_t m : row_counts) {
     SCOPED_TRACE(MakeString("M=", m));
-    std::vector<T> a(static_cast<size_t>(m * kSwiGluK));
+    std::vector<T> a(static_cast<size_t>(m * k));
     for (auto& v : a) v = T(static_cast<float>(static_cast<int>(rng() % 33) - 16) * 0.125f);
-    const std::filesystem::path pair = std::filesystem::path(directory.Path()) / std::to_string(next_pair++);
-    const auto with_suffix = [&](const char* suffix) { return std::filesystem::path(pair) += suffix; };
-    const Result projected = run(m, a, /*swiglu=*/false, with_suffix("_projection"));
-    CopyTacticsForSwiGlu(with_suffix("_projection.matmulnbits_fpa_intb.tsv"),
-                         with_suffix("_swiglu.matmulnbits_fpa_intb.tsv"));
-    const Result fused = run(m, a, /*swiglu=*/true, with_suffix("_swiglu"));
-    const Result own_tactic = run(m, a, /*swiglu=*/true, {});
-    ASSERT_NE(projected.kernel, "");
-    ASSERT_EQ(fused.kernel, projected.kernel);
-    EXPECT_EQ(own_tactic.kernel.find("cuda kernel variant: 1"), std::string::npos) << own_tactic.kernel;
+    Result projected;
+    Result fused;
+    if (wide) {
+      projected = run(m, a, /*swiglu=*/false, {});
+      fused = run(m, a, /*swiglu=*/true, {});
+    } else {
+      const std::filesystem::path pair = std::filesystem::path(directory->Path()) / std::to_string(next_pair++);
+      const auto with_suffix = [&](const char* suffix) { return std::filesystem::path(pair) += suffix; };
+      projected = run(m, a, /*swiglu=*/false, with_suffix("_projection"));
+      CopyTacticsForSwiGlu(with_suffix("_projection.matmulnbits_fpa_intb.tsv"),
+                           with_suffix("_swiglu.matmulnbits_fpa_intb.tsv"));
+      fused = run(m, a, /*swiglu=*/true, with_suffix("_swiglu"));
+    }
+    const std::string projection_kernel = SelectedFpAIntBKernel(projected.debug_output);
+    const std::string fused_kernel = SelectedFpAIntBKernel(fused.debug_output);
+    ASSERT_FALSE(projection_kernel.empty()) << projected.debug_output;
+    ASSERT_EQ(fused_kernel, projection_kernel) << fused.debug_output;
+    Result own_tactic;
+    constexpr std::string_view kWideKernel = " kernel=int4 tc GEMV (wide)";
+    if (wide) {
+      ASSERT_TRUE(fused_kernel.starts_with(kWideKernel)) << fused.debug_output;
+      if (m == 45 && std::is_same_v<T, MLFloat16>) {
+        const Result capped = run(m, a, /*swiglu=*/true, {}, "8");
+        EXPECT_EQ(capped.debug_output.find(kWideKernel), std::string::npos) << capped.debug_output;
+        EXPECT_NE(capped.debug_output.find(" chunk_M=8 "), std::string::npos) << capped.debug_output;
+        EXPECT_NE(capped.debug_output.find(" chunk_M=5 "), std::string::npos) << capped.debug_output;
+        const Result fits = run(m, a, /*swiglu=*/true, {}, "32");
+        EXPECT_TRUE(SelectedFpAIntBKernel(fits.debug_output).starts_with(kWideKernel)) << fits.debug_output;
+      }
+    } else {
+      own_tactic = run(m, a, /*swiglu=*/true, {});
+      EXPECT_EQ(SelectedFpAIntBKernel(own_tactic.debug_output).find("cuda kernel variant: 1"), std::string::npos)
+          << own_tactic.debug_output;
+      ASSERT_EQ(own_tactic.y.size(), fused.y.size());
+    }
     ASSERT_EQ(projected.y.size(), static_cast<size_t>(m * kSwiGluN));
     ASSERT_EQ(fused.y.size(), static_cast<size_t>(m * kSwiGluN / 2));
-    ASSERT_EQ(own_tactic.y.size(), fused.y.size());
     for (int64_t row = 0; row < m; ++row) {
       for (int64_t j = 0; j < kSwiGluN / 8; ++j) {
         for (int64_t i = 0; i < 4; ++i) {
@@ -904,10 +943,11 @@ void ExpectInt4SwiGluMatchesUnfusedProjection(const char* paired_k, std::initial
           // The kernels evaluate the same expression; allow one BF16 rounding step for host / device expf.
           ASSERT_NEAR(fused.y[index].ToFloat(), expected, 1e-6f + 8e-3f * std::abs(expected))
               << "row " << row << " output column " << 4 * j + i;
-          // The scalar GEMV accumulates in T, and tactics with a split K round their partial sums to T. Any two tactics
-          // stayed within 0.6 of this limit on random data.
-          ASSERT_NEAR(own_tactic.y[index].ToFloat(), expected, 0.4f + 0.08f * std::abs(expected))
-              << "row " << row << " output column " << 4 * j + i << own_tactic.kernel;
+          if (!wide) {
+            // Different tactics can round their accumulation or split-K partial sums to T.
+            ASSERT_NEAR(own_tactic.y[index].ToFloat(), expected, 0.4f + 0.08f * std::abs(expected))
+                << "row " << row << " output column " << 4 * j + i << own_tactic.debug_output;
+          }
         }
       }
     }
@@ -929,6 +969,14 @@ TEST(MatMulNBitsFpAIntBLayoutTest, Fp16Int4SwiGluActivationIgnoresForcedPairedK)
     GTEST_SKIP() << "MatMulNBits activation requires CUDA SM80+.";
   }
   ExpectInt4SwiGluMatchesUnfusedProjection<MLFloat16>("force", {5, 8, 64});
+}
+
+TEST(MatMulNBitsFpAIntBLayoutTest, Int4SwiGluWideMatchesUnfusedProjection) {
+  if (GetCudaArchitecture() != 900) {
+    GTEST_SKIP() << "The wide INT4 GEMV runs on SM 9.0";
+  }
+  ExpectInt4SwiGluMatchesUnfusedProjection<MLFloat16>("0", {24, 45, 64}, /*wide=*/true);
+  ExpectInt4SwiGluMatchesUnfusedProjection<BFloat16>("0", {24, 45, 64}, /*wide=*/true);
 }
 
 namespace {
