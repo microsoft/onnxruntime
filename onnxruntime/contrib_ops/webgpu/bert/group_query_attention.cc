@@ -289,23 +289,39 @@ Status GroupQueryAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext&
     }
   }
 
-  ORT_RETURN_IF_ERROR(group_query_attention_helper::CheckInputs(query,
-                                                                key,
-                                                                value,
-                                                                past_key,
-                                                                past_value,
-                                                                cos_cache,
-                                                                sin_cache,
-                                                                &params,
-                                                                num_heads_,
-                                                                kv_num_heads_,
-                                                                seqlen_k,
-                                                                total_seqlen_tensor,
-                                                                scale_,
-                                                                softcap_,
-                                                                kv_cache_bit_width,
-                                                                onnxruntime::narrow<int>(context.DeviceLimits().maxComputeInvocationsPerWorkgroup),
-                                                                kv_cache_extra_bits));
+  // The shared checks index both dimensions and require matching cosine and sine shapes.
+  if (cos_cache && (cos_cache->Shape().NumDimensions() != 2 || cos_cache->Shape()[1] == 0)) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                           "WebGPU GroupQueryAttention requires 2D rotary caches with nonzero width.");
+  }
+  if (position_ids && position_ids->Shape().NumDimensions() != 2) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                           "WebGPU GroupQueryAttention requires 2D position_ids.");
+  }
+
+  // Validate the newly enabled combinations below, once the attention path and KV aliases are known.
+  ORT_RETURN_IF_ERROR(group_query_attention_helper::CheckInputs(
+      query,
+      key,
+      value,
+      past_key,
+      past_value,
+      cos_cache,
+      sin_cache,
+      &params,
+      num_heads_,
+      kv_num_heads_,
+      seqlen_k,
+      total_seqlen_tensor,
+      scale_,
+      softcap_,
+      kv_cache_bit_width,
+      onnxruntime::narrow<int>(context.DeviceLimits().maxComputeInvocationsPerWorkgroup),
+      kv_cache_extra_bits,
+      /*sliding_window_cache=*/false,
+      /*local_window_size=*/-1,
+      /*query_seqlens=*/static_cast<const Tensor*>(nullptr),
+      /*allow_batched_subsequent_prompt=*/true));
   params.use_smooth_softmax = use_smooth_softmax_;
   params.rotary_interleaved = rotary_interleaved_;
 
@@ -382,10 +398,11 @@ Status GroupQueryAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext&
 
   // When present_key/present_value outputs are not requested (nullptr), this is a
   // KV-shared layer. Flash attention will create internal GPU buffers as needed.
-  parameters.past_present_share_buffer_ = present_key != nullptr && present_value != nullptr &&
-                                          past_key != nullptr && past_value != nullptr &&
-                                          past_key->DataRaw() == present_key->DataRaw() &&
-                                          past_value->DataRaw() == present_value->DataRaw();
+  const bool share_key_buffer = present_key != nullptr && past_key != nullptr &&
+                                past_key->DataRaw() == present_key->DataRaw();
+  const bool share_value_buffer = present_value != nullptr && past_value != nullptr &&
+                                  past_value->DataRaw() == present_value->DataRaw();
+  parameters.past_present_share_buffer_ = share_key_buffer && share_value_buffer;
 
   ORT_ENFORCE(parameters.total_sequence_length_ <= parameters.seqlen_present_kv_cache_, "Total sequence length cannot be greater than the existing KV cache length.");
   // kv_sequence_length==0 fast path: K/V inputs are empty (shared KV layer).
@@ -412,6 +429,67 @@ Status GroupQueryAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext&
     WebgpuAttentionParameters temp_params = parameters;
     temp_params.is_packed_qkv_ = false;
     will_use_flash_attention = CanApplyFlashAttention(temp_params, context);
+  }
+
+  if (parameters.batch_size_ > 1 && parameters.is_subsequent_prompt_) {
+    // A symbolic packed width bypasses shape inference. Check it before relying on the truncated head size.
+    const int64_t head_count = parameters.num_heads_ + (parameters.is_packed_qkv_ ? 2LL * parameters.kv_num_heads_ : 0);
+    const int64_t width = query->Shape()[2];
+    if (width % head_count != 0) {
+      const char* divisor = parameters.is_packed_qkv_ ? "num_heads + 2 * kv_num_heads" : "num_heads";
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "WebGPU batched subsequent prompts: ",
+                             parameters.is_packed_qkv_ ? "packed QKV" : "unpacked query",
+                             " width must be divisible by ", divisor, " (", head_count, "), got ", width, ".");
+    }
+    if (parameters.head_size_ <= 0) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "WebGPU batched subsequent prompts: head_size must be positive, got ",
+                             parameters.head_size_, ".");
+    }
+    // WebGPU's cache copy and rotary shaders use the query element type for both cache tensors.
+    if ((past_key && past_key->DataType() != query->DataType()) ||
+        (past_value && past_value->DataType() != query->DataType())) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "WebGPU batched subsequent prompts require past KV and query to have the same type.");
+    }
+    if (!will_use_flash_attention && (!present_key || !present_value)) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "WebGPU batched subsequent prompts: "
+                             "non-flash attention requires both present_key and present_value.");
+    }
+    if (!will_use_flash_attention && kv_cache_quant) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "KV cache quantization requires flash attention.");
+    }
+    if (!will_use_flash_attention && kv_empty) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "WebGPU batched subsequent prompts: shared KV requires flash attention.");
+    }
+    if (do_rotary_ && (!cos_cache || !sin_cache)) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "WebGPU batched subsequent prompts require cos_cache and sin_cache with do_rotary=1.");
+    }
+    if (do_rotary_ && position_ids != nullptr) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "WebGPU batched subsequent prompts do not support "
+                             "explicit position_ids with do_rotary=1.");
+    }
+    if (kv_empty && local_window_size_ > 0) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "WebGPU batched subsequent prompts do not support shared KV with a local window.");
+    }
+    // Shared KV skips CopyKVCache, so separate present buffers would remain unwritten.
+    if (kv_empty && (present_key || present_value) && !parameters.past_present_share_buffer_) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "WebGPU batched subsequent prompts: "
+                             "shared KV requires present outputs to alias the past buffers.");
+    }
+    // WebGPU cache updates bind both past buffers as read-only inputs unless both outputs reuse them.
+    if (!kv_empty && share_key_buffer != share_value_buffer) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "WebGPU batched subsequent prompts require present_key and present_value to either "
+                             "both reuse their past buffers or neither.");
+    }
   }
 
   if (kv_empty) {

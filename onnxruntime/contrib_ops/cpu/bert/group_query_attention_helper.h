@@ -292,6 +292,8 @@ Status CheckQuerySeqlens(const T* query_seqlens,
   return Status::OK();
 }
 
+// Providers opting into batched subsequent prompts must handle per-row lengths and reject
+// unsupported execution paths before dispatch.
 template <typename T = Tensor>
 Status CheckInputs(const T* query,
                    const T* key,
@@ -312,7 +314,8 @@ Status CheckInputs(const T* query,
                    int kv_cache_extra_bits = 0,
                    bool sliding_window_cache = false,
                    int local_window_size = -1,
-                   const T* query_seqlens = nullptr) {
+                   const T* query_seqlens = nullptr,
+                   bool allow_batched_subsequent_prompt = false) {
   if (max_threads_per_block > 0 && num_heads > max_threads_per_block) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "num_heads should be no larger than ", max_threads_per_block);
   }
@@ -526,7 +529,7 @@ Status CheckInputs(const T* query,
     is_subsequent_prompt = true;
   } else if (is_total_seqlen_on_cpu) {
     if (sequence_length > 1 && sequence_length != total_sequence_length) {
-      if (batch_size != 1) {
+      if (batch_size != 1 && !allow_batched_subsequent_prompt) {
         return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                                "batch_size must be 1 when sequence_length > 1 and past context is given.");
       }
