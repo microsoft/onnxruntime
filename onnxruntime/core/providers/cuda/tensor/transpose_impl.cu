@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <limits>
+
 #include "core/providers/cuda/cu_inc/common.cuh"
 #include "transpose_impl.h"
 
@@ -49,6 +51,12 @@ bool CanDoTranspose3D(const cudaDeviceProp& prop, size_t rank, const gsl::span<c
                       const gsl::span<const size_t>& permutations, dim3& grid_size, dim3& block_size) {
   // Permutation is done in the last two dimensions.
   if (rank == 3 && permutations[rank - 2] == (rank - 1) && permutations[rank - 1] == (rank - 2)) {
+    // Measured from sm_80 to sm_120: below half a tile the generic kernel is faster. It indexes with int.
+    if (input_dims[1] < static_cast<int64_t>(kTileSize / 2) &&
+        input_dims[0] * input_dims[1] * input_dims[2] <= std::numeric_limits<int>::max()) {
+      return false;
+    }
+
     // Normally maxGridSize.x is a large number but maxGridSize.y and maxGridSize.z are limited. Ideally we can check
     // the input sizes to see if a dimension is too large so that we can use grid.x for it to avoid returning false.
     // But this requires different versions of kernel implementation with different index compute logics.
