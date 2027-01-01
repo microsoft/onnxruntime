@@ -96,6 +96,7 @@ struct IoBindingCase {
   int local_window_size = -1;
   float scale = 0.0f;  // 0 means kernel default = 1/sqrt(head_size)
   bool is_causal = true;
+  bool do_rotary = false;
   bool split_sensitive_values = false;
   bool int8_cache = false;
   bool fp8_cache = false;
@@ -453,7 +454,7 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
   auto& graph = model->MainGraph();
 
   std::vector<ONNX_NAMESPACE::TypeProto> tensor_types;
-  tensor_types.reserve(13);
+  tensor_types.reserve(16);
   auto add_tensor_type = [&](int elem_type, std::initializer_list<int64_t> dims) -> ONNX_NAMESPACE::TypeProto* {
     tensor_types.emplace_back();
     auto* type = &tensor_types.back();
@@ -516,10 +517,19 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
           "v_scale", add_tensor_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT, {1}));
     }
   }
+  NodeArg* cos_cache_arg = &empty_optional_arg;
+  NodeArg* sin_cache_arg = &empty_optional_arg;
+  const int rotary_cache_len = max_num_blocks_per_seq * block_size;
+  if (c.do_rotary) {
+    cos_cache_arg = &graph.GetOrCreateNodeArg(
+        "cos_cache", add_tensor_type(query_elem_type, {rotary_cache_len, head_size / 2}));
+    sin_cache_arg = &graph.GetOrCreateNodeArg(
+        "sin_cache", add_tensor_type(query_elem_type, {rotary_cache_len, head_size / 2}));
+  }
   std::vector<NodeArg*> input_defs = {&query_arg, &key_arg, &value_arg, &key_cache_arg, &value_cache_arg,
                                       &cumulative_sequence_length_arg, &past_seqlens_arg, &block_table_arg,
-                                      /*cos_cache=*/&empty_optional_arg,
-                                      /*sin_cache=*/&empty_optional_arg,
+                                      cos_cache_arg,
+                                      sin_cache_arg,
                                       /*slot_mapping=*/&empty_optional_arg,
                                       /*head_sink=*/&empty_optional_arg,
                                       /*q_norm_weight=*/&empty_optional_arg,
@@ -553,7 +563,7 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
       {"num_heads", utils::MakeAttribute("num_heads", int64_t{num_heads})},
       {"kv_num_heads", utils::MakeAttribute("kv_num_heads", int64_t{kv_num_heads})},
       {"scale", utils::MakeAttribute("scale", c.scale)},
-      {"do_rotary", utils::MakeAttribute("do_rotary", int64_t{0})},
+      {"do_rotary", utils::MakeAttribute("do_rotary", int64_t{c.do_rotary ? 1 : 0})},
       {"is_causal", utils::MakeAttribute("is_causal", static_cast<int64_t>(c.is_causal))},
   };
   if (c.local_window_size > 0) {
@@ -892,6 +902,43 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
     k_scale_value = make_gpu(k_scale_data, scale_shape);
     v_scale_value = make_gpu(v_scale_data, scale_shape);
   }
+  std::vector<MLFloat16> cos_cache_data;
+  std::vector<MLFloat16> sin_cache_data;
+  std::vector<BFloat16> cos_cache_bf16;
+  std::vector<BFloat16> sin_cache_bf16;
+  OrtValue cos_cache_value;
+  OrtValue sin_cache_value;
+  if (c.do_rotary) {
+    const int half = head_size / 2;
+    const size_t rotary_elems = static_cast<size_t>(rotary_cache_len) * half;
+    if (c.bf16_query) {
+      cos_cache_bf16.resize(rotary_elems);
+      sin_cache_bf16.resize(rotary_elems);
+    } else {
+      cos_cache_data.resize(rotary_elems);
+      sin_cache_data.resize(rotary_elems);
+    }
+    for (int pos = 0; pos < rotary_cache_len; ++pos) {
+      for (int d = 0; d < half; ++d) {
+        const float inv_freq = std::pow(10000.0f, -static_cast<float>(d) / static_cast<float>(half));
+        const float angle = static_cast<float>(pos) * inv_freq;
+        const size_t idx = static_cast<size_t>(pos) * half + d;
+        if (c.bf16_query) {
+          cos_cache_bf16[idx] = BFloat16(std::cos(angle));
+          sin_cache_bf16[idx] = BFloat16(std::sin(angle));
+        } else {
+          cos_cache_data[idx] = MLFloat16(std::cos(angle));
+          sin_cache_data[idx] = MLFloat16(std::sin(angle));
+        }
+      }
+    }
+    cos_cache_value = c.bf16_query
+                          ? make_gpu(cos_cache_bf16, TensorShape({rotary_cache_len, half}))
+                          : make_gpu(cos_cache_data, TensorShape({rotary_cache_len, half}));
+    sin_cache_value = c.bf16_query
+                          ? make_gpu(sin_cache_bf16, TensorShape({rotary_cache_len, half}))
+                          : make_gpu(sin_cache_data, TensorShape({rotary_cache_len, half}));
+  }
 
   std::unique_ptr<IOBinding> io_binding;
   ASSERT_STATUS_OK(session.NewIOBinding(&io_binding));
@@ -903,6 +950,10 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
   ASSERT_STATUS_OK(io_binding->BindInput("cumulative_sequence_length", cumulative_sequence_length_value));
   ASSERT_STATUS_OK(io_binding->BindInput("past_seqlens", past_seqlens_value));
   ASSERT_STATUS_OK(io_binding->BindInput("block_table", block_table_value));
+  if (c.do_rotary) {
+    ASSERT_STATUS_OK(io_binding->BindInput("cos_cache", cos_cache_value));
+    ASSERT_STATUS_OK(io_binding->BindInput("sin_cache", sin_cache_value));
+  }
   if (quantized_cache) {
     ASSERT_STATUS_OK(io_binding->BindInput("k_scale", k_scale_value));
     ASSERT_STATUS_OK(io_binding->BindInput("v_scale", v_scale_value));
@@ -930,6 +981,8 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
   if (c.enable_cuda_graph) {
     ASSERT_STATUS_OK(run_options.config_options.AddConfigEntry("gpu_graph_id", "1"));
   }
+  // K after RoPE in the last run, which is what the kernel stores in the cache.
+  std::vector<float> rotated_key;
   for (size_t run_index = 0; run_index < run_count; ++run_index) {
     if (!c.replay_past_seqlens.empty()) {
       past_seqlens_data = c.replay_past_seqlens[run_index];
@@ -1051,6 +1104,67 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
       const auto output_span = cpu_output.DataAsSpan<MLFloat16>();
       c.captured_output->assign(output_span.begin(), output_span.end());
     }
+    std::vector<float> ref_query;
+    std::vector<float> ref_key;
+    if (c.do_rotary) {
+      ref_query.resize(static_cast<size_t>(token_count) * hidden_size, 0.0f);
+      ref_key.resize(static_cast<size_t>(token_count) * kv_hidden_size, 0.0f);
+      const int half = head_size / 2;
+      for (int b = 0; b < batch_size; ++b) {
+        if (malformed_tree_row[b]) {
+          continue;
+        }
+        const int seq_start = cumulative_sequence_length_data[b];
+        const int seq_len = cumulative_sequence_length_data[b + 1] - seq_start;
+        const bool is_tree_row = has_tree && seq_len > 0 && tree_parent_ids_data[seq_start] != -2;
+        for (int token = seq_start; token < seq_start + seq_len; ++token) {
+          const int local_token = token - seq_start;
+          int local_pos = local_token;
+          if (is_tree_row) {
+            int cur = local_token;
+            int depth = -1;
+            for (int step = 0; step < 32 && cur >= 0 && cur < seq_len; ++step) {
+              ++depth;
+              const int parent = tree_parent_ids_data[seq_start + cur];
+              cur = (parent >= 0 && parent < cur) ? parent : -1;
+            }
+            local_pos = std::max(0, depth);
+          }
+          const int pos = std::max(0, past_seqlens_data[b] + local_pos);
+          ASSERT_LT(pos, rotary_cache_len);
+          auto rotate_head = [&](const auto& src, std::vector<float>& dst, int head_offset) {
+            for (int d = 0; d < half; ++d) {
+              const float x0 = src[head_offset + d].ToFloat();
+              const float x1 = src[head_offset + d + half].ToFloat();
+              const size_t cs_idx = static_cast<size_t>(pos) * half + d;
+              const float cs = c.bf16_query ? cos_cache_bf16[cs_idx].ToFloat() : cos_cache_data[cs_idx].ToFloat();
+              const float sn = c.bf16_query ? sin_cache_bf16[cs_idx].ToFloat() : sin_cache_data[cs_idx].ToFloat();
+              const float r0 = x0 * cs - x1 * sn;
+              const float r1 = x1 * cs + x0 * sn;
+              dst[head_offset + d] = c.bf16_query ? BFloat16(r0).ToFloat() : MLFloat16(r0).ToFloat();
+              dst[head_offset + d + half] = c.bf16_query ? BFloat16(r1).ToFloat() : MLFloat16(r1).ToFloat();
+            }
+          };
+          for (int q_head = 0; q_head < num_heads; ++q_head) {
+            const int head_offset = (token * num_heads + q_head) * head_size;
+            if (c.bf16_query) {
+              rotate_head(query_data_bf16, ref_query, head_offset);
+            } else {
+              rotate_head(query_data, ref_query, head_offset);
+            }
+          }
+          for (int kv_head = 0; kv_head < kv_num_heads; ++kv_head) {
+            const int head_offset = (token * kv_num_heads + kv_head) * head_size;
+            if (c.bf16_query) {
+              rotate_head(key_data_bf16, ref_key, head_offset);
+            } else {
+              rotate_head(key_data, ref_key, head_offset);
+            }
+          }
+        }
+      }
+      rotated_key = ref_key;
+    }
     for (int b = 0; b < batch_size; ++b) {
       if (malformed_tree_row[b]) {
         continue;
@@ -1067,8 +1181,17 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
                                                block_size, kv_num_heads, head_size);
             const int input_index = (token * kv_num_heads + kv_head) * head_size + dim;
             if (native_bf16_cache) {
-              key_cache_bf16[cache_index] = key_data_bf16[input_index];
+              key_cache_bf16[cache_index] = c.do_rotary ? BFloat16(ref_key[input_index]) : key_data_bf16[input_index];
               value_cache_bf16[cache_index] = value_data_bf16[input_index];
+            } else if (c.do_rotary) {
+              float rk = ref_key[input_index];
+              if (c.int8_cache) {
+                const size_t scale_index = c.per_channel_scales ? static_cast<size_t>(kv_head * head_size + dim) : 0;
+                const float sc = k_scale_data[scale_index];
+                rk = std::clamp(std::nearbyint(rk / sc), -128.0f, 127.0f) * sc;
+              }
+              key_cache_data[cache_index] = MLFloat16(rk);
+              value_cache_data[cache_index] = value_data[input_index];
             } else {
               key_cache_data[cache_index] = key_data[input_index];
               value_cache_data[cache_index] = value_data[input_index];
@@ -1195,8 +1318,9 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
               const int query_index = (token * num_heads + q_head) * head_size + dim;
               const int cache_index = CacheIndex(block_id, slot % block_size, kv_head, dim,
                                                  block_size, kv_num_heads, head_size);
-              const float query_element = c.bf16_query ? query_data_bf16[query_index].ToFloat()
-                                                       : query_data[query_index].ToFloat();
+              const float query_element = c.do_rotary    ? ref_query[query_index]
+                                          : c.bf16_query ? query_data_bf16[query_index].ToFloat()
+                                                         : query_data[query_index].ToFloat();
               const float key_element = native_bf16_cache ? key_cache_bf16[cache_index].ToFloat()
                                                           : key_cache_data[cache_index].ToFloat();
               dot += query_element * key_element;
@@ -1338,8 +1462,17 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
               CacheIndex(block_id, slot % block_size, kv_head, dim, block_size, kv_num_heads, head_size));
           const size_t input_offset =
               static_cast<size_t>((token * kv_num_heads + kv_head) * head_size + dim);
-          EXPECT_NEAR(read_cache_value(cpu_key_cache_out, cache_update_offset, k_scale_data),
-                      key_data[input_offset].ToFloat(), 1e-3f)
+          float expected_key = key_data[input_offset].ToFloat();
+          float key_tolerance = 1e-3f;
+          if (c.do_rotary) {
+            // The kernel and the reference round the rotated key independently, so allow one cache step.
+            expected_key = rotated_key[input_offset];
+            key_tolerance += c.int8_cache
+                                 ? k_scale_data[c.per_channel_scales ? kv_head * head_size + dim : 0]
+                                 : 1e-2f * std::abs(expected_key);
+          }
+          EXPECT_NEAR(read_cache_value(cpu_key_cache_out, cache_update_offset, k_scale_data), expected_key,
+                      key_tolerance)
               << "batch=" << b << ", token=" << token << ", kv_head=" << kv_head << ", dim=" << dim;
           EXPECT_NEAR(read_cache_value(cpu_value_cache_out, cache_update_offset, v_scale_data),
                       value_data[input_offset].ToFloat(), 1e-3f)
@@ -2171,7 +2304,8 @@ class PagedAttentionGqaDecodeTreeH128Bf16Int8Test
 // An irregular tree in topological order: the root's first child chain, siblings at several depths, and late branches
 // off shallow nodes, so slot order and depth order differ.
 static std::vector<int32_t> IrregularTreeParents(int width) {
-  static constexpr int32_t kParents[16] = {-1, 0, 1, 0, 2, 3, 1, 4, 4, 6, 0, 7, 9, 2, 11, 12};
+  static constexpr int32_t kParents[32] = {-1, 0, 1, 0, 2, 3, 1, 4, 4, 6, 0, 7, 9, 2, 11, 12,
+                                           15, 3, 16, 0, 18, 10, 20, 14, 22, 5, 24, 19, 26, 27, 1, 28};
   return std::vector<int32_t>(kParents, kParents + width);
 }
 
@@ -2209,16 +2343,105 @@ TEST_P(PagedAttentionGqaDecodeTreeH128Bf16Int8Test, FragmentedUnevenCausal) {
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    TreeWidths2Through16,
+    TreeWidths2Through32,
     PagedAttentionGqaDecodeTreeH128Bf16Int8Test,
-    ::testing::Combine(::testing::Values(2, 5, 8, 9, 16), ::testing::Values(16, 32), ::testing::Values(-1, 64),
+    ::testing::Combine(::testing::Values(2, 5, 8, 9, 16, 17, 32), ::testing::Values(16, 32), ::testing::Values(-1, 64),
                        ::testing::Bool(), ::testing::Values(false)));
 
 INSTANTIATE_TEST_SUITE_P(
     Sm90WgmmaTreeWidths,
     PagedAttentionGqaDecodeTreeH128Bf16Int8Test,
-    ::testing::Combine(::testing::Values(2, 5, 8, 9, 16), ::testing::Values(32), ::testing::Values(-1),
+    ::testing::Combine(::testing::Values(2, 5, 8, 9, 16, 17, 32), ::testing::Values(32), ::testing::Values(-1),
                        ::testing::Bool(), ::testing::Values(true)));
+
+// Rotary tree depth on the vectorized QK-Norm/RoPE prologue: single-sequence steps of up to 32 tokens walk
+// tree_parent_ids in warp registers (both tree rows and linear -2 rows), while multi-sequence batches use the
+// global-memory walk.
+TEST(PagedAttention, GqaDecodeTreeRotaryDepthAndWarpWalk) {
+  for (const int width : {17, 32}) {
+    for (const bool linear_sentinel : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "single_seq width=" << width << " linear=" << linear_sentinel);
+      IoBindingCase c;
+      c.batch_size = 1;
+      c.token_count = width;
+      c.cumulative_seqlens_q = {0, width};
+      c.num_heads = 32;
+      c.kv_num_heads = 2;
+      c.head_size = 128;
+      c.block_size = 128;
+      c.num_blocks = 4;
+      c.max_num_blocks_per_seq = 4;
+      c.past_seqlens = {257};
+      c.do_rotary = true;
+      c.bf16_query = true;
+      c.int8_cache = true;
+      c.per_channel_scales = true;
+      c.irregular_layout = true;
+      c.discriminating_attention = true;
+      c.block_table = {2, 0, 3, 1};
+      c.attention_metadata = {width, 384, 384};
+      c.replay_tree_parent_ids = {linear_sentinel ? std::vector<int32_t>(width, -2) : IrregularTreeParents(width)};
+      RunGqaDecodeCase(c, /*wgmma_min_kv=*/"-1", /*expect_wgmma=*/false);
+    }
+  }
+  // Multi-sequence batch exercises the non-warp-walk branch in QkNormRotaryTNHVec alongside a 32-token tree.
+  IoBindingCase multi;
+  multi.batch_size = 2;
+  multi.token_count = 33;
+  multi.cumulative_seqlens_q = {0, 32, 33};
+  multi.num_heads = 32;
+  multi.kv_num_heads = 2;
+  multi.head_size = 128;
+  multi.block_size = 128;
+  multi.num_blocks = 8;
+  multi.max_num_blocks_per_seq = 4;
+  multi.past_seqlens = {257, 130};
+  multi.do_rotary = true;
+  multi.bf16_query = true;
+  multi.int8_cache = true;
+  multi.per_channel_scales = true;
+  multi.irregular_layout = true;
+  multi.discriminating_attention = true;
+  multi.block_table = {2, 0, 3, 1, 6, 4, 7, 5};
+  multi.attention_metadata = {32, 384, 384};
+  std::vector<int32_t> parents = IrregularTreeParents(32);
+  parents.push_back(-2);
+  multi.replay_tree_parent_ids = {parents};
+  RunGqaDecodeCase(multi, /*wgmma_min_kv=*/"-1", /*expect_wgmma=*/false);
+}
+
+// A trusted single-sequence prompt (> 32 tokens) with skip_input_sanitizer skips the host tree_parent_ids readback
+// and runs the linear attention path.
+TEST(PagedAttention, SkipInputSanitizerSingleSequencePromptSkipsTreeReadback) {
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP not available.";
+  }
+  if (GetCudaArchitecture() < 800) {
+    GTEST_SKIP() << "BFloat16 PagedAttention requires compute capability 8.0 or later.";
+  }
+  IoBindingCase c;
+  c.batch_size = 1;
+  c.token_count = 40;
+  c.cumulative_seqlens_q = {0, 40};
+  c.num_heads = 32;
+  c.kv_num_heads = 2;
+  c.head_size = 128;
+  c.block_size = 128;
+  c.num_blocks = 4;
+  c.max_num_blocks_per_seq = 4;
+  c.past_seqlens = {257};
+  c.do_rotary = true;
+  c.bf16_query = true;
+  c.int8_cache = true;
+  c.per_channel_scales = true;
+  c.irregular_layout = true;
+  c.discriminating_attention = true;
+  c.block_table = {2, 0, 3, 1};
+  c.attention_metadata = {40, 384, 384};
+  c.replay_tree_parent_ids = {std::vector<int32_t>(40, -2)};
+  c.skip_input_sanitizer = "1";
+  RunIoBindingCase(DefaultCudaExecutionProvider(), kCudaExecutionProvider, true, false, c);
+}
 
 // Windows shorter than the tree is deep: ancestors outside the window can still be stored inside its slot range.
 INSTANTIATE_TEST_SUITE_P(

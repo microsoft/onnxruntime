@@ -15,7 +15,7 @@ namespace onnxruntime {
 namespace contrib {
 namespace cuda {
 
-// Paged decode / speculative-verify attention (1..16 query tokens per request, causal within the step) for a 16-row
+// Paged decode / speculative-verify attention (1..32 query tokens per request, causal within the step) for a 16-row
 // query group per KV head (GQA group sizes 8 and 16) over an INT8 or packed INT4 cache with head size 128, BF16 query
 // and output, as Muse Glimmer decodes. The K scale is already folded into the query (PagedAttention's XQA fold); the
 // per-channel V scale and the optional sigmoid output gate are applied when the result is written, with the rounding of

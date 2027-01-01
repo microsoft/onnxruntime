@@ -1,4 +1,5 @@
 import functools
+import itertools
 import os
 import pathlib
 import re
@@ -1129,33 +1130,64 @@ class TestPagedAttentionInt4(unittest.TestCase):
     @unittest.skipUnless(has_sm80_cuda(), "The GQA decode kernel requires an SM80 or newer GPU")
     def test_bf16_gqa_tc_decode_tree(self):
         # Tree verification steps run on the split-KV kernel for INT4 caches too, which have no XQA kernel for these shapes.
+        # A tree has up to 32 tokens, the bits of the kernel's ancestor mask.
         rng = np.random.default_rng(11)
-        for cache_dtype in (np.uint8, np.int8):
-            for heads in (16, 32):
-                for window in (-1, 3):
-                    with self.subTest(cache_dtype=cache_dtype, heads=heads, window=window):
-                        lengths = (16, 5)
-                        model, feeds, _ = make_case(
-                            width=128,
-                            heads=heads,
-                            kv_heads=2,
-                            lengths=lengths,
-                            past=(513, 138),
-                            block_size=128,
-                            window=window,
-                            activation_dtype=ml_dtypes.bfloat16,
-                            cache_dtype=cache_dtype,
-                        )
-                        node = model.graph.node[0]
-                        node.input.extend([""] * (24 - len(node.input)))
-                        node.input[23] = "tree_parent_ids"
-                        parents = [
-                            -1 if offset == 0 else int(rng.integers(0, offset))
-                            for length in lengths
-                            for offset in range(length)
-                        ]
-                        replace_input(model, feeds, "tree_parent_ids", np.array(parents, dtype=np.int32))
-                        self.check_gqa_matches_portable(model, feeds)
+        for cache_dtype, heads, window, lengths in itertools.chain(
+            itertools.product((np.uint8, np.int8), (16, 32), (-1, 3), ((16, 5),)),
+            itertools.product((np.uint8, np.int8), (32,), (-1, 3), ((24,), (32, 17))),
+        ):
+            with self.subTest(cache_dtype=cache_dtype, heads=heads, window=window, lengths=lengths):
+                model, feeds, _ = make_case(
+                    width=128,
+                    heads=heads,
+                    kv_heads=2,
+                    lengths=lengths,
+                    past=(513, 138)[: len(lengths)],
+                    block_size=128,
+                    window=window,
+                    activation_dtype=ml_dtypes.bfloat16,
+                    cache_dtype=cache_dtype,
+                )
+                node = model.graph.node[0]
+                node.input.extend([""] * (24 - len(node.input)))
+                node.input[23] = "tree_parent_ids"
+                parents = [
+                    -1 if offset == 0 else int(rng.integers(0, offset))
+                    for length in lengths
+                    for offset in range(length)
+                ]
+                replace_input(model, feeds, "tree_parent_ids", np.array(parents, dtype=np.int32))
+                self.check_gqa_matches_portable(model, feeds)
+
+    @unittest.skipUnless(has_sm80_cuda(), "The GQA decode kernel requires an SM80 or newer GPU")
+    def test_bf16_gqa_tc_decode_tree_append_only(self):
+        with patch.dict(os.environ, {"ORT_ENABLE_XQA": "1", "ORT_PAGED_GQA_DECODE": "1"}):
+            for tree_width in (17, 32):
+                with self.subTest(tree_width=tree_width):
+                    model, feeds, expected = make_case(
+                        width=128,
+                        heads=16,
+                        kv_heads=1,
+                        lengths=(tree_width,),
+                        past=(513,),
+                        block_size=128,
+                        activation_dtype=ml_dtypes.bfloat16,
+                        cache_dtype=np.int8,
+                    )
+                    node = model.graph.node[0]
+                    node.input.extend([""] * (24 - len(node.input)))
+                    node.input[23] = "tree_parent_ids"
+                    parents = np.array([-1, *(offset // 2 for offset in range(tree_width - 1))], dtype=np.int32)
+                    replace_input(model, feeds, "tree_parent_ids", parents)
+                    feeds["attention_metadata"][2] = -2
+
+                    results, kernels, debug_output = observe_kernels(model, feeds)
+                    self.assertNotIn("GQA_TC_DECODE", kernels, debug_output)
+                    self.assertNotIn("NumSplits=", debug_output)
+                    actual = results[0]
+                    np.testing.assert_array_equal(actual["output"], np.zeros_like(actual["output"]))
+                    for name in ("key_cache_out", "value_cache_out"):
+                        np.testing.assert_array_equal(actual[name], expected[name])
 
     @unittest.skipUnless(has_sm80_cuda(), "The GQA decode kernel requires an SM80 or newer GPU")
     def test_bf16_gqa_tc_decode_query_beyond_fp16_range(self):
@@ -1351,6 +1383,8 @@ class TestPagedAttentionInt4(unittest.TestCase):
             ((40, 0, 17), (0, 5, 300), False),
             ((1, 1), (513, 138), False),
             ((16,), (513,), True),
+            ((17,), (513,), True),
+            ((32,), (513,), True),
             ((16, 9), (300, 1200), True),
         )
         for lengths, past, tree in cases:

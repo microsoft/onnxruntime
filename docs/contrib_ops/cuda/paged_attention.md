@@ -530,6 +530,7 @@ attention_metadata : (2,) or (3,) int32, OrtMemTypeCPUInput
 - CUDA accepts `max_kv_len_lower_bound == -2` as an append-only sentinel for causal and non-causal
   nodes alike: the step only normalizes/rotates K and appends K/V to the paged cache, skips
   attention, and zero-fills `output`. Use it only when no consumer reads `output` for that step.
+  Append-only steps do not plan split-KV GQA or allocate its partial buffers.
   Like the other bounds, the sentinel is read on the host when the node runs, so under CUDA graphs it
   is fixed when the graph is captured: replays repeat the recorded append-only (or attention) launches
   whatever `attention_metadata` then holds. Switching a step to or from append-only needs its own
@@ -912,7 +913,9 @@ instead of one block per (token, head). It computes every channel as the per-hea
 the same reduction tree with warp shuffles, so its outputs and cache contents are bitwise identical. On H200 it runs a
 32K-token Muse Glimmer prefill layer (32 Q + 2 K + 2 V heads) in 0.39 ms instead of 1.84 ms. Steps with the Q fold or
 tree positions (decode and speculative verification) use 4 channels per thread, which keeps their latency at the
-per-head kernel's or better. `ORT_PAGED_QK_PROLOGUE_VEC=0` keeps the per-head kernel.
+per-head kernel's or better; for a single-sequence tree step (`batch_size == 1`, `token_count <= 32`), each warp holds
+the parent row in registers and walks node depths with warp shuffles instead of dependent global loads.
+`ORT_PAGED_QK_PROLOGUE_VEC=0` keeps the per-head kernel.
 
 ### 8.5 Read path
 
@@ -987,7 +990,8 @@ when reusing a directory configured with the feature disabled. INT8 kernels are 
 >   query/output, an INT8 or packed `PER_CHANNEL` INT4 cache, head size 128, a 16-row query group per
 >   KV head (group 8 or 16), `PER_CHANNEL` K (folded into Q) and V scales, block sizes that are
 >   multiples of 32, no softcap or sinks. It replaces XQA inside the XQA decode path for
->   single-token decode and causal speculative verification of up to 16 query tokens, and also serves
+>   single-token decode and causal speculative verification of up to 16 query tokens (or up to 32
+>   tokens for a tree step), and also serves
 >   steps that have no XQA kernel (INT4 at group 16, INT8 blocks that are not a multiple of 128,
 >   group-8 verification). Grid (splits, KV heads, query tokens): each 4-warp CTA scores keys with
 >   BF16 `mma.sync` (Q and K dimensions permuted so K fragments load straight from global memory) and
@@ -1020,7 +1024,7 @@ when reusing a directory configured with the feature disabled. INT8 kernels are 
 >   takes the rotary position `past + depth`, but its K/V is stored at its row's slot `past + t`; the
 >   caller lays an accepted path out as a chain afterwards. A sliding window ends at that logical
 >   position: it keeps the row and its nearest `local_window_size - 1` ancestors, then cached tokens.
->   The split-KV GQA decode kernel also serves tree steps of 2–16 tokens per sequence (BF16 query,
+>   The split-KV GQA decode kernel also serves tree steps of 2–32 tokens per sequence (BF16 query,
 >   INT8 or packed INT4 `PER_CHANNEL` cache, causal, with `attention_metadata`), sliding-window layers
 >   included: each CTA loads the request's parents once and walks the ancestors with warp shuffles.
 >   Which backends a step takes is decided from shapes alone, so a CUDA graph captured on a linear step
@@ -1037,8 +1041,9 @@ when reusing a directory configured with the feature disabled. INT8 kernels are 
 >   (one extra launch before the prologue and one after attention per layer): a malformed sequence gets
 >   NaN in its output rows and its K/V is not written to the cache. A session that sets
 >   `session.paged_attention.skip_input_sanitizer` vouches for `tree_parent_ids` too and skips both
->   checks for query bounds of 1–32; the tree kernels bound every ancestor walk, so a malformed tree
->   stays memory-safe.
+>   checks for query bounds of 1–32, and skips the host `tree_parent_ids` readback for single-sequence
+>   prompts longer than 32 tokens (`batch_size == 1 && token_count > 32`), treating them as linear;
+>   the tree kernels bound every ancestor walk, so a malformed tree stays memory-safe.
 >   Non-tree speculative width limits remain separate: 2–8 for XQA speculative decode and 2–16 for
 >   portable speculative decode.
 > - Because a quantized cache never reaches Flash's *paged* kernel, the `block_size` tiling
