@@ -385,11 +385,12 @@ PagedAttention<T, TK, TV>::PagedAttention(const OpKernelInfo& info)
   // The split-KV GQA decode kernel is BF16 tensor-core code compiled for SM80 and later only. Steps it would take
   // without an XQA kernel skip the XQA image probe, so require an SM80+ image here (as the other BF16 TC routes do).
   enable_gqa_decode_ = enable_gqa_decode_ && bf16_tc_supported_;
+  // On by default for the SM 12.x consumer GPUs (RTX 50 series at 12.0, RTX Spark at 12.1), where it beats
+  // FlashAttention's split-KV kernels for block drafting.
   const cudaDeviceProp& device_prop = GetDeviceProp();
   enable_block_attention_ =
       bf16_tc_supported_ && std::is_same_v<TK, BFloat16> && std::is_same_v<TV, BFloat16> &&
-      ParseEnvironmentVariableWithDefault<int>("ORT_PAGED_BLOCK_ATTENTION",
-                                               device_prop.major == 12 && device_prop.minor == 0 ? 1 : 0) != 0;
+      ParseEnvironmentVariableWithDefault<int>("ORT_PAGED_BLOCK_ATTENTION", device_prop.major == 12 ? 1 : 0) != 0;
 }
 
 namespace {
