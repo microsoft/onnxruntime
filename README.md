@@ -17,8 +17,8 @@
 * [**Upcoming Release Roadmap**](https://onnxruntime.ai/roadmap)
 
 * **Companion sample repositories**:
-  - ONNX Runtime Inferencing: [microsoft/onnxruntime-inference-examples](https://github.com/microsoft/onnxruntime-inference-examples)
-  - ONNX Runtime Training: [microsoft/onnxruntime-training-examples](https://github.com/microsoft/onnxruntime-training-examples)
+  - ONNX Runtime Inferencing:  microsoft/onnxruntime-inference-examples
+  - ONNX Runtime Training: microsoft/onnxruntime-training-examples
 
 * **Plugin EP repositories**:
   - ONNX Runtime QNN Plugin EP: [onnxruntime/onnxruntime-qnn](https://github.com/onnxruntime/onnxruntime-qnn)
