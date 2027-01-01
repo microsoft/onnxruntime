@@ -259,6 +259,18 @@ TEST(StreamLaunchOrderTest, ConcurrentAccessIsThreadSafe) {
   EXPECT_FALSE(failed.load());
 }
 
+TEST(StreamLaunchOrderTest, CrossThreadSubmissionsFailClosed) {
+  const cudaStream_t stream = MakeStreamHandle(0x800000);
+  const void* data = MakeBufferAddress(0x900000);
+  ScopedForgetStreams cleanup{{stream}};
+
+  std::thread writer([=]() { StreamLaunchOrder::NoteWriter(stream, data); });
+  writer.join();
+
+  StreamLaunchOrder::NoteBarrier(stream);
+  EXPECT_FALSE(StreamLaunchOrder::WriterFinished(stream, data));
+}
+
 }  // namespace
 }  // namespace test
 }  // namespace cuda
