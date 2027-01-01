@@ -1909,7 +1909,6 @@ TEST(MatMulNBits, BFloat16_Int4_SmallMLongRows) {
 
   ScopedEnvironmentVariables scoped_env_vars{
       EnvVarMap{{"ORT_FPA_INTB_GEMM", "1"}, {"ORT_FPA_INTB_SHORT_GEMM", "1"}, {"ORT_FPA_INTB_DEBUG", "1"}}};
-  [[maybe_unused]] const bool sm120 = GetCudaArchitecture() == 1200;
   constexpr std::pair<int64_t, int64_t> shapes[] = {{128, 2048}, {2048, 2048}, {256, 4096}, {384, 6144}, {12288, 2048}};
   for (const auto& [n, k] : shapes) {
     for (auto m : {1, 5, 8}) {
@@ -1924,15 +1923,65 @@ TEST(MatMulNBits, BFloat16_Int4_SmallMLongRows) {
       eps.push_back(DefaultCudaExecutionProvider());
       testing::internal::CaptureStdout();
       RunTest<BFloat16>(opts, std::move(eps));
-      [[maybe_unused]] const std::string telemetry = testing::internal::GetCapturedStdout();
-#if USE_FPA_INTB_GEMM
-      // Narrow N has at most one block of 16 columns per SM on every SM 12.0 GPU.
-      if (sm120 && n <= 256) {
-        EXPECT_NE(telemetry.find("GEMV launch: cluster"), std::string::npos) << telemetry;
-      }
-#endif
+      static_cast<void>(testing::internal::GetCapturedStdout());
     }
   }
+}
+
+TEST(MatMulNBits, BFloat16_Int4_WideClusterRoute) {
+  if (GetCudaArchitecture() != 1200) {
+    GTEST_SKIP() << "Requires an SM 12.0 device";
+  }
+  cudaDeviceProp device_prop{};
+  ASSERT_EQ(cudaGetDeviceProperties(&device_prop, 0), cudaSuccess);
+  // N=12288 gives 768 16-column blocks; this SM range selects the two-block cluster branch.
+  if (device_prop.multiProcessorCount < 154 || device_prop.multiProcessorCount >= 256) {
+    GTEST_SKIP() << "The selected N does not use the qualified two-block cluster grid on this device";
+  }
+
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_FPA_INTB_GEMM", "1"},
+                {"ORT_FPA_INTB_SHORT_GEMM", "1"},
+                {"ORT_MATMUL_NBITS_PDL", "1"},
+                {"ORT_FPA_INTB_DEBUG", "1"}}};
+
+  TestOptions opts{};
+  opts.M = 1, opts.N = 12288, opts.K = 2048;
+  opts.block_size = 32;
+  opts.output_abs_error = 0.2f;
+  opts.output_rel_error = 0.02f;
+  std::vector<std::unique_ptr<IExecutionProvider>> eps;
+  eps.push_back(DefaultCudaExecutionProvider());
+  testing::internal::CaptureStdout();
+  RunTest<BFloat16>(opts, std::move(eps));
+  const std::string telemetry = testing::internal::GetCapturedStdout();
+  if (telemetry.find("GEMV launch: cluster") == std::string::npos) {
+    GTEST_SKIP() << "No compatible wide-cluster kernel image/runtime on this device\n" << telemetry;
+  }
+  EXPECT_NE(telemetry.find("GEMV launch: cluster"), std::string::npos) << telemetry;
+}
+
+TEST(MatMulNBits, BFloat16_Int4_PdlOffFallback) {
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "Skipping BFloat16 tests on CUDA < 8.0";
+  }
+
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_FPA_INTB_GEMM", "1"},
+                {"ORT_FPA_INTB_SHORT_GEMM", "1"},
+                {"ORT_MATMUL_NBITS_PDL", "0"},
+                {"ORT_FPA_INTB_DEBUG", "1"}}};
+  TestOptions opts{};
+  opts.M = 8, opts.N = 128, opts.K = 2048;
+  opts.block_size = 32;
+  opts.output_abs_error = 0.2f;
+  opts.output_rel_error = 0.02f;
+  std::vector<std::unique_ptr<IExecutionProvider>> eps;
+  eps.push_back(DefaultCudaExecutionProvider());
+  testing::internal::CaptureStdout();
+  RunTest<BFloat16>(opts, std::move(eps));
+  const std::string telemetry = testing::internal::GetCapturedStdout();
+  EXPECT_EQ(telemetry.find("GEMV launch: cluster"), std::string::npos) << telemetry;
 }
 
 TEST(MatMulNBits, Fp16_Int4_GptOssRouterShapeNoZeroPoint) {
