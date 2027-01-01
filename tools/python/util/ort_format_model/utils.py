@@ -38,7 +38,7 @@ def create_config_from_models(
 
     output_file.parent.mkdir(parents=True, exist_ok=True)
 
-    with open(output_file, "w") as out:
+    with open(output_file, "w", errors="backslashreplace") as out:
         out.write("# Generated from model/s:\n")
         out.writelines(f"# - {model_file}\n" for model_file in sorted(model_files))
 

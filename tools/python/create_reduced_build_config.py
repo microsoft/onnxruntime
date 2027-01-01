@@ -78,7 +78,7 @@ def create_config_from_onnx_models(model_files: typing.Iterable[pathlib.Path], o
 
     output_file.parent.mkdir(parents=True, exist_ok=True)
 
-    with open(output_file, "w") as out:
+    with open(output_file, "w", errors="backslashreplace") as out:
         out.write("# Generated from ONNX model/s:\n")
         out.writelines(f"# - {model_file}\n" for model_file in sorted(model_files))
 
