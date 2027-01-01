@@ -1320,7 +1320,7 @@ TEST(PackedSparseAttentionIndexerTest, QsaBoundedTopKMaximum) {
   problem.past_sequence_lengths = {1040};
   problem.compress_ratio = 2;
   problem.token_budget = 1024;
-  problem.state_capacity = 512;
+  problem.state_capacity = 520;
   RunQsaPackedTest<float>(1.0e-5f, MakeQsaPackedProblem(std::move(problem)));
 }
 
