@@ -35,6 +35,8 @@ class MatMulBlockQuantizedFp4Weight final : public onnxruntime::cuda::CudaKernel
   // The codes of B are in the order that the decode kernel reads (see the operator schema).
   bool weight_prepacked_{false};
   bool weights_are_constant_{false};
+  // Weights the dequantized GEMM dequantizes at a time; ORT_FP4_DEQUANT_SLICE_ELEMENTS lowers it for tests.
+  int64_t dequant_slice_elements_{int64_t{64} << 20};
   IAllocatorUniquePtr<uint8_t> b_scale_prepacked_;
 };
 

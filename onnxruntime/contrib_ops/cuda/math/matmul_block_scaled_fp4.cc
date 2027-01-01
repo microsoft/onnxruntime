@@ -63,6 +63,9 @@ MatMulBlockQuantizedFp4Weight::MatMulBlockQuantizedFp4Weight(const OpKernelInfo&
   const Tensor* constant_input = nullptr;
   weights_are_constant_ = info.TryGetConstantInput(1, &constant_input) && info.TryGetConstantInput(2, &constant_input) &&
                           info.TryGetConstantInput(3, &constant_input);
+  dequant_slice_elements_ = ParseEnvironmentVariableWithDefault<int64_t>("ORT_FP4_DEQUANT_SLICE_ELEMENTS",
+                                                                         dequant_slice_elements_);
+  ORT_ENFORCE(dequant_slice_elements_ > 0, "ORT_FP4_DEQUANT_SLICE_ELEMENTS must be positive.");
 }
 
 Status MatMulBlockQuantizedFp4Weight::PrePack(const Tensor& tensor, int input_idx, AllocatorPtr alloc,
@@ -238,7 +241,7 @@ Status MatMulBlockQuantizedFp4Weight::ComputeImpl(OpKernelContext* context) cons
     staging = GetScratchBuffer<CudaT>(SafeInt<size_t>(m_i) * SafeInt<size_t>(columns), GetComputeStream(context));
     return staging.get();
   };
-  const auto activate = [&](int first_column, int columns) {
+  const auto activate = [&](int64_t first_column, int columns) {
     return LaunchSwiGLUBlock4<T>(Stream(context), m_i, columns, reinterpret_cast<const T*>(staging.get()), columns,
                                  Y->MutableData<T>() + first_column / 2, n / 2);
   };
@@ -325,15 +328,15 @@ Status MatMulBlockQuantizedFp4Weight::ComputeImpl(OpKernelContext* context) cons
 
   // Dequantize the weights of a slice of columns into a scratch buffer of the activation type and multiply. Wide matrices take
   // several slices, which bounds the scratch (a [39936, 6656] matrix has 532 MB). Smaller slices are slower on an H200.
-  constexpr int64_t kSliceElements = int64_t{64} << 20;
-  const int slice = static_cast<int>(std::min<int64_t>(n, std::max<int64_t>(kSliceElements / k / 128, 1) * 128));
+  const int slice = static_cast<int>(std::min<int64_t>(n, std::max<int64_t>(dequant_slice_elements_ / k / 128, 1) * 128));
   IAllocatorUniquePtr<CudaT> b_dequant = GetScratchBuffer<CudaT>(SafeInt<size_t>(slice) * SafeInt<size_t>(k),
                                                                  GetComputeStream(context));
   if (swiglu_) stage(slice);
   const CudaT alpha = ToCudaType<T>::FromFloat(1.f);
   const CudaT zero = ToCudaType<T>::FromFloat(0.f);
-  for (int first = 0; first < n_i; first += slice) {
-    const int columns = std::min(slice, n_i - first);
+  // A 64-bit counter: the step after the last slice can pass INT_MAX.
+  for (int64_t first = 0; first < n; first += slice) {
+    const int columns = static_cast<int>(std::min<int64_t>(slice, n - first));
     ORT_RETURN_IF_ERROR(LaunchDequantizeNvFp4(
         b_dequant.get(),
         b->Data<uint8_t>() + static_cast<int64_t>(first) * (k / 2),
