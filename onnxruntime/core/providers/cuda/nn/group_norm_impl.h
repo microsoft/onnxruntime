@@ -13,10 +13,10 @@ namespace cuda {
 // groups. Splitting a group costs a second kernel launch and reads X from memory again when one block would have found
 // it in the L2 cache, so with many groups it only pays when the groups that run at the same time do not fit in there.
 inline int GroupNormChunkSize(int num_blocks, int group_size) {
-  constexpr int kMinChunkSize = 16 * 1024;
-  constexpr int kMaxChunksPerGroup = 128;
-  constexpr int kFewBlocks = 32;
-  const int min_split_size = num_blocks <= kFewBlocks ? 64 * 1024 : 128 * 1024;
+  constexpr int kMinChunkSize = 8 * 1024;
+  constexpr int kMaxChunksPerGroup = 256;
+  constexpr int kFewBlocks = 8;
+  const int min_split_size = num_blocks <= kFewBlocks ? 32 * 1024 : 64 * 1024;
   if (group_size < min_split_size) {
     return group_size;
   }

@@ -80,7 +80,7 @@ __device__ __forceinline__ V BlockBroadcast(const V v, double* shared_buffer) {
 // The 16-bit types are loaded and stored 16 bytes at a time in the large blocks. Wider loads do not help the 32 and
 // 64-bit types or the small groups.
 template <typename T, int kBlockSize>
-constexpr int kVectorWidth = sizeof(T) == 2 && kBlockSize >= 512 ? 8 : 1;
+constexpr int kVectorWidth = sizeof(T) == 2 && kBlockSize >= 256 ? 8 : 1;
 
 // Number of leading elements before the first 16-byte boundary.
 template <typename T>
@@ -122,36 +122,81 @@ __device__ __forceinline__ void ForEachElement(const T* p, const int count, F fn
 
 template <typename U>
 struct Statistics {
-  double mean;  // valid on every thread
-  U sum_sq;     // sum of squared deviations from the mean, valid on thread 0
+  double mean;
+  U sum_sq;  // sum of squared deviations from the mean
 };
 
-// Pass 1 uses a compensated (Kahan) per-thread sum and combines the per-thread sums in double. A plain float sum
-// over a large group loses precision for large offsets and leading outliers, while double accumulation per element
-// is slow on GPUs with low FP64 throughput. Pass 2 sums squared deviations from that mean in U (float or double).
+// ComputeStatistics needs a buffer of this many doubles.
+template <int kBlockSize>
+constexpr int kStatisticsBufferSize = 2 * kBlockSize + 2;
+
+// Reads x once: sums d = x - anchor and d * d per thread, then combines the threads in double. The anchor is the mean of
+// the first kBlockSize elements. It keeps the terms small when the data has a large offset, so that plain sums of type U
+// are accurate. An anchor that is more than 2 standard deviations away from the mean (or an overflow) costs too many
+// digits in sum(d * d) - n * mean(d)^2. A second pass then sums the squared deviations from the mean instead.
+// For float, the sum of d * d is compensated (Kahan). Otherwise the anchor and a large outlier make every element that
+// is added after the outlier lose digits. The 16-bit types do not need it, the output has fewer digits.
 template <typename T, typename U, int kBlockSize>
 __device__ __forceinline__ Statistics<U> ComputeStatistics(const T* x, const int count, double* shared_buffer) {
+  constexpr bool kCompensated = std::is_same_v<T, float> && std::is_same_v<U, float>;
+  const int thread = threadIdx.x;
+  // Scale before adding, the sum of the elements could overflow.
+  U anchor = thread < count ? LoadAs<U>(x[thread]) * (U(1) / static_cast<U>(min(count, kBlockSize))) : U(0);
+  anchor = BlockBroadcast(BlockReduceSum<U, kBlockSize>(anchor, shared_buffer), shared_buffer);
+
   U sum = U(0);
+  U sum_sq = U(0);
   U comp = U(0);  // Kahan compensation
   ForEachElement<T, kBlockSize>(x, count, [&](const T value) {
-    const U v = LoadAs<U>(value) - comp;
-    const U t = sum + v;
-    comp = (t - sum) - v;
-    sum = t;
+    const U d = LoadAs<U>(value) - anchor;
+    sum += d;
+    if constexpr (kCompensated) {
+      const U v = d * d - comp;
+      const U t = sum_sq + v;
+      comp = (t - sum_sq) - v;
+      sum_sq = t;
+    } else {
+      sum_sq += d * d;
+    }
   });
-  double mean = BlockReduceSum<double, kBlockSize>(static_cast<double>(sum) - static_cast<double>(comp), shared_buffer);
-  if (threadIdx.x == 0) {
-    mean /= static_cast<double>(count);
-  }
-  mean = BlockBroadcast(mean, shared_buffer);
 
-  const U center = static_cast<U>(mean);
-  U sum_sq = U(0);
-  ForEachElement<T, kBlockSize>(x, count, [&](const T value) {
-    const U d = LoadAs<U>(value) - center;
-    sum_sq += d * d;
-  });
-  return {mean, BlockReduceSum<U, kBlockSize>(sum_sq, shared_buffer)};
+  double* sums = shared_buffer;
+  U* sums_sq = reinterpret_cast<U*>(shared_buffer + kBlockSize);
+  double* result = shared_buffer + 2 * kBlockSize;
+  sums[thread] = static_cast<double>(sum);
+  sums_sq[thread] = sum_sq;
+  __syncthreads();
+  if (thread < 32) {
+    double total = sums[thread];
+    std::conditional_t<kCompensated, double, U> total_sq = sum_sq;
+#pragma unroll
+    for (int w = 1; w < kBlockSize / 32; ++w) {
+      total += sums[w * 32 + thread];
+      total_sq += sums_sq[w * 32 + thread];
+    }
+    total = WarpReduceSum(total);
+    total_sq = WarpReduceSum(total_sq);
+    if (thread == 0) {
+      const double mean = total / static_cast<double>(count);  // relative to the anchor
+      const double correction = total * mean;
+      const double corrected = static_cast<double>(total_sq) - correction;
+      result[0] = static_cast<double>(anchor) + mean;
+      result[1] = correction <= 4.0 * corrected && isfinite(total_sq) ? corrected : -1.0;  // -1 also for NaN
+    }
+  }
+  __syncthreads();
+
+  Statistics<U> stats{result[0], static_cast<U>(result[1])};
+  if (stats.sum_sq < U(0)) {
+    const U center = static_cast<U>(stats.mean);
+    sum_sq = U(0);
+    ForEachElement<T, kBlockSize>(x, count, [&](const T value) {
+      const U d = LoadAs<U>(value) - center;
+      sum_sq += d * d;
+    });
+    stats.sum_sq = BlockBroadcast(BlockReduceSum<U, kBlockSize>(sum_sq, shared_buffer), shared_buffer);
+  }
+  return stats;
 }
 
 // Normalizes elements [begin, begin + count) of a group. x, y, scale and bias point to the start of the group.
@@ -216,17 +261,13 @@ __global__ void GroupNormKernel(
     const int spatial_size,
     const fast_divmod fdm_spatial,
     const U epsilon) {
-  __shared__ double shared_buffer[kBlockSize];
+  __shared__ double shared_buffer[kStatisticsBufferSize<kBlockSize>];
 
   const int64_t offset = static_cast<int64_t>(blockIdx.x) * group_size;
   const int first_channel = (blockIdx.x % num_groups) * (group_size / spatial_size);
 
   const Statistics<U> stats = ComputeStatistics<T, U, kBlockSize>(x + offset, group_size, shared_buffer);
-  U inv_std = U(0);
-  if (threadIdx.x == 0) {
-    inv_std = U(1) / _Sqrt(stats.sum_sq / static_cast<U>(group_size) + epsilon);
-  }
-  inv_std = BlockBroadcast(inv_std, shared_buffer);
+  const U inv_std = U(1) / _Sqrt(stats.sum_sq / static_cast<U>(group_size) + epsilon);
 
   Normalize<T, U, kBlockSize>(x + offset, scale + first_channel, bias + first_channel, y + offset, 0, group_size,
                               spatial_size, fdm_spatial, static_cast<U>(stats.mean), inv_std);
@@ -241,7 +282,7 @@ __global__ void ChunkStatisticsKernel(
     const int group_size,
     const int chunk_size,
     const int chunks_per_group) {
-  __shared__ double shared_buffer[kBlockSize];
+  __shared__ double shared_buffer[kStatisticsBufferSize<kBlockSize>];
 
   const int block = blockIdx.x / chunks_per_group;
   const int begin = (blockIdx.x - block * chunks_per_group) * chunk_size;
@@ -321,15 +362,18 @@ void GroupNormImpl(
   const U eps = static_cast<U>(epsilon);
   if (chunk_size < group_size) {
     const int chunks_per_group = GroupNormChunksPerGroup(group_size, chunk_size);
-    const int num_chunks = num_blocks * chunks_per_group;  // fits: X has more than 8K elements per chunk
-    ChunkStatisticsKernel<T, U, 512><<<num_chunks, 512, 0, stream>>>(
+    const int num_chunks = num_blocks * chunks_per_group;  // fits: X has more than 4K elements per chunk
+    ChunkStatisticsKernel<T, U, 256><<<num_chunks, 256, 0, stream>>>(
         x, chunk_stats, group_size, chunk_size, chunks_per_group);
-    ChunkNormalizeKernel<T, U, 512><<<num_chunks, 512, 0, stream>>>(
+    ChunkNormalizeKernel<T, U, 256><<<num_chunks, 256, 0, stream>>>(
         x, scale, bias, y, chunk_stats, num_groups, group_size, spatial_size, chunk_size, chunks_per_group,
         fdm_spatial, eps);
   } else if (group_size <= 1024) {
     // Small groups do not need a large block; every block size is a multiple of the warp size.
     GroupNormKernel<T, U, 128><<<num_blocks, 128, 0, stream>>>(
+        x, scale, bias, y, num_groups, group_size, spatial_size, fdm_spatial, eps);
+  } else if (group_size < 16 * 1024) {
+    GroupNormKernel<T, U, 256><<<num_blocks, 256, 0, stream>>>(
         x, scale, bias, y, num_groups, group_size, spatial_size, fdm_spatial, eps);
   } else {
     GroupNormKernel<T, U, 512><<<num_blocks, 512, 0, stream>>>(

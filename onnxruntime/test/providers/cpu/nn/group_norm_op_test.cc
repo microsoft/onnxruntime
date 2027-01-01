@@ -320,6 +320,34 @@ TEST(GroupNormalizationNativeOpTest, LeadingOutlierGroup) {
   RunLeadingOutlierGroup<MLFloat16>(1e-3f, 1e-4f);
 }
 
+// The first values are far from the mean of the group. The CUDA kernel uses them as the first estimate of the mean.
+TEST(GroupNormalizationNativeOpTest, LeadingValuesFarFromMean) {
+  for (int64_t group_size : {600, 20000, 100003}) {
+    for (double shift : {30.0, 3000.0}) {
+      SCOPED_TRACE(testing::Message() << "group_size=" << group_size << " shift=" << shift);
+      const std::vector<int64_t> dims{2, 1, group_size};
+      const auto values = GnMakeValues(static_cast<size_t>(2 * group_size), 1.0, 0.0, 1);
+      std::vector<float> x(values.size());
+      for (size_t i = 0; i < x.size(); ++i) {
+        x[i] = static_cast<float>(values[i] + (i % static_cast<size_t>(group_size) < 512 ? shift : 0.0));
+      }
+      const auto y_ref = ReferenceGroupNorm(std::vector<double>(x.begin(), x.end()), dims, {1.0}, {0.0}, 1, 1e-5);
+      std::vector<float> y(y_ref.size());
+      std::transform(y_ref.begin(), y_ref.end(), y.begin(), [](double v) { return static_cast<float>(v); });
+
+      OpTester test("GroupNormalization", 21);
+      test.AddAttribute<float>("epsilon", 1e-5f);
+      test.AddAttribute<int64_t>("num_groups", 1);
+      test.AddInput<float>("X", dims, x);
+      test.AddInput<float>("scale", {1}, {1.f});
+      test.AddInput<float>("bias", {1}, {0.f});
+      test.AddOutput<float>("Y", dims, y);
+      test.SetOutputTolerance(1e-5f, 1e-5f);
+      RunOnCpuAndCuda(test);
+    }
+  }
+}
+
 // Small hand-checked example: X = [1, 2, 3, 4] in one group of two channels with two elements each.
 // mean = 2.5, var = 1.25, (x - mean) / sqrt(var + 1e-5) = [-1.341635, -0.447212, 0.447212, 1.341635].
 // scale = [2, 1] and bias = [0, 10] are applied per channel.
