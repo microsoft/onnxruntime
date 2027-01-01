@@ -445,6 +445,21 @@ Status GroupQueryAttention<T>::Compute(OpKernelContext* context) const {
   output_shape[2] = static_cast<int64_t>(q_hidden_size);
   Tensor* output = context->Output(0, output_shape);
 
+  // Rows past query_seqlens[b] are padding that no attention path computes. Clear them so the output
+  // never carries whatever the allocator left in the buffer.
+  if (right_padded_query) {
+    auto* output_bytes = static_cast<uint8_t*>(output->MutableDataRaw());
+    const size_t row_bytes = SafeInt<size_t>(q_hidden_size) * output->DataType()->Size();
+    for (int b = 0; b < batch_size; b++) {
+      const int valid_rows = query_seqlens_data[b];
+      if (valid_rows < sequence_length) {
+        const size_t row_offset = SafeInt<size_t>(b) * sequence_length + valid_rows;
+        std::memset(output_bytes + row_offset * row_bytes, 0,
+                    SafeInt<size_t>(sequence_length - valid_rows) * row_bytes);
+      }
+    }
+  }
+
   const int packed_head_size = (kv_cache_bit_width_ == 4) ? ((head_size + 1) / 2) : head_size;
   std::vector<int64_t> present_k_shape({static_cast<int64_t>(batch_size), static_cast<int64_t>(kv_num_heads_), static_cast<int64_t>(present_kv_seqlen), static_cast<int64_t>(packed_head_size)});
   std::vector<int64_t> present_v_shape({static_cast<int64_t>(batch_size), static_cast<int64_t>(kv_num_heads_), static_cast<int64_t>(present_kv_seqlen), static_cast<int64_t>(packed_head_size)});
