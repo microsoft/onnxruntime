@@ -500,6 +500,6 @@ Two invariants keep adaptive placement effective across elastic tails:
 
 When every integer-bank (INT4 / INT3 / INT2) expert is permanently GPU-resident (`min_resident_slots >= num_experts`),
 cold-expert streaming is disabled (`stream_rows = 0`) and prompts run on the synchronous GPU path. Unless overridden by
-`max_sync_tile_tokens` or `ORT_QMOE_MAX_SYNC_TILE_TOKENS`, `max_sync_tile_tokens` defaults to at least `2048` tokens (up
-from `256`) so grouped GEMM launches accumulate enough routes per expert during long prompts while still shrinking
+`ORT_QMOE_MAX_SYNC_TILE_TOKENS`, the tile defaults to `2048` tokens (up from `256`) so grouped GEMM launches accumulate
+enough routes per expert during long prompts while still shrinking
 automatically if `device_working_bytes` or `pinned_bytes` requires smaller tiles.

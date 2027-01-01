@@ -6356,23 +6356,17 @@ with tempfile.TemporaryDirectory() as directory:
         rows = 2049
         with tempfile.TemporaryDirectory() as directory:
             model = self._build_int_qmoe_model(directory, [(4, 32, 1)])
-            proto = onnx.load(model, load_external_data=False)
-            proto.graph.node[0].attribute.extend([helper.make_attribute("max_sync_tile_tokens", 512)])
-            override_model = os.path.join(directory, "override.onnx")
-            onnx.save(proto, override_model)
             rng = np.random.default_rng(33625)
             hidden = rng.standard_normal((rows, 256), dtype=np.float32) * 0.5
             router = rng.standard_normal((rows, 8), dtype=np.float32)
             reference = self._make_session(model, {"session.moe.offload.mode": "disabled"})
             expected = self._run_bf16(reference, hidden, router)
-            for label, path, env_override, working_bytes, tiles in (
-                ("default", model, "", 0, 2),
-                ("environment", model, "256", 0, 9),
-                ("attribute", override_model, "256", 0, 5),
-                ("budget", model, "", 3 << 20, None),
+            for label, env_override, working_bytes, tiles in (
+                ("default", "", 0, 2),
+                ("environment", "256", 0, 9),
+                ("budget", "", 3 << 20, None),
             ):
                 with (
-                    self.subTest(case=label),
                     mock.patch.dict(
                         os.environ,
                         {
@@ -6390,16 +6384,18 @@ with tempfile.TemporaryDirectory() as directory:
                     }
                     if working_bytes:
                         config["session.moe.offload.device_working_bytes"] = str(working_bytes)
-                    session = self._make_session(path, config)
+                    session = self._make_session(model, config)
                     actual = self._run_bf16(session, hidden, router)
+                    del session
+                    gc.collect()
                 self._assert_int_offload_parity(expected, actual, label)
                 match = re.search(r"sync prompt layer=0 tiles=(\d+) rows=2049\b", captured[0])
                 self.assertIsNotNone(match, captured[0])
                 actual_tiles = int(match[1])
                 if tiles is None:
-                    self.assertGreater(actual_tiles, 2, captured[0])
+                    self.assertGreater(actual_tiles, 2, f"{label}: {captured[0]}")
                 else:
-                    self.assertEqual(actual_tiles, tiles, captured[0])
+                    self.assertEqual(actual_tiles, tiles, f"{label}: {captured[0]}")
 
     def test_v4_elastic_reclaim_api_symbols_in_cuda_provider_libraries(self):
         # Verify OrtCudaMoeTrySetDeviceElasticReclaimBytes (OrtErrorCode return) and
