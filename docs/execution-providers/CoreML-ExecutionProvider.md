@@ -144,9 +144,9 @@ outputs = session.run(None, input_feed)
 - `MLProgram`: Create an MLProgram format model. Requires Core ML 5 or later (iOS 15+ or macOS 12+).
 - `NeuralNetwork`: Create a NeuralNetwork format model. Requires Core ML 3 or later (iOS 13+ or macOS 10.15+).
 
-FP32 model outputs can differ from those of the CPU EP. [Apple's format comparison](https://apple.github.io/coremltools/docs-guides/source/comparing-ml-programs-and-neural-networks.html) explains that Core ML runs neural networks in half precision on the GPU, while ML programs use typed execution and support half and single precision on the GPU.
-If output consistency matters, try `ModelFormat=MLProgram` on a supported platform and compare outputs and latency against the default format and the CPU EP. The impact on accuracy and performance depends on the workload.
-For example, the [reporter of #35125](https://github.com/microsoft/onnxruntime/issues/35125) measured a YOLOX-Nano candidate score of 0.095063 on the CPU EP, 0.100172 with the default CoreML format, and 0.095063 with `MLProgram` (rounded to six decimal places) on a Mac with an M4 chip. Only the default CoreML score crossed the 0.1 threshold.
+FP32 model outputs can differ from those of the CPU EP. [Apple's format comparison](https://apple.github.io/coremltools/docs-guides/source/comparing-ml-programs-and-neural-networks.html) explains that the NeuralNetwork GPU execution path uses half precision and MLProgram uses typed execution with GPU support for half and single precision.
+For precision-sensitive workloads on supported platforms, try `ModelFormat=MLProgram` and compare outputs and latency with the default format and the CPU EP, as accuracy and performance depend on the workload.
+See [#35125](https://github.com/microsoft/onnxruntime/issues/35125) for an example.
 
 `MLComputeUnits` can be one of the following values: (`ALL` by default )
 - `CPUOnly`: Limit CoreML to running on CPU only.
