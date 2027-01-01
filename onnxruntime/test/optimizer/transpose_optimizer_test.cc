@@ -5604,6 +5604,70 @@ TEST(TransposeOptimizerTests, LayoutTransformFixStuckTransposeWithoutDQ) {
   }
 }
 
+// The Q -> DQ pair that repairs a Transpose -> Q sequence must not be inserted on a value that is also used as a graph
+// output or within a subgraph, as that would quantize what those consumers receive.
+static void RunTransposeMissingDQSharedInputTestCase(bool is_graph_output, bool has_subgraph_consumer) {
+  auto build_test_case = [&](ModelTestBuilder& builder) {
+    auto* input = builder.MakeInput<float>({1, 2, 3, 4}, -10.0f, 10.0f);
+    auto* shared_value = is_graph_output ? builder.MakeOutput() : builder.MakeIntermediate();
+    auto* transpose_out = builder.MakeIntermediate();
+    auto* q_out = builder.MakeIntermediate();
+
+    builder.AddNode("Neg", {input}, {shared_value});
+    auto& transpose = builder.AddNode("Transpose", {shared_value}, {transpose_out});
+    transpose.AddAttribute("perm", std::vector<int64_t>{0, 2, 3, 1});
+    // Representable range is [0, 2.55], so most of the values are changed by quantization.
+    builder.AddQuantizeLinearNode<uint8_t>(transpose_out, 0.01f, uint8_t{0}, q_out);
+    // QDQ node units are only fixed up if the graph has a DQ.
+    builder.AddDequantizeLinearNode<uint8_t>(q_out, 0.01f, uint8_t{0}, builder.MakeOutput());
+
+    if (has_subgraph_consumer) {
+      auto create_branch = [&](const std::string& output_name) {
+        Model model{"if_branch", true, DefaultLoggingManager().DefaultLogger()};
+        auto& graph = model.MainGraph();
+
+        ONNX_NAMESPACE::TypeProto float_tensor;
+        float_tensor.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+
+        auto& outer_value = graph.GetOrCreateNodeArg(shared_value->Name(), &float_tensor);
+        graph.AddOuterScopeNodeArg(outer_value.Name());
+        auto& branch_out = graph.GetOrCreateNodeArg(output_name, &float_tensor);
+        graph.AddNode("identity", "Identity", "", {&outer_value}, {&branch_out});
+        graph.SetOutputs({&branch_out});
+        ORT_THROW_IF_ERROR(graph.Resolve());
+        return graph.ToGraphProto();
+      };
+
+      // Use a non-constant condition so the If node is not inlined.
+      auto* condition = builder.MakeInput<bool>({1}, {true});
+      auto& if_node = builder.AddNode("If", {condition}, {builder.MakeOutput()});
+      if_node.AddAttribute("then_branch", create_branch("then_out"));
+      if_node.AddAttribute("else_branch", create_branch("else_out"));
+    }
+  };
+
+  auto check_optimized_graph = [](InferenceSessionWrapper& session) {
+    auto op_to_count = CountOpsInGraph(session.GetGraph());
+    EXPECT_EQ(op_to_count["Transpose"], 1);
+    EXPECT_EQ(op_to_count["QuantizeLinear"], 1);
+    EXPECT_EQ(op_to_count["DequantizeLinear"], 1);
+  };
+
+  TransformerTester(build_test_case,
+                    check_optimized_graph,
+                    TransformerLevel::Default,
+                    TransformerLevel::Level1,
+                    /*opset_version*/ {15, 18, 21});
+}
+
+TEST(TransposeOptimizerTests, TransposeMissingDQInputIsGraphOutput) {
+  RunTransposeMissingDQSharedInputTestCase(/*is_graph_output*/ true, /*has_subgraph_consumer*/ false);
+}
+
+TEST(TransposeOptimizerTests, TransposeMissingDQInputUsedInSubgraph) {
+  RunTransposeMissingDQSharedInputTestCase(/*is_graph_output*/ false, /*has_subgraph_consumer*/ true);
+}
+
 TEST(TransposeOptimizerTests, PerAxisQAxisExceedsTransposePermNoOpt) {
   auto build_test_case = [](ModelTestBuilder& builder) {
     auto* input = builder.MakeInput<float>(std::nullopt);
