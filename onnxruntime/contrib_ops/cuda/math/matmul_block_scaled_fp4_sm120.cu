@@ -294,6 +294,8 @@ using nvfp4_terms::kChunkValues;
 constexpr int kTermCodeBytes = kTileColumns * kChunkValues / 2;
 constexpr int kTermScaleBytes = kTileColumns * kChunkValues / 16;
 constexpr int kTermWeightBytes = kTermCodeBytes + kTermScaleBytes;
+constexpr int kSwizzleSpan = 1024;
+static_assert(kTermWeightBytes % kSwizzleSpan == 0, "Every stage of the weight ring starts a swizzle span.");
 
 enum class TermsMode { kPlain,
                        kGateUp,
@@ -350,7 +352,10 @@ __global__ void __launch_bounds__(kThreads, 1) __cluster_dims__(Splits)
   if constexpr (!kGateUp) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   constexpr int kStages = TermStages(RowTiles), kActStages = kTermActStages, kRows = 8 * RowTiles;
   constexpr int kActs = nvfp4_terms::ChunkBytes(kRows, Terms), kTermBytes = kActs / Terms, kSteps = nvfp4_terms::kSteps;
-  extern __shared__ __align__(128) uint8_t staging[];
+  extern __shared__ __align__(128) uint8_t shared_bytes[];
+  // The 128-byte swizzle of the weight copies repeats every 1024 bytes of the shared address, and the reads below assume it
+  // starts at each stage. Static shared memory comes first, so the dynamic part is only 128-byte aligned: round it up.
+  uint8_t* const staging = shared_bytes + ((kSwizzleSpan - (Shared(shared_bytes) & (kSwizzleSpan - 1))) & (kSwizzleSpan - 1));
   auto* const ring = reinterpret_cast<uint8_t (*)[kTermWeightBytes]>(staging);
   auto* const acts = reinterpret_cast<uint8_t (*)[kActs]>(staging + kStages * kTermWeightBytes);
   __shared__ __align__(16) float4 partial[Splits > 1 ? RowTiles : 1][kWarps][32];
@@ -572,7 +577,7 @@ struct TermsMaps {
 template <typename T, TermsMode Mode, int Terms, int RowTiles, int Splits>
 Status LaunchTermsKernel(const TermsMaps& maps, const TermsArgs& args, int num_sms, cudaStream_t stream) {
   constexpr auto kKernel = &TermsKernel<T, Mode, Terms, RowTiles, Splits>;
-  constexpr int kSharedBytes = TermStages(RowTiles) * kTermWeightBytes +
+  constexpr int kSharedBytes = kSwizzleSpan + TermStages(RowTiles) * kTermWeightBytes +
                                kTermActStages * nvfp4_terms::ChunkBytes(8 * RowTiles, Terms);
   CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(kKernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSharedBytes));
   onnxruntime::cuda::PreferSharedMemory<kKernel>();
