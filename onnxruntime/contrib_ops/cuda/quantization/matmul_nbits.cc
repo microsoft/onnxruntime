@@ -1791,6 +1791,7 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
               1.f, m, n, k, static_cast<int>(block_size_), cuda_kernel_type);
           params.device_sm = sm_;
           params.device_sm_count = GetDeviceProp().multiProcessorCount;
+          params.debug = fpA_intB_debug;
           SetOverlap(params);
           const int max_short_m = want_explicit_short ? 16 : 32;
           const bool launched = std::is_same_v<T, BFloat16>
@@ -1824,11 +1825,15 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
           params.tensor_core = true;
           params.debug = fpA_intB_debug;
           SetOverlap(params);
-          if (onnxruntime::llm::kernels::fpA_intB_gemv::LaunchBf16Int8TcGemvOverlapping(params, stream)) {
+          const bool cluster_launched =
+              onnxruntime::llm::kernels::fpA_intB_gemv::LaunchBf16ClusterGemv(params, stream);
+          if (cluster_launched ||
+              onnxruntime::llm::kernels::fpA_intB_gemv::LaunchBf16Int8TcGemvOverlapping(params, stream)) {
             last_compute_workspace_bytes_.store(0, std::memory_order_relaxed);
             if (fpA_intB_debug) {
               std::cout << "[fpA_intB_debug] M=" << m << " N=" << n << " K=" << k << " nbits=" << nbits_
-                        << " block_size=" << block_size_ << " kernel=int8 tc GEMV" << std::endl;
+                        << " block_size=" << block_size_
+                        << (cluster_launched ? " kernel=bf16 cluster GEMV" : " kernel=int8 tc GEMV") << std::endl;
             }
             return Status::OK();
           }

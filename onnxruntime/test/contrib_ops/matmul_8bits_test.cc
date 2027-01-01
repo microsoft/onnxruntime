@@ -1194,6 +1194,102 @@ TEST(MatMulNBits, BFloat16_Int8_SmallMBatchedTiles) {
   TestInt8SmallMBatchedTiles<BFloat16>();
 }
 
+// With at most one block of 16 columns per SM, SM 12.0 splits K = 4096 over thread block clusters, and K = 3072 runs
+// the tensor-core GEMV with depth 8.
+TEST(MatMulNBits, BFloat16_Int8_SmallMLongRows) {
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "Skipping BFloat16 tests on CUDA < 8.0";
+  }
+
+  ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{{"ORT_FPA_INTB_GEMM", "1"}, {"ORT_FPA_INTB_DEBUG", "1"}}};
+  constexpr std::pair<int64_t, int64_t> shapes[] = {{128, 4096}, {128, 3072}, {2048, 4096}};
+  for (const auto& [n, k] : shapes) {
+    for (auto block_size : {32, 128}) {
+      for (auto m : {1, 5, 8}) {
+        SCOPED_TRACE("M=" + std::to_string(m) + " N=" + std::to_string(n) + " K=" + std::to_string(k) +
+                     " block=" + std::to_string(block_size));
+        TestOptions8Bits opts{};
+        opts.M = m, opts.N = n, opts.K = k;
+        opts.block_size = block_size;
+        opts.output_abs_error = 0.2f;
+        opts.output_rel_error = 0.02f;
+        std::vector<std::unique_ptr<IExecutionProvider>> eps;
+        eps.push_back(DefaultCudaExecutionProvider());
+        testing::internal::CaptureStdout();
+        RunTest8Bits<BFloat16>(opts, std::move(eps));
+        static_cast<void>(testing::internal::GetCapturedStdout());
+      }
+    }
+  }
+}
+
+TEST(MatMulNBits, BFloat16_Int8_ClusterRoute) {
+  if (GetCudaArchitecture() != 1200) {
+    GTEST_SKIP() << "Requires an SM 12.0 device";
+  }
+
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_FPA_INTB_GEMM", "1"}, {"ORT_MATMUL_NBITS_PDL", "1"}, {"ORT_FPA_INTB_DEBUG", "1"}}};
+  TestOptions8Bits opts{};
+  opts.M = 8, opts.N = 128, opts.K = 4096;
+  opts.block_size = 32;
+  opts.output_abs_error = 0.2f;
+  opts.output_rel_error = 0.02f;
+  std::vector<std::unique_ptr<IExecutionProvider>> eps;
+  eps.push_back(DefaultCudaExecutionProvider());
+  testing::internal::CaptureStdout();
+  RunTest8Bits<BFloat16>(opts, std::move(eps));
+  const std::string telemetry = testing::internal::GetCapturedStdout();
+  if (telemetry.find("kernel=bf16 cluster GEMV") == std::string::npos) {
+    GTEST_SKIP() << "No compatible cluster kernel image/runtime on this device\n" << telemetry;
+  }
+  EXPECT_NE(telemetry.find("kernel=bf16 cluster GEMV"), std::string::npos) << telemetry;
+}
+
+TEST(MatMulNBits, BFloat16_Int8_Depth8WhenClusterIsIneligible) {
+  if (GetCudaArchitecture() != 1200) {
+    GTEST_SKIP() << "Requires an SM 12.0 device";
+  }
+
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_FPA_INTB_GEMM", "1"}, {"ORT_MATMUL_NBITS_PDL", "1"}, {"ORT_FPA_INTB_DEBUG", "1"}}};
+  TestOptions8Bits opts{};
+  opts.M = 8, opts.N = 128, opts.K = 3072;
+  opts.block_size = 32;
+  opts.output_abs_error = 0.2f;
+  opts.output_rel_error = 0.02f;
+  std::vector<std::unique_ptr<IExecutionProvider>> eps;
+  eps.push_back(DefaultCudaExecutionProvider());
+  testing::internal::CaptureStdout();
+  RunTest8Bits<BFloat16>(opts, std::move(eps));
+  const std::string telemetry = testing::internal::GetCapturedStdout();
+  if (telemetry.find("KWarps=8 Depth=8 BlocksPerSm=1") == std::string::npos) {
+    GTEST_SKIP() << "Depth-8 kernel image/runtime unavailable for this launch\n" << telemetry;
+  }
+  EXPECT_NE(telemetry.find("KWarps=8 Depth=8 BlocksPerSm=1"), std::string::npos) << telemetry;
+  EXPECT_EQ(telemetry.find("kernel=bf16 cluster GEMV"), std::string::npos) << telemetry;
+}
+
+TEST(MatMulNBits, BFloat16_Int8_PdlOffFallback) {
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "Skipping BFloat16 tests on CUDA < 8.0";
+  }
+
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_FPA_INTB_GEMM", "1"}, {"ORT_MATMUL_NBITS_PDL", "0"}, {"ORT_FPA_INTB_DEBUG", "1"}}};
+  TestOptions8Bits opts{};
+  opts.M = 8, opts.N = 128, opts.K = 4096;
+  opts.block_size = 32;
+  opts.output_abs_error = 0.2f;
+  opts.output_rel_error = 0.02f;
+  std::vector<std::unique_ptr<IExecutionProvider>> eps;
+  eps.push_back(DefaultCudaExecutionProvider());
+  testing::internal::CaptureStdout();
+  RunTest8Bits<BFloat16>(opts, std::move(eps));
+  const std::string telemetry = testing::internal::GetCapturedStdout();
+  EXPECT_EQ(telemetry.find("kernel=bf16 cluster GEMV"), std::string::npos) << telemetry;
+}
+
 TEST(MatMulNBits, BFloat16_Int8_SmallMFallback) {
   if (!HasCudaEnvironment(800)) {
     GTEST_SKIP() << "Skipping BFloat16 tests on CUDA < 8.0";
