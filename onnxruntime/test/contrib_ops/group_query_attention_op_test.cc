@@ -2153,6 +2153,81 @@ TEST(GroupQueryAttentionTest, BatchedSubsequentPromptRestrictions_WebGPU) {
   run(Case::SharedReadOnly, "");
 }
 
+TEST(GroupQueryAttentionTest, BatchedSubsequentPromptQuantizedNonFlash_WebGPU) {
+  const auto run = [](int bits, bool packed, bool rotary, bool head_sink) {
+    SCOPED_TRACE(testing::Message() << "bits=" << bits << " packed=" << packed << " rotary=" << rotary
+                                    << " head_sink=" << head_sink);
+    ConfigOptions config;
+    ASSERT_STATUS_OK(config.AddConfigEntry(
+        webgpu::options::kKvCacheQuantizationBits,
+        bits == 4 ? webgpu::options::kKvCacheQuantizationBits_4Bit : webgpu::options::kKvCacheQuantizationBits_8Bit));
+    auto ep = WebGpuExecutionProviderWithOptions(config);
+    if (!ep) {
+      GTEST_SKIP() << "WebGPU EP not available";
+    }
+    constexpr int batch = 2, seq = 2, past = 3, total = 5, heads = 2, kv_heads = 1, dim = 16;
+    const int cache_dim = dim * bits / 32 + 1;
+    OpTester test("GroupQueryAttention", 1, kMSDomain);
+    test.AddAttribute<int64_t>("num_heads", heads);
+    test.AddAttribute<int64_t>("kv_num_heads", kv_heads);
+    test.AddAttribute<int64_t>("do_rotary", rotary ? 1 : 0);
+    test.AddAttribute<int64_t>("smooth_softmax", 1);
+
+    const int q_width = (packed ? heads + 2 * kv_heads : heads) * dim;
+    test.AddInput<float>("query", {batch, seq, q_width}, std::vector<float>(batch * seq * q_width, 0.0f));
+    if (packed) {
+      test.AddOptionalInputEdge<float>();
+      test.AddOptionalInputEdge<float>();
+    } else {
+      test.AddInput<float>("key", {batch, seq, kv_heads * dim}, std::vector<float>(batch * seq * kv_heads * dim, 0.0f));
+      test.AddInput<float>("value", {batch, seq, kv_heads * dim},
+                           std::vector<float>(batch * seq * kv_heads * dim, 1.0f));
+    }
+    test.AddInput<float>("past_key", {batch, kv_heads, past, cache_dim},
+                         std::vector<float>(batch * kv_heads * past * cache_dim, 0.0f));
+    test.AddInput<float>("past_value", {batch, kv_heads, past, cache_dim},
+                         std::vector<float>(batch * kv_heads * past * cache_dim, 0.0f));
+    test.AddInput<int32_t>("seqlens_k", {batch}, {4, 2});
+    test.AddInput<int32_t>("total_sequence_length", {1}, {total}, true);
+    if (rotary) {
+      test.AddInput<float>("cos_cache", {total, dim / 2}, std::vector<float>(total * (dim / 2), 1.0f));
+      test.AddInput<float>("sin_cache", {total, dim / 2}, std::vector<float>(total * (dim / 2), 0.0f));
+    } else if (head_sink) {
+      test.AddOptionalInputEdge<float>();
+      test.AddOptionalInputEdge<float>();
+    }
+    if (head_sink) {
+      test.AddOptionalInputEdge<int64_t>();
+      test.AddOptionalInputEdge<float>();
+      test.AddInput<float>("head_sink", {heads}, {0.0f, 0.0f});
+    }
+
+    // With zero Q/K/past_V, new V=1, and head_sink=0: each token weight is 1 and sink adds 1 to the denominator.
+    // Row 0 (past=3): s=0 -> 1/5, s=1 -> 2/6; Row 1 (past=1): s=0 -> 1/3, s=1 -> 2/4.
+    std::vector<float> expected;
+    for (float v : {1.0f / 5.0f, 2.0f / 6.0f, 1.0f / 3.0f, 2.0f / 4.0f}) {
+      expected.insert(expected.end(), heads * dim, v);
+    }
+    test.AddOutput<float>("output", {batch, seq, heads * dim}, expected);
+    if (!head_sink) {
+      test.AddOutput<float>("present_key", {batch, kv_heads, total, cache_dim},
+                            std::vector<float>(batch * kv_heads * total * cache_dim, 0.0f));
+      test.AddOutput<float>("present_value", {batch, kv_heads, total, cache_dim},
+                            std::vector<float>(batch * kv_heads * total * cache_dim, 0.0f));
+    }
+    std::vector<std::unique_ptr<IExecutionProvider>> providers;
+    providers.push_back(std::move(ep));
+    test.Run(head_sink ? OpTester::ExpectResult::kExpectSuccess : OpTester::ExpectResult::kExpectFailure,
+             head_sink ? "" : "KV cache quantization requires flash attention", {}, nullptr, &providers);
+  };
+
+  // Packed without rotary and unpacked with rotary both reject before dispatching prologue shaders.
+  run(/*bits=*/4, /*packed=*/true, /*rotary=*/false, /*head_sink=*/false);
+  run(/*bits=*/8, /*packed=*/false, /*rotary=*/true, /*head_sink=*/false);
+  // Explicit head_sink keeps the flash attention path eligible even with smooth_softmax=1.
+  run(/*bits=*/8, /*packed=*/false, /*rotary=*/true, /*head_sink=*/true);
+}
+
 TEST(GroupQueryAttentionTest, LocalWindowMultiToken_WebGPU) {
   std::vector<float> expected(16, 1.0f);
   std::fill(expected.begin() + 8, expected.end(), 3.0f);

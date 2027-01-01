@@ -457,6 +457,10 @@ Status GroupQueryAttention::ComputeInternal(onnxruntime::webgpu::ComputeContext&
                              "WebGPU batched subsequent prompts: "
                              "non-flash attention requires both present_key and present_value.");
     }
+    if (!will_use_flash_attention && kv_cache_quant) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "KV cache quantization requires flash attention.");
+    }
     if (!will_use_flash_attention && kv_empty) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                              "WebGPU batched subsequent prompts: shared KV requires flash attention.");
