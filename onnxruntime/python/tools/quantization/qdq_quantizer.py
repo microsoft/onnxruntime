@@ -79,7 +79,7 @@ class QDQBiasQuantInfo:
     input_name: str
     weight_name: str
     beta: float
-    # Number of groups that share the same per-channel weight scales (grouped ConvTranspose).
+    # Number of groups that share the scales of a weight quantized along axis 1 (grouped ConvTranspose).
     num_groups: int = 1
 
 
@@ -381,8 +381,8 @@ class QDQQuantizer(BaseQuantizer):
             input_name: name of the input tensor whose scale is used to compute the bias's scale.
             weight_name: name of the weight tensor whose scale is used to compute the bias's scale.
             beta: Multiplier used to compute the bias's scale.
-            num_groups: Number of groups that share the same per-channel weight scales. The bias has `num_groups`
-                elements for each weight scale.
+            num_groups: Number of groups that share the scales of a weight that is quantized along axis 1. The bias
+                then has `num_groups` elements for each weight scale.
         """
         # If the user provided quantization overrides for this tensor, treat it as a regular weight.
         if self.tensor_quant_overrides.get(bias_name):
@@ -419,6 +419,14 @@ class QDQQuantizer(BaseQuantizer):
 
         # Add this to our list of biases to quantize.
         self.bias_to_quantize[actual_bias_name] = QDQBiasQuantInfo(node_name, input_name, weight_name, beta, num_groups)
+
+    def _get_num_bias_groups(self, bias_info: QDQBiasQuantInfo) -> int:
+        """
+        Returns the number of bias elements for each weight scale. Another node that shares the weight can change the
+        quantization axis after the bias was added, so this uses the final axis.
+        """
+        axis = self.initializer_quant_params.get(bias_info.weight_name, {}).get("axis")
+        return bias_info.num_groups if axis == 1 else 1
 
     def _adjust_weight_scale_for_int32_bias(
         self,
@@ -558,7 +566,7 @@ class QDQQuantizer(BaseQuantizer):
                 bias_info.weight_name,
                 find_by_name(bias_name, self.model.initializer()),
                 is_per_channel,
-                bias_info.num_groups,
+                self._get_num_bias_groups(bias_info),
             )
 
             if did_update_weight_scale:
@@ -1261,8 +1269,9 @@ class QDQQuantizer(BaseQuantizer):
                 f"Unable to get valid quantization scale for weight input '{bias_info.weight_name}' "
                 f"when quantizing bias '{bias_name}' to int32."
             )
-        if bias_info.num_groups > 1:
-            weight_scale = np.tile(weight_scale, bias_info.num_groups)
+        num_groups = self._get_num_bias_groups(bias_info)
+        if num_groups > 1:
+            weight_scale = np.tile(weight_scale, num_groups)
 
         # get scale for input.
         input_scale = self._get_tensor_quantization_scale(bias_info.input_name, bias_info.node_name)
