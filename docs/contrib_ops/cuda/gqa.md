@@ -361,7 +361,8 @@ enabled (see §10).
 
 ### 6.1 XQA
 
-Checked first. Used only for single-token decode under the conditions detailed in §7. Global and
+Checked first, unless the opt-in split decode kernel (§6.3) takes the node. Used only for
+single-token decode under the conditions detailed in §7. Global and
 sliding-window decode, with or without an attention sink, are supported on both the non-quantized
 and quantized paths. When XQA is selected, no other backend is considered. An XQA-ineligible
 quantized cache uses the dequantize-then-Flash-Attention fallback when available.
@@ -391,6 +392,19 @@ Eligible when:
 Flash supports local window, softcap, RoPE, and packed QKV. For decode it additionally uses a
 **Flash-Decoding** split-KV fast path (`seq_len == 1`, shared buffer, non-quantized), unless
 `ORT_DISABLE_FLASH_DECODE=1`.
+
+**Split decode (opt-in).** With `ORT_GQA_SPLIT_DECODE=1`, single-token fp16 decode runs a dedicated
+split-KV kernel on the Flash path instead of `PrepareQKV` and the Flash kernels. It is chosen
+**before** XQA, cuDNN SDPA and Flash-Decoding when all of the following hold:
+
+- not the first prompt, `seq_len == 1`, one new KV token, and no `query_seqlens`;
+- shared, non-quantized BNSH KV buffer;
+- `num_heads == 8 * kv_num_heads` and `head_size == 128`;
+- no softcap, smooth softmax, `head_sink`, local window or windowed KV cache;
+- RoPE (non-interleaved, full rotary dim) or packed QKV;
+- Flash can run for the shape, and the dispatch policy permits Flash in this phase.
+
+Other shapes keep the normal dispatch.
 
 ### 6.4 Memory Efficient Attention (MEA)
 
@@ -503,6 +517,7 @@ sess = ort.InferenceSession(
 | `ORT_ENABLE_XQA` | `1` enables the XQA decode; `0` disables XQA entirely. Unset: on by default. |
 | `ORT_DISABLE_FLASH_ATTENTION` | `1` disables Flash Attention. |
 | `ORT_DISABLE_FLASH_DECODE` | `1` disables the Flash-Decoding split-KV optimization. |
+| `ORT_GQA_SPLIT_DECODE` | `1` opts in to the single-token split decode kernel (§6.3), which then runs before XQA, cuDNN SDPA and Flash-Decoding for the shapes it handles. Off by default. |
 | `ORT_DISABLE_MEMORY_EFFICIENT_ATTENTION` | `1` disables Memory Efficient Attention. |
 | `ORT_ENABLE_CUDNN_FLASH_ATTENTION` | `1` enables cuDNN SDPA; `0` disables it and also disables the SM≥90 auto-preference. |
 | `ORT_ENABLE_ATTENTION_KERNEL_DEBUG_INFO` | `1` prints the selected backend (`SdpaKernel=...`) per node (see §10). |
@@ -522,6 +537,9 @@ Operator=GroupQueryAttention Node=<name> DataType=fp16 SdpaKernel=XQA
 
 `SdpaKernel` is one of `XQA`, `FLASH_ATTENTION`, `EFFICIENT_ATTENTION`, `CUDNN_FLASH_ATTENTION`, or
 `MATH` (unfused). Use this to confirm that an env var / `sdpa_kernel` choice took effect.
+
+The split decode kernel (§6.3) is reported as `SdpaKernel=FLASH_ATTENTION SplitDecode=1`. Its
+`NumSplits` is the number of splits launched; a sequence with a short context uses fewer of them.
 
 ### Benchmark and profiling scripts
 
