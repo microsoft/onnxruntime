@@ -331,6 +331,103 @@ TEST(CoreMLExecutionProviderTest, GatherNDConstantIndicesMLProgram) {
 #endif
 }
 
+// ONNX Shape clamps start/end to [0, rank] and end is exclusive. torch.onnx (dynamo) emits
+// Shape(start=r-1, end=r) for x.size(-1), e.g. the sequence length of [batch, seq] input_ids.
+TEST(CoreMLExecutionProviderTest, ShapeSliceEndsAtRankMLProgram) {
+  struct Case {
+    int64_t start;
+    int64_t end;
+    ExpectedEPNodeAssignment assignment;
+  };
+  const std::vector<int64_t> x_dims = {2, 3, 7};
+  // An empty slice (start >= end after clamping) has no CoreML equivalent and must stay on the CPU EP.
+  const std::vector<Case> cases = {
+      {2, 3, ExpectedEPNodeAssignment::All},
+      {1, 3, ExpectedEPNodeAssignment::All},
+      {0, 5, ExpectedEPNodeAssignment::All},
+      {-1, 3, ExpectedEPNodeAssignment::All},
+      {-5, 1, ExpectedEPNodeAssignment::All},
+      {2, 1, ExpectedEPNodeAssignment::None},
+      {3, 3, ExpectedEPNodeAssignment::None},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE("start=" + std::to_string(c.start) + " end=" + std::to_string(c.end));
+    std::unordered_map<std::string, int> domain_to_version{{kOnnxDomain, 21}};
+    onnxruntime::Model model("shape_slice", false, ModelMetaData(), PathString(),
+                             IOnnxRuntimeOpSchemaRegistryList(), domain_to_version, {},
+                             DefaultLoggingManager().DefaultLogger());
+    auto& graph = model.MainGraph();
+    ONNX_NAMESPACE::TypeProto x_t;
+    x_t.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+    // Symbolic dims keep the Shape node from being constant folded.
+    for (const char* d : {"batch", "heads", "seq"}) {
+      x_t.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_param(d);
+    }
+    ONNX_NAMESPACE::TypeProto y_t;
+    y_t.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+    auto& x = graph.GetOrCreateNodeArg("X", &x_t);
+    auto& y = graph.GetOrCreateNodeArg("Y", &y_t);
+    auto& node = graph.AddNode("shape", "Shape", "", {&x}, {&y});
+    node.AddAttribute("start", c.start);
+    node.AddAttribute("end", c.end);
+    ASSERT_STATUS_OK(graph.Resolve());
+    std::string md;
+    model.ToProto().SerializeToString(&md);
+    gsl::span<const std::byte> span{reinterpret_cast<const std::byte*>(md.data()), md.size()};
+#if defined(__APPLE__)
+    OrtValue xv;
+    CreateMLValue<float>(CPUAllocator::DefaultInstance(), x_dims, std::vector<float>(2 * 3 * 7, 1.0f), &xv);
+    NameMLValMap feeds{{"X", xv}};
+    RunAndVerifyOutputsWithEP(span, CurrentTestName(), MakeCoreMLExecutionProvider("MLProgram"), feeds,
+                              EPVerificationParams{c.assignment});
+#else
+    TestModelLoad(span, MakeCoreMLExecutionProvider("MLProgram"), c.assignment);
+#endif
+  }
+}
+
+// A 0-D 'axes' initializer is a single axis. torch.onnx (dynamo) emits it for the repeat_kv
+// Unsqueeze in every grouped-query attention model (Llama 3, Qwen2, ...).
+TEST(CoreMLExecutionProviderTest, UnsqueezeScalarAxesMLProgram) {
+  std::unordered_map<std::string, int> domain_to_version{{kOnnxDomain, 21}};
+  onnxruntime::Model model("unsqueeze_scalar_axes", false, ModelMetaData(), PathString(),
+                           IOnnxRuntimeOpSchemaRegistryList(), domain_to_version, {},
+                           DefaultLoggingManager().DefaultLogger());
+  auto& graph = model.MainGraph();
+  const std::vector<int64_t> x_dims = {2, 2, 7, 16};
+  ONNX_NAMESPACE::TypeProto x_t;
+  x_t.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+  for (int64_t d : x_dims) x_t.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(d);
+  ONNX_NAMESPACE::TypeProto y_t;
+  y_t.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+  auto& x = graph.GetOrCreateNodeArg("X", &x_t);
+  auto& unsqueezed = graph.GetOrCreateNodeArg("unsqueezed", &y_t);
+  auto& y = graph.GetOrCreateNodeArg("Y", &y_t);
+  ONNX_NAMESPACE::TensorProto axes;
+  axes.set_name("axes");
+  axes.set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+  axes.add_int64_data(2);
+  graph.AddInitializedTensor(axes);
+  auto& axes_arg = graph.GetOrCreateNodeArg("axes", nullptr);
+  graph.AddNode("unsqueeze", "Unsqueeze", "", {&x, &axes_arg}, {&unsqueezed});
+  // A partition of only shape ops is left to the CPU EP, so give CoreML a compute op to keep.
+  graph.AddNode("add", "Add", "", {&unsqueezed, &unsqueezed}, {&y});
+  ASSERT_STATUS_OK(graph.Resolve());
+  std::string md;
+  model.ToProto().SerializeToString(&md);
+  gsl::span<const std::byte> span{reinterpret_cast<const std::byte*>(md.data()), md.size()};
+#if defined(__APPLE__)
+  RandomValueGenerator gen{1234};
+  OrtValue xv;
+  CreateMLValue<float>(CPUAllocator::DefaultInstance(), x_dims, gen.Uniform<float>(x_dims, -1.0f, 1.0f), &xv);
+  NameMLValMap feeds{{"X", xv}};
+  RunAndVerifyOutputsWithEP(span, CurrentTestName(), MakeCoreMLExecutionProvider("MLProgram"), feeds,
+                            EPVerificationParams{ExpectedEPNodeAssignment::All});
+#else
+  TestModelLoad(span, MakeCoreMLExecutionProvider("MLProgram"), ExpectedEPNodeAssignment::All);
+#endif
+}
+
 #endif  // !(ORT_MINIMAL_BUILD)
 
 TEST(CoreMLExecutionProviderTest, TestOrtFormatModel) {
