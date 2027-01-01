@@ -9,13 +9,16 @@
 Tests quantization of ConvTranspose operator.
 """
 
+import os
+import tempfile
 import unittest
 
 import numpy as np
 import onnx
-from onnx import TensorProto, helper
+from onnx import TensorProto, helper, numpy_helper
 from op_test_utils import TestDataFeeds, check_model_correctness, check_op_type_count, check_qtype_by_node_type
 
+import onnxruntime
 from onnxruntime.quantization import QuantFormat, QuantType, quantize_static
 
 
@@ -176,6 +179,40 @@ class TestOpConvTranspose(unittest.TestCase):
 
     def test_quantize_conv_transpose_s8s8_fp16(self):
         self.quantize_conv_transpose_s8s8(TensorProto.FLOAT16, 19, 9)
+
+    def test_quantize_grouped_conv_transpose_per_channel(self):
+        """
+        The groups share the per-channel scales of the weight (C, M/group, ...), but the bias has M elements.
+        """
+        rng = np.random.default_rng(0)
+        # The small weight scale makes the quantizer adjust the weight scales so that the int32 bias doesn't overflow.
+        for group, weight_scale in ((1, 1.0), (2, 1.0), (4, 1.0), (2, 1e-9)):
+            with self.subTest(group=group, weight_scale=weight_scale), tempfile.TemporaryDirectory() as temp_dir:
+                weight = weight_scale * rng.standard_normal((4, 8 // group, 3, 3))
+                bias = np.array([1, -2, 3, -4, 50, -60, 70, -80]) / 10
+                graph = helper.make_graph(
+                    [helper.make_node("ConvTranspose", ["input", "weight", "bias"], ["output"], group=group)],
+                    "grouped_conv_transpose_test",
+                    [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 4, 5, 5])],
+                    [helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 8, 7, 7])],
+                    initializer=[
+                        numpy_helper.from_array(weight.astype(np.float32), "weight"),
+                        numpy_helper.from_array(bias.astype(np.float32), "bias"),
+                    ],
+                )
+                model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)], ir_version=7)
+                model_path = os.path.join(temp_dir, "model.onnx")
+                quantized_path = os.path.join(temp_dir, "quantized.onnx")
+                onnx.save(model, model_path)
+
+                feeds = {"input": rng.standard_normal((1, 4, 5, 5)).astype(np.float32)}
+                quantize_static(model_path, quantized_path, TestDataFeeds([feeds]), per_channel=True)
+
+                expected, actual = (
+                    onnxruntime.InferenceSession(path, providers=["CPUExecutionProvider"]).run(None, feeds)[0]
+                    for path in (model_path, quantized_path)
+                )
+                np.testing.assert_allclose(actual, expected, atol=0.02 * np.ptp(expected))
 
 
 if __name__ == "__main__":
