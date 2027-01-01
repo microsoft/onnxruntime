@@ -39,6 +39,55 @@ MlasGeluErfKernel(
     for (size_t i = 0; i < N; ++i) {
         Output[i] = 0.5f * Input[i] * (Output[i] + 1.0f);
     }
+
+    //
+    // For negative x, 1 + erf(x / sqrt(2)) cancels: the relative error grows as x
+    // decreases and the result is exactly 0 below x = -5.55. Recompute the outputs
+    // with x < -1.31 from erfc(t) = u * exp(P(2u - 1) - t * t), t = -x / sqrt(2),
+    // u = 1 / (1 + t / 2), P fitted for t in [0.92, 10]. Those inputs are gathered in
+    // blocks so that the cost follows their count.
+    //
+
+    constexpr float ErfcTailP[] = {-1.338173286e-03f, 2.021177206e-03f, 8.604870178e-03f, -9.936149232e-03f,
+                                   -4.687948897e-02f, 4.734685272e-02f, 6.726428866e-01f, -6.717941165e-01f};
+    constexpr size_t BlockSize = 256;
+    size_t Index[BlockSize + 1];
+    float T[BlockSize + 1];
+    float U[BlockSize];
+    float Q[BlockSize];
+
+    size_t i = 0;
+    while (i < N) {
+        size_t Count = 0;
+        for (; i < N && Count < BlockSize; ++i) {
+            // branch free gather: always write, advance only for tail inputs
+            Index[Count] = i;
+            T[Count] = -Input[i] * (1.0f / std::numbers::sqrt2_v<float>);
+            Count += (Input[i] < -1.31f) ? 1 : 0;
+        }
+
+        if (Count == 0) {
+            continue;
+        }
+
+        for (size_t j = 0; j < Count; ++j) {
+            const float t = T[j];
+            const float u = 1.0f / (1.0f + 0.5f * t);
+            const float w = 2.0f * u - 1.0f;
+            float p = ErfcTailP[0];
+            for (size_t k = 1; k < std::size(ErfcTailP); ++k) {
+                p = p * w + ErfcTailP[k];
+            }
+            U[j] = u;
+            Q[j] = p - t * t;
+        }
+
+        MlasComputeExp(Q, Q, Count);
+
+        for (size_t j = 0; j < Count; ++j) {
+            Output[Index[j]] = 0.5f * Input[Index[j]] * (U[j] * Q[j]);
+        }
+    }
 }
 
 void
@@ -81,12 +130,11 @@ MlasComputeFP16Gelu(const MLAS_FP16* input,
             const float B = 0.7978845608f;
             const float C = 0.044715f * B;
             float tanh_arg = x * (B + C * x * x);
-            float tanh_res = std::tanh(tanh_arg);
-            gelu_val = 0.5f * x * (1.0f + tanh_res);
+            // 0.5 * (1 + tanh(a)) = 1 / (1 + exp(-2a)), which does not cancel for negative x
+            gelu_val = x / (1.0f + std::exp(-2.0f * tanh_arg));
         } else {
             // GELU exact (erf)
-            gelu_val = 0.5f * x *
-                (1.0f + std::erf(x * (1.0f / std::numbers::sqrt2_v<float>)));
+            gelu_val = 0.5f * x * std::erfc(-x * (1.0f / std::numbers::sqrt2_v<float>));
         }
 
         output[i] = MLAS_FP16(gelu_val);
