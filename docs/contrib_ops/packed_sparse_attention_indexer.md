@@ -4,9 +4,10 @@
 
 Three process-level environment variables select alternate CUDA QSA kernels. Each value is read once
 per process on the first eligible call and cached, so set them before the first operator invocation.
-None changes schemas, cache layouts, causal visibility, the selected blocks and their order, selected
-counts or state-update semantics. The companion `DynamicSparseAttention` switches are documented in
-[cuda/dynamic_sparse_attention.md](cuda/dynamic_sparse_attention.md).
+None changes schemas, cache layouts, causal visibility, selected counts or state-update semantics.
+Eligible CUDA QSA complete rows that retain every visible block are emitted in ascending block-index
+order instead of decreasing score order. The companion `DynamicSparseAttention` switches are
+documented in [cuda/dynamic_sparse_attention.md](cuda/dynamic_sparse_attention.md).
 
 Hierarchical QSA TopK is eligible when `1 <= total_tokens <= 64`, `state_capacity >= 2048`,
 `head_size == 128`, `compress_ratio == 4`, `num_heads == 4` and `32 < block_topk <= 512`. Ragged QSA

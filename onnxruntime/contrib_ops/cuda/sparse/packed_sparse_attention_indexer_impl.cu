@@ -277,11 +277,12 @@ __global__ void QsaUpdateStateKernel(const T* key, const T* key_norm_weight, con
                                      bool state_update_active,
                                      TState* present_key_state, T* present_kv_buffer,
                                      int32_t* present_state_lengths, T* state_update, int32_t* overflow_flags,
-                                     PackedSparseAttentionIndexerParams params) {
+                                     const int32_t* tree_parent_ids, PackedSparseAttentionIndexerParams params) {
   extern __shared__ float shared[];
   float* pooled = shared;
   float* rotated = shared + params.head_size;
   float* reduction = shared + 2 * params.head_size;
+  __shared__ bool invalid_tree;
 
   for (int b = static_cast<int>(blockIdx.x); b < params.batch_size; b += static_cast<int>(gridDim.x)) {
     const int req_start = cumulative_sequence_lengths[b];
@@ -289,7 +290,7 @@ __global__ void QsaUpdateStateKernel(const T* key, const T* key_norm_weight, con
     const int raw_key_len = past_state_lengths[b * 2 + psai::kKeyStateLength];
     const int raw_buf_len = past_state_lengths[b * 2 + psai::kBufferLength];
     const int past_sequence_length = past_sequence_lengths[b];
-    const bool invalid_metadata =
+    const bool invalid_metadata_without_tree =
         cumulative_sequence_lengths[0] != 0 ||
         cumulative_sequence_lengths[params.batch_size] != params.total_tokens ||
         req_start < 0 || req_end < req_start || req_end > params.total_tokens ||
@@ -297,6 +298,16 @@ __global__ void QsaUpdateStateKernel(const T* key, const T* key_norm_weight, con
         raw_buf_len < 0 || raw_buf_len >= params.compress_ratio ||
         raw_key_len != past_sequence_length / params.compress_ratio ||
         raw_buf_len != past_sequence_length % params.compress_ratio;
+    // Captured graphs skip host validation; reject malformed parents before any present-state writes.
+    if (threadIdx.x == 0) {
+      invalid_tree = params.tree_verify && tree_parent_ids != nullptr && req_start >= 0 && req_end >= req_start &&
+                     req_end <= params.total_tokens &&
+                     tree_verify_device::TreeRowKindSerial(
+                         tree_parent_ids, req_start, static_cast<int64_t>(req_end) - req_start) ==
+                         tree_verify_device::TreeRowKind::kInvalid;
+    }
+    __syncthreads();
+    const bool invalid_metadata = invalid_metadata_without_tree || invalid_tree;
     const int req_len = invalid_metadata ? 0 : req_end - req_start;
     const int old_key_len = min(max(raw_key_len, 0), params.state_capacity);
     const int old_buf_len = min(max(raw_buf_len, 0), params.compress_ratio - 1);
@@ -1723,17 +1734,9 @@ __device__ __forceinline__ QsaEmitMeta QsaLoadEmitMeta(int token, const int32_t*
   return meta;
 }
 
-__device__ __forceinline__ void QsaEmitTopKRowMeta(const uint64_t* top_keys, int token, const QsaEmitMeta& meta,
-                                                   int32_t* selected_indices, int32_t* selected_counts,
-                                                   const PackedSparseAttentionIndexerParams& params) {
-  int32_t* output = selected_indices + static_cast<int64_t>(token) * params.output_capacity;
-  const int selected = min(params.block_topk, meta.block_count);
-  for (int rank = threadIdx.x; rank < selected; rank += blockDim.x) {
-    const int selected_block = topk::UnpackStableSortIndex(top_keys[rank]);
-    for (int t = 0; t < params.compress_ratio; ++t) {
-      output[rank * params.compress_ratio + t] = selected_block * params.compress_ratio + t;
-    }
-  }
+__device__ __forceinline__ void QsaEmitTailAndCount(int32_t* output, int token, const QsaEmitMeta& meta, int selected,
+                                                    int32_t* selected_counts,
+                                                    const PackedSparseAttentionIndexerParams& params) {
   const int64_t block_start = static_cast<int64_t>(meta.block_count) * params.compress_ratio;
   const int64_t natural_tail = meta.abs_position >= block_start ? meta.abs_position - block_start + 1 : 0;
   const int remaining_capacity = params.capacity - selected * params.compress_ratio;
@@ -1746,9 +1749,7 @@ __device__ __forceinline__ void QsaEmitTopKRowMeta(const uint64_t* top_keys, int
        position < params.output_capacity; position += blockDim.x) {
     output[position] = -1;
   }
-  if (threadIdx.x == 0) {
-    selected_counts[token] = selected * params.compress_ratio + tail_count;
-  }
+  if (threadIdx.x == 0) selected_counts[token] = selected * params.compress_ratio + tail_count;
 }
 
 // Emits a row that keeps all of its visible blocks: every token up to its own position.
@@ -3174,6 +3175,276 @@ __global__ void __launch_bounds__(kThreads) QsaTreeFixupKernel(
   for (int p = new_count + tid; p < old_count; p += threads) out_row[p] = -1;
   if (tid == 0) selected_counts[token] = new_count;
 }
+
+// The original fixup keeps only a pooled path key in shared memory, so it remains usable when the
+// optimized kernel's per-row scratch exceeds a device's opt-in shared-memory limit.
+size_t QsaTreeFixupLowMemorySharedBytes(const PackedSparseAttentionIndexerParams& params) {
+  const size_t max_path_blocks =
+      static_cast<size_t>((params.compress_ratio - 1 + kQsaTreeMaxRows) / params.compress_ratio);
+  return (kThreads + static_cast<size_t>(params.head_size) * (1 + max_path_blocks) + 2 * max_path_blocks) *
+             sizeof(float) +
+         static_cast<size_t>(params.block_topk) * sizeof(int);
+}
+
+template <typename T, typename TState>
+__global__ void __launch_bounds__(kThreads) QsaTreeFixupLowMemoryKernel(
+    const T* key, const T* key_norm_weight, const T* cos_cache, const T* sin_cache,
+    const int32_t* cumulative_sequence_lengths, const int32_t* past_sequence_lengths, const T* committed_buffer,
+    const TState* present_key_state, const float* query_rotated, const int32_t* tree_parent_ids,
+    const int32_t* state_update_capture_count, bool state_update_active, const int32_t* overflow_flags,
+    int32_t* selected_indices, int32_t* selected_counts, T* state_update,
+    PackedSparseAttentionIndexerParams params) {
+  const int cr = params.compress_ratio;
+  const int head_size = params.head_size;
+  const int max_path_blocks = (cr - 1 + kQsaTreeMaxRows) / cr;
+  extern __shared__ float shared[];
+  float* reduction = shared;
+  float* pooled = reduction + kThreads;
+  float* path_keys = pooled + head_size;
+  float* window_scores = path_keys + max_path_blocks * head_size;
+  float* path_scores = window_scores + max_path_blocks;
+  int* retained = reinterpret_cast<int*>(path_scores + max_path_blocks);
+  __shared__ int path[kQsaTreeMaxRows];
+  __shared__ int path_length;
+  __shared__ bool request_valid;
+  __shared__ bool window_evicted[kQsaTreeMaxRows];
+  __shared__ bool path_block_kept[kQsaTreeMaxRows];
+  __shared__ int insert_position[kQsaTreeMaxRows];
+  __shared__ int sorted_blocks[kQsaTreeMaxRows];
+  __shared__ int sorted_positions[kQsaTreeMaxRows];
+  __shared__ int kept_count;
+
+  const int token = static_cast<int>(blockIdx.x);
+  if (token >= params.total_tokens) return;
+  const int batch = PackedBatchOfToken(cumulative_sequence_lengths, params.batch_size, token);
+  if (overflow_flags[batch] != 0) return;
+  const int request_start = cumulative_sequence_lengths[batch];
+  const int request_length = cumulative_sequence_lengths[batch + 1] - request_start;
+  const int row = token - request_start;
+  if (row < 0 || row >= request_length) return;
+  const int32_t* parents = tree_parent_ids + request_start;
+  if (parents[0] == tree_verify::kLinearRowSentinel) return;
+
+  const int capture_count =
+      (state_update != nullptr && state_update_capture_count != nullptr && state_update_active)
+          ? min(max(state_update_capture_count[batch], 0), min(request_length, params.state_update_capacity))
+          : 0;
+  if (row < capture_count) {
+    const int64_t capture_base = (static_cast<int64_t>(batch) * params.state_update_capacity + row) * head_size;
+    const int64_t key_base = (static_cast<int64_t>(request_start) + row) * params.key_row_stride;
+    for (int d = static_cast<int>(threadIdx.x); d < head_size; d += static_cast<int>(blockDim.x)) {
+      state_update[capture_base + d] = key[key_base + d];
+    }
+  }
+
+  int32_t* out_row = selected_indices + static_cast<int64_t>(token) * params.output_capacity;
+  const int old_count = selected_counts[token];
+  if (threadIdx.x == 0) {
+    request_valid = tree_verify_device::TreeRowKindSerial(tree_parent_ids, request_start, request_length) ==
+                    tree_verify_device::TreeRowKind::kTree;
+    int reversed[kQsaTreeMaxRows];
+    int count = 0;
+    if (request_valid) {
+      for (int node = row; node >= 0 && count < kQsaTreeMaxRows; node = parents[node]) reversed[count++] = node;
+    }
+    for (int i = 0; i < count; ++i) path[i] = reversed[count - 1 - i];
+    path_length = count;
+  }
+  __syncthreads();
+  if (!request_valid) {
+    for (int p = static_cast<int>(threadIdx.x); p < old_count; p += static_cast<int>(blockDim.x)) out_row[p] = -1;
+    if (threadIdx.x == 0) selected_counts[token] = 0;
+    return;
+  }
+
+  const int past_length = past_sequence_lengths[batch];
+  const int old_key_length = past_length / cr;
+  const int old_buffer_length = past_length % cr;
+  const auto raw_key = [&](int v, int d) -> float {
+    return v < old_buffer_length
+               ? to_float<T>(committed_buffer[(static_cast<int64_t>(batch) * params.buffer_capacity + v) * head_size +
+                                              d])
+               : to_float<T>(key[(static_cast<int64_t>(request_start) + path[v - old_buffer_length]) *
+                                     params.key_row_stride +
+                                 d]);
+  };
+  const auto cache_row = [&](int v) -> int32_t {
+    return v < old_buffer_length ? old_key_length * cr + v : past_length + path[v - old_buffer_length];
+  };
+
+  const int virtual_length = old_buffer_length + path_length;
+  const int path_blocks = virtual_length / cr;
+  for (int k = 0; k < path_blocks; ++k) {
+    float sum_squares = 0.0f;
+    for (int d = static_cast<int>(threadIdx.x); d < head_size; d += static_cast<int>(blockDim.x)) {
+      float sum = 0.0f;
+      for (int t = 0; t < cr; ++t) sum += raw_key(k * cr + t, d);
+      const float p = sum / static_cast<float>(cr);
+      pooled[d] = p;
+      sum_squares += p * p;
+    }
+    sum_squares = SaiBlockSum(sum_squares, reduction);
+    const float inverse_rms = rsqrtf(sum_squares / static_cast<float>(head_size) + params.epsilon);
+    for (int d = static_cast<int>(threadIdx.x); d < head_size; d += static_cast<int>(blockDim.x)) {
+      pooled[d] = pooled[d] * inverse_rms * to_float<T>(key_norm_weight[d]);
+    }
+    __syncthreads();
+    const int entry = old_key_length + k;
+    const int rope_position = SaiClampPosition(static_cast<int64_t>(entry) * cr, params.max_rotary_length);
+    const int64_t cache_offset =
+        (static_cast<int64_t>(params.cos_cache_batched ? batch : 0) * params.max_rotary_length + rope_position) *
+        params.rotary_width;
+    for (int d = static_cast<int>(threadIdx.x); d < head_size; d += static_cast<int>(blockDim.x)) {
+      const float rotated =
+          SaiLeadingRope<T>(pooled, params.rotary_width, cos_cache + cache_offset, sin_cache + cache_offset, d);
+      path_keys[k * head_size + d] = to_float<TState>(from_float<TState>(rotated));
+    }
+    __syncthreads();
+  }
+
+  const float* query = query_rotated + static_cast<int64_t>(token) * params.num_heads * head_size;
+  const int lane = static_cast<int>(threadIdx.x) % kWarpSize;
+  const int warp = static_cast<int>(threadIdx.x) / kWarpSize;
+  const int warps = static_cast<int>(blockDim.x) / kWarpSize;
+  const auto warp_score = [&](int committed_entry, const float* path_key) -> float {
+    const TState* committed_key =
+        path_key == nullptr
+            ? present_key_state + (static_cast<int64_t>(batch) * params.state_capacity + committed_entry) * head_size
+            : nullptr;
+    float score = 0.0f;
+    for (int head = 0; head < params.num_heads; ++head) {
+      float partial = 0.0f;
+      for (int d = lane; d < head_size; d += kWarpSize) {
+        const float key_value = path_key != nullptr ? path_key[d] : to_float<TState>(committed_key[d]);
+        partial += query[head * head_size + d] * key_value;
+      }
+      for (int offset = kWarpSize / 2; offset > 0; offset >>= 1) {
+        partial += __shfl_xor_sync(0xffffffffu, partial, offset);
+      }
+      score += fmaxf(partial, 0.0f);
+    }
+    return score * params.scale;
+  };
+
+  const int emitted = min(old_count / cr, params.block_topk);
+  const int excess = max(emitted + path_blocks - params.block_topk, 0);
+  const int first_candidate = max(emitted - excess, 0);
+  const int window = emitted - first_candidate;
+  for (int c = warp; c < window + path_blocks; c += warps) {
+    const bool committed = c < window;
+    const float score = committed ? warp_score(out_row[(first_candidate + c) * cr] / cr, nullptr)
+                                  : warp_score(0, path_keys + (c - window) * head_size);
+    if (lane == 0) {
+      if (committed) {
+        window_scores[c] = score;
+      } else {
+        path_scores[c - window] = score;
+      }
+    }
+  }
+  if (threadIdx.x == 0) {
+    for (int c = 0; c < window; ++c) window_evicted[c] = false;
+    for (int k = 0; k < path_blocks; ++k) path_block_kept[k] = true;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    for (int e = 0; e < excess; ++e) {
+      int worst = -1;
+      float worst_score = 0.0f;
+      for (int c = 0; c < window + path_blocks; ++c) {
+        const bool present = c < window ? !window_evicted[c] : path_block_kept[c - window];
+        if (!present) continue;
+        const float score = c < window ? window_scores[c] : path_scores[c - window];
+        if (worst < 0 || score <= worst_score) {
+          worst = c;
+          worst_score = score;
+        }
+      }
+      if (worst < window) {
+        window_evicted[worst] = true;
+      } else {
+        path_block_kept[worst - window] = false;
+      }
+    }
+  }
+  __syncthreads();
+
+  for (int i = static_cast<int>(threadIdx.x); i < emitted; i += static_cast<int>(blockDim.x)) {
+    int shift = 0;
+    bool evicted = false;
+    for (int c = 0; c < window && first_candidate + c <= i; ++c) {
+      if (window_evicted[c]) {
+        if (first_candidate + c == i) {
+          evicted = true;
+        } else {
+          ++shift;
+        }
+      }
+    }
+    if (!evicted) retained[i - shift] = out_row[i * cr] / cr;
+  }
+  __syncthreads();
+  int retained_count = emitted;
+  for (int c = 0; c < window; ++c) retained_count -= window_evicted[c] ? 1 : 0;
+
+  for (int k = warp; k < path_blocks; k += warps) {
+    if (!path_block_kept[k]) continue;
+    int lo = 0;
+    int hi = retained_count;
+    while (lo < hi) {
+      const int mid = (lo + hi) / 2;
+      if (warp_score(retained[mid], nullptr) >= path_scores[k]) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    if (lane == 0) insert_position[k] = lo;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    int count = 0;
+    for (int k = 0; k < path_blocks; ++k) {
+      if (!path_block_kept[k]) continue;
+      int i = count++;
+      while (i > 0 && path_scores[sorted_blocks[i - 1]] < path_scores[k]) {
+        sorted_blocks[i] = sorted_blocks[i - 1];
+        --i;
+      }
+      sorted_blocks[i] = k;
+    }
+    for (int i = 0; i < count; ++i) {
+      const int position = insert_position[sorted_blocks[i]];
+      sorted_positions[i] = i > 0 ? max(position, sorted_positions[i - 1]) : position;
+    }
+    kept_count = count;
+  }
+  __syncthreads();
+
+  for (int idx = static_cast<int>(threadIdx.x); idx < retained_count * cr; idx += static_cast<int>(blockDim.x)) {
+    const int m = idx / cr;
+    const int t = idx - m * cr;
+    int shift = 0;
+    while (shift < kept_count && sorted_positions[shift] <= m) ++shift;
+    out_row[(m + shift) * cr + t] = retained[m] * cr + t;
+  }
+  for (int idx = static_cast<int>(threadIdx.x); idx < kept_count * cr; idx += static_cast<int>(blockDim.x)) {
+    const int i = idx / cr;
+    const int t = idx - i * cr;
+    out_row[(sorted_positions[i] + i) * cr + t] = cache_row(sorted_blocks[i] * cr + t);
+  }
+  const int block_slots = retained_count + kept_count;
+  const int tail_begin = path_blocks * cr;
+  const int tail_count = min(virtual_length - tail_begin, max(params.capacity - block_slots * cr, 0));
+  for (int t = static_cast<int>(threadIdx.x); t < tail_count; t += static_cast<int>(blockDim.x)) {
+    out_row[block_slots * cr + t] = cache_row(tail_begin + t);
+  }
+  const int new_count = block_slots * cr + tail_count;
+  for (int p = new_count + static_cast<int>(threadIdx.x); p < old_count; p += static_cast<int>(blockDim.x)) {
+    out_row[p] = -1;
+  }
+  if (threadIdx.x == 0) selected_counts[token] = new_count;
+}
 }  // namespace
 
 Status LaunchValidatePackedIndexerReuse(cudaStream_t stream, const int32_t* cumulative_lengths,
@@ -3332,7 +3603,8 @@ Status LaunchQsaPackedSparseAttentionIndexerImpl(
     bool state_update_active, int32_t* selected_indices,
     int32_t* selected_counts, TState* present_key_state, T* present_kv_buffer, int32_t* present_state_lengths,
     T* state_update, float* float_workspace, int32_t* overflow_flags, const QsaSideLane* side_lane,
-    const PackedSparseAttentionIndexerParams& rotate_params, const int64_t* rotate_positions) {
+    const PackedSparseAttentionIndexerParams& rotate_params, const int64_t* rotate_positions,
+    const int32_t* tree_parent_ids) {
   if (params.batch_size > 0) {
     const int64_t key_state_elems =
         static_cast<int64_t>(params.batch_size) * params.state_capacity * params.head_size;
@@ -3377,7 +3649,7 @@ Status LaunchQsaPackedSparseAttentionIndexerImpl(
   }
 
   const int state_blocks = static_cast<int>(std::min<int64_t>(params.batch_size, kSaiMaxGridDimX));
-  if (params.total_tokens >= 4 * params.compress_ratio && params.compress_ratio > 0) {
+  if (!params.tree_verify && params.total_tokens >= 4 * params.compress_ratio && params.compress_ratio > 0) {
     const int parallel_blocks =
         std::min<int>((params.total_tokens + params.compress_ratio - 1) / params.compress_ratio, 512);
     ORT_RETURN_IF_ERROR(ConfigureDynamicSharedMemory(
@@ -3393,7 +3665,7 @@ Status LaunchQsaPackedSparseAttentionIndexerImpl(
         <<<state_blocks, kThreads, 2 * value_bytes + kThreads * sizeof(float), stream>>>(
             key, key_norm_weight, cos_cache, sin_cache, cumulative_sequence_lengths, past_sequence_lengths,
             past_kv_buffer, past_state_lengths, state_update_capture_count, state_update_active, present_key_state,
-            present_kv_buffer, present_state_lengths, state_update, overflow_flags, params);
+            present_kv_buffer, present_state_lengths, state_update, overflow_flags, tree_parent_ids, params);
   } else {
     // Decode: form the newly closed blocks in parallel CTAs of one cluster per request when the device supports it.
     const int max_new_blocks =
@@ -3402,7 +3674,7 @@ Status LaunchQsaPackedSparseAttentionIndexerImpl(
     static const bool cluster_enabled =
         ParseEnvironmentVariableWithDefault<int>("ORT_QSA_UPDATE_STATE_CLUSTER", 1) != 0;
     static onnxruntime::cuda::CudaPerDeviceFlag cluster_sm90_image;
-    const bool cluster_supported = cluster_enabled && cluster_sm90_image.Get([](int device) {
+    const bool cluster_supported = !params.tree_verify && cluster_enabled && cluster_sm90_image.Get([](int device) {
       return onnxruntime::cuda::DeviceRunsSm90Kernels(device, QsaUpdateStateClusterKernel<T, TState>);
     });
     bool launched = false;
@@ -3437,7 +3709,7 @@ Status LaunchQsaPackedSparseAttentionIndexerImpl(
           <<<state_blocks, kThreads, 2 * value_bytes + kThreads * sizeof(float), stream>>>(
               key, key_norm_weight, cos_cache, sin_cache, cumulative_sequence_lengths, past_sequence_lengths,
               past_kv_buffer, past_state_lengths, state_update_capture_count, state_update_active, present_key_state,
-              present_kv_buffer, present_state_lengths, state_update, overflow_flags, params);
+              present_kv_buffer, present_state_lengths, state_update, overflow_flags, tree_parent_ids, params);
     }
   }
   if (rotate_on_lane) {
@@ -3667,24 +3939,48 @@ Status LaunchQsaPackedSparseAttentionIndexer(
         cumulative_sequence_lengths, past_sequence_lengths, position_ids, past_key_state, past_kv_buffer,
         past_state_lengths, state_update_capture_count, state_update_active, selected_indices, selected_counts,
         present_key_state, present_kv_buffer, present_state_lengths, state_update, float_workspace, overflow_flags,
-        side_lane, params, position_ids);
+        side_lane, params, position_ids, tree_parent_ids);
   }
-  // 15 KiB for 8 rows, 4 heads of 128 and 512 blocks. The kernel also uses static shared memory, so a larger request opts
-  // in to exactly the dynamic bytes it needs.
+  // The optimized fixup also uses static shared memory, so a larger request opts in to exactly the dynamic bytes it
+  // needs. Keep the original, smaller-scratch fixup as a fallback for devices that cannot provide that allocation.
   const auto fixup = UseHierarchicalQsaTopK(params) ? QsaTreeFixupKernel<T, TState, true> : QsaTreeFixupKernel<T, TState, false>;
   const size_t fixup_shared = QsaTreeFixupSharedBytes(params);
+  bool use_low_memory_fixup = false;
+  int max_shared_bytes = 0;
+  int device = 0;
   if (fixup_shared > 40 * 1024) {
-    int device = 0;
-    int max_bytes = 0;
     cudaFuncAttributes attributes{};
     CUDA_RETURN_IF_ERROR(cudaGetDevice(&device));
-    CUDA_RETURN_IF_ERROR(cudaDeviceGetAttribute(&max_bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+    CUDA_RETURN_IF_ERROR(
+        cudaDeviceGetAttribute(&max_shared_bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
     CUDA_RETURN_IF_ERROR(cudaFuncGetAttributes(&attributes, fixup));
-    ORT_RETURN_IF_ERROR(psai::ValidateDynamicSharedMemory(
-        fixup_shared, static_cast<size_t>(max_bytes) - std::min(static_cast<size_t>(max_bytes), attributes.sharedSizeBytes),
-        "QsaTreeFixupKernel"));
-    CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(fixup, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                              static_cast<int>(fixup_shared)));
+    const size_t available =
+        static_cast<size_t>(max_shared_bytes) -
+        std::min(static_cast<size_t>(max_shared_bytes), attributes.sharedSizeBytes);
+    if (fixup_shared <= available) {
+      CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(fixup, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                static_cast<int>(fixup_shared)));
+    } else {
+      use_low_memory_fixup = true;
+    }
+  }
+  size_t low_memory_shared = 0;
+  if (use_low_memory_fixup) {
+    low_memory_shared = QsaTreeFixupLowMemorySharedBytes(params);
+    cudaFuncAttributes attributes{};
+    CUDA_RETURN_IF_ERROR(
+        cudaDeviceGetAttribute(&max_shared_bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+    CUDA_RETURN_IF_ERROR(cudaFuncGetAttributes(&attributes, QsaTreeFixupLowMemoryKernel<T, TState>));
+    const size_t available =
+        static_cast<size_t>(max_shared_bytes) -
+        std::min(static_cast<size_t>(max_shared_bytes), attributes.sharedSizeBytes);
+    ORT_RETURN_IF_ERROR(psai::ValidateDynamicSharedMemory(low_memory_shared, available,
+                                                          "QsaTreeFixupLowMemoryKernel"));
+    if (low_memory_shared > 40 * 1024) {
+      CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(QsaTreeFixupLowMemoryKernel<T, TState>,
+                                                cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                static_cast<int>(low_memory_shared)));
+    }
   }
   int64_t* selection_positions = reinterpret_cast<int64_t*>(float_workspace + QsaTreeSelectionPositionsOffset(params));
   QsaTreeSelectionPositionsKernel<<<SaiGridForElements(params.total_tokens, kThreads), kThreads, 0, stream>>>(
@@ -3703,17 +3999,28 @@ Status LaunchQsaPackedSparseAttentionIndexer(
   }
   PackedSparseAttentionIndexerParams select_params = params;
   select_params.has_position_ids = true;
-  select_params.complete_row_blocks = QsaCompleteRowBlocks(params, QsaTreeMaxPathBlocks(params));
-  if (UseHierarchicalQsaTopK(params)) {
+  select_params.complete_row_blocks =
+      use_low_memory_fixup ? -1 : QsaCompleteRowBlocks(params, QsaTreeMaxPathBlocks(params));
+  if (UseHierarchicalQsaTopK(params) && !use_low_memory_fixup) {
     select_params.selected_scores = float_workspace + QsaTreeSelectedScoresOffset(params);
+  } else {
+    select_params.selected_scores = nullptr;
   }
   ORT_RETURN_IF_ERROR((LaunchQsaPackedSparseAttentionIndexerImpl<T, TState>(
       stream, select_params, query, key, query_norm_weight, key_norm_weight, cos_cache, sin_cache,
       cumulative_sequence_lengths, past_sequence_lengths, selection_positions, past_key_state, past_kv_buffer,
       past_state_lengths, state_update_capture_count, state_update_active, selected_indices, selected_counts,
       present_key_state, present_kv_buffer, present_state_lengths, state_update, float_workspace, overflow_flags,
-      side_lane, params, position_ids)));
+      side_lane, params, position_ids, tree_parent_ids)));
   const float* query_rotated = float_workspace;
+  if (use_low_memory_fixup) {
+    QsaTreeFixupLowMemoryKernel<T, TState><<<params.total_tokens, kThreads, low_memory_shared, stream>>>(
+        key, key_norm_weight, cos_cache, sin_cache, cumulative_sequence_lengths, past_sequence_lengths,
+        committed_buffer, static_cast<const TState*>(present_key_state), query_rotated, tree_parent_ids,
+        state_update_capture_count, state_update_active, static_cast<const int32_t*>(overflow_flags), selected_indices,
+        selected_counts, state_update, select_params);
+    return CUDA_CALL(cudaGetLastError());
+  }
   // Without the hierarchical selection, the kernels before this one do not let it start early.
   static onnxruntime::cuda::CudaPerDeviceFlag fixup_sm90_image;
   return CUDA_CALL(onnxruntime::cuda::LaunchKernelPdl(

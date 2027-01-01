@@ -388,6 +388,7 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
   const int row = blockIdx.x;
   if constexpr (kSplitK) {
     if (row >= ActiveRows(active_rows, static_cast<int>(gridDim.x))) {
+      onnxruntime::cuda::GridWait();
       // Publish empty partials without reading inactive inputs.
       const int group = num_heads / kv_num_heads;
       if (tid < group) {
@@ -437,6 +438,7 @@ __global__ void __launch_bounds__(kThreads, 3) DynamicSparseAttentionInt8TcKerne
     tiles = min(tiles, first + tiles_per_split) - first;
     tile_begin = first;
     if (tiles == 0) {
+      onnxruntime::cuda::GridWait();
       if (tid < group) {
         const int partial_block = (row * num_heads + kv_head * group + tid) * split_count + split;
         partial_max[partial_block] = -FLT_MAX;
