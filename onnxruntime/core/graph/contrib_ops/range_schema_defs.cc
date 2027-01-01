@@ -3,6 +3,7 @@
 
 #include "range_schema_defs.h"
 
+#include "core/common/endian_utils.h"
 #include "core/framework/tensorprotoutils.h"
 #include "core/graph/constants.h"
 #include "core/graph/op.h"
@@ -75,7 +76,11 @@ static T GetFirstElement(const TensorProto* shapeInitializer) {
     }
     // std::string data is only char-aligned, so copy the bytes into a properly aligned value.
     T value;
-    std::memcpy(&value, bytes.data(), sizeof(T));
+
+    auto src_span = gsl::make_span(reinterpret_cast<const unsigned char*>(bytes.data()), sizeof(T));
+    auto dst_span = gsl::make_span(reinterpret_cast<unsigned char*>(&value), sizeof(T));
+    ORT_THROW_IF_ERROR(onnxruntime::utils::ReadLittleEndian(sizeof(T), src_span, dst_span));
+
     return value;
   }
   return get_data<T>(shapeInitializer);
