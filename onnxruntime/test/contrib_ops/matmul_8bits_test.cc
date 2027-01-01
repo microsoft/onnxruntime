@@ -1220,7 +1220,13 @@ TEST(MatMulNBits, BFloat16_Int8_SmallMLongRows) {
         RunTest8Bits<BFloat16>(opts, std::move(eps));
         [[maybe_unused]] const std::string telemetry = testing::internal::GetCapturedStdout();
 #if USE_FPA_INTB_GEMM
-        if (sm120 && n == 128) {
+#if USE_COMPACT_FPA_INTB_GEMM
+        // The compact build runs fpA_intB for block size 32 only; other block sizes use the legacy kernels.
+        const bool fpa_intb_node = block_size == 32;
+#else
+        const bool fpa_intb_node = true;
+#endif
+        if (sm120 && n == 128 && fpa_intb_node) {
           const char* expected = k == 4096 ? "kernel=bf16 cluster GEMV" : "KWarps=8 Depth=8 BlocksPerSm=1";
           EXPECT_NE(telemetry.find(expected), std::string::npos) << telemetry;
         }

@@ -1917,7 +1917,8 @@ TEST(MatMulNBits, BFloat16_Int4_SmallMLongRows) {
       TestOptions opts{};
       opts.M = m, opts.N = n, opts.K = k;
       opts.block_size = 32;
-      opts.output_abs_error = 0.2f;
+      // GPUs without the tensor-core routes run the CUDA-core GEMV, which sums each thread's K slice in BF16.
+      opts.output_abs_error = k > 4096 ? 0.3f : 0.2f;
       opts.output_rel_error = 0.02f;
       std::vector<std::unique_ptr<IExecutionProvider>> eps;
       eps.push_back(DefaultCudaExecutionProvider());
