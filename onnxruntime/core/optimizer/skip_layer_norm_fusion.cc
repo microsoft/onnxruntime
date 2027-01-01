@@ -25,6 +25,17 @@ static bool IsSupportedDataType(const Node& node) {
   return true;
 }
 
+static bool DimsMatch(const TensorShapeProto_Dimension& dim1, const TensorShapeProto_Dimension& dim2) {
+  if (utils::HasDimValue(dim1) && utils::HasDimValue(dim2)) {
+    return dim1.dim_value() == dim2.dim_value();
+  }
+  // Allow dimension only has dim_param.
+  if (utils::HasDimParam(dim1) && utils::HasDimParam(dim2)) {
+    return dim1.dim_param() == dim2.dim_param();
+  }
+  return false;
+}
+
 static bool CheckFirstAdd(Node& add, ProviderType providertype) {
   if (providertype != add.GetExecutionProviderType() ||
       !IsSupportedDataType(add) ||
@@ -44,21 +55,12 @@ static bool CheckFirstAdd(Node& add, ProviderType providertype) {
     return false;
   }
   // "Add" inputs have to be of same dimensions.
-  bool is_valid_input = true;
   for (int i = 0; i < 3; i++) {
-    if (!utils::HasDimValue(add_input1_shape->dim(i)) ||
-        !utils::HasDimValue(add_input2_shape->dim(i)) ||
-        add_input1_shape->dim(i).dim_value() != add_input2_shape->dim(i).dim_value()) {
-      // Allow dimension only has dim_param.
-      if (!utils::HasDimParam(add_input1_shape->dim(i)) ||
-          !utils::HasDimParam(add_input2_shape->dim(i)) ||
-          add_input1_shape->dim(i).dim_param() != add_input2_shape->dim(i).dim_param()) {
-        is_valid_input = false;
-        break;
-      }
+    if (!DimsMatch(add_input1_shape->dim(i), add_input2_shape->dim(i))) {
+      return false;
     }
   }
-  return is_valid_input;
+  return true;
 }
 
 // Add2 is the 2nd add of the to be fused sub-graph
@@ -255,19 +257,24 @@ Status SkipLayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_le
     }
     const size_t first_node_to_remove = nodes_to_remove.size();
 
-    // SkipLayerNormalization kernel requires gamma and beta to be 1D.
-    // Skip fusion if gamma or beta have more than 1 dimension.
-    const NodeArg* gamma_arg = ln_node.MutableInputDefs()[1];
-    const TensorShapeProto* gamma_shape = gamma_arg->Shape();
-    if (gamma_shape != nullptr && gamma_shape->dim_size() != 1) {
+    // SkipLayerNormalization kernel requires gamma and beta to be 1D with length matching hidden_size.
+    // Skip fusion if gamma or beta shape is unknown, not 1D, or does not match the input hidden dimension.
+    const TensorShapeProto_Dimension& hidden_dim = p_add1->MutableInputDefs()[0]->Shape()->dim(2);
+    auto has_matching_1d_shape = [&hidden_dim](const NodeArg* arg) {
+      if (arg == nullptr || !arg->Exists()) {
+        return false;
+      }
+      const TensorShapeProto* shape = arg->Shape();
+      return shape != nullptr && shape->dim_size() == 1 && DimsMatch(shape->dim(0), hidden_dim);
+    };
+
+    if (!has_matching_1d_shape(ln_node.MutableInputDefs()[1])) {
       continue;
     }
-    if (ln_node.MutableInputDefs().size() > 2) {
-      const NodeArg* beta_arg = ln_node.MutableInputDefs()[2];
-      const TensorShapeProto* beta_shape = beta_arg->Shape();
-      if (beta_shape != nullptr && beta_shape->dim_size() != 1) {
-        continue;
-      }
+    if (ln_node.MutableInputDefs().size() > 2 &&
+        ln_node.MutableInputDefs()[2]->Exists() &&
+        !has_matching_1d_shape(ln_node.MutableInputDefs()[2])) {
+      continue;
     }
 
     NodeArg beta_place_holder("", nullptr);
