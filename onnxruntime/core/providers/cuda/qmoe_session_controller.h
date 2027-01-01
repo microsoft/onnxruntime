@@ -1025,17 +1025,20 @@ class QMoESessionController {
 
   enum class ElasticReclaimMode { kAbsolute,
                                   kEvictMore,
-                                  kRestoreSome };
+                                  kRestoreSome,
+                                  kRestoreUntilDeviceFree };
 
   common::Status TrySetSessionElasticReclaimBytes(uint64_t target_reclaim_bytes,
                                                   uint64_t& out_evicted_bytes,
                                                   bool from_run_controls = false,
                                                   bool* out_has_elastic_slab = nullptr,
                                                   ElasticReclaimMode mode = ElasticReclaimMode::kAbsolute,
-                                                  uint64_t* out_changed_bytes = nullptr) noexcept {
+                                                  uint64_t* out_changed_bytes = nullptr,
+                                                  bool* out_retired = nullptr) noexcept {
     out_evicted_bytes = 0;
     if (out_has_elastic_slab) *out_has_elastic_slab = false;
     if (out_changed_bytes) *out_changed_bytes = 0;
+    if (out_retired) *out_retired = false;
     try {
       std::vector<onnxruntime::moe_offload::IMoeOffloadNode*> nodes;
       std::unordered_map<const onnxruntime::moe_offload::IMoeOffloadNode*, int32_t> fmt_priorities;
@@ -1054,6 +1057,7 @@ class QMoESessionController {
           });
         }
         if (shutting_down_.load(std::memory_order_acquire)) {
+          if (out_retired) *out_retired = true;
           return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "MoE offload session controller is shutting down.");
         }
         // Copy containers before publishing reclaim_in_progress_ so an allocation failure cannot strand the flag.
@@ -1107,6 +1111,25 @@ class QMoESessionController {
             first_err = st;
             break;
           }
+        }
+        out_evicted_bytes = current;
+        if (out_changed_bytes) *out_changed_bytes = initial - current;
+        return first_err;
+      }
+      if (mode == ElasticReclaimMode::kRestoreUntilDeviceFree) {
+        uint64_t usable = 0;
+        ORT_RETURN_IF_ERROR(QueryUsableDeviceMemoryForReclaim(DeviceId(), usable));
+        for (auto* node : nodes) {
+          if (usable <= target_reclaim_bytes) break;
+          if (!node || node->CurrentElasticEvictedBytes() == 0) continue;
+          size_t restored = 0;
+          common::Status st = node->TryRestoreElasticBytes(restored);
+          current = sum_evicted();
+          if (!st.IsOK()) {
+            first_err = st;
+            break;
+          }
+          ORT_RETURN_IF_ERROR(QueryUsableDeviceMemoryForReclaim(DeviceId(), usable));
         }
         out_evicted_bytes = current;
         if (out_changed_bytes) *out_changed_bytes = initial - current;
@@ -1462,11 +1485,14 @@ class QMoESessionController {
       ORT_RETURN_IF_ERROR(QueryUsableDeviceMemoryForReclaim(device_id, usable));
       for (auto* ctrl : leases.controllers) {
         if (usable <= keep_free_bytes) break;
+        if (ctrl->IsShuttingDown()) continue;
         uint64_t evicted = 0;
+        bool retired = false;
         common::Status st = ctrl->TrySetSessionElasticReclaimBytes(
-            usable - keep_free_bytes, evicted, false, nullptr, ElasticReclaimMode::kRestoreSome);
+            keep_free_bytes, evicted, false, nullptr, ElasticReclaimMode::kRestoreUntilDeviceFree, nullptr,
+            &retired);
         out_evicted_bytes = leases.EvictedBytes();
-        ORT_RETURN_IF_ERROR(st);
+        if (!st.IsOK() && !retired) return st;
         ORT_RETURN_IF_ERROR(QueryUsableDeviceMemoryForReclaim(device_id, usable));
       }
       return common::Status::OK();

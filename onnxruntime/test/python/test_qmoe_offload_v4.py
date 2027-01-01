@@ -1094,6 +1094,21 @@ class TestQMoEOffloadV4(unittest.TestCase):
                 self._assert_parity(ya_ref, ya_off, f"sess_a_isolation(T={num_rows})")
                 self._assert_parity(yb_ref, yb_off, f"sess_b_isolation(T={num_rows})")
 
+            x = rng.standard_normal((2, 128), dtype=np.float32) * 0.5
+            r = rng.standard_normal((2, 16), dtype=np.float32)
+            new_turn = ort.RunOptions()
+            new_turn.add_run_config_entry("ep.cuda.qmoe_prefill_new_turn", "1")
+            self._assert_parity(
+                self._run_bf16(sess_a_ref, x, r),
+                self._run_bf16(sess_a_off, x, r, run_options=new_turn),
+                "new_turn_session_a",
+            )
+            self._assert_parity(
+                self._run_bf16(sess_b_ref, x, r),
+                self._run_bf16(sess_b_off, x, r),
+                "session_b_after_session_a_new_turn",
+            )
+
     def test_v4_cuda_graph_capture_and_replay(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             model_path = _build_canonical_nvfp4_qmoe_model(
@@ -6123,7 +6138,9 @@ with tempfile.TemporaryDirectory() as directory:
                 lib_path = os.path.join(os.path.dirname(os.path.abspath(ort.__file__)), "capi", name)
             lib = ctypes.CDLL(lib_path)
 
-            def call(name, free_bytes, device_id=0):
+            device_id = self._device_id(plugin)
+
+            def call(name, free_bytes, device_id=device_id):
                 fn = getattr(lib, name)
                 fn.argtypes = [ctypes.c_int, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64)]
                 fn.restype = ctypes.c_int

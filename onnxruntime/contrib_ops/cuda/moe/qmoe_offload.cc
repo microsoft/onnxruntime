@@ -2181,6 +2181,29 @@ void FinalizeQMoEPrefillAndSeedDecode(int device_id, cudaStream_t stream, const 
   std::unique_lock<std::mutex> lock(state.mutex);
   if (caller_scope != nullptr && state.active_session_scope != nullptr &&
       state.active_session_scope != caller_scope) {
+    const bool reset_caller_placement = explicit_new_turn && !IsInQMoEWarmup(caller_scope);
+    lock.unlock();
+    if (reset_caller_placement) {
+      std::vector<const QMoEOffload*> owners;
+      {
+        std::lock_guard<std::mutex> cache_lock(QMoEOffload::SharedLayerCache::Mutex());
+        auto& registry = QMoEOffload::SharedLayerCache::MultiRegistry();
+        for (auto& [key, caches] : registry) {
+          if (key.first != device_id) continue;
+          for (const auto& weak_cache : caches) {
+            auto cache = weak_cache.lock();
+            if (cache && cache->owner && cache->session_scope == caller_scope) {
+              if (std::find(owners.begin(), owners.end(), cache->owner) == owners.end()) {
+                owners.push_back(cache->owner);
+              }
+            }
+          }
+        }
+      }
+      for (const auto* owner : owners) {
+        owner->RestoreAndSeedResidentSlab(nullptr, 0, false, false, stream);
+      }
+    }
     return;
   }
   const bool free_prefill_ws =
@@ -2327,7 +2350,7 @@ void FinalizeQMoEPrefillAndSeedDecode(int device_id, cudaStream_t stream, const 
 #endif
   qmoe::CpuBudgetGroup::Default().EnterDecodePhase(g_shared_spin_pool_ptr.load(std::memory_order_acquire));
   cudaStream_t restore_stream = stream ? stream : state.dma_stream;
-  const void* target_scope = state.active_session_scope;
+  const void* target_scope = explicit_new_turn ? caller_scope : state.active_session_scope;
   state.buffered_layer[0] = state.buffered_layer[1] = -1;
   state.buffered_pass[0] = state.buffered_pass[1] = -1;
   state.compute_done_recorded[0] = state.compute_done_recorded[1] = false;
@@ -2347,7 +2370,8 @@ void FinalizeQMoEPrefillAndSeedDecode(int device_id, cudaStream_t stream, const 
       for (const auto& weak_cache : vec) {
         auto locked = weak_cache.lock();
         if (locked && locked->owner &&
-            (target_scope == nullptr || locked->session_scope == target_scope)) {
+            (explicit_new_turn ? (target_scope != nullptr && locked->session_scope == target_scope)
+                               : (target_scope == nullptr || locked->session_scope == target_scope))) {
           layers.push_back({key.second, locked->owner});
         }
       }
@@ -6939,6 +6963,7 @@ Status QMoEOffload::TryEvictElasticBytes(size_t min_bytes_to_free, size_t& out_f
     const int old_res = resident_slots_;
     const int32_t target_phys = vmm_resident_slab_->ChooseTargetSlotsForFreeBytes(min_bytes_to_free);
     if (target_phys >= physical_slots_) return Status::OK();
+    if (!vmm_resident_slab_->HasMappedPagesAboveSlots(target_phys)) return Status::OK();
 
     InlinedVector<int> next_slot_expert = slot_expert_;
     InlinedVector<int> next_expert_slot = expert_slot_;
@@ -7069,9 +7094,17 @@ Status QMoEOffload::TryEvictElasticBytes(size_t min_bytes_to_free, size_t& out_f
       session_controller_->BumpGraphGeneration();
     }
     out_freed = freed;
+    if (!all_unmapped || freed == 0) {
+      elastic_placement_failed_.store(true, std::memory_order_release);
+      if (session_controller_) session_controller_->BumpGraphGeneration();
+    }
     if (!all_unmapped) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
                              "QMoEOffload VMM unmap failed on one or more pages; retained mapped handles.");
+    }
+    if (freed == 0) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
+                             "QMoEOffload VMM shrink released no mapped pages; expert placement is invalid.");
     }
     return Status::OK();
   } catch (const std::exception& ex) {

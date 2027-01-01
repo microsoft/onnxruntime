@@ -262,6 +262,21 @@ class CudaVmmMultiBankBuffer {
     std::lock_guard<std::mutex> lk(mu_);
     return mapped_bytes_;
   }
+  bool HasMappedPagesAboveSlots(int32_t slots) const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    slots = std::clamp<int32_t>(slots, min_slots_, max_slots_);
+    if (slots >= active_slots_ || va_base_ == 0) return false;
+    if (!pending_release_handles_.empty()) return true;
+    for (size_t b = 0; b < num_banks_; ++b) {
+      const size_t needed_bytes = bank_slot_bytes_[b] * static_cast<size_t>(slots);
+      const size_t needed_pages = needed_bytes / granularity_ + (needed_bytes % granularity_ != 0);
+      const auto& handles = bank_handles_[b];
+      for (size_t p = needed_pages; p < handles.size(); ++p) {
+        if (handles[p] != 0) return true;
+      }
+    }
+    return false;
+  }
   size_t MaxMappedBytes() const noexcept { return total_va_bytes_; }
   size_t EvictedBytes() const noexcept {
     std::lock_guard<std::mutex> lk(mu_);
