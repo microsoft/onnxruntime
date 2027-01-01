@@ -363,13 +363,20 @@ __device__ __forceinline__ void PrepareControl(const Params<BF16>& p, reg16::Sca
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(kAll, sum, o);
   if (lane == 0) ctl.head[1] = isfinite(sum) ? sum : INFINITY;
-  if (!isfinite(sum) && lane < kChunk) {
+  if (!isfinite(sum)) {
 #pragma unroll 1
     for (int r = 0; r < kChunk; ++r) {
-      float& entry = ctl.solve[reg16::FragmentIndex(r, column)];
-      if (r < column) {
-        entry = 0.0f;
-      } else if (!isfinite(entry)) {
+      bool non_finite = false;
+      if (lane < kChunk) {
+        float& entry = ctl.solve[reg16::FragmentIndex(r, column)];
+        if (r < column) {
+          entry = 0.0f;
+        } else {
+          non_finite = !isfinite(entry);
+        }
+      }
+      const bool row_bad = __any_sync(kAll, non_finite);
+      if (lane == 0 && row_bad) {
         ctl.prefix[r] = NAN;
       }
     }

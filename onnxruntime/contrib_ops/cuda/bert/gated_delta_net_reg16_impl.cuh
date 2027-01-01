@@ -697,19 +697,21 @@ __global__ void __launch_bounds__(kPrepThreads, 2) GatedDeltaNetReg16PrepareKern
     sum = lane < kCK ? sum * fabsf(sm.beta[warp][c]) : 0.0f;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
-    if (lane == 0) sm.control[warp].head[1] = sum;
+    if (lane == 0) sm.control[warp].head[1] = isfinite(sum) ? sum : INFINITY;
   }
   __syncthreads();
 
-  for (int e = tid; e < kG * kCK * kCK; e += kPrepThreads) {
-    const int j = e / (kCK * kCK);
-    const int r = (e / kCK) % kCK;
-    const int c = e % kCK;
+  static_assert(kPrepThreads == kCK * kCK && kCK == 16,
+                "Each iteration covers one value head, with each half-warp on one row.");
+  const int r = tid / kCK;
+  const int c = tid % kCK;
+  const uint32_t row_mask = 0xffffu << (lane & 16);
+  for (int j = 0; j < kG; ++j) {
     const float value = r >= c ? sm.inv[j][SquareIndex(r, c)] * sm.beta[j][c] : 0.0f;
     sm.control[j].solve[FragmentIndex(r, c)] = value;
-    if (!isfinite(value)) {
+    const uint32_t bad = __ballot_sync(0xffffffffu, !isfinite(value));
+    if (c == 0 && (bad & row_mask) != 0u) {
       sm.control[j].prefix[r] = NAN;
-      sm.control[j].head[1] = INFINITY;
     }
   }
   __syncthreads();
