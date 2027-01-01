@@ -2,7 +2,10 @@
 // Licensed under the MIT License.
 
 #include "core/providers/cpu/tensor/unique.h"
+#include <algorithm>
+#include <cmath>
 #include <map>
+#include <type_traits>
 #include <core/common/safeint.h>
 #include <gsl/gsl>
 #include "core/framework/op_kernel_type_control_utils.h"
@@ -122,6 +125,21 @@ Status Unique::Compute(OpKernelContext* context) const {
   return status;
 }
 
+// NaN is ordered above every other value and equal to other NaNs, as in the CPU TopK kernel. operator< alone is not a
+// strict weak ordering when a NaN is present: the NaN is equivalent to every value, so distinct values get merged.
+template <typename T>
+struct ValueLess {
+  bool operator()(const T& lhs, const T& rhs) const {
+    if constexpr (std::is_floating_point_v<T>) {
+      return std::isnan(rhs) ? !std::isnan(lhs) : lhs < rhs;
+    } else if constexpr (std::is_same_v<T, BFloat16>) {
+      return rhs.IsNaN() ? !lhs.IsNaN() : lhs < rhs;
+    } else {
+      return lhs < rhs;
+    }
+  }
+};
+
 // class to represent a subtensor along a given axis for a single entry on that axis
 template <typename T>
 class Subtensor {
@@ -149,7 +167,8 @@ class Subtensor {
   }
 
   bool operator<(const Subtensor& rhs) const {
-    return items_ < rhs.items_;
+    return std::lexicographical_compare(items_.begin(), items_.end(), rhs.items_.begin(), rhs.items_.end(),
+                                        ValueLess<T>{});
   }
 
   const std::vector<T>& GetItems() const { return items_; }
@@ -161,9 +180,9 @@ class Subtensor {
 
 template <typename T>
 static void CreateFlattenedOutput(OpKernelContext& context,
-                                  const std::map<const T, int64_t>& offsets,         // map sorted key to unsorted idx
-                                  const std::vector<std::vector<int64_t>>& indices,  // unsorted
-                                  const std::vector<int64_t>& inverse_index,         // unsorted
+                                  const std::map<const T, int64_t, ValueLess<T>>& offsets,  // sorted key to unsorted idx
+                                  const std::vector<std::vector<int64_t>>& indices,         // unsorted
+                                  const std::vector<int64_t>& inverse_index,                // unsorted
                                   bool sorted) {
   int64_t num_unique = static_cast<int64_t>(indices.size());
   Tensor& Y = *context.Output(0, {num_unique});
@@ -319,7 +338,8 @@ Status Unique::ComputeImpl(OpKernelContext& context) const {
   auto data = input.DataAsSpan<T>();
 
   if (flatten_) {
-    std::map<const T, int64_t> offsets;  // offset of entry in indices. provides map between sorted and unsorted values
+    // offset of entry in indices. provides map between sorted and unsorted values
+    std::map<const T, int64_t, ValueLess<T>> offsets;
     std::vector<std::vector<int64_t>> indices;
     std::vector<int64_t> inverse_index;
 

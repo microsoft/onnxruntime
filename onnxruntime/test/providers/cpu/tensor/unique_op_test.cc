@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <limits>
+
 #include "gtest/gtest.h"
 #include "test/providers/provider_test_utils.h"
 
@@ -380,6 +382,40 @@ TEST(Unique, InvalidAxis) {
   test.AddOutput("Y", Y_dims, Y);
 
   test.Run(OpTester::ExpectResult::kExpectFailure, "[ShapeInferenceError] Invalid value for attribute axis");
+}
+
+// NaN is ordered above every other value and equal to other NaNs, so it must not absorb the values around it.
+template <typename T>
+static void RunFlattenNaNTests(int opset_version) {
+  const T nan = std::numeric_limits<T>::quiet_NaN();
+  const T one = static_cast<T>(1.f);
+  const T two = static_cast<T>(2.f);
+  const T three = static_cast<T>(3.f);
+
+  RunUniqueTest<T>({6}, {two, nan, one, nan, three, one}, nullptr, /*sorted*/ true,
+                   {4}, {one, two, three, nan}, {4}, {2, 0, 4, 1},
+                   {6}, {1, 3, 0, 3, 2, 0}, {4}, {2, 1, 1, 2}, opset_version);
+  RunUniqueTest<T>({6}, {two, nan, one, nan, three, one}, nullptr, /*sorted*/ false,
+                   {4}, {two, nan, one, three}, {4}, {0, 1, 2, 4},
+                   {6}, {0, 1, 2, 1, 3, 2}, {4}, {1, 2, 2, 1}, opset_version);
+  // NaN first, so that it is the first entry every other value is compared with
+  RunUniqueTest<T>({4}, {nan, one, two, three}, nullptr, /*sorted*/ true,
+                   {4}, {one, two, three, nan}, {4}, {1, 2, 3, 0},
+                   {4}, {3, 0, 1, 2}, {4}, {1, 1, 1, 1}, opset_version);
+}
+
+TEST(Unique, Flatten_NaN) {
+  RunFlattenNaNTests<float>(11);
+  RunFlattenNaNTests<double>(11);
+  RunFlattenNaNTests<BFloat16>(28);
+}
+
+TEST(Unique, Axis0_NaN) {
+  constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+  constexpr int64_t axis = 0;
+  RunUniqueTest<float>({4, 2}, {nan, 1.f, 1.f, nan, 1.f, 2.f, 1.f, nan}, &axis, /*sorted*/ true,
+                       {3, 2}, {1.f, 2.f, 1.f, nan, nan, 1.f}, {3}, {2, 1, 0},
+                       {4}, {2, 1, 0, 1}, {3}, {1, 2, 1});
 }
 
 // check empty input is gracefully handled
