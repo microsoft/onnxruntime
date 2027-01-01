@@ -9,6 +9,8 @@
 #include "core/common/inlined_containers.h"
 #include "core/common/safeint.h"
 #include "core/mlas/inc/mlas.h"
+#include "core/platform/env.h"
+#include "core/platform/env_var_utils.h"
 #include "core/platform/threadpool.h"
 #include "core/util/math.h"
 #include "core/util/math_cpuonly.h"
@@ -231,6 +233,8 @@ Attention<T>::Attention(const OpKernelInfo& info) : AttentionBase<T>(info) {
   softcap_ = info.GetAttrOrDefault<float>("softcap", 0.0f);
   softmax_precision_ = static_cast<int>(info.GetAttrOrDefault<int64_t>("softmax_precision", 0));
   ORT_ENFORCE(scale_ > 0 || std::isnan(scale_), "scale must be greater than 0 if specified");
+  l2_cache_size_ = Env::Default().GetL2CacheSize();
+  disable_flash_ = ParseEnvironmentVariableWithDefault<bool>("ORT_DISABLE_FLASH_ATTENTION", false);
 }
 
 template <typename T>
@@ -279,6 +283,54 @@ Status Attention<T>::Compute(OpKernelContext* context) const {
   Tensor* output_qk = parameters.qk_matmul_output_mode == QKMatMulOutputMode::kNone
                           ? nullptr
                           : context->Output(3, output_qk_shape);
+
+  if constexpr (std::is_same_v<T, float>) {
+    // Fused path: 3D (BSNH-packed) inputs without KV cache. The mask, if any, must be a float
+    // [q_sequence_length, total_sequence_length] matrix shared by every batch and head.
+    const bool mask_ok = attn_mask == nullptr ||
+                         (attn_mask->IsDataType<float>() &&
+                          attn_mask->Shape().NumDimensions() >= 2 &&
+                          attn_mask->Shape().Size() ==
+                              static_cast<int64_t>(parameters.q_sequence_length) * parameters.total_sequence_length &&
+                          attn_mask->Shape()[attn_mask->Shape().NumDimensions() - 1] == parameters.total_sequence_length);
+    if (!disable_flash_ && l2_cache_size_ > 0 && mask_ok && parameters.transpose_output && !parameters.is_causal &&
+        parameters.softcap == 0.0f && past_key == nullptr && past_value == nullptr && present_key == nullptr &&
+        present_value == nullptr && output_qk == nullptr && nonpad_kv_seqlen == nullptr &&
+        parameters.q_num_heads == parameters.kv_num_heads &&
+        parameters.total_sequence_length == parameters.kv_sequence_length) {
+      MlasFlashAttentionThreadedArgs args;
+      args.batch_size = parameters.batch_size;
+      args.num_heads = parameters.q_num_heads;
+      args.q_sequence_length = parameters.q_sequence_length;
+      args.kv_sequence_length = parameters.kv_sequence_length;
+      args.qk_head_size = parameters.head_size;
+      args.v_head_size = parameters.v_head_size;
+      args.scale = parameters.scale;
+      // Block sizes as in MultiHeadAttention: Q, K, V, QK and output tiles fit in 3/4 of L2.
+      args.kv_block_size = std::max(l2_cache_size_ / (static_cast<int>(sizeof(float)) * 4 * (args.qk_head_size + args.v_head_size)), 1);
+      args.q_block_size = std::min({args.kv_block_size, args.qk_head_size + args.v_head_size, args.q_sequence_length});
+      args.kv_block_size = std::min(args.kv_block_size, args.kv_sequence_length);
+      auto* tp = context->GetOperatorThreadPool();
+      args.thread_count = concurrency::ThreadPool::DegreeOfParallelism(tp);
+      args.buffer_size_per_thread = (static_cast<size_t>(args.q_block_size) * 2 +
+                                     static_cast<size_t>(args.q_block_size) * static_cast<size_t>(args.kv_block_size) +
+                                     static_cast<size_t>(args.q_block_size) * static_cast<size_t>(args.v_head_size)) *
+                                    sizeof(float);
+      AllocatorPtr allocator;
+      ORT_RETURN_IF_ERROR(context->GetTempSpaceAllocator(&allocator));
+      auto buffer = IAllocator::MakeUniquePtr<float>(allocator, args.buffer_size_per_thread * args.thread_count / sizeof(float));
+      args.buffer = buffer.get();
+      args.query = Q->Data<float>();
+      args.key = K->Data<float>();
+      args.value = V->Data<float>();
+      args.output = Y->MutableData<float>();
+      args.qkv_packed_bsnh = true;
+      args.mask = attn_mask == nullptr ? nullptr : attn_mask->Data<float>();
+      MlasFlashAttention(&args, tp);
+      return Status::OK();
+    }
+  }
+
   return this->ApplyAttention(context,
                               Q->Data<T>(),   // Q
                               K->Data<T>(),   // K
