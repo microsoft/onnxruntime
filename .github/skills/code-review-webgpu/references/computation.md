@@ -50,9 +50,13 @@ Read changed functions in full, including their base versions, then trace:
 - Validate every size/index-producing attribute or host input for range, sign,
   rank, and divisibility, including empty/rank-0 shapes. Return `Status` through
   `ORT_RETURN_IF`/`ORT_RETURN_IF_NOT` in `ComputeInternal`; do not throw.
-- Audit shape/dimension/pad/axis/offset/attribute/size casts reaching uniforms:
-  `static_cast<int32_t>`, `static_cast<uint32_t>`, `gsl::narrow_cast`, and C-style
-  casts need range checks or `onnxruntime::narrow`.
+- Before narrowing model-derived dimensions, pads, axes, offsets or other
+  attributes for shader uniforms, explicitly check the destination type's
+  range in the source type. Return a clear `Status` with `ORT_RETURN_IF_NOT`
+  before casting, as in [Pad](../../../../onnxruntime/core/providers/webgpu/tensor/pad.cc).
+  A failed `onnxruntime::narrow` throws when exceptions are enabled and calls
+  `std::terminate` under `ORT_NO_EXCEPTIONS`. Test values at and just beyond
+  the limits.
 - Use overflow-safe element/byte arithmetic (`SafeInt` for bytes). A count of
   2^32 already exceeds `u32`. Reject unrepresentable values with a clear `Status`
   or prove segmented access without narrowing the total. Check intermediate
@@ -109,8 +113,8 @@ precision at six decimals; encode exactly).
 Use `WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES` / `AddUniformVariables` for per-run
 sizes, strides, offsets, and scalar attributes. Embedding them in WGSL creates
 per-value pipelines. Redundant keys need measurable compile-churn evidence.
-Use [shader dumps/key validation](validation.md#shader-generation-and-cache-keys)
-with differing specializations, not an unexercised dump.
+Check [cache reuse and generated WGSL](validation.md#shader-generation-and-cache-keys)
+with both specializations exercised.
 
 ## Dispatch and WGSL
 
@@ -135,12 +139,19 @@ with differing specializations, not an unexercised dump.
   `maxStorageBuffersPerShaderStage`. Count all entries including uniforms against
   `maxBindingsPerBindGroup`. For dynamic shapes, check limits at runtime and
   preserve a working fallback when fusion or tiling would exceed them.
-- Tensor storage access at kernel/template call sites uses **only**
-  `ShaderVariableHelper` APIs: `Get`, `GetByOffset`, `GetByIndices`, `Set`,
-  `SetByOffset`, `SetByIndices`, even for small tensors. No direct storage-name
-  indexing. Helpers preserve segmentation above `maxStorageBufferBindingSize`,
-  view offsets, and storage/value conversion; extend the API when necessary.
-  Helper-internal indexing and workgroup/private arrays are exempt.
+- Use only `ShaderVariableHelper` for tensor storage in kernels and templates,
+  even for small tensors. Extend the API instead of indexing storage directly.
+  Helper internals and workgroup/private arrays are exempt.
+- For scalar/vector access, `Get`, `GetByOffset`, `GetByIndices`, `Set`,
+  `SetByOffset` and `SetByIndices` handle segmented storage, view offsets
+  and storage/value conversion.
+- For pointer access, require a single storage segment and a 32-bit-aligned
+  view before selecting the fast path. `AtomicPointer` requires an atomic output
+  binding and takes offsets in 32-bit words. `SubgroupMatrixLoad` and
+  `SubgroupMatrixStore` take offsets in storage
+  elements (f16/f32 scalars or packed u32 words for int8). Check stride, layout
+  and tile bounds. Verify a fallback for supported shapes with segmented storage
+  or misaligned views.
 - Do not bind overlapping byte ranges of the same buffer when either binding is
   writable. Resolve dynamic offsets and whole-buffer sizes. Disjoint segmented
   bindings are allowed.
@@ -203,9 +214,9 @@ with differing specializations, not an unexercised dump.
 - Respect per-group channels/output layout: packed u32 input does not imply vec4
   output. Audit scalar/vec2/vec4 tails, odd N/K, rank layouts, bit widths, scales,
   zero points, and physical row strides in generic and hardware fallbacks.
-- Trace views through `GetByOffset`/`SetByOffset`/`GetByIndices`, owner bindings,
-  offsets, and segments. Pointer/subgroup-matrix/atomic paths can bypass offsets;
-  check byte/element units, alignment, writable aliases, and lifetime.
+- Trace views through owner bindings, offsets and segments. Check
+  [accessor requirements](#addressing-and-resource-access), writable aliases
+  and lifetime. Ensure each backing-buffer offset is applied exactly once.
 - Prove initializer/dynamic/disabled-prepack paths via counts or equivalent
   evidence. Use distinguishable data across partial tiles, group boundaries,
   and every new row/column wave. Separate initialization from steady inference.

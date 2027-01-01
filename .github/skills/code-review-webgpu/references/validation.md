@@ -61,20 +61,21 @@ and scalar paths, supported ranks, broadcasts, empty tensors and indexing limits
 
 ## Shader generation and cache keys
 
-For code generation or key changes, inspect [CI](../../../../.github/workflows/webgpu_shader_validation.yml)
-or author evidence for the reviewed revision. Check which variants actually ran.
+For code generation or key changes, inspect the
+[Windows WebGPU check-in tests](../../../../.github/workflows/windows_webgpu.yml)
+or author evidence for the reviewed revision. Verify which variants actually ran.
 
-- **Cache reuse.** Look for [`ORT_WEBGPU_EP_VALIDATE_SHADER_CACHE=1`](../../../../docs/debugging/webgpu_shader_cache.md)
-  before the first session and both variants in one `ProgramManager` lifetime.
+- **Cache reuse.** Verify that the vcpkg lane sets `ORT_WEBGPU_EP_VALIDATE_SHADER_CACHE=1`
+  before the first session. Check that both variants ran in one `ProgramManager` lifetime.
   This compares regenerated WGSL, pipeline overrides, bindings and host uniform
   layouts on pending and completed hits. It is independent of `validationMode`.
   Replay alone does not regenerate shaders. Check numerical results separately.
-- **Separate builds.** A fresh `ORT_WEBGPU_EP_SHADER_DUMP_FILE` from affected
-  provider tests goes to `node .github/actions/webgpu-validate-shader-key/validate-shader-key.js`
-  on stdin from the repository root. Verify exit status and nonempty records.
-  It compares WGSL for the same configuration and key across builds, including
-  independent contexts. It misses cache hits and override-only or layout-only
-  differences. A clean dump cannot rule out a collision.
+- **Separate builds.** For source comparisons across contexts, inspect
+  [verbose WGSL logs](../../../../docs/debugging/webgpu_shader_cache.md).
+  For native tests, look for stderr from fresh processes with
+  `ORT_UNIT_TEST_MAIN_LOG_LEVEL=0`. Compare `WebGPU Shader code` records for
+  the same device configuration and key. Only builds emit these records.
+  Matching WGSL cannot rule out override or layout differences on cache hits.
 
 For WebGPU errors, evidence should use `validationMode`
 (`ep.webgpuexecutionprovider.validationMode`) set to `full`; inspect effective
