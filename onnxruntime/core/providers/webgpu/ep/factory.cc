@@ -10,7 +10,9 @@
 #include "core/graph/constants.h"
 
 #include <algorithm>
+#include <charconv>
 #include <functional>
+#include <string_view>
 #include <vector>
 
 #include "core/framework/execution_provider.h"
@@ -210,7 +212,27 @@ OrtStatus* ORT_API_CALL Factory::CreateEpImpl(
         "a compile-only session (session.compile_only=1). Select a real GPU device to run inference.");
   }
 
-  auto webgpu_ep_factory = WebGpuProviderFactoryCreator::Create(config_options);
+  std::optional<uint64_t> adapter_luid;
+#if defined(_WIN32) && defined(DAWN_ENABLE_D3D12)
+  // Windows discovery exposes the physical adapter LUID as an unsigned decimal string.
+  // A WebGPU deviceId instead identifies a logical context and cannot select the adapter.
+  if (!compile_only && Api().ort.HardwareDevice_Type(devices[0]) == OrtHardwareDeviceType_GPU &&
+      config_options.GetConfigOrDefault(options::kDawnBackendType, options::kDawnBackendType_D3D12) ==
+          options::kDawnBackendType_D3D12) {
+    const char* value = device_metadata ? Api().ort.GetKeyValue(device_metadata, "LUID") : nullptr;
+    if (!value) {
+      return Api().ort.CreateStatus(ORT_INVALID_ARGUMENT, "The selected WebGPU D3D12 device has no adapter LUID.");
+    }
+    const std::string_view text{value};
+    uint64_t luid{};
+    const auto result = std::from_chars(text.data(), text.data() + text.size(), luid);
+    if (result.ec != std::errc{} || result.ptr != text.data() + text.size()) {
+      return Api().ort.CreateStatus(ORT_INVALID_ARGUMENT, "Invalid adapter LUID on the selected WebGPU D3D12 device.");
+    }
+    adapter_luid = luid;
+  }
+#endif
+  auto webgpu_ep_factory = WebGpuProviderFactoryCreator::Create(config_options, adapter_luid);
   auto webgpu_ep = webgpu_ep_factory->CreateProvider(*session_options, *logger);
   static_cast<WebGpuExecutionProvider*>(webgpu_ep.get())->SetEpLogger(logger);
   auto factory = static_cast<Factory*>(this_ptr);

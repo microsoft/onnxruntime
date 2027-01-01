@@ -12,6 +12,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -25,6 +26,7 @@
 #include "core/platform/env.h"
 #include "core/platform/env_var_utils.h"
 #include "core/providers/webgpu/webgpu_provider_factory.h"
+#include "core/session/abi_devices.h"
 #include "core/session/inference_session.h"
 #include "core/session/onnxruntime_cxx_api.h"
 #include "core/session/onnxruntime_ep_device_ep_metadata_keys.h"
@@ -715,6 +717,87 @@ class WebGpuSessionAllocatorDeathTest : public WebGpuPluginSharedAllocatorTest {
     WebGpuPluginSharedAllocatorTest::SetUp();
   }
 };
+
+#if defined(_WIN32) && defined(DAWN_ENABLE_D3D12) && !defined(BUILD_DAWN_SHARED_LIBRARY)
+// Run in a fresh process so that neither a previous Session nor an Env allocation has selected a device.
+static int CheckV2Adapter(Ort::Env& env, const std::vector<Ort::ConstEpDevice>& devices, size_t selected) {
+  auto procs = dawn::native::GetProcs();
+  procs.deviceCreateBuffer = CapturePublicAllocationDevice;
+  dawnProcSetProcs(&procs);
+  auto create_session = [&](const Ort::ConstEpDevice& device) {
+    Ort::SessionOptions options;
+    options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
+    options.AppendExecutionProvider_V2(
+        env, {device}, {{"dawnProcTable", std::to_string(reinterpret_cast<uintptr_t>(&procs))}});
+    return Ort::Session(env, ORT_TSTR("testdata/mul_1.onnx"), options);
+  };
+
+  const auto& device = devices[selected];
+  auto session = create_session(device);
+  auto second_session = create_session(device);
+  const auto memory = device.GetMemoryInfo(OrtDeviceMemoryType_DEFAULT);
+  Ort::Allocator allocator(session, memory);
+  ORT_ENFORCE(allocator.GetInfo() == memory);
+  auto allocation = allocator.GetAllocation(256);
+  ORT_ENFORCE(public_allocation_device != nullptr);
+  wgpu::AdapterPropertiesD3D d3d;
+  wgpu::AdapterInfo info;
+  info.nextInChain = &d3d;
+  ORT_ENFORCE(wgpu::Device{public_allocation_device}.GetAdapterInfo(&info) == wgpu::Status::Success);
+  const auto actual = (static_cast<uint64_t>(d3d.adapterLUIDHighPart) << 32) | d3d.adapterLUIDLowPart;
+  const auto requested = device.Device().Metadata().GetKeyValuePairs().at("LUID");
+  ORT_ENFORCE(std::to_string(actual) == requested, "Expected LUID ", requested, ", got ", actual);
+
+  auto expect_conflict = [&](const Ort::ConstEpDevice& other) {
+    try {
+      create_session(other);
+      ORT_THROW("Unexpected success on a conflicting adapter.");
+    } catch (const Ort::Exception& ex) {
+      ORT_ENFORCE(std::string_view{ex.what()}.find("LUID") != std::string_view::npos, ex.what());
+    }
+  };
+  for (const auto& other : devices) {
+    if (other.Device().Metadata().GetKeyValuePairs().at("LUID") != requested) expect_conflict(other);
+  }
+
+  // Exercise the failure paths on single-GPU machines too. Keep the PCI IDs unchanged.
+  OrtEpDevice candidate = *static_cast<const OrtEpDevice*>(device);
+  OrtHardwareDevice hardware = *candidate.device;
+  candidate.device = &hardware;
+  hardware.metadata = {};
+  expect_conflict(Ort::ConstEpDevice{&candidate});
+  for (const auto& value : {std::string{"1x"}, std::string{"18446744073709551616"}, std::to_string(actual ^ 1)}) {
+    hardware.metadata.Add("LUID", value.c_str());
+    expect_conflict(Ort::ConstEpDevice{&candidate});
+  }
+
+  // Rejecting a conflicting selection must not replace or invalidate the first live context.
+  const std::array<int64_t, 2> shape{3, 2};
+  std::array<float, 6> data{1, 2, 3, 4, 5, 6};
+  const auto cpu = Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
+  auto input = Ort::Value::CreateTensor<float>(cpu, data.data(), data.size(), shape.data(), shape.size());
+  const char* inputs[] = {"X"};
+  const char* outputs[] = {"Y"};
+  auto result = session.Run(Ort::RunOptions{nullptr}, inputs, &input, 1, outputs, 1);
+  const auto* values = result.front().GetTensorData<float>();
+  for (size_t i = 0; i < data.size(); ++i) {
+    ORT_ENFORCE(values[i] == data[i] * data[i]);
+  }
+  std::fprintf(stderr, "Verified WebGPU allocation on LUID %s\n", requested.c_str());
+  return 0;
+}
+
+TEST_F(WebGpuSessionAllocatorDeathTest, V2BindsTheSelectedD3D12Adapter) {
+  const auto devices = EpDevices();
+  if (devices.front().Device().Type() != OrtHardwareDeviceType_GPU) {
+    GTEST_SKIP() << "No hardware WebGPU device.";
+  }
+  for (size_t i = 0; i < devices.size(); ++i) {
+    ASSERT_EXIT(std::_Exit(CheckV2Adapter(Env(), devices, i)), ::testing::ExitedWithCode(0),
+                "Verified WebGPU allocation on LUID");
+  }
+}
+#endif
 
 TEST_F(WebGpuSessionAllocatorDeathTest, PublicApiReportsFactoryStreamsUnsupported) {
   ASSERT_EXIT(
