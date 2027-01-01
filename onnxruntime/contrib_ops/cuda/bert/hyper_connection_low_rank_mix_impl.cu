@@ -3308,33 +3308,6 @@ bool UseSplitHc8(const cudaDeviceProp& device_prop, const HyperConnectionLowRank
   return device_prop.major == 8 && !config.hc8_noncluster && IsSplitHc8Shape(config);
 }
 
-bool CanUseHyperConnectionLowRankMixSplitHc8(
-    const cudaDeviceProp& device_prop, const HyperConnectionLowRankMixConfig& config,
-    const HyperConnectionLowRankMixTensors<__nv_bfloat16>& tensors) {
-  if (!UseSplitHc8(device_prop, config) || config.require_hc8_cluster || tensors.down_q8 == nullptr ||
-      tensors.down_scale_f16 == nullptr ||
-      tensors.up_q8 == nullptr || tensors.up_scale_f16 == nullptr || tensors.pre_output == nullptr ||
-      (reinterpret_cast<uintptr_t>(tensors.pre_output) & 3u) != 0 ||
-      (reinterpret_cast<uintptr_t>(tensors.streams) & 15u) != 0 ||
-      (reinterpret_cast<uintptr_t>(tensors.norm_scale) & 15u) != 0 ||
-      (reinterpret_cast<uintptr_t>(tensors.inject_weight) & 15u) != 0 ||
-      (reinterpret_cast<uintptr_t>(tensors.down_scale_f16) & 15u) != 0 ||
-      (reinterpret_cast<uintptr_t>(tensors.up_scale_f16) & 15u) != 0 ||
-      (tensors.prev_block_output != nullptr &&
-       ((reinterpret_cast<uintptr_t>(tensors.prev_block_output) & 15u) != 0 ||
-        (tensors.streams_out != nullptr && (reinterpret_cast<uintptr_t>(tensors.streams_out) & 15u) != 0)))) {
-    return false;
-  }
-
-  cudaFuncAttributes tc8_attr{};
-  const cudaError_t status = cudaFuncGetAttributes(&tc8_attr, HcDownTc8Hc8Kernel<true, 2048, 256>);
-  if (status != cudaSuccess) {
-    static_cast<void>(cudaGetLastError());
-    return false;
-  }
-  return tc8_attr.ptxVersion >= 80;
-}
-
 template <int kHidden, int kRank>
 Status LaunchFusedSplitHc8(cudaStream_t stream, const HyperConnectionLowRankMixTensors<__nv_bfloat16>& tensors,
                            float* scratch, const DownParams& down, const UpParams& up) {
@@ -3970,6 +3943,32 @@ Status LaunchFusedHc8Tc8(bool use_pdl, cudaStream_t stream,
 }
 
 }  // namespace
+
+bool CanUseHyperConnectionLowRankMixSplitHc8(
+    const cudaDeviceProp& device_prop, const HyperConnectionLowRankMixConfig& config,
+    const HyperConnectionLowRankMixTensors<__nv_bfloat16>& tensors) {
+  if (!UseSplitHc8(device_prop, config) || config.require_hc8_cluster || tensors.down_q8 == nullptr ||
+      tensors.down_scale_f16 == nullptr || tensors.up_q8 == nullptr || tensors.up_scale_f16 == nullptr ||
+      tensors.pre_output == nullptr || (reinterpret_cast<uintptr_t>(tensors.pre_output) & 3u) != 0 ||
+      (reinterpret_cast<uintptr_t>(tensors.streams) & 15u) != 0 ||
+      (reinterpret_cast<uintptr_t>(tensors.norm_scale) & 15u) != 0 ||
+      (reinterpret_cast<uintptr_t>(tensors.inject_weight) & 15u) != 0 ||
+      (reinterpret_cast<uintptr_t>(tensors.down_scale_f16) & 15u) != 0 ||
+      (reinterpret_cast<uintptr_t>(tensors.up_scale_f16) & 15u) != 0 ||
+      (tensors.prev_block_output != nullptr &&
+       ((reinterpret_cast<uintptr_t>(tensors.prev_block_output) & 15u) != 0 ||
+        (tensors.streams_out != nullptr && (reinterpret_cast<uintptr_t>(tensors.streams_out) & 15u) != 0)))) {
+    return false;
+  }
+
+  cudaFuncAttributes tc8_attr{};
+  const cudaError_t status = cudaFuncGetAttributes(&tc8_attr, HcDownTc8Hc8Kernel<true, 2048, 256>);
+  if (status != cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    return false;
+  }
+  return tc8_attr.ptxVersion >= 80;
+}
 
 template <typename T>
 bool CanUseFusedHyperConnectionLowRankMix(const cudaDeviceProp& device_prop,
