@@ -1768,11 +1768,10 @@ This version of the operator has been available since version 1 of the 'com.micr
 ### <a name="com.microsoft.DraftCandidateScores"></a><a name="com.microsoft.draftcandidatescores">**com.microsoft.DraftCandidateScores**</a>
 
   The draft candidates of a DFlash2 drafter and the scores of all pairs of consecutive ones. Every batch has D drafts, one
-  row of logits and of hidden each. K is top_k, R the rank of the codebooks. K must be 16 or 32, V must be at most
-  1,048,576, and batch * D must be at most 65,535. A codebook ID in [-N, N) selects a row (negative IDs count from the
-  end); any other ID contributes a zero codebook vector. Candidate IDs outside the int32 range are represented by -1. K must be 16 or 32, V must be at most
-  1,048,576, and batch * D must be at most 65,535. A codebook ID in [-N, N) selects a row (negative IDs count from the
-  end); any other ID contributes a zero codebook vector. Candidate IDs outside the int32 range are represented by -1.
+  row of logits and of hidden each. K is top_k, R the rank of the codebooks. CUDA requires SM80+, R a multiple of 16 up to
+  1024, K equal to 16 or 32, V in [K, 1,048,576], and batch * D at most 65,535. A codebook ID in [-N, N) selects a row
+  (negative IDs count from the end); any other ID contributes a zero codebook vector. Candidate IDs outside the int32
+  range are represented by -1.
   
     values, rows            = TopK(logits, K), largest first, the lower index first among equal values
     candidate_ids[b, d, k]  = token_ids[rows[b, d, k]]                                          (rows without token_ids)
@@ -1789,7 +1788,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 
 <dl>
 <dt><tt>top_k</tt> : int (required)</dt>
-<dd>Candidates per draft, K.</dd>
+<dd>Candidates per draft, K. Must be 16 or 32.</dd>
 </dl>
 
 #### Inputs (7 - 8)
@@ -1798,7 +1797,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>logits</tt> : T</dt>
 <dd>Shape (batch * D, V).</dd>
 <dt><tt>hidden</tt> : T</dt>
-<dd>Projected hidden states of the drafts, shape (batch * D, R).</dd>
+<dd>Projected hidden states of the drafts, shape (batch * D, R); R is a multiple of 16 up to 1024.</dd>
 <dt><tt>input_ids</tt> : tensor(int64)</dt>
 <dd>The tokens of the draft blocks, (batch * block_length) values.</dd>
 <dt><tt>predecessors</tt> : T</dt>
@@ -1810,7 +1809,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>pair_scale</tt> : tensor(float)</dt>
 <dd>D values.</dd>
 <dt><tt>token_ids</tt> (optional) : tensor(int64)</dt>
-<dd>The token of every column of logits, V values. Absent when they are the columns.</dd>
+<dd>The token of every column of logits, V values. Out-of-range codebook IDs use zero rows.</dd>
 </dl>
 
 #### Outputs

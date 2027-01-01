@@ -998,9 +998,10 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
     OpSchema()
         .SetDoc(R"DOC(
 The draft candidates of a DFlash2 drafter and the scores of all pairs of consecutive ones. Every batch has D drafts, one
-row of logits and of hidden each. K is top_k, R the rank of the codebooks. K must be 16 or 32, V must be at most
-1,048,576, and batch * D must be at most 65,535. A codebook ID in [-N, N) selects a row (negative IDs count from the
-end); any other ID contributes a zero codebook vector. Candidate IDs outside the int32 range are represented by -1.
+row of logits and of hidden each. K is top_k, R the rank of the codebooks. CUDA requires SM80+, R a multiple of 16 up to
+1024, K equal to 16 or 32, V in [K, 1,048,576], and batch * D at most 65,535. A codebook ID in [-N, N) selects a row
+(negative IDs count from the end); any other ID contributes a zero codebook vector. Candidate IDs outside the int32
+range are represented by -1.
 
   values, rows            = TopK(logits, K), largest first, the lower index first among equal values
   candidate_ids[b, d, k]  = token_ids[rows[b, d, k]]                                          (rows without token_ids)
@@ -1011,13 +1012,15 @@ end); any other ID contributes a zero codebook vector. Candidate IDs outside the
 )DOC")
         .Attr("top_k", "Candidates per draft, K. Must be 16 or 32.", AttributeProto::INT)
         .Input(0, "logits", "Shape (batch * D, V).", "T")
-        .Input(1, "hidden", "Projected hidden states of the drafts, shape (batch * D, R).", "T")
+        .Input(1, "hidden",
+               "Projected hidden states of the drafts, shape (batch * D, R); R is a multiple of 16 up to 1024.", "T")
         .Input(2, "input_ids", "The tokens of the draft blocks, (batch * block_length) values.", "tensor(int64)")
         .Input(3, "predecessors", "Codebook of the first token of a pair, shape (N, R).", "T")
         .Input(4, "successors", "Codebook of the second token of a pair, shape (N, R).", "T")
         .Input(5, "unary_scale", "D values.", "tensor(float)")
         .Input(6, "pair_scale", "D values.", "tensor(float)")
-        .Input(7, "token_ids", "The token of every column of logits, V values. Absent when they are the columns.",
+        .Input(7, "token_ids",
+               "The token of every column of logits, V values. Out-of-range codebook IDs use zero rows.",
                "tensor(int64)", OpSchema::Optional)
         .Output(0, "candidate_ids", "Shape (batch, D, K).", "tensor(int32)")
         .Output(1, "scores", "Shape (batch, D, K, K).", "tensor(float)")

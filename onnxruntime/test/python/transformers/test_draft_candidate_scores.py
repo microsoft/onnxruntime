@@ -45,7 +45,7 @@ def _reference(feeds, top_k, elem_type):
     return output_ids, pairs * pair_scale + values * unary_scale
 
 
-def _run(feeds, top_k, elem_type):
+def _run(feeds, top_k, elem_type, enable_cuda_graph=False, replay_count=1):
     names = ["logits", "hidden", "input_ids", "predecessors", "successors", "unary_scale", "pair_scale", "token_ids"]
     if "token_ids" not in feeds:
         names.pop()
@@ -80,8 +80,16 @@ def _run(feeds, top_k, elem_type):
         graph, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]
     )
     model.ir_version = 10
-    session = onnxruntime.InferenceSession(model.SerializeToString(), providers=["CUDAExecutionProvider"])
-    return session.run(None, run_feeds)
+    provider = (
+        ("CUDAExecutionProvider", {"enable_cuda_graph": "1", "min_num_runs_before_cuda_graph_capture": "2"})
+        if enable_cuda_graph
+        else "CUDAExecutionProvider"
+    )
+    session = onnxruntime.InferenceSession(model.SerializeToString(), providers=[provider])
+    results = None
+    for _ in range(replay_count):
+        results = session.run(None, run_feeds)
+    return results
 
 
 @unittest.skipUnless(_has_cuda() and _cuda_sm() >= 80, "DraftCandidateScores requires an SM80+ CUDA device")
@@ -123,9 +131,10 @@ class TestDraftCandidateScores(unittest.TestCase):
 
     def test_threshold_overflow_keeps_stable_topk_order(self):
         rng = np.random.default_rng(1)
-        batch, drafts, vocab, codes, rank, top_k = 1, 1, 4096, 64, 16, 32
+        batch, drafts, vocab, codes, rank, top_k = 1, 1, 8192, 8192, 16, 32
         logits = np.zeros((batch * drafts, vocab), np.float16)
         logits[:, :512] = 1
+        logits[:, 512:] = -1
         feeds = {
             "logits": logits,
             "hidden": _round(rng.standard_normal((batch * drafts, rank)).astype(np.float32), TensorProto.FLOAT16),
@@ -134,6 +143,7 @@ class TestDraftCandidateScores(unittest.TestCase):
             "successors": _round(rng.standard_normal((codes, rank)).astype(np.float32), TensorProto.FLOAT16),
             "unary_scale": np.ones((1, drafts, 1, 1), np.float32),
             "pair_scale": np.ones((1, drafts, 1, 1), np.float32),
+            "token_ids": rng.permutation(codes).astype(np.int64),
         }
         got_ids, got_scores = _run(feeds, top_k, TensorProto.FLOAT16)
         want_ids, want_scores = _reference(feeds, top_k, TensorProto.FLOAT16)
@@ -159,6 +169,37 @@ class TestDraftCandidateScores(unittest.TestCase):
             "token_ids": token_ids,
         }
         got_ids, got_scores = _run(feeds, top_k, TensorProto.FLOAT16)
+        want_ids, want_scores = _reference(feeds, top_k, TensorProto.FLOAT16)
+        np.testing.assert_array_equal(got_ids, want_ids)
+        np.testing.assert_allclose(got_scores, want_scores, rtol=0, atol=2**-10 * np.abs(want_scores).max())
+
+    def test_rejects_rows_exceeding_cuda_grid_limit(self):
+        rows, vocab, codes, rank = 65536, 16, 16, 16
+        feeds = {
+            "logits": np.zeros((rows, vocab), np.float16),
+            "hidden": np.zeros((rows, rank), np.float16),
+            "input_ids": np.zeros((rows * 2,), np.int64),
+            "predecessors": np.zeros((codes, rank), np.float16),
+            "successors": np.zeros((codes, rank), np.float16),
+            "unary_scale": np.ones((1, 1, 1, 1), np.float32),
+            "pair_scale": np.ones((1, 1, 1, 1), np.float32),
+        }
+        with self.assertRaises(Exception):
+            _run(feeds, 16, TensorProto.FLOAT16)
+
+    def test_producer_chain_cuda_graph_replay(self):
+        rng = np.random.default_rng(3)
+        batch, drafts, vocab, codes, rank, top_k = 1, 2, 8192, 64, 16, 32
+        feeds = {
+            "logits": _round(rng.standard_normal((batch * drafts, vocab)).astype(np.float32), TensorProto.FLOAT16),
+            "hidden": _round(rng.standard_normal((batch * drafts, rank)).astype(np.float32), TensorProto.FLOAT16),
+            "input_ids": np.array([0, 1, 2], np.int64),
+            "predecessors": _round(rng.standard_normal((codes, rank)).astype(np.float32), TensorProto.FLOAT16),
+            "successors": _round(rng.standard_normal((codes, rank)).astype(np.float32), TensorProto.FLOAT16),
+            "unary_scale": np.ones((1, drafts, 1, 1), np.float32),
+            "pair_scale": np.ones((1, drafts, 1, 1), np.float32),
+        }
+        got_ids, got_scores = _run(feeds, top_k, TensorProto.FLOAT16, enable_cuda_graph=True, replay_count=4)
         want_ids, want_scores = _reference(feeds, top_k, TensorProto.FLOAT16)
         np.testing.assert_array_equal(got_ids, want_ids)
         np.testing.assert_allclose(got_scores, want_scores, rtol=0, atol=2**-10 * np.abs(want_scores).max())
