@@ -8,7 +8,6 @@
 #include <memory>
 #include <random>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -314,6 +313,22 @@ static void TestSTFTInvalidFrameStep(int64_t frame_step) {
   test.Config(OpTester::ExpectResult::kExpectFailure, "frame_step must be greater than zero");
   test.ConfigExcludeEps({kDmlExecutionProvider});
   test.RunWithConfig();
+}
+
+static void TestSTFTInvalidShape(const vector<int64_t>& signal_shape, int64_t frame_length, const char* error) {
+  OpTester test("STFT", kMinOpsetVersion);
+  test.AddShapeToTensorData(false);
+  test.AddInput<float>("signal", signal_shape, vector<float>(static_cast<size_t>(TensorShape(signal_shape).Size())));
+  test.AddInput<int64_t>("frame_step", {}, {2});
+  test.AddOptionalInputEdge<float>();
+  test.AddInput<int64_t>("frame_length", {}, {frame_length});
+  test.AddOutput<float>("output", {0}, {});
+  test.ConfigEp(DefaultCpuExecutionProvider()).Config(OpTester::ExpectResult::kExpectFailure, error).RunWithConfig();
+}
+
+TEST(SignalOpsTest, STFTInvalidShape) {
+  TestSTFTInvalidShape({8}, 4, "signal must have the shape");
+  TestSTFTInvalidShape({1, 8, 1}, 0, "The frame length must be greater than zero");
 }
 
 TEST(SignalOpsTest, STFTFrameStepMustBePositive) {
@@ -715,16 +730,10 @@ TEST(SignalOpsTest, DFT17_Float16_radix2) { TestRadix2DFTFloat16(kMinOpsetVersio
 TEST(SignalOpsTest, DFT20_Float16_radix2) { TestRadix2DFTFloat16(kOpsetVersion20); }
 
 // dft_length can imply a different half-spectrum bin count (floor(dft_length/2) + 1) than the
-// IRFFT input provides; missing bins are treated as zero and extra bins are ignored. The CPU
-// kernel implements these semantics on its Bluestein path but not yet on its radix-2 path, so
-// radix-2 length cases exclude the CPU EP until that is fixed.
+// IRFFT input provides; missing bins are treated as zero and extra bins are ignored.
 static void TestIRFFTSpectrumLengthMismatchFloat(const vector<float>& input, int64_t input_bins,
                                                  int64_t dft_length, const vector<float>& expected_output,
-                                                 int since_version, bool exclude_cpu) {
-  if (exclude_cpu && nullptr == DefaultWebGpuExecutionProvider().get()) {
-    GTEST_SKIP() << "Test requires the WebGPU execution provider when the CPU radix-2 path is excluded.";
-  }
-
+                                                 int since_version) {
   OpTester test("DFT", since_version);
 
   test.AddInput<float>("input", {1, input_bins, 2}, input);
@@ -736,11 +745,7 @@ static void TestIRFFTSpectrumLengthMismatchFloat(const vector<float>& input, int
   test.AddAttribute<int64_t>("inverse", static_cast<int64_t>(true));
   test.AddOutput<float>("output", {1, dft_length, 1}, expected_output);
   test.SetOutputAbsErr("output", 0.001f);
-  std::unordered_set<std::string> excluded_providers{kDmlExecutionProvider};
-  if (exclude_cpu) {
-    excluded_providers.insert(kCpuExecutionProvider);
-  }
-  test.ConfigExcludeEps(excluded_providers);
+  test.ConfigExcludeEps({kDmlExecutionProvider});
   test.RunWithConfig();
 }
 
@@ -748,28 +753,28 @@ TEST(SignalOpsTest, DFT17_IRFFT_underprovided_spectrum_radix2) {
   TestIRFFTSpectrumLengthMismatchFloat(
       {1, 0, 2, 1, 3, -2}, 3, 8,
       {1.375000f, 0.801777f, -0.875000f, -0.905330f, 0.375000f, 0.448223f, -0.375000f, 0.155330f},
-      kMinOpsetVersion, /*exclude_cpu=*/true);
+      kMinOpsetVersion);
 }
 
 TEST(SignalOpsTest, DFT20_IRFFT_underprovided_spectrum_radix2) {
   TestIRFFTSpectrumLengthMismatchFloat(
       {1, 0, 2, 1, 3, -2}, 3, 8,
       {1.375000f, 0.801777f, -0.875000f, -0.905330f, 0.375000f, 0.448223f, -0.375000f, 0.155330f},
-      kOpsetVersion20, /*exclude_cpu=*/true);
+      kOpsetVersion20);
 }
 
 TEST(SignalOpsTest, DFT20_IRFFT_underprovided_spectrum_prime) {
   TestIRFFTSpectrumLengthMismatchFloat(
       {1, 0, 2, 1, 3, -2}, 3, 7,
       {1.571429f, 0.642126f, -1.283041f, -0.408290f, 0.733165f, -0.230072f, -0.025316f},
-      kOpsetVersion20, /*exclude_cpu=*/false);
+      kOpsetVersion20);
 }
 
 TEST(SignalOpsTest, DFT20_IRFFT_overprovided_spectrum_radix2) {
   TestIRFFTSpectrumLengthMismatchFloat(
       {1, 0, 2, 1, 3, -2, 4, 0.5f, -1, 0, 5, 5, 6, -6}, 7, 8,
       {2.250000f, 0.131282f, -0.875000f, -0.161612f, -0.750000f, 1.368718f, -0.625000f, -0.338388f},
-      kOpsetVersion20, /*exclude_cpu=*/true);
+      kOpsetVersion20);
 }
 
 // Test 2D complex input (single 1D signal without batch dimension)
@@ -1069,17 +1074,30 @@ std::unique_ptr<IExecutionProvider> MakeWebGpuEp(uint64_t binding_limit) {
   return WebGpuExecutionProviderWithTestOptions(options);
 }
 
-void RunOnWebGpu(OpTester& test, std::unique_ptr<IExecutionProvider> webgpu) {
+void RunOnEp(OpTester& test, std::unique_ptr<IExecutionProvider> ep) {
   std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
-  execution_providers.push_back(std::move(webgpu));
+  execution_providers.push_back(std::move(ep));
   test.ConfigEps(std::move(execution_providers)).RunWithConfig();
 }
 
+// The spectrum of a real signal is exactly real at DC and at the Nyquist frequency.
+void ExpectRealDcAndNyquist(OpTester& test, int64_t length, int64_t bins, int64_t inner = 1) {
+  const auto fetches = test.GetFetches();
+  ASSERT_EQ(fetches.size(), 1u);
+  const auto output = fetches[0].Get<Tensor>().DataAsSpan<float>();
+  for (size_t i = 0; i < output.size() / 2; ++i) {
+    const int64_t k = static_cast<int64_t>(i) / inner % bins;
+    if (k == 0 || 2 * k == length) {
+      EXPECT_EQ(output[2 * i + 1], 0.0f);
+    }
+  }
+}
+
 // DFT along axis 1 of an [outer, signal_length, inner, components] tensor.
-void TestWebGpuDft(int64_t outer, int64_t signal_length, int64_t inner, int64_t components, int64_t length,
-                   bool inverse, bool onesided, uint64_t binding_limit = 0) {
-  auto webgpu = MakeWebGpuEp(binding_limit);
-  if (webgpu == nullptr) {
+void TestDft(int64_t outer, int64_t signal_length, int64_t inner, int64_t components, int64_t length,
+             bool inverse, bool onesided, uint64_t binding_limit = 0, bool use_cpu = false) {
+  auto ep = use_cpu ? DefaultCpuExecutionProvider() : MakeWebGpuEp(binding_limit);
+  if (ep == nullptr) {
     GTEST_SKIP() << "Test requires the WebGPU execution provider.";
   }
   SCOPED_TRACE(::testing::Message() << "outer=" << outer << " signal_length=" << signal_length << " inner=" << inner
@@ -1129,48 +1147,69 @@ void TestWebGpuDft(int64_t outer, int64_t signal_length, int64_t inner, int64_t 
   test.AddAttribute<int64_t>("onesided", static_cast<int64_t>(onesided));
   test.AddOutput<float>("output", {outer, output_length, inner, output_components}, expected);
   test.SetOutputAbsErr("output", FftTolerance(expected, length));
-  RunOnWebGpu(test, std::move(webgpu));
+  RunOnEp(test, std::move(ep));
+  if (use_cpu && components == 1 && !inverse) {
+    ExpectRealDcAndNyquist(test, length, output_length, inner);
+  }
 }
 
-void TestWebGpuDftAllModes(int64_t length, int64_t outer) {
-  TestWebGpuDft(outer, length, 1, 2, length, false, false);        // complex forward
-  TestWebGpuDft(outer, length, 1, 2, length, true, false);         // complex inverse
-  TestWebGpuDft(outer, length, 1, 1, length, false, false);        // real forward, full spectrum
-  TestWebGpuDft(outer, length, 1, 1, length, false, true);         // RFFT
-  TestWebGpuDft(outer, length / 2 + 1, 1, 2, length, true, true);  // IRFFT
+void TestDftAllModes(int64_t length, int64_t outer, bool use_cpu = false) {
+  TestDft(outer, length, 1, 2, length, false, false, 0, use_cpu);        // complex forward
+  TestDft(outer, length, 1, 2, length, true, false, 0, use_cpu);         // complex inverse
+  TestDft(outer, length, 1, 1, length, false, false, 0, use_cpu);        // real forward, full spectrum
+  TestDft(outer, length, 1, 1, length, false, true, 0, use_cpu);         // RFFT
+  TestDft(outer, length / 2 + 1, 1, 2, length, true, true, 0, use_cpu);  // IRFFT
 }
 
 }  // namespace
+
+TEST(SignalOpsTest, CpuDFT_AllModes) {
+  for (int64_t length : {1, 2, 6, 7, 15, 17, 22, 26, 34, 97, 100, 121, 400, 1009, 6000}) {
+    TestDftAllModes(length, 11, /*use_cpu=*/true);
+  }
+  TestDft(3, 12, 3, 1, 16, false, true, 0, /*use_cpu=*/true);   // padded signals along an inner axis
+  TestDft(2, 300, 1, 1, 17, false, true, 0, /*use_cpu=*/true);  // truncated signals
+}
+
+TEST(SignalOpsTest, CpuDFT_LargeValues) {
+  OpTester test("DFT", kOpsetVersion20);
+  test.AddInput<float>("input", {1, 4, 1}, {2e38f, 0.0f, 0.0f, 0.0f});
+  test.AddOptionalInputEdge<int64_t>();
+  test.AddInput<int64_t>("axis", {}, {1});
+  test.AddAttribute<int64_t>("onesided", 1);
+  test.AddOutput<float>("output", {1, 3, 2}, {2e38f, 0.0f, 2e38f, 0.0f, 2e38f, 0.0f});
+  RunOnEp(test, DefaultCpuExecutionProvider());
+}
 
 // 13-smooth lengths that fit in workgroup memory: single-pass Stockham (radices 2..13), including
 // short transforms packed several per workgroup.
 TEST(SignalOpsTest, WebGpuDFT_SinglePass) {
   for (int64_t length : {1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 16, 30, 49, 64, 100, 120, 121, 169, 256, 384, 1000,
                          1024, 2048}) {
-    TestWebGpuDftAllModes(length, 5);
+    TestDftAllModes(length, 5);
   }
 }
 
 // Prime and other non-13-smooth lengths: Bluestein chirp-z.
 TEST(SignalOpsTest, WebGpuDFT_Bluestein) {
   for (int64_t length : {17, 31, 34, 97, 257, 1009, 2053}) {
-    TestWebGpuDftAllModes(length, 3);
+    TestDftAllModes(length, 3);
   }
 }
 
 // Lengths beyond workgroup memory: four-step FFT (and four-step inside Bluestein).
 TEST(SignalOpsTest, WebGpuDFT_FourStep) {
   for (int64_t length : {4096, 6000, 8192, 16384, 4099}) {
-    TestWebGpuDftAllModes(length, 2);
+    TestDftAllModes(length, 2);
   }
 }
 
 // Transforms along a non-trailing signal axis, so consecutive transforms interleave in memory.
 TEST(SignalOpsTest, WebGpuDFT_StridedRows) {
   for (int64_t length : {16, 60, 17, 5000}) {
-    TestWebGpuDft(2, length, 3, 2, length, false, false);
-    TestWebGpuDft(2, length, 3, 1, length, false, true);
-    TestWebGpuDft(2, length / 2 + 1, 3, 2, length, true, true);
+    TestDft(2, length, 3, 2, length, false, false);
+    TestDft(2, length, 3, 1, length, false, true);
+    TestDft(2, length / 2 + 1, 3, 2, length, true, true);
   }
 }
 
@@ -1179,29 +1218,29 @@ TEST(SignalOpsTest, WebGpuDFT_StridedRows) {
 // uses M = 16384 (128 KiB per row), so a 256 KiB binding holds 2.
 TEST(SignalOpsTest, WebGpuDFT_BluesteinChunkedRows) {
   constexpr uint64_t kSmallBinding = 64 * 1024;
-  TestWebGpuDft(300, 17, 1, 2, 17, false, false, kSmallBinding);
-  TestWebGpuDft(300, 17, 1, 1, 17, false, true, kSmallBinding);
-  TestWebGpuDft(300, 9, 1, 2, 17, true, true, kSmallBinding);
-  TestWebGpuDft(3, 17, 100, 2, 17, false, false, kSmallBinding);
-  TestWebGpuDft(5, 4099, 1, 2, 4099, false, false, 256 * 1024);
+  TestDft(300, 17, 1, 2, 17, false, false, kSmallBinding);
+  TestDft(300, 17, 1, 1, 17, false, true, kSmallBinding);
+  TestDft(300, 9, 1, 2, 17, true, true, kSmallBinding);
+  TestDft(3, 17, 100, 2, 17, false, false, kSmallBinding);
+  TestDft(5, 4099, 1, 2, 4099, false, false, 256 * 1024);
 }
 
 // dft_length that zero-pads or truncates the signal.
 TEST(SignalOpsTest, WebGpuDFT_PadAndTruncate) {
   for (auto [signal_length, length] : std::vector<std::pair<int64_t, int64_t>>{{5, 8}, {12, 8}, {100, 257}, {300, 17}, {3000, 6000}}) {
-    TestWebGpuDft(3, signal_length, 1, 2, length, false, false);
-    TestWebGpuDft(3, signal_length, 1, 1, length, false, true);
-    TestWebGpuDft(3, signal_length, 1, 2, length, true, true);
+    TestDft(3, signal_length, 1, 2, length, false, false);
+    TestDft(3, signal_length, 1, 1, length, false, true);
+    TestDft(3, signal_length, 1, 2, length, true, true);
   }
 }
 
 namespace {
 
-void TestWebGpuStft(int64_t batch, int64_t signal_length, int64_t components, int64_t frame_length,
-                    int64_t frame_step, bool use_window, bool pass_frame_length, bool onesided, bool rank2,
-                    uint64_t binding_limit = 0) {
-  auto webgpu = MakeWebGpuEp(binding_limit);
-  if (webgpu == nullptr) {
+void TestStft(int64_t batch, int64_t signal_length, int64_t components, int64_t frame_length,
+              int64_t frame_step, bool use_window, bool pass_frame_length, bool onesided, bool rank2,
+              uint64_t binding_limit = 0, bool use_cpu = false) {
+  auto ep = use_cpu ? DefaultCpuExecutionProvider() : MakeWebGpuEp(binding_limit);
+  if (ep == nullptr) {
     GTEST_SKIP() << "Test requires the WebGPU execution provider.";
   }
   SCOPED_TRACE(::testing::Message() << "batch=" << batch << " signal_length=" << signal_length
@@ -1251,31 +1290,41 @@ void TestWebGpuStft(int64_t batch, int64_t signal_length, int64_t components, in
   }
   test.AddOutput<float>("output", {batch, frames, bins, 2}, expected);
   test.SetOutputAbsErr("output", FftTolerance(expected, frame_length));
-  RunOnWebGpu(test, std::move(webgpu));
+  RunOnEp(test, std::move(ep));
+  if (use_cpu && components == 1) {
+    ExpectRealDcAndNyquist(test, frame_length, bins);
+  }
 }
 
 }  // namespace
 
+TEST(SignalOpsTest, CpuSTFT) {
+  TestStft(2, 4000, 1, 400, 160, true, true, true, false, 0, /*use_cpu=*/true);
+  TestStft(3, 1000, 1, 48, 30, true, true, false, false, 0, /*use_cpu=*/true);
+  TestStft(2, 3000, 1, 251, 64, true, true, true, false, 0, /*use_cpu=*/true);
+  TestStft(3, 1000, 2, 64, 30, true, true, false, false, 0, /*use_cpu=*/true);
+}
+
 TEST(SignalOpsTest, WebGpuSTFT) {
   // Real signal, onesided (real-packed path), with the usual audio frame sizes.
-  TestWebGpuStft(2, 4000, 1, 400, 160, true, true, true, false);
-  TestWebGpuStft(2, 4000, 1, 512, 128, true, false, true, false);
-  TestWebGpuStft(1, 20000, 1, 2048, 512, true, true, true, true);
+  TestStft(2, 4000, 1, 400, 160, true, true, true, false);
+  TestStft(2, 4000, 1, 512, 128, true, false, true, false);
+  TestStft(1, 20000, 1, 2048, 512, true, true, true, true);
   // Odd, prime (Bluestein) and four-step frame lengths.
-  TestWebGpuStft(2, 3000, 1, 255, 100, true, true, true, false);
-  TestWebGpuStft(2, 3000, 1, 251, 64, true, true, true, false);
-  TestWebGpuStft(1, 20000, 1, 8192, 4000, true, true, true, false);
+  TestStft(2, 3000, 1, 255, 100, true, true, true, false);
+  TestStft(2, 3000, 1, 251, 64, true, true, true, false);
+  TestStft(1, 20000, 1, 8192, 4000, true, true, true, false);
   // Full spectrum, complex signals, no window.
-  TestWebGpuStft(3, 1000, 1, 64, 32, true, true, false, false);
-  TestWebGpuStft(3, 1000, 2, 64, 30, true, true, false, false);
-  TestWebGpuStft(3, 1000, 2, 48, 30, false, true, true, false);
-  TestWebGpuStft(2, 777, 2, 97, 41, false, true, false, false);
+  TestStft(3, 1000, 1, 64, 32, true, true, false, false);
+  TestStft(3, 1000, 2, 64, 30, true, true, false, false);
+  TestStft(3, 1000, 2, 48, 30, false, true, true, false);
+  TestStft(2, 777, 2, 97, 41, false, true, false, false);
 }
 
 // Bluestein frames in chunks of 128 rows (see WebGpuDFT_BluesteinChunkedRows); with 197 frames per
 // batch, a chunk spans two batches.
 TEST(SignalOpsTest, WebGpuSTFT_BluesteinChunkedRows) {
-  TestWebGpuStft(2, 1000, 1, 17, 5, true, true, true, false, 64 * 1024);
+  TestStft(2, 1000, 1, 17, 5, true, true, true, false, 64 * 1024);
 }
 
 }  // namespace test
