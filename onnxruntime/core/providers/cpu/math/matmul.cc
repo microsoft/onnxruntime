@@ -464,9 +464,14 @@ Status MatMul<float>::Compute(OpKernelContext* ctx) const {
   const bool trans_a = trans_a_attr_ && a->Shape().NumDimensions() != 1;
   const bool trans_b = trans_b_attr_ && b_shape.NumDimensions() != 1;
 
+  // A vector on the right side is a matrix with one column, so that all rows of A are multiplied at once.
+  const size_t a_rank = a->Shape().NumDimensions();
+  const bool b_is_vector = b_shape.NumDimensions() == 1 && a_rank >= 2 && !trans_a && !trans_batch_a_;
+
   MatMulComputeHelper helper;
-  ORT_RETURN_IF_ERROR(helper.Compute(a->Shape(), b_shape, trans_a, trans_b, trans_batch_a_, trans_batch_b_));
-  Tensor* y = ctx->Output(0, helper.OutputShape());
+  ORT_RETURN_IF_ERROR(helper.Compute(a->Shape(), b_is_vector ? TensorShape({b_shape[0], 1}) : b_shape,
+                                     trans_a, trans_b, trans_batch_a_, trans_batch_b_));
+  Tensor* y = ctx->Output(0, b_is_vector ? a->Shape().Slice(0, a_rank - 1) : helper.OutputShape());
 
   // Bail out early if the output is going to be empty
   if (y->Shape().Size() == 0)
