@@ -131,11 +131,16 @@ struct PlainCodes {
   };
 
   static __device__ __forceinline__ Scale DecodeScale(uint32_t byte) {
+    // 0x7F and 0xFF are the E4M3 NaNs, which the expansion below would turn into 480: a NaN scale, so that every value of
+    // the block is NaN as in the dequantized GEMM.
+    const bool nan = (byte & 0x7Fu) == 0x7Fu;
     if constexpr (kBf16) {
-      const uint32_t s = byte * 0x00100010u + (byte & 0x80u) * 0x00F000F0u;
+      uint32_t s = byte * 0x00100010u + (byte & 0x80u) * 0x00F000F0u;
+      s = nan ? 0x7FC07FC0u : s;
       return {Ops<T>::Fma(s, 0x7B807B80u, 0x80008000u), Ops<T>::Fma(s, 0xFE30FE30u, 0x80008000u)};  // 2^120 and -44 2^120
     } else {
-      const uint32_t s = byte * 0x00800080u + (byte & 0x80u) * 0x00800080u;
+      uint32_t s = byte * 0x00800080u + (byte & 0x80u) * 0x00800080u;
+      s = nan ? 0x7E007E00u : s;
       return {Ops<T>::Fma(s, 0x4C004C00u, 0x80008000u), Ops<T>::Fma(s, 0xEC30EC30u, 0x80008000u)};  // 16 and -268 * 16
     }
   }
@@ -166,7 +171,8 @@ struct PrepackedCodes {
   static constexpr float kProductScale = 1.0f / 256.0f;  // keeps the largest scale, 448, times 2^126 in range
 
   static __device__ __forceinline__ Scale DecodeScale(uint32_t byte) {
-    const uint32_t s = byte * 0x00100010u;                                                   // times 2^-120
+    // The NaN 0x7F would be 480 below.
+    const uint32_t s = (byte & 0x7Fu) == 0x7Fu ? 0x7FC07FC0u : byte * 0x00100010u;          // times 2^-120
     return Ops<T>::Fma(Ops<T>::Fma(s, 0x7B807B80u, 0x80008000u), 0x7A807A80u, 0x80008000u);  // 2^120 and 2^118
   }
 
@@ -289,7 +295,11 @@ __global__ void __launch_bounds__(KWarps * 32, MinBlocks) Kernel(
   constexpr int kTiles = ColTiles * RowTiles;
   constexpr int kRound = Splits > 1 || kTiles <= 64 / KWarps ? kTiles : 64 / KWarps;
   __shared__ float4 partial[kRound][KWarps][32];
-  const float global = *global_scale / Codes::kProductScale;
+  // The sums are the products times kProductScale. Applying 1 / kProductScale, a power of two, after the global scale when it
+  // enlarges and before it when it shrinks keeps intermediate values in range whenever the product is.
+  const float global = *global_scale;
+  constexpr float kUnscale = 1.0f / Codes::kProductScale;
+  const auto rescale = [global](float v) { return kUnscale > 1.0f ? v * global * kUnscale : v * kUnscale * global; };
 #pragma unroll
   for (int first = 0; first < kTiles; first += kRound) {
     if (first > 0) __syncthreads();
@@ -340,7 +350,7 @@ __global__ void __launch_bounds__(KWarps * 32, MinBlocks) Kernel(
       } else {
         sum = block_sum(i);
       }
-      sum = make_float4(sum.x * global, sum.y * global, sum.z * global, sum.w * global);
+      sum = make_float4(rescale(sum.x), rescale(sum.y), rescale(sum.z), rescale(sum.w));
       const int col = column + 16 * (tile / RowTiles);
       const int row = (tile % RowTiles) * 8 + 2 * t;
       if (swiglu) {

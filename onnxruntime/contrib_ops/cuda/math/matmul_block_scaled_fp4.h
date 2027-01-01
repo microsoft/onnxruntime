@@ -54,6 +54,8 @@ class NvFp4Product : public onnxruntime::cuda::CudaKernel {
   bool weight_prepacked_{false};
   bool w4a4_prefill_{false};
   int sm_{0};
+  // Weights the dequantized GEMM dequantizes at a time; ORT_FP4_DEQUANT_SLICE_ELEMENTS lowers it for tests.
+  int64_t dequant_slice_elements_{int64_t{64} << 20};
 
  private:
   // Prompt products on the FP4 tensor cores, with activations quantized to NVFP4.

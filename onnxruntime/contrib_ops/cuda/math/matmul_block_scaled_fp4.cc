@@ -80,6 +80,9 @@ NvFp4Product::NvFp4Product(const OpKernelInfo& info) : CudaKernel(info) {
 #if defined(ORT_ENABLE_BLOCKQUANT_SM120)
   w4a4_prefill_ = w4a4 == "1" && sm_ / 10 == 12 && block_size_ == 16;
 #endif
+  dequant_slice_elements_ = ParseEnvironmentVariableWithDefault<int64_t>("ORT_FP4_DEQUANT_SLICE_ELEMENTS",
+                                                                         dequant_slice_elements_);
+  ORT_ENFORCE(dequant_slice_elements_ > 0, "ORT_FP4_DEQUANT_SLICE_ELEMENTS must be positive.");
 }
 
 bool NvFp4Product::AreConstant(const OpKernelInfo& info, int first) {
@@ -256,7 +259,7 @@ Status NvFp4Product::Multiply(OpKernelContext* context, const Operands& o, const
     staging = GetScratchBuffer<CudaT>(SafeInt<size_t>(m_i) * SafeInt<size_t>(columns), GetComputeStream(context));
     return staging.get();
   };
-  const auto activate = [&](int first_column, int columns) {
+  const auto activate = [&](int64_t first_column, int columns) {
     return LaunchSwiGLUBlock4<T>(Stream(context), m_i, columns, reinterpret_cast<const T*>(staging.get()), columns,
                                  static_cast<T*>(y) + first_column / 2, n_i / 2);
   };
@@ -286,15 +289,15 @@ Status NvFp4Product::Multiply(OpKernelContext* context, const Operands& o, const
 
   // Dequantize the weights of a slice of columns into a scratch buffer of the activation type and multiply. Wide matrices take
   // several slices, which bounds the scratch (a [39936, 6656] matrix has 532 MB). Smaller slices are slower on an H200.
-  constexpr int64_t kSliceElements = int64_t{64} << 20;
-  const int slice = static_cast<int>(std::min<int64_t>(n_i, std::max<int64_t>(kSliceElements / k_i / 128, 1) * 128));
+  const int slice = static_cast<int>(std::min<int64_t>(n_i, std::max<int64_t>(dequant_slice_elements_ / k_i / 128, 1) * 128));
   IAllocatorUniquePtr<CudaT> b_dequant = GetScratchBuffer<CudaT>(SafeInt<size_t>(slice) * SafeInt<size_t>(k_i),
                                                                  GetComputeStream(context));
   if (swiglu) stage(slice);
   const CudaT alpha = ToCudaType<T>::FromFloat(1.f);
   const CudaT zero = ToCudaType<T>::FromFloat(0.f);
-  for (int first = 0; first < n_i; first += slice) {
-    const int columns = std::min(slice, n_i - first);
+  // A 64-bit counter: the step after the last slice can pass INT_MAX.
+  for (int64_t first = 0; first < n_i; first += slice) {
+    const int columns = static_cast<int>(std::min<int64_t>(slice, n_i - first));
     ORT_RETURN_IF_ERROR(LaunchDequantizeNvFp4(
         b_dequant.get(),
         b->Data<uint8_t>() + static_cast<int64_t>(first) * (k_i / 2),
