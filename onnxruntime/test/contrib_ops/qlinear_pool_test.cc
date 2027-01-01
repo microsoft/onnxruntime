@@ -423,6 +423,18 @@ TEST(QLinearPoolTest, AveragePool3D_IncludePadPixel_nhwc) {
       1);                  // count_include_pad
 }
 
+TEST(QLinearPoolTest, AveragePool2D_ZeroSizedOutput_nhwc) {
+  // Kernel larger than the input with no padding, so the pooled output is
+  // empty. Regression test: the NHWC tasks divided by y_image_size (0).
+  RunQLinearAveragePoolNhwc(
+      {1, 1, 1, 1},
+      {1, 1, 0, 0},
+      {2, 2},
+      {1, 1},
+      {0, 0, 0, 0},
+      0);
+}
+
 TEST(QLinearPoolTest, AveragePool2D_BigImage) {
   RunQLinearAveragePoolNchw(
       {1, 1, 32, 64},  // x shape
