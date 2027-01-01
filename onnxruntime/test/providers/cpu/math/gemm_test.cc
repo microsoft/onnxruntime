@@ -4,9 +4,11 @@
 #include "gtest/gtest.h"
 #include <array>
 #include <cmath>
+#include <limits>
 #include <type_traits>
 #include "core/mlas/inc/mlas.h"
 #include "core/framework/run_options.h"
+#include "core/providers/cpu/math/gemm.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/common/cuda_op_test_utils.h"
 #include "test/providers/provider_test_utils.h"
@@ -520,6 +522,20 @@ TEST(GemmOpTest, GemmTransB_f16_AlphaBetaAndBias) {
         }
       }
     }
+  }
+}
+
+TEST(GemmOpTest, GemmTransB_f16_NegativeZeroBetaIgnoresOutputBuffer) {
+  const std::vector<MLFloat16> a(2 * 3, MLFloat16(1.0f));
+  const std::vector<MLFloat16> b(5 * 3, MLFloat16(2.0f));
+  const MLFloat16 c(1.0f);
+  const TensorShape c_shape({1});
+  // OpTester can't set the initial output, so call the kernel directly with NaN in the buffer.
+  std::vector<MLFloat16> y(2 * 5, std::numeric_limits<MLFloat16>::quiet_NaN());
+  Gemm_MLFloat16(CblasNoTrans, CblasTrans, 2, 5, 3, MLFloat16(0.5f), a.data(), b.data(), MLFloat16(-0.0f),
+                 &c, &c_shape, y.data(), nullptr, nullptr);
+  for (const MLFloat16& value : y) {
+    EXPECT_EQ(value.ToFloat(), 3.0f);
   }
 }
 
