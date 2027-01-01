@@ -26,6 +26,7 @@ struct HyperConnectionLowRankMixConfig {
   bool require_tc8 = false;
   // Fail unless the cluster kernels of hc8 decode run (for tests).
   bool require_hc8_cluster = false;
+  bool require_hc8_split = false;
   // ORT_HC8_NONCLUSTER: run hc8 decode on the non-cluster Tc8Hc8 kernels even where the cluster kernels can run.
   bool hc8_noncluster = false;
 };
@@ -70,7 +71,8 @@ bool CanUseFusedHyperConnectionLowRankMix(const cudaDeviceProp& device_prop,
 bool CanUseFusedHyperConnectionLowRankMixHc8(const HyperConnectionLowRankMixConfig& config);
 
 // Number of float elements of scratch memory the fused path needs.
-size_t HyperConnectionLowRankMixFusedScratchElements(const HyperConnectionLowRankMixConfig& config);
+size_t HyperConnectionLowRankMixFusedScratchElements(const cudaDeviceProp& device_prop,
+                                                     const HyperConnectionLowRankMixConfig& config, bool has_hc8);
 
 // Programmatic dependent launch is enabled on sm_90+ only when the weight inputs are constant initializers.
 template <typename T>

@@ -406,6 +406,11 @@ TEST(HyperConnectionLowRankMixTest, FusedBFloat16Hc8DecodeRank256) {
   if (!CudaHasBF16Support()) {
     GTEST_SKIP() << "BFloat16 requires CUDA compute capability 8.0 or higher";
   }
+  std::unique_ptr<ScopedEnvironmentVariables> split_env;
+  if (GetCudaArchitecture() < 900) {
+    split_env = std::make_unique<ScopedEnvironmentVariables>(
+        EnvVarMap{{"ORT_HC8_NONCLUSTER", "0"}, {"ORT_TEST_ONLY_HC_REQUIRE_HC8_SPLIT", "1"}});
+  }
   for (bool prologue : {false, true}) {
     for (bool request_streams_out : {true, false}) {
       RunHc8Problem(8, 2048, 256, prologue, prologue ? 79u : 73u, request_streams_out);

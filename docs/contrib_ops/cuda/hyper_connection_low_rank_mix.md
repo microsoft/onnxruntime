@@ -38,27 +38,20 @@ BF16, and `(hidden, rank)` of `(2560, 320)` or `(2048, 256)`:
   (otherwise falls back to the non-cluster `Tc8Hc8` pair, or when
   `ORT_HC8_NONCLUSTER=1`).
 * **SM 8.x (Ampere / Ada), `rows = 8, num_branches = 4, hidden = 2048, rank = 256`**:
-  SM 8.x has no thread block clusters, and the non-cluster `Tc8Hc8` kernels are
-  bottlenecked by per-SM L2 traffic (every down block reads an entire branch of
-  `streams` and `prev_block_output` to normalize half of it, and every up block
-  re-reads all K-slice partial sums). Instead, SM 8.x dispatches a three-kernel
-  split hc8 path (requiring 4-byte aligned `pre_output`):
-  1. `HcDownSplitKernel` (`grid = (9, 16)`): each block reads only one quarter of a
-     branch (512 features, 16 slices across 4 branches), writes `streams_out` when the
-     prologue is present, and emits unnormalized FP32 partial sums and per-slice
-     squared sums (`sum_sq`).
-  2. `HcReduceSplitKernel` (`grid = 17, block = 32`): sums the 4 pieces per branch,
-     computes `inv_rms`, scales each branch's partial sum by `inv_rms`, writes
-     `post_gate` and `inv_rms`, and writes the BF16 ScaledSiLU-activated `[8, 256]`
-     input once.
-  3. `HcUpSplitKernel` (`grid = 128, block = 256`): loads the compact `[8, 256]`
-     activated input, runs the `m16n8k16` Tensor-Core up projection (16 features per
-     block), and completes the sigmoid + PreMix epilogue.
+  Uses the split HC8 path when `pre_output` is 4-byte aligned. An unaligned
+  `pre_output` or `ORT_HC8_NONCLUSTER=1` selects the `Tc8Hc8` pair instead.
+  1. `NormVec8FixedKernel` optionally post-mixes the streams and materializes
+     the BF16 branch-wise RMSNorm result before any projection.
+  2. `HcDownSplitKernel` reads one quarter of a normalized branch (512 features)
+     per block and emits FP32 down and inject projection partial sums.
+  3. `HcReduceSplitKernel` sums all slices once, writes `post_gate`, and stores
+     the BF16 ScaledSiLU-activated `[8, 256]` bottleneck.
+  4. `HcUpSplitKernel` projects that bottleneck and uses the same normalized
+     BF16 streams in the sigmoid and PreMix epilogue.
 
-  Scratch size is `34,464` floats (~135 KiB) for `partial[8][16][260]`,
-  `sum_sq[8][16]`, `activated[8][256]` (BF16), and `inv_rms[8][4]`. On RTX 4090
-  (SM 8.9) with cold weights, this lowers per-node latency from `14.2 µs` to
-  `11.9 µs` (81 nodes per decode step in Qwen4-35B-A3B).
+  The split path uses `67,072` floats (262 KiB) of scratch for
+  `partial[8][16][260]`, `activated[8][256]` (BF16), and
+  `normalized[8][4][2048]` (BF16).
 
 ## Opt-in HC8 prefill
 

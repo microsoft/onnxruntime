@@ -255,6 +255,8 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
   config.require_tc8 = ParseEnvironmentVariableWithDefault<int>("ORT_TEST_ONLY_HC_REQUIRE_TC8", 0) != 0;
   config.require_hc8_cluster =
       ParseEnvironmentVariableWithDefault<int>("ORT_TEST_ONLY_HC_REQUIRE_HC8_CLUSTER", 0) != 0;
+  config.require_hc8_split =
+      ParseEnvironmentVariableWithDefault<int>("ORT_TEST_ONLY_HC_REQUIRE_HC8_SPLIT", 0) != 0;
   config.hc8_noncluster = hc8_noncluster_;
 
   IAllocatorUniquePtr<T> streams_scratch;
@@ -303,7 +305,7 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
       streams_scratch = GetScratchBuffer<T>(static_cast<size_t>(params.rows * features), GetComputeStream(context));
       tensors.streams_out = reinterpret_cast<CudaT*>(streams_scratch.get());
     }
-    auto scratch = GetScratchBuffer<float>(HyperConnectionLowRankMixFusedScratchElements(config),
+    auto scratch = GetScratchBuffer<float>(HyperConnectionLowRankMixFusedScratchElements(device_prop, config, has_hc8),
                                            GetComputeStream(context));
     return LaunchHyperConnectionLowRankMixFused<CudaT>(device_prop, Stream(context), config, tensors,
                                                        scratch.get(), weights_are_constant_);
@@ -311,6 +313,8 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
 
   ORT_RETURN_IF(config.require_hc8_cluster,
                 "ORT_TEST_ONLY_HC_REQUIRE_HC8_CLUSTER=1 but the call takes the unfused path");
+  ORT_RETURN_IF(config.require_hc8_split,
+                "ORT_TEST_ONLY_HC_REQUIRE_HC8_SPLIT=1 but the call takes the unfused path");
 
   const size_t rows = static_cast<size_t>(params.rows);
 
