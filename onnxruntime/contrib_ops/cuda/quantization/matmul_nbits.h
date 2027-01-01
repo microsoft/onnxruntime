@@ -99,6 +99,8 @@ using WeightOnlyGemmRunnerPtr = std::shared_ptr<onnxruntime::llm::kernels::cutla
 // This only affects nodes whose weights are NOT prepacked (see the constructor).
 constexpr const char* kFpAIntBGemmOption = "ORT_FPA_INTB_GEMM";
 constexpr const char* kFpAIntBGemvPairedKOption = "ORT_FPA_INTB_GEMV_PAIRED_K";
+// Env fallback for kOrtSessionOptionsCudaDisableFpAIntBGemvTc.
+constexpr const char* kDisableFpAIntBGemvTcEnvVar = "ORT_DISABLE_FPA_INTB_GEMV_TC";
 
 // Env fallback for kOrtSessionOptionsCudaMatMulNBitsMChunkSize (max rows of A per fpA_intB launch).
 constexpr const char* kMChunkSizeEnvVar = "ORT_MATMULNBITS_M_CHUNK_SIZE";
@@ -467,7 +469,7 @@ class MatMulNBits final : public CudaKernel {
                 "weight_prepacked must be 0 (not prepacked), 1 (SM80 layout), or 2 (SM90 layout), but got ",
                 weight_prepacked_);
     tensor_core_gemv_ = ReadCudaSessionOption(info, kOrtSessionOptionsCudaDisableFpAIntBGemvTc,
-                                              "ORT_DISABLE_FPA_INTB_GEMV_TC", 0, 0, 1) == 0;
+                                              kDisableFpAIntBGemvTcEnvVar, 0, 0, 1) == 0;
     const std::string wave_aware = info.GetConfigOptions()
                                        .GetConfigEntry(kOrtSessionOptionsCudaFpAIntBGemvWaveAware)
                                        .value_or("0");

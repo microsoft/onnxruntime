@@ -54,6 +54,8 @@ struct MatMulNBitsMemoryEstimateOptions {
   std::optional<std::string_view> w8a8_prefill = std::nullopt;
   // ep.cuda.matmul_nbits_fp8_prefill; unset falls back to ORT_MATMUL_NBITS_FP8_PREFILL.
   std::optional<std::string_view> fp8_prefill = std::nullopt;
+  // ep.cuda.disable_fpa_intb_gemv_tc; unset falls back to ORT_DISABLE_FPA_INTB_GEMV_TC.
+  std::optional<std::string_view> disable_gemv_tc = std::nullopt;
 };
 
 // Product of all input-A dimensions except the final K dimension. A known zero takes precedence

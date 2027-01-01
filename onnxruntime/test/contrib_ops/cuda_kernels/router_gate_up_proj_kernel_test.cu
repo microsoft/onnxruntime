@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
@@ -53,7 +54,8 @@ void CheckTileParity() {
   constexpr int kWideBlocks = (kRouter / rg::kRouterUnit + kInter / rg::kGatedUnit) * rg::kKSplit;
   // Use the same input at the dispatch boundary and force each kernel, keeping partial preload on the wide path.
   const auto wide_kernel = rg::RouterGateUpProjKernel<kIters, kBf16, kPreloadIters>;
-  const auto narrow_kernel = rg::RouterGateUpProjKernel32<kIters, kBf16>;
+  const auto narrow_kernel = rg::RouterGateUpProjKernel32<kIters, kBf16, false>;
+  const auto requesting_kernel = rg::RouterGateUpProjKernel32<kIters, kBf16, true>;
   int device = 0, sm_major = 0;
   ASSERT_EQ(cudaGetDevice(&device), cudaSuccess);
   ASSERT_EQ(cudaDeviceGetAttribute(&sm_major, cudaDevAttrComputeCapabilityMajor, device), cudaSuccess);
@@ -65,8 +67,10 @@ void CheckTileParity() {
   if (attrs.ptxVersion < 90) {
     GTEST_SKIP() << "This build does not provide the SM 9.0+ fused kernel image";
   }
-  ASSERT_EQ(cudaFuncGetAttributes(&attrs, narrow_kernel), cudaSuccess);
-  ASSERT_GE(attrs.ptxVersion, 90);
+  for (const auto kernel : {narrow_kernel, requesting_kernel}) {
+    ASSERT_EQ(cudaFuncGetAttributes(&attrs, kernel), cudaSuccess);
+    ASSERT_GE(attrs.ptxVersion, 90);
+  }
 
   std::mt19937 gen(7);
   auto to_bits = [](float v) {
@@ -88,7 +92,8 @@ void CheckTileParity() {
     FillRandom(w, gen, std::uniform_real_distribution<float>(-0.1f, 0.1f), to_bits);
     const auto d_w = Upload(w);
     auto params = rg::Params{d_x.get(), d_w.get(), nullptr, nullptr, d_router.get(), d_act.get(),
-                             kRows, kK, kN, kRouter, kInter, 0.5f, 1.702f, 1.0f, true};
+                             kRows, kK, kN, kRouter, kInter, 0.5f, 1.702f, 1.0f, /*resident_units=*/0,
+                             /*pre_reduce=*/true};
 
     std::unique_ptr<int8_t, decltype(&cudaFree)> d_q(nullptr, cudaFree);
     std::unique_ptr<__half, decltype(&cudaFree)> d_s(nullptr, cudaFree);
@@ -121,16 +126,51 @@ void CheckTileParity() {
     std::vector<uint16_t> router_wide(kRows * kRouter), router_narrow(kRows * kRouter);
     std::vector<uint16_t> act_wide(kRows * kInter), act_narrow(kRows * kInter);
     run(wide_kernel, kWideBlocks, 0xFF, router_wide, act_wide);
-    run(narrow_kernel, 2 * kWideBlocks, 0xFE, router_narrow, act_narrow);
-    const auto router_mismatch = std::mismatch(router_wide.begin(), router_wide.end(), router_narrow.begin());
-    const auto act_mismatch = std::mismatch(act_wide.begin(), act_wide.end(), act_narrow.begin());
-    EXPECT_EQ(router_mismatch.first, router_wide.end()) << "router element " << router_mismatch.first - router_wide.begin();
-    EXPECT_EQ(act_mismatch.first, act_wide.end()) << "activated element " << act_mismatch.first - act_wide.begin();
+    // There are 16 router and 16 gated clusters. With 12 resident ones, the running clusters request the Q8 weights of
+    // all gated ones. With 22, the first requested line also holds two running clusters.
+    for (int resident_units : packed ? std::vector<int>{0, 12, 22} : std::vector<int>{0}) {
+      SCOPED_TRACE(resident_units);
+      params.resident_units = resident_units;
+      run(resident_units > 0 ? requesting_kernel : narrow_kernel, 2 * kWideBlocks, 0xFE, router_narrow, act_narrow);
+      const auto router_mismatch = std::mismatch(router_wide.begin(), router_wide.end(), router_narrow.begin());
+      const auto act_mismatch = std::mismatch(act_wide.begin(), act_wide.end(), act_narrow.begin());
+      EXPECT_EQ(router_mismatch.first, router_wide.end())
+          << "router element " << router_mismatch.first - router_wide.begin();
+      EXPECT_EQ(act_mismatch.first, act_wide.end()) << "activated element " << act_mismatch.first - act_wide.begin();
+    }
   }
 }
 
 TEST(RouterGateUpProjKernelTest, Float16TileWidthsAreBitwiseEqual) { CheckTileParity<false>(); }
 TEST(RouterGateUpProjKernelTest, BFloat16TileWidthsAreBitwiseEqual) { CheckTileParity<true>(); }
+
+// Running clusters must request exactly the lines with the gate and up columns of the clusters that wait for them,
+// wherever the first waiting cluster falls in its line.
+TEST(RouterGateUpProjKernelTest, RunningClustersRequestTheLinesOfWaitingOnes) {
+  for (int router_units : {2, 4, 8, 16}) {
+    for (int gated_units = 2; gated_units <= 32; gated_units += 2) {
+      const int units = router_units + gated_units;
+      for (int resident_units = 1; resident_units <= units + rg::kGatedUnitsPerLine; ++resident_units) {
+        std::vector<int> gate, up;
+        for (int unit = 0; unit < std::min(units, resident_units); ++unit) {
+          const rg::Q8Lines lines = rg::RequestedQ8Lines(unit, resident_units, router_units, gated_units);
+          if (lines.gate >= 0) gate.push_back(lines.gate);
+          if (lines.up >= 0) up.push_back(lines.up);
+        }
+        std::set<int> expected_gate, expected_up;
+        for (int unit = std::max(resident_units, router_units); unit < std::min(units, 2 * resident_units); ++unit) {
+          const int gated = unit - router_units;
+          expected_gate.insert(gated / rg::kGatedUnitsPerLine);
+          expected_up.insert((gated_units + gated) / rg::kGatedUnitsPerLine);
+        }
+        SCOPED_TRACE(::testing::Message() << "router_units=" << router_units << " gated_units=" << gated_units
+                                          << " resident_units=" << resident_units);
+        EXPECT_EQ(gate, std::vector<int>(expected_gate.begin(), expected_gate.end()));
+        EXPECT_EQ(up, std::vector<int>(expected_up.begin(), expected_up.end()));
+      }
+    }
+  }
+}
 
 __global__ void ProduceActivationsAfterLaunchSignal(uint16_t* x, int count) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -157,7 +197,7 @@ TEST(RouterGateUpProjKernelTest, NarrowTileWaitsForActivationProducer) {
     GTEST_SKIP() << "Programmatic dependent launch requires SM 9.0+";
   }
   cudaFuncAttributes attrs{};
-  ASSERT_EQ(cudaFuncGetAttributes(&attrs, rg::RouterGateUpProjKernel32<kIters, true>), cudaSuccess);
+  ASSERT_EQ(cudaFuncGetAttributes(&attrs, rg::RouterGateUpProjKernel32<kIters, true, false>), cudaSuccess);
   if (attrs.ptxVersion < 90) {
     GTEST_SKIP() << "This build does not provide the SM 9.0+ fused kernel image";
   }
@@ -168,7 +208,8 @@ TEST(RouterGateUpProjKernelTest, NarrowTileWaitsForActivationProducer) {
   const auto d_w = Upload(std::vector<uint16_t>(kK * kN, __bfloat16_as_ushort(__float2bfloat16(1.0f / 256.0f))));
   const auto d_output = Allocate<uint16_t>(kOutputElements);
   const rg::Params params{d_x.get(), d_w.get(), nullptr, nullptr, d_output.get(), d_output.get() + kRouterElements,
-                          kRows, kK, kN, kRouter, kInter, 0.0f, 1.0f, 0.0f, true};
+                          kRows, kK, kN, kRouter, kInter, 0.0f, 1.0f, 0.0f, /*resident_units=*/0,
+                          /*pre_reduce=*/true};
   const cudaStream_t stream = cudaStreamPerThread;
   auto run = [&](bool use_pdl) {
     CheckCuda(cudaMemsetAsync(d_x.get(), 0, kRows * kK * sizeof(uint16_t), stream));

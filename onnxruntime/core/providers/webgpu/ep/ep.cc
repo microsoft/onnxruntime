@@ -184,6 +184,22 @@ OrtStatus* ORT_API_CALL Ep::GetCapabilityImpl(OrtEp* this_ptr, const OrtGraph* g
       }
     }
 
+    // Match the legacy GetCapability path: Pad kernels list FP16, but the shared shader
+    // needs ShaderF16. Preserve CPU fallback via InsertCastTransformer for every opset
+    // when the device lacks ShaderF16.
+    if (node.GetOperatorType() == "Pad" && node.GetDomain() == kOnnxDomain &&
+        !ep.DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
+      const auto& inputs = node.GetInputs();
+      if (!inputs.empty() && inputs[0] != nullptr &&
+          inputs[0].TypeInfo().GetTensorTypeAndShapeInfo().GetElementType() ==
+              ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+        LOGS(ep.GetEpLogger(), INFO)
+            << "Fallback Pad with FP16 input to CPU because the WebGPU device lacks ShaderF16. Node: "
+            << node.GetName();
+        continue;
+      }
+    }
+
     candidate_nodes.push_back(node);
     tentative_candidate_nodes.push_back(node);
   }

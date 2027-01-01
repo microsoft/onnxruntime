@@ -473,6 +473,11 @@ TEST_F(DataTypeTest, MLFloat16Zeros) {
 
   EXPECT_TRUE(positive_zero.IsNaNOrZero());
   EXPECT_TRUE(negative_zero.IsNaNOrZero());
+
+  EXPECT_TRUE(positive_zero == negative_zero);
+  EXPECT_FALSE(positive_zero != negative_zero);
+  EXPECT_FALSE(positive_zero < negative_zero);
+  EXPECT_FALSE(negative_zero < positive_zero);
 }
 
 TEST_F(DataTypeTest, MLFloat16Comparision) {
@@ -645,6 +650,11 @@ TEST_F(DataTypeTest, BFloat16Zeros) {
 
   EXPECT_TRUE(positive_zero.IsNaNOrZero());
   EXPECT_TRUE(negative_zero.IsNaNOrZero());
+
+  EXPECT_TRUE(positive_zero == negative_zero);
+  EXPECT_FALSE(positive_zero != negative_zero);
+  EXPECT_FALSE(positive_zero < negative_zero);
+  EXPECT_FALSE(negative_zero < positive_zero);
 }
 
 TEST_F(DataTypeTest, BFloat16Comparision) {
