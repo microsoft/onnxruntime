@@ -1008,16 +1008,15 @@ class QMoESessionController {
   std::shared_ptr<QMoESessionLandingRing> LandingRing() const { return landing_ring_; }
   MoeSharedExpertBridge& SharedExpertBridge() noexcept { return shared_expert_bridge_; }
 
-  // Names of the values that the HyperConnectionLowRankMix nodes of the graph compute. GetCapability records them,
-  // since a kernel does not see the producers of its inputs.
-  void AddHyperConnectionOutput(const std::string& name) {
-    if (name.empty()) return;
+  // NodeArg identities avoid matching a same-named value from a different graph.
+  void AddHyperConnectionOutput(const void* node_arg) {
+    if (node_arg == nullptr) return;
     std::lock_guard<std::mutex> lock(hyper_connection_outputs_mutex_);
-    hyper_connection_outputs_.insert(name);
+    hyper_connection_outputs_.insert(node_arg);
   }
-  bool IsHyperConnectionOutput(const std::string& name) const {
+  bool IsHyperConnectionOutput(const void* node_arg) const {
     std::lock_guard<std::mutex> lock(hyper_connection_outputs_mutex_);
-    return hyper_connection_outputs_.count(name) != 0;
+    return hyper_connection_outputs_.count(node_arg) != 0;
   }
 
   const std::shared_ptr<CudaDeviceMemoryBudget>& PinnedBudget() const noexcept { return pinned_budget_; }
@@ -3269,7 +3268,7 @@ class QMoESessionController {
  private:
   MoeSharedExpertBridge shared_expert_bridge_;
   mutable std::mutex hyper_connection_outputs_mutex_;
-  std::unordered_set<std::string> hyper_connection_outputs_;
+  std::unordered_set<const void*> hyper_connection_outputs_;
   struct PeerCapturedGraphEntry {
     std::vector<std::pair<onnxruntime::moe_offload::IMoeOffloadNode*, int>> sequence;
     cudaGraphExec_t exec = nullptr;

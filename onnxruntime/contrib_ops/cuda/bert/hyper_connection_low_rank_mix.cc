@@ -50,13 +50,13 @@ HyperConnectionLowRankMix<T>::HyperConnectionLowRankMix(const OpKernelInfo& info
   if (const auto controller = GetQMoESessionController(); controller != nullptr) {
     const auto from_mix = [&](size_t input) {
 #ifdef BUILD_CUDA_EP_AS_PLUGIN
-      const auto kernel_info = info.GetKernelInfo();
-      return input < kernel_info.GetInputCount() &&
-             controller->IsHyperConnectionOutput(kernel_info.GetInputName(input));
+      // KernelInfo exposes names, not graph-scoped NodeArg identities.
+      static_cast<void>(input);
+      return false;
 #else
       const auto& inputs = info.node().InputDefs();
       return input < inputs.size() && inputs[input]->Exists() &&
-             controller->IsHyperConnectionOutput(inputs[input]->Name());
+             controller->IsHyperConnectionOutput(inputs[input]);
 #endif
     };
     prologue_from_mix_ = from_mix(0) && from_mix(6);
@@ -297,13 +297,25 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
   }
   tensors.pre_output = reinterpret_cast<CudaT*>(pre_output->MutableData<T>());
   tensors.post_gate = reinterpret_cast<CudaT*>(post_gate->MutableData<T>());
-  using onnxruntime::cuda::StreamLaunchOrder;
   cudaStream_t const launch_stream = Stream(context);
-  tensors.prologue_is_written = has_prologue && prologue_from_mix_ &&
-                                StreamLaunchOrder::WriterFinished(launch_stream, tensors.streams) &&
-                                StreamLaunchOrder::WriterFinished(launch_stream, tensors.prev_post_gate);
-  // Whichever kernels run below, a later mix node can ask for them.
+  const auto& device_prop = GetDeviceProp();
+#ifdef BUILD_CUDA_EP_AS_PLUGIN
+  constexpr bool kSupportsEarlyPrologue = false;
+#else
+  constexpr bool kSupportsEarlyPrologue = std::is_same_v<T, BFloat16>;
+#endif
+  const bool track_prologue =
+      kSupportsEarlyPrologue && device_prop.major >= 9 && enable_hc8_ && !hc8_noncluster_;
+  if (track_prologue) {
+    using onnxruntime::cuda::StreamLaunchOrder;
+    tensors.prologue_is_written =
+        has_prologue && prologue_from_mix_ &&
+        StreamLaunchOrder::WriterFinished(launch_stream, tensors.streams) &&
+        StreamLaunchOrder::WriterFinished(launch_stream, tensors.prev_post_gate);
+  }
   const auto note_outputs = gsl::finally([&]() {
+    if (!track_prologue) return;
+    using onnxruntime::cuda::StreamLaunchOrder;
     if (streams_out != nullptr) StreamLaunchOrder::NoteWriter(launch_stream, streams_out->DataRaw());
     StreamLaunchOrder::NoteWriter(launch_stream, post_gate->DataRaw());
   });
@@ -317,7 +329,6 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
                        aligned16(tensors.inject_weight) && aligned16(tensors.prev_block_output) &&
                        aligned16(tensors.streams_out);
 
-  const auto& device_prop = GetDeviceProp();
   // With prepacked hc8 weights the 16-bit weights are gone, so the fused path must run both matrices as hc8.
   const bool has_hc8 = tensors.down_q8 != nullptr || tensors.up_q8 != nullptr;
   const bool fused_weights_ok =

@@ -3899,7 +3899,7 @@ void CUDAExecutionProvider::RegisterSharedExpertBridgeOutputs(
     const Node* node = graph.GetNode(index);
     if (node != nullptr && node->Domain() == kMSDomain && node->OpType() == "HyperConnectionLowRankMix") {
       for (const NodeArg* output : node->OutputDefs()) {
-        if (output != nullptr && output->Exists()) qmoe_controller_->AddHyperConnectionOutput(output->Name());
+        if (output != nullptr && output->Exists()) qmoe_controller_->AddHyperConnectionOutput(output);
       }
       continue;
     }
