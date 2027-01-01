@@ -928,14 +928,12 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "scale = alpha / beta * a_scale * b_scale.",
                "TC", OpSchema::Optional)
         .Input(7, "y_scale",
-               "Scale of output 'Y'. It is a scalar, which means a per-tensor quantization. "
-               "It is optional. The output is full precision(float32) if it is not provided. "
-               "Or the output is quantized.",
+               "Optional scalar that divides the output multiplier (alpha * a_scale * b_scale). "
+               "Defaults to 1 when omitted and does not determine the output type.",
                "T", OpSchema::Optional)
         .Input(8, "y_zero_point",
-               "Zero point tensor for output 'Y'. It is a scalar, which means a per-tensor quantization. "
-               "It is optional. The output is full precision(float32) if it is not provided. "
-               "Or the output is quantized.",
+               "Optional scalar zero point for output 'Y'. If provided, 'Y' is quantized to the same "
+               "element type as 'y_zero_point'. If omitted, 'Y' is float32.",
                "TYZ", OpSchema::Optional)
         .Output(0, "Y", "Output tensor of shape (M, N).", "TY")
         .Attr("transA", "Whether A should be transposed", AttributeProto::INT, static_cast<int64_t>(0))
