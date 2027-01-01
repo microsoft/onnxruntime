@@ -2,11 +2,15 @@
 // Licensed under the MIT License.
 
 #include "contrib_ops/cuda/bert/hyper_connection_low_rank_mix.h"
+#include <algorithm>
+#include <cmath>
 #include <limits>
 #include <string>
 #include <type_traits>
+#include <vector>
 
 #include "contrib_ops/cpu/hyper_connection_helper.h"
+#include "contrib_ops/cuda/bert/hyper_connection_lazy_norm_sm90.h"
 #include "contrib_ops/cuda/bert/hyper_connection_low_rank_mix_impl.h"
 #include "contrib_ops/cuda/quantization/q8_prefill_weight_range.h"
 #include "contrib_ops/cuda/moe/decode_l2_prefetch.h"
@@ -29,6 +33,52 @@ REGISTER_HYPER_CONNECTION_LOW_RANK_MIX_CUDA_KERNEL(BFloat16)
 
 #undef REGISTER_HYPER_CONNECTION_LOW_RANK_MIX_CUDA_KERNEL
 
+namespace {
+
+// For a constant BF16 norm_scale (input 1) its largest magnitude, for inject_weight (input 4) the largest sum of the
+// squares of a column of a branch. Left infinite for an unexpected shape or a value that is not finite.
+Status MeasureLazyNormWeight(const Tensor& tensor, int input_idx, int64_t branches, double& range) {
+  range = std::numeric_limits<double>::infinity();
+  const TensorShape& shape = tensor.Shape();
+  const bool expected = input_idx == 1 ? shape.NumDimensions() == 1
+                                       : shape.NumDimensions() == 2 && shape[1] == branches && shape[0] % branches == 0;
+  if (!expected) {
+    return Status::OK();
+  }
+  const size_t size = static_cast<size_t>(shape.Size());
+  const BFloat16* values = tensor.Data<BFloat16>();
+  std::vector<BFloat16> host;
+  if (tensor.Location().device.Type() == OrtDevice::GPU) {
+    host.resize(size);
+    CUDA_RETURN_IF_ERROR(cudaMemcpy(host.data(), values, size * sizeof(BFloat16), cudaMemcpyDeviceToHost));
+    values = host.data();
+  }
+  if (!std::all_of(values, values + size, [](BFloat16 v) { return std::isfinite(v.ToFloat()); })) {
+    return Status::OK();
+  }
+  double result = 0.0;
+  if (input_idx == 1) {
+    for (size_t i = 0; i < size; ++i) {
+      result = std::max(result, std::fabs(static_cast<double>(values[i].ToFloat())));
+    }
+  } else {
+    const int64_t hidden = shape[0] / branches;
+    for (int64_t branch = 0; branch < branches; ++branch) {
+      for (int64_t col = 0; col < branches; ++col) {
+        double squares = 0.0;
+        for (int64_t k = branch * hidden; k < (branch + 1) * hidden; ++k) {
+          const double v = values[k * branches + col].ToFloat();
+          squares += v * v;
+        }
+        result = std::max(result, squares);
+      }
+    }
+  }
+  range = result;
+  return Status::OK();
+}
+
+}  // namespace
 template <typename T>
 HyperConnectionLowRankMix<T>::HyperConnectionLowRankMix(const OpKernelInfo& info)
     : CudaKernel(info),
@@ -66,6 +116,15 @@ HyperConnectionLowRankMix<T>::HyperConnectionLowRankMix(const OpKernelInfo& info
       fused_up_cfg.empty()
           ? onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_HC8_FUSED_UP_PREFILL", 0) != 0
           : fused_up_cfg == "1";
+  // The lazy pre-norm prefill of SM 9.0 fuses the norm and the pre-mix into BF16 GEMMs over the hc8 weights. It rounds
+  // differently from the cuBLAS path and precedes it and the fused INT8 up path, so it is opt-in: session config
+  // ep.cuda.hyper_connection_lazy_norm ("0" or "1"), else ORT_HC_LAZY_NORM (default off).
+  const std::string lazy_norm_cfg = info.GetConfigOptions().GetConfigOrDefault("ep.cuda.hyper_connection_lazy_norm", "");
+  ORT_ENFORCE(lazy_norm_cfg.empty() || lazy_norm_cfg == "0" || lazy_norm_cfg == "1",
+              "ep.cuda.hyper_connection_lazy_norm must be \"0\" or \"1\", got \"", lazy_norm_cfg, "\"");
+  enable_lazy_norm_ = lazy_norm_cfg.empty()
+                          ? onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_HC_LAZY_NORM", 0) != 0
+                          : lazy_norm_cfg == "1";
   // On SM120+ the W8A8 prefill also quantizes the normalized streams to INT8 (down GEMM, PreMix, and injection), so it
   // is opt-in on top of the fused up path: kOrtSessionOptionsCudaHc8W8A8DownPrefill ("0" or "1"), else
   // ORT_HC8_W8A8_DOWN_PREFILL (default off).
@@ -86,6 +145,15 @@ Status HyperConnectionLowRankMix<T>::PrePack(const Tensor& tensor, int input_idx
     ORT_UNUSED_PARAMETER(alloc);
     return Status::OK();
   } else {
+    if (input_idx == 1 || input_idx == 4) {
+      if constexpr (std::is_same_v<T, BFloat16>) {
+        if (enable_hc8_ && enable_lazy_norm_) {
+          ORT_RETURN_IF_ERROR(MeasureLazyNormWeight(tensor, input_idx, num_branches_,
+                                                    input_idx == 1 ? norm_scale_amax_ : inject_column_squares_));
+        }
+      }
+      return Status::OK();
+    }
     if (input_idx != 2 && input_idx != 3) {
       return Status::OK();
     }
@@ -299,14 +367,22 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
   const bool fused_weights_ok =
       !has_hc8 || (tensors.down_q8 != nullptr && tensors.up_q8 != nullptr &&
                    CanUseFusedHyperConnectionLowRankMixHc8(config));
+  bool use_split_hc8 = false;
+  if constexpr (std::is_same_v<T, BFloat16>) {
+    if (aligned && has_hc8 && fused_weights_ok && CanUseFusedHyperConnectionLowRankMix<CudaT>(device_prop, config)) {
+      use_split_hc8 = CanUseHyperConnectionLowRankMixSplitHc8(
+          device_prop, config, tensors);
+    }
+  }
   if (aligned && fused_weights_ok && CanUseFusedHyperConnectionLowRankMix<CudaT>(device_prop, config)) {
-    if (has_prologue && tensors.streams_out == nullptr) {
+    if (has_prologue && tensors.streams_out == nullptr && !use_split_hc8) {
       // HcUpPreKernel reads the post-mixed streams written by HcDownKernel; allocate scratch only for the fused path.
       streams_scratch = GetScratchBuffer<T>(static_cast<size_t>(params.rows * features), GetComputeStream(context));
       tensors.streams_out = reinterpret_cast<CudaT*>(streams_scratch.get());
     }
-    auto scratch = GetScratchBuffer<float>(HyperConnectionLowRankMixFusedScratchElements(device_prop, config, has_hc8),
-                                           GetComputeStream(context));
+    auto scratch = GetScratchBuffer<float>(
+        HyperConnectionLowRankMixFusedScratchElements(config, use_split_hc8),
+        GetComputeStream(context));
     return LaunchHyperConnectionLowRankMixFused<CudaT>(device_prop, Stream(context), config, tensors,
                                                        scratch.get(), weights_are_constant_);
   }
@@ -317,6 +393,33 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
                 "ORT_TEST_ONLY_HC_REQUIRE_HC8_SPLIT=1 but the call takes the unfused path");
 
   const size_t rows = static_cast<size_t>(params.rows);
+
+#if defined(COMPILE_HOPPER_TMA_GEMMS)
+  if constexpr (std::is_same_v<T, BFloat16>) {
+    if (enable_lazy_norm_ && aligned && aligned16(tensors.pre_output) && aligned16(tensors.post_gate) &&
+        tensors.down_q8 != nullptr && tensors.up_q8 != nullptr &&
+        HyperConnectionLazyNormInRange(config, norm_scale_amax_, inject_column_squares_) &&
+        CanUseHyperConnectionLazyNorm(device_prop, config)) {
+      constexpr const char* kReceipt = "HyperConnectionLowRankMix: using the SM 9.0 lazy RMSNorm prefill kernels";
+#ifdef BUILD_CUDA_EP_AS_PLUGIN
+      // The plugin's LOGS_DEFAULT keeps the severity that the default logger had when the library was registered.
+      const auto logger = context->GetLogger();
+      ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, kReceipt);
+#else
+      LOGS(context->Logger(), VERBOSE) << kReceipt;
+#endif
+      if (has_prologue && tensors.streams_out == nullptr) {
+        // The up kernel reads the post-mixed streams back.
+        streams_scratch = GetScratchBuffer<T>(rows * static_cast<size_t>(features), GetComputeStream(context));
+        tensors.streams_out = reinterpret_cast<CudaT*>(streams_scratch.get());
+      }
+      auto lazy_scratch =
+          GetScratchBuffer<uint8_t>(HyperConnectionLazyNormScratchBytes(config), GetComputeStream(context));
+      return CUDA_CALL(
+          LaunchHyperConnectionLazyNorm(device_prop, Stream(context), config, tensors, lazy_scratch.get()));
+    }
+  }
+#endif
 
   // Fused INT8 TC (m16n8k32) hc8 up + PreMix + InjectPostGate (and SM120+ W8A8 INT8 TC hc8 down):
   // avoids dequantizing down_q8/up_q8, eliminates the [rows, 4*H] up DRAM round-trip, and is 100% deterministic.

@@ -46,6 +46,7 @@ class Attention : public OpKernel, public AttentionCPUBase {
   std::array<IAllocatorUniquePtr<void>, 3> packed_weights_;
   size_t packed_weights_size_[3] = {0, 0, 0};
   bool is_prepack_ = false;
+  bool has_present_output_ = false;
   TensorShape weight_shape_;
 };
 
@@ -62,6 +63,8 @@ ONNX_OPERATOR_TYPED_KERNEL_EX(
 
 template <typename T>
 Attention<T>::Attention(const OpKernelInfo& info) : OpKernel(info), AttentionCPUBase(info, false) {
+  const auto& output_defs = info.node().OutputDefs();
+  has_present_output_ = output_defs.size() > 1 && output_defs[1]->Exists();
 }
 
 template <typename T>
@@ -197,6 +200,12 @@ Status Attention<T>::Compute(OpKernelContext* context) const {
                                   past,
                                   attention_bias,
                                   &parameters));
+
+  // Reject before projecting Q/K/V or allocating the cache. With past, CheckInputs already requires equal sizes.
+  if (has_present_output_ && past == nullptr) {
+    ORT_RETURN_IF_ERROR(CheckCombinedPresentHeadSizes(parameters.batch_size, parameters.kv_sequence_length,
+                                                      parameters.head_size, parameters.v_head_size));
+  }
 
   if (parameters.do_rotary) {
     ORT_NOT_IMPLEMENTED(

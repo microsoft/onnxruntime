@@ -271,8 +271,14 @@ bool RouterGateUpProjUsesFusedKernel(int sm_major, int64_t rows, int64_t k, int6
          FusedKernelImageIsSm80();
 }
 
-Status LaunchRouterGateUpProjFused(cudaStream_t stream, bool use_pdl, bool is_bf16, const void* x, const void* w,
-                                   void* router_out, void* act_out, int64_t rows, int64_t k, int64_t n,
+int RouterGateUpProjResidentUnits(bool is_bf16, int64_t k) {
+  if (!FusedKernelImageIsSm90()) return 0;
+  return is_bf16 ? router_gate_up::ResidentHalfTileUnits<true>(static_cast<int>(k))
+                 : router_gate_up::ResidentHalfTileUnits<false>(static_cast<int>(k));
+}
+
+Status LaunchRouterGateUpProjFused(cudaStream_t stream, int resident_units, bool use_pdl, bool is_bf16, const void* x,
+                                   const void* w, void* router_out, void* act_out, int64_t rows, int64_t k, int64_t n,
                                    int64_t router, int64_t inter, float limit, float alpha, float beta,
                                    const int8_t* w_shexp_q8, const void* s_shexp_f16,
                                    float* sm80_partials, unsigned int* sm80_counters) {
@@ -296,6 +302,7 @@ Status LaunchRouterGateUpProjFused(cudaStream_t stream, bool use_pdl, bool is_bf
     // Each CTA sums its warps before the cross-CTA reduction, and the weights of two K iterations are loaded into
     // registers before the PDL wait, which keeps the kernel within 128 registers (see RouterGateUpProjKernel).
     params.pre_reduce = true;
+    params.resident_units = resident_units;
     constexpr int kPreloadIters = 2;
     CUDA_RETURN_IF_ERROR(router_gate_up::Launch(params, stream, use_pdl, is_bf16, kPreloadIters));
     return Status::OK();

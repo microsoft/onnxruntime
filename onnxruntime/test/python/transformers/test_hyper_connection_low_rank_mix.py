@@ -19,6 +19,7 @@ BF16 cases require a confirmed compute capability of 8.0+; FP32/FP16 cases remai
 
 import functools
 import os
+import sys
 import unittest
 from unittest import mock
 
@@ -66,9 +67,15 @@ def has_w8a8_support():
     return capability[0] >= 12 or capability == (8, 9)
 
 
+def has_lazy_norm_support():
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
+
+
 HALF_TYPES = (TP.FLOAT16, TP.BFLOAT16) if has_bf16_support() else (TP.FLOAT16,)
 IO_TYPES = (TP.FLOAT, *HALF_TYPES)
 HC8_W8A8_OPTION = "ep.cuda.hyper_connection_hc8_w8a8_down_prefill"
+WEIGHT_NAMES = ("norm_scale", "down_weight", "up_weight", "inject_weight")
+LAZY_NORM_RECEIPT = "HyperConnectionLowRankMix: using the SM 9.0 lazy RMSNorm prefill kernels"
 
 
 def hc8_session(model, fused_up, w8a8_down, *, deterministic=False):
@@ -80,6 +87,30 @@ def hc8_session(model, fused_up, w8a8_down, *, deterministic=False):
     if w8a8_down is not None:
         so.add_session_config_entry(HC8_W8A8_OPTION, w8a8_down)
     return ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
+
+
+def lazy_norm_session(model, lazy_norm, fused_up):
+    so = ort.SessionOptions()
+    so.log_severity_level = 3
+    so.add_session_config_entry("ep.cuda.hyper_connection_hc8", "1")
+    if lazy_norm is not None:
+        so.add_session_config_entry("ep.cuda.hyper_connection_lazy_norm", lazy_norm)
+    if fused_up is not None:
+        so.add_session_config_entry("ep.cuda.hyper_connection_hc8_fused_up", fused_up)
+    return ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
+
+
+def run_with_lazy_norm_receipt(session, feeds):
+    """Runs the session; returns the outputs and whether the log of the run says that the lazy pre-norm kernels ran."""
+    run_options = ort.RunOptions()
+    run_options.log_severity_level = 0
+    messages = []
+    ort.set_default_logger_callback(lambda *record: messages.append(record[-1]))
+    try:
+        outputs = session.run(None, feeds, run_options)
+    finally:
+        ort.set_default_logger_callback(None)
+    return outputs, any(LAZY_NORM_RECEIPT in message for message in messages)
 
 
 @functools.cache
@@ -103,6 +134,21 @@ def hc8_fused_up_dispatches():
     cublas = hc8_session(model, "0", "0").run(["pre_output"], feeds)[0]
     fused = hc8_session(model, "1", "0").run(["pre_output"], feeds)[0]
     return not np.array_equal(fused, cublas)
+
+
+@functools.cache
+def provider_has_lazy_norm_kernels():
+    """Whether the CUDA provider contains the SM 9.0 lazy pre-norm kernels (only non-MSVC builds that target SM 9.0)."""
+    if sys.platform == "win32":
+        return False
+    hc8_fused_up_dispatches()  # loads the provider
+    with open("/proc/self/maps", encoding="utf-8") as maps:
+        libraries = {line.split()[-1] for line in maps if "onnxruntime" in line and line.rstrip().endswith(".so")}
+    for library in libraries:
+        with open(library, "rb") as binary:
+            if b"HcLazyDownKernel" in binary.read():
+                return True
+    return False
 
 
 def make_initializer(name, io_elem, tensor):
@@ -164,6 +210,17 @@ def build_model(
     return model
 
 
+def without_streams_out(model):
+    """Drops the node's optional streams_out output, not only the graph output."""
+    graph = model.graph
+    node = next(n for n in graph.node if n.op_type == "HyperConnectionLowRankMix")
+    cast = next(n for n in graph.node if n.input[0] == node.output[2])
+    graph.node.remove(cast)
+    graph.output.remove(next(o for o in graph.output if o.name == cast.output[0]))
+    del node.output[2]
+    return model
+
+
 def make_inputs(dtype, rows, C, H, R, prologue, seed):
     g = torch.Generator().manual_seed(seed)
     K = C * H
@@ -220,6 +277,18 @@ def hc8_dequantized(weight):
     # torch.round rounds half to even, like the kernel's __float2int_rn.
     q = torch.round((groups * inv_scale).clamp(-127.0, 127.0))
     return (q * scale).view(rows, cols)
+
+
+def fp64_terms(streams, weights, C, attrs):
+    """For hc8 weights and without rounding the activations: the branch terms of pre_output, their gate inputs, post_gate."""
+    w = {k: v.to(torch.bfloat16).float() for k, v in weights.items()}
+    down, up = (hc8_dequantized(w[k]).to(torch.bfloat16).double() for k in ("down_weight", "up_weight"))
+    s = streams.double().view(streams.shape[0], C, -1)
+    hn = s * torch.rsqrt(s.pow(2).mean(-1, keepdim=True) + attrs["epsilon"]) * w["norm_scale"].double().view(C, -1)
+    z = hn.flatten(1) @ down * attrs["silu_alpha"]
+    gate_input = ((z * torch.sigmoid(z)) @ up).view_as(hn)
+    post_gate = attrs["gate_mul"] * torch.sigmoid(hn.flatten(1) @ w["inject_weight"].double() / attrs["gate_div"])
+    return attrs["reduction_scale"] * hn * torch.sigmoid(gate_input), gate_input, post_gate
 
 
 class SessionCache:
@@ -282,6 +351,12 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
         # The prologue is a single fp32 operation with one rounding: it matches exactly (up to fma contraction).
         np.testing.assert_allclose(streams_out, exp_streams.numpy(), rtol=rtol, atol=atol, err_msg="streams_out " + msg)
         return pre, gate, streams_out
+
+    def _run_lazy_norm(self, session, feeds, expected=True):
+        """Runs the session and checks that the lazy pre-norm kernels ran, or with expected=False that they did not."""
+        outputs, ran = run_with_lazy_norm_receipt(session, feeds)
+        self.assertEqual(ran, expected, "the lazy pre-norm kernels " + ("did not run" if expected else "ran"))
+        return outputs
 
     def test_real_shape(self):
         for io_elem in IO_TYPES:
@@ -737,6 +812,344 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
             os.environ[require_split] = "1"
             with self.assertRaisesRegex(Exception, "takes the Tc8Hc8 fallback"):
                 tc8.run_with_iobinding(binding)
+
+    def test_hc8_split_decode_with_prologue_and_omitted_streams_out(self):
+        if not has_bf16_support() or torch.cuda.get_device_capability()[0] != 8:
+            self.skipTest("Split HC8 decode requires CUDA SM 8.x")
+
+        rows, C, H, R = 8, 4, 2048, 256
+        dtype = torch.bfloat16
+        inputs = make_inputs(dtype, rows, C, H, R, True, seed=71)
+        weight_names = ("norm_scale", "down_weight", "up_weight", "inject_weight")
+        weights = {name: inputs[name] for name in weight_names}
+        model = build_model(
+            TP.BFLOAT16, C, H, R, True, ATTRS, weights=weights, include_streams_out=False
+        ).SerializeToString()
+        feeds = {name: value.numpy() for name, value in inputs.items() if name not in weight_names}
+        so = ort.SessionOptions()
+        so.add_session_config_entry("ep.cuda.hyper_connection_hc8", "1")
+        ref_inputs = dict(inputs)
+        for name in ("down_weight", "up_weight"):
+            ref_inputs[name] = hc8_dequantized(weights[name]).to(dtype).float()
+        expected = reference(ref_inputs, dtype, C, H, ATTRS)
+
+        with mock.patch.dict(os.environ, {"ORT_TEST_ONLY_HC_REQUIRE_HC8_SPLIT": "1"}):
+            session = ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
+            actual = session.run(None, feeds)
+        for output, reference_output in zip(actual, expected[:2], strict=True):
+            np.testing.assert_allclose(output, reference_output.numpy(), rtol=0, atol=1e-3)
+
+    @unittest.skipUnless(has_lazy_norm_support(), "the lazy pre-norm prefill needs compute capability 9.0")
+    def test_hc8_lazy_norm_prefill(self):
+        """From 1024 rows, SM 9.0 fuses the norm and the pre-mix into BF16 GEMMs over the hc8 weights on request.
+
+        Covers both prologue modes and row counts that end inside a tile of 64, 128 and 256 rows. The streams must equal
+        the cuBLAS path's bit for bit and the other outputs must match the reference.
+        """
+        if not provider_has_lazy_norm_kernels():
+            self.skipTest("the CUDA provider was built without the SM 9.0 lazy pre-norm kernels")
+        C, H, R = 4, 2048, 256
+        dtype = DTYPES[TP.BFLOAT16]
+        rtol, atol = tolerances(TP.BFLOAT16)
+        weights = make_inputs(dtype, 1, C, H, R, False, seed=29)
+        weights = {k: weights[k] for k in WEIGHT_NAMES}
+        ref_weights = {
+            k: hc8_dequantized(v).to(dtype).float() if k in ("down_weight", "up_weight") else v
+            for k, v in weights.items()
+        }
+        for prologue in (False, True):
+            model = build_model(TP.BFLOAT16, C, H, R, prologue, ATTRS, weights=weights)
+            serialized = model.SerializeToString()
+            lazy, off, over_fused_up = (
+                lazy_norm_session(serialized, lazy_norm, fused_up)
+                for lazy_norm, fused_up in (("1", None), (None, None), ("1", "1"))
+            )
+            for rows in (1023, 1024, 1025, 1217, 2049):
+                with self.subTest(prologue=prologue, rows=rows):
+                    inputs = {**make_inputs(dtype, rows, C, H, R, prologue, seed=rows), **weights}
+                    feeds = {k: v.numpy() for k, v in inputs.items() if k not in WEIGHT_NAMES}
+                    expected = reference({**inputs, **ref_weights}, dtype, C, H, ATTRS)
+                    actual = self._run_lazy_norm(lazy, feeds, expected=rows >= 1024)
+                    cublas = self._run_lazy_norm(off, feeds, expected=False)
+                    for a, e in zip(actual, expected, strict=True):
+                        np.testing.assert_allclose(a, e.numpy(), rtol=rtol, atol=atol)
+                    np.testing.assert_array_equal(actual[2], cublas[2])
+                    if rows >= 1024:
+                        for a, e in zip(self._run_lazy_norm(over_fused_up, feeds), actual, strict=True):
+                            np.testing.assert_array_equal(a, e)
+
+            # The kernels need the post-mixed streams even when the node does not output them.
+            two_outputs = lazy_norm_session(without_streams_out(model).SerializeToString(), "1", None)
+            for a, e in zip(self._run_lazy_norm(two_outputs, feeds), actual[:2], strict=True):
+                np.testing.assert_array_equal(a, e)
+
+        with self.assertRaisesRegex(Exception, "ep.cuda.hyper_connection_lazy_norm"):
+            lazy_norm_session(serialized, "yes", None)
+
+    @unittest.skipUnless(has_lazy_norm_support(), "the lazy pre-norm prefill needs compute capability 9.0")
+    def test_hc8_lazy_norm_nonfinite_rows_stay_local(self):
+        """NaN and infinite rows propagate as on the cuBLAS path and leave the other rows of their tile alone."""
+        if not provider_has_lazy_norm_kernels():
+            self.skipTest("the CUDA provider was built without the SM 9.0 lazy pre-norm kernels")
+        C, H, R = 4, 2048, 256
+        dtype = DTYPES[TP.BFLOAT16]
+        rtol, atol = tolerances(TP.BFLOAT16)
+        weights = make_inputs(dtype, 1, C, H, R, False, seed=29)
+        weights = {k: weights[k] for k in WEIGHT_NAMES}
+        model = build_model(TP.BFLOAT16, C, H, R, False, ATTRS, weights=weights).SerializeToString()
+        streams = make_inputs(dtype, 1024, C, H, R, False, seed=50)["streams"].numpy()
+        streams[5, 0] = np.nan
+        streams[70, 3000] = np.inf
+        streams[1023, 8191] = -np.inf
+        streams[9] = 0.0
+        actual = self._run_lazy_norm(lazy_norm_session(model, "1", None), {"streams": streams})
+        cublas = lazy_norm_session(model, "0", None).run(None, {"streams": streams})
+        for a, e in zip(actual, cublas, strict=True):
+            np.testing.assert_allclose(a, e, rtol=rtol, atol=atol, equal_nan=True)
+        self.assertEqual(np.unique(np.nonzero(~np.isfinite(actual[0]))[0]).tolist(), [5, 70, 1023])
+
+    @unittest.skipUnless(has_lazy_norm_support(), "the lazy pre-norm prefill needs compute capability 9.0")
+    def test_hc8_lazy_norm_overflowing_squares(self):
+        """A branch whose squares overflow float32 is normalized to zeros, or to NaN where it is infinite.
+
+        The cuBLAS path normalizes it first. The lazy path multiplies it by the weights first, which overflows, too.
+        """
+        if not provider_has_lazy_norm_kernels():
+            self.skipTest("the CUDA provider was built without the SM 9.0 lazy pre-norm kernels")
+        C, H, R = 4, 2048, 256
+        dtype = DTYPES[TP.BFLOAT16]
+        rtol, atol = tolerances(TP.BFLOAT16)
+        largest = torch.finfo(dtype).max
+        weights = make_inputs(dtype, 1, C, H, R, False, seed=29)
+        weights = {k: weights[k] for k in WEIGHT_NAMES}
+        for prologue in (False, True):
+            with self.subTest(prologue=prologue):
+                inputs = make_inputs(dtype, 1100, C, H, R, prologue, seed=54)
+                streams = inputs["streams"].view(-1, C, H)
+                streams[3, 1] = largest
+                streams[64] = -largest
+                streams[65, 2, 9] = 2.0**64
+                streams[66] *= 2.0**50  # in range
+                streams[130, 0] = largest
+                streams[130, 0, 7] = np.inf
+                streams[1099, 3] = largest  # in the partial last tile
+                nan_rows = [130]
+                if prologue:
+                    # The post-mix makes these rows large and infinite.
+                    inputs["prev_post_gate"][200:202] = 2.0
+                    inputs["prev_block_output"][200] = largest / 4
+                    inputs["prev_block_output"][201] = largest
+                    nan_rows.append(201)
+                model = build_model(TP.BFLOAT16, C, H, R, prologue, ATTRS, weights=weights).SerializeToString()
+                feeds = {k: v.numpy() for k, v in inputs.items() if k not in WEIGHT_NAMES}
+                actual = self._run_lazy_norm(lazy_norm_session(model, "1", None), feeds)
+                cublas = lazy_norm_session(model, "0", None).run(None, feeds)
+                for a, e in zip(actual, cublas, strict=True):
+                    np.testing.assert_allclose(a, e, rtol=rtol, atol=atol, equal_nan=True)
+                for a in actual[:2]:
+                    self.assertEqual(np.unique(np.nonzero(~np.isfinite(a))[0]).tolist(), nan_rows)
+                np.testing.assert_array_equal(actual[0][64], np.float32(0.0))
+                np.testing.assert_array_equal(actual[1][64], np.float32(ATTRS["gate_mul"] * 0.5))
+
+    @unittest.skipUnless(has_lazy_norm_support(), "the lazy pre-norm prefill needs compute capability 9.0")
+    def test_hc8_lazy_norm_closed_gates(self):
+        """A nearly closed gate keeps its relative precision, and a large branch behind one does not absorb the others.
+
+        The large branch is the last one, so that adding it before its gate would round the sum of the others away. All
+        activations of the bottleneck are equal, so the up weights prescribe the gate inputs, from -80 to -2 over the
+        features. Both paths must match FP64 up to the rounding of a stream, a gate and a gate input to BF16.
+        """
+        if not provider_has_lazy_norm_kernels():
+            self.skipTest("the CUDA provider was built without the SM 9.0 lazy pre-norm kernels")
+        C, H, R = 4, 2048, 256
+        dtype = DTYPES[TP.BFLOAT16]
+        closed, opened = torch.linspace(-80.0, -2.0, H), torch.full((H,), 2.0)
+        for name, last_scale, others in (("large_closed_branch", 2.0**30, opened), ("all_closed", 1.0, closed)):
+            with self.subTest(name=name):
+                streams = make_inputs(dtype, 1024, C, H, R, False, seed=56)["streams"].view(-1, C, H)
+                streams[:, 0] = 1.0  # normalized to ones: every down projection is 1 / silu_alpha
+                down_weight = torch.zeros(C, H, R)
+                down_weight[0] = 1.0 / (H * ATTRS["silu_alpha"])
+                activation = torch.sigmoid(torch.tensor(1.0))
+                up = torch.cat((others, others, others, closed)) / (R * activation)
+                weights = {
+                    "norm_scale": torch.tensor([1.0, 1.0, 1.0, last_scale])[:, None].repeat(1, H).view(-1),
+                    "down_weight": down_weight.view(-1, R),
+                    "up_weight": up[None].repeat(R, 1),
+                    "inject_weight": torch.zeros(C * H, C),
+                }
+                model = build_model(TP.BFLOAT16, C, H, R, False, ATTRS, weights=weights).SerializeToString()
+                feeds = {"streams": streams.reshape(-1, C * H).numpy()}
+
+                terms, gate_input, _ = fp64_terms(streams, weights, C, ATTRS)
+                bound = 2.0**-7 * (terms.abs() * (3.0 + gate_input.abs())).sum(1)
+                for path, outputs in (
+                    ("lazy", self._run_lazy_norm(lazy_norm_session(model, "1", None), feeds)),
+                    ("cuBLAS", lazy_norm_session(model, "0", None).run(None, feeds)),
+                ):
+                    error = (torch.from_numpy(outputs[0]).double() - terms.sum(1)).abs() / bound
+                    self.assertLessEqual(error.max().item(), 1.0, path)
+
+    @unittest.skipUnless(has_lazy_norm_support(), "the lazy pre-norm prefill needs compute capability 9.0")
+    def test_hc8_lazy_norm_keeps_inject_precision(self):
+        """norm_scale * inject_weight keeps all its bits, so products that cancel give the reference's gate exactly."""
+        if not provider_has_lazy_norm_kernels():
+            self.skipTest("the CUDA provider was built without the SM 9.0 lazy pre-norm kernels")
+        C, H, R = 4, 2048, 256
+        dtype = DTYPES[TP.BFLOAT16]
+        attrs = {**ATTRS, "epsilon": 1e-30, "gate_div": 1.0, "gate_mul": 1.0}
+        weights = make_inputs(dtype, 1, C, H, R, False, seed=29)
+        weights = {k: weights[k] for k in WEIGHT_NAMES}
+        even = torch.arange(C * H) % 2 == 0
+        weights["norm_scale"] = torch.where(even, 129 / 128, 1.0)
+        weights["inject_weight"] = torch.where(even, 129 / 128, -130 / 128)[:, None].repeat(1, C)
+        model = build_model(TP.BFLOAT16, C, H, R, False, attrs, weights=weights).SerializeToString()
+        streams = make_inputs(dtype, 1024, C, H, R, False, seed=51)["streams"].numpy()
+        streams[:512] = 1.0
+        actual = self._run_lazy_norm(lazy_norm_session(model, "1", None), {"streams": streams})
+        # Each pair of features adds (129/128)^2 - 130/128 = 2^-14 to the gate input, which is 0.25 in all; rounding
+        # norm_scale * inject_weight to BF16 would lose these terms and give sigmoid(0).
+        np.testing.assert_array_equal(actual[1][:512], np.float32(0.5625))  # BF16 sigmoid(0.25)
+
+    @unittest.skipUnless(has_lazy_norm_support(), "the lazy pre-norm prefill needs compute capability 9.0")
+    def test_hc8_lazy_norm_out_of_range_weights_fall_back(self):
+        """Weights whose folded values or raw products could overflow float32 keep the norm-first path.
+
+        The lazy path multiplies the raw streams by norm_scale * weight and normalizes afterwards. It also needs the
+        weights as constant initializers, whose range PrePack checks.
+        """
+        if not provider_has_lazy_norm_kernels():
+            self.skipTest("the CUDA provider was built without the SM 9.0 lazy pre-norm kernels")
+        C, H, R = 4, 2048, 256
+        K = C * H
+        dtype = DTYPES[TP.BFLOAT16]
+        rtol, atol = tolerances(TP.BFLOAT16)
+        base = make_inputs(dtype, 1, C, H, R, False, seed=29)
+        base = {k: base[k] for k in WEIGHT_NAMES}
+        zeros = np.zeros((1024, K), np.float32)
+        cases = (
+            # Zero streams: norm_scale * inject_weight = 2^200 would turn the zero gate input into NaN.
+            ("inject_fold", {"norm_scale": torch.full((K,), 2.0**100), "inject_weight": torch.full((K, C), 2.0**100)}),
+            # Zero streams: norm_scale * down_weight overflows, and NaN would reach pre_output.
+            ("down_fold", {"norm_scale": torch.full((K,), 2.0**120), "down_weight": base["down_weight"] * 2.0**16}),
+            # Streams 2^50 normalize to 1, so the gate input is 1, but the raw inject product 2^141 overflows.
+            ("inject_product", {"norm_scale": torch.ones(K), "inject_weight": torch.full((K, C), 2.0**80)}),
+            # Zero streams with norm_scale = reduction_scale = 2^100: pre_output is zero.
+            ("reduction_scale", {"norm_scale": torch.full((K,), 2.0**100)}),
+        )
+        for name, overrides in cases:
+            with self.subTest(name=name):
+                attrs = dict(ATTRS)
+                streams = zeros
+                if name == "inject_product":
+                    attrs["gate_div"] = 2.0**93
+                    streams = np.full((1024, K), 2.0**50, np.float32)
+                elif name == "reduction_scale":
+                    attrs["reduction_scale"] = 2.0**100
+                weights = {**base, **overrides}
+                model = build_model(TP.BFLOAT16, C, H, R, False, attrs, weights=weights).SerializeToString()
+                actual = self._run_lazy_norm(lazy_norm_session(model, "1", None), {"streams": streams}, expected=False)
+                cublas = lazy_norm_session(model, "0", None).run(None, {"streams": streams})
+                for a, e in zip(actual, cublas, strict=True):
+                    np.testing.assert_array_equal(a, e)
+                ref_weights = {
+                    k: hc8_dequantized(v).to(dtype).float() if k in ("down_weight", "up_weight") else v
+                    for k, v in weights.items()
+                }
+                expected = reference({"streams": torch.from_numpy(streams), **ref_weights}, dtype, C, H, attrs)
+                for a, e in zip(actual[:2], expected[:2], strict=True):
+                    self.assertTrue(np.isfinite(a).all())
+                    np.testing.assert_allclose(a, e.numpy(), rtol=rtol, atol=atol)
+
+        # Squares that underflow without an epsilon: normalizing first gives infinities whose products are NaN.
+        model = build_model(TP.BFLOAT16, C, H, R, False, {**ATTRS, "epsilon": 0.0}, weights=base).SerializeToString()
+        streams = make_inputs(dtype, 1024, C, H, R, False, seed=55)["streams"].numpy() * np.float32(2.0**-90)
+        actual = self._run_lazy_norm(lazy_norm_session(model, "1", None), {"streams": streams}, expected=False)
+        self.assertTrue(np.isnan(actual[1]).all())
+        for a, e in zip(actual, lazy_norm_session(model, "0", None).run(None, {"streams": streams}), strict=True):
+            np.testing.assert_array_equal(a, e)
+
+        # norm_scale as a graph input: PrePack cannot check it.
+        model = build_model(TP.BFLOAT16, C, H, R, False, ATTRS, weights=base, dynamic=("norm_scale",))
+        feeds = {
+            "streams": make_inputs(dtype, 1024, C, H, R, False, seed=53)["streams"].numpy(),
+            "norm_scale": base["norm_scale"].numpy(),
+        }
+        serialized = model.SerializeToString()
+        actual = self._run_lazy_norm(lazy_norm_session(serialized, "1", None), feeds, expected=False)
+        for a, e in zip(actual, lazy_norm_session(serialized, "0", None).run(None, feeds), strict=True):
+            np.testing.assert_array_equal(a, e)
+
+    @unittest.skipUnless(has_lazy_norm_support(), "the lazy pre-norm prefill needs compute capability 9.0")
+    def test_hc8_lazy_norm_underflowing_weights(self):
+        """norm_scale * weight = 2^-134 vanishes in BF16, and a tiny gate_div or a huge silu_alpha would amplify the loss.
+
+        The lazy path therefore has a limit for both. Beyond, just outside and at the limit both paths must match FP64.
+        """
+        if not provider_has_lazy_norm_kernels():
+            self.skipTest("the CUDA provider was built without the SM 9.0 lazy pre-norm kernels")
+        C, H, R = 4, 2048, 256
+        rtol, _ = tolerances(TP.BFLOAT16)
+        streams = (2.0 ** (torch.arange(1024) % 32))[:, None].repeat(1, C * H)  # normalized to ones
+        even = torch.arange(C * H) % 2 == 0
+        weights = {
+            "down_weight": torch.full((C * H, R), 2.0**-7),
+            "up_weight": torch.full((R, C * H), 2.0**-7),
+            "inject_weight": torch.full((C * H, C), 2.0**-54),
+        }
+        below, above = (float(np.nextafter(np.float32(v), np.float32(to))) for v, to in ((2.0**-40, 0), (2.0**8, 1e9)))
+        # norm_scale of the even and of the odd features, whose products always vanish. Without the loss, all products
+        # together give inject / gate_div = 0.5 or 1 in the first three cases and down * silu_alpha = 1 in the others.
+        cases = (
+            ("tiny_gate_div", 2.0**-80, 2.0**-80, {"gate_div": 2.0**-120}, False),
+            ("gate_div_below_limit", 4.0, 2.0**-80, {"gate_div": below}, False),
+            ("gate_div_at_limit", 4.0, 2.0**-80, {"gate_div": 2.0**-40}, True),
+            ("huge_silu_alpha", 2.0**-127, 2.0**-127, {"silu_alpha": 2.0**121, "reduction_scale": 2.0**125}, False),
+            ("silu_alpha_above_limit", 2.0**-13, 2.0**-127, {"silu_alpha": above, "reduction_scale": 2.0**11}, False),
+            ("silu_alpha_at_limit", 2.0**-13, 2.0**-127, {"silu_alpha": 2.0**8, "reduction_scale": 2.0**11}, True),
+        )
+        for name, scale_even, scale_odd, overrides, expected in cases:
+            with self.subTest(name=name):
+                attrs = {**ATTRS, **overrides}
+                weights["norm_scale"] = torch.where(even, scale_even, scale_odd)
+                model = build_model(TP.BFLOAT16, C, H, R, False, attrs, weights=weights).SerializeToString()
+                terms, _, post_gate = fp64_terms(streams, weights, C, attrs)
+                for lazy_norm, lazy in (("1", expected), ("0", False)):
+                    session = lazy_norm_session(model, lazy_norm, None)
+                    outputs = self._run_lazy_norm(session, {"streams": streams.numpy()}, expected=lazy)
+                    np.testing.assert_allclose(outputs[0], terms.sum(1).numpy(), rtol=rtol)
+                    np.testing.assert_allclose(outputs[1], post_gate.numpy(), rtol=rtol)
+
+    @unittest.skipUnless(has_lazy_norm_support(), "the lazy pre-norm prefill needs compute capability 9.0")
+    def test_hc8_lazy_norm_premix_scales_in_order(self):
+        """The pre-mix normalizes each stream before applying norm_scale, and reduction_scale after the branch sum.
+
+        Multiplying by norm_scale * reduction_scale first would overflow constant streams of 1024 for
+        reduction_scale = 2^120, and turn zero streams into NaN where norm_scale * reduction_scale overflows.
+        """
+        if not provider_has_lazy_norm_kernels():
+            self.skipTest("the CUDA provider was built without the SM 9.0 lazy pre-norm kernels")
+        C, H, R = 4, 2048, 256
+        K = C * H
+        dtype = DTYPES[TP.BFLOAT16]
+        rtol, atol = tolerances(TP.BFLOAT16)
+        base = make_inputs(dtype, 1, C, H, R, False, seed=29)
+        base = {k: base[k] for k in WEIGHT_NAMES}
+        large = torch.ones(K)
+        large[::512] = 2.0**30
+        streams = make_inputs(dtype, 1024, C, H, R, False, seed=52)["streams"].numpy()
+        streams[:256] = 0.0
+        streams[256:512] = 1024.0
+        for norm_scale, reduction_scale in ((torch.ones(K), 2.0**120), (large, 2.0**100)):
+            with self.subTest(reduction_scale=reduction_scale):
+                attrs = {**ATTRS, "reduction_scale": reduction_scale}
+                weights = {**base, "norm_scale": norm_scale}
+                model = build_model(TP.BFLOAT16, C, H, R, False, attrs, weights=weights).SerializeToString()
+                actual = self._run_lazy_norm(lazy_norm_session(model, "1", None), {"streams": streams})
+                cublas = lazy_norm_session(model, "0", None).run(None, {"streams": streams})
+                np.testing.assert_array_equal(actual[0][:256], np.float32(0.0))
+                np.testing.assert_allclose(actual[0][256:512], cublas[0][256:512], rtol=rtol, atol=atol)
+                self.assertFalse(np.isnan(actual[0]).any())
 
     def test_hc8_fused_up_prefill(self):
         """ep.cuda.hyper_connection_hc8_fused_up opts prefill rows (>= 64) into the fused hc8 up kernel.

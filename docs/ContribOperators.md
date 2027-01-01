@@ -142,6 +142,7 @@ Do not modify directly.*
   * <a href="#com.microsoft.Sampling">com.microsoft.Sampling</a>
   * <a href="#com.microsoft.SandwichNorm">com.microsoft.SandwichNorm</a>
   * <a href="#com.microsoft.ScaledSiLU">com.microsoft.ScaledSiLU</a>
+  * <a href="#com.microsoft.ShiftMixTransition">com.microsoft.ShiftMixTransition</a>
   * <a href="#com.microsoft.SkipGroupNorm">com.microsoft.SkipGroupNorm</a>
   * <a href="#com.microsoft.SkipLayerNormalization">com.microsoft.SkipLayerNormalization</a>
   * <a href="#com.microsoft.SkipSimplifiedLayerNormalization">com.microsoft.SkipSimplifiedLayerNormalization</a>
@@ -2727,7 +2728,7 @@ This version of the operator has been available since version 1 of the 'com.micr
   runs its tokens from that state. When `state_update` is produced and capture is active and covers every token of
   request b (`min(capture_count[b], C) == sequence_length > 0`), `final_state` holds the state after the pending
   transitions but before the request's tokens; the caller commits a prefix of the tokens by passing
-  the captured `state_update` as the next call's `pending_state_update`, which must not share memory with `state_update`. Without the `state_update` output no request is
+  the captured `state_update` as the next call's `pending_state_update`, which must not share memory with `final_state` or `state_update`. Without the `state_update` output no request is
   deferred. For a CUDA graph replay with an active row count (`ep.cuda.decode_active_rows_ptr`), sequence_length is
   the number of active tokens. Other requests write the state
   after their last token as usual. This lets a speculative-decoding verifier keep any accepted prefix
@@ -3977,7 +3978,8 @@ This version of the operator has been available since version 1 of the 'com.micr
   inject = cast_T(hn @ inject_weight), post_gate = cast_T(cast_T(sigmoid(cast_T(inject / gate_div))) * gate_mul).
   sigmoid is evaluated in float32 with expf and rounded once to T; it does not reproduce a Sigmoid kernel that
   rounds to T after every elementary operation. The accumulation order of the matrix products is fixed, so the
-  results are deterministic, but they are not bitwise identical to cuBLAS.
+  results are deterministic, but they are not bitwise identical to cuBLAS. A kernel that fuses several steps may keep
+  their intermediate results in float32 and approximate the sigmoid to a relative error of 1e-5 (0 below 2^-126).
 
 #### Version
 
@@ -9246,6 +9248,71 @@ This version of the operator has been available since version 1 of the 'com.micr
 </dl>
 
 
+### <a name="com.microsoft.ShiftMixTransition"></a><a name="com.microsoft.shiftmixtransition">**com.microsoft.ShiftMixTransition**</a>
+
+  Everything between two projections of a DFlash2 sublayer. Rows form blocks of block_length; shift(x)[t] is x[t-1]
+  within a block and 0 in the first row of a block. H is the hidden width, G the number of mix groups.
+  
+    y        = round_T(round_T(block_output * F0) + round_T(shift(block_output) * F1))     finish_mix = [F0, F1]
+    r        = residual + y                                                                 (r = residual without y)
+    n        = SimplifiedLayerNormalization(r, norm_weight, epsilon)
+    C        = round_T(round_T(n @ mix_weight) reshaped to [rows, 4, G, 1] + base_mix)      [rows, 4, G, H / G]
+    output   = round_T(round_T(n * C0) + round_T(shift(n) * C1))
+    finish_mix_out = [C2, C3]
+  
+  r is rounded to T before the normalization, as in SkipSimplifiedLayerNormalization. block_output and finish_mix are
+  given together (absent for the first sublayer). mix_weight and base_mix are given together (absent after the last
+  sublayer; output is then n).
+
+#### Version
+
+This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
+
+#### Attributes
+
+<dl>
+<dt><tt>block_length</tt> : int</dt>
+<dd>Rows per draft block.</dd>
+<dt><tt>epsilon</tt> : float</dt>
+<dd>Normalization epsilon.</dd>
+</dl>
+
+#### Inputs (4 - 6)
+
+<dl>
+<dt><tt>block_output</tt> (optional) : T</dt>
+<dd>Previous projection output, shape (rows, H).</dd>
+<dt><tt>finish_mix</tt> (optional) : T</dt>
+<dd>finish_mix_out of the previous transition, shape (rows, 2, H).</dd>
+<dt><tt>residual</tt> : T</dt>
+<dd>Residual stream, shape (rows, H).</dd>
+<dt><tt>norm_weight</tt> : T</dt>
+<dd>Shape (H).</dd>
+<dt><tt>mix_weight</tt> (optional) : T</dt>
+<dd>Shape (H, 4 * G).</dd>
+<dt><tt>base_mix</tt> (optional) : T</dt>
+<dd>Shape (1, 1, 4, G, H / G).</dd>
+</dl>
+
+#### Outputs (1 - 3)
+
+<dl>
+<dt><tt>output</tt> : T</dt>
+<dd>Input of the next projection, shape (rows, H).</dd>
+<dt><tt>residual_out</tt> (optional) : T</dt>
+<dd>Updated residual stream, shape (rows, H).</dd>
+<dt><tt>finish_mix_out</tt> (optional) : T</dt>
+<dd>Shape (rows, 2, H). Requires mix_weight.</dd>
+</dl>
+
+#### Type Constraints
+
+<dl>
+<dt><tt>T</tt> : tensor(bfloat16), tensor(float16)</dt>
+<dd>Constrain the data type to 16-bit floats.</dd>
+</dl>
+
+
 ### <a name="com.microsoft.SkipGroupNorm"></a><a name="com.microsoft.skipgroupnorm">**com.microsoft.SkipGroupNorm**</a>
 
   This operator element-wise adds x, skip and bias, then apply group normalization and optional activation.
@@ -10346,7 +10413,7 @@ This version of the operator has been available since version 1 of the 'com.micr
   initial_state window. When state_update is produced and clamp(capture_count[b], 0,
   state_update_capacity) equals the request's sequence length, final_state for that request holds
   this post-pending window, before the request's own tokens; the caller is expected to supply the
-  captured values as the next call's pending updates. pending_state_update must not share memory with state_update. Empty requests still shift in their pending values. Otherwise final_state is the state after the
+  captured values as the next call's pending updates. pending_state_update must not share memory with final_state or state_update. Empty requests still shift in their pending values. Otherwise final_state is the state after the
   request's final token. Pending updates require the basic (non-dynamic, unpacked) mode; the WebGPU
   implementation rejects them.
 
