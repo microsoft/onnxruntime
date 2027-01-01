@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <vector>
 
 #include "core/framework/execution_provider.h"
 #include "core/framework/config_options.h"
@@ -110,36 +111,37 @@ OrtStatus* ORT_API_CALL Factory::GetSupportedDevicesImpl(
   EXCEPTION_TO_RETURNED_STATUS_BEGIN
   auto factory = static_cast<Factory*>(this_ptr);
 
-  size_t& num_ep_devices = *p_num_ep_devices;
-  num_ep_devices = 0;
+  // The host takes ownership only on success. Keep all entries local until registration is complete.
+  *p_num_ep_devices = 0;
+  std::vector<Ort::EpDevice> pending;
+  auto add_device = [&](const OrtHardwareDevice* hardware, bool with_allocators) -> OrtStatus* {
+    OrtEpDevice* device = nullptr;
+    ORT_API_RETURN_IF_ERROR(Api().ep.CreateEpDevice(this_ptr, hardware, nullptr, nullptr, &device));
+    Ort::EpDevice owner{device};
+    if (with_allocators) {
+      ORT_API_RETURN_IF_ERROR(Api().ep.EpDevice_AddAllocatorInfo(device, factory->default_memory_info_));
+      ORT_API_RETURN_IF_ERROR(Api().ep.EpDevice_AddAllocatorInfo(device, factory->readonly_memory_info_));
+    }
+    pending.push_back(std::move(owner));
+    return nullptr;
+  };
 
-  for (size_t i = 0; i < num_devices && num_ep_devices < max_ep_devices; ++i) {
+  for (size_t i = 0; i < num_devices && pending.size() < max_ep_devices; ++i) {
     const OrtHardwareDevice& device = *devices[i];
     if (Api().ort.HardwareDevice_Type(&device) == OrtHardwareDeviceType::OrtHardwareDeviceType_GPU) {
-      // TODO: any metadata or options to add?
-      OrtEpDevice* ep_device = nullptr;
-      ORT_API_RETURN_IF_ERROR(Api().ep.CreateEpDevice(this_ptr,
-                                                      &device, nullptr, nullptr,
-                                                      &ep_device));
-      ORT_API_RETURN_IF_ERROR(Api().ep.EpDevice_AddAllocatorInfo(ep_device, factory->default_memory_info_));
-      ORT_API_RETURN_IF_ERROR(Api().ep.EpDevice_AddAllocatorInfo(ep_device, factory->readonly_memory_info_));
-      ep_devices[num_ep_devices++] = ep_device;
+      ORT_API_RETURN_IF_ERROR(add_device(&device, true));
     }
   }
 
   // Fall back to advertising WebGPU against the CPU device when no GPU-backed WebGPU EP device was added.
   if (factory->config_.allow_software_adapter &&
-      num_ep_devices == 0 && num_devices > 0 && max_ep_devices > 0) {
+      pending.empty() && num_devices > 0 && max_ep_devices > 0) {
     const auto* devices_end = devices + num_devices;
     const auto* cpu_device_it = std::find_if(devices, devices_end, [](const OrtHardwareDevice* device) {
       return Api().ort.HardwareDevice_Type(device) == OrtHardwareDeviceType::OrtHardwareDeviceType_CPU;
     });
     if (cpu_device_it != devices_end) {
-      OrtEpDevice* ep_device = nullptr;
-      ORT_API_RETURN_IF_ERROR(Api().ep.CreateEpDevice(this_ptr, *cpu_device_it, nullptr, nullptr, &ep_device));
-      ORT_API_RETURN_IF_ERROR(Api().ep.EpDevice_AddAllocatorInfo(ep_device, factory->default_memory_info_));
-      ORT_API_RETURN_IF_ERROR(Api().ep.EpDevice_AddAllocatorInfo(ep_device, factory->readonly_memory_info_));
-      ep_devices[num_ep_devices++] = ep_device;
+      ORT_API_RETURN_IF_ERROR(add_device(*cpu_device_it, true));
     }
   }
 
@@ -148,14 +150,15 @@ OrtStatus* ORT_API_CALL Factory::GetSupportedDevicesImpl(
   // enumeration finds no GPU (e.g. a Win32k-lockdown sandbox). It is offered *in addition* to any real
   // GPU device, so the device-free path remains exercisable on a host that also has a real GPU. Since
   // allow_virtual_devices is opt-in, normal (real GPU) usage is unaffected.
-  if (factory->config_.allow_virtual_devices && num_ep_devices < max_ep_devices) {
-    OrtEpDevice* ep_device = nullptr;
-    ORT_API_RETURN_IF_ERROR(Api().ep.CreateEpDevice(this_ptr, factory->virtual_hw_device_,
-                                                    nullptr, nullptr, &ep_device));
+  if (factory->config_.allow_virtual_devices && pending.size() < max_ep_devices) {
     // No allocator info: a virtual device only backs a device-free compile-only session, which stops
     // before session-state finalization and never allocates. Leaving the memory info unset also avoids
     // ORT trying to create a shared WebGPU allocator (environment.cc) with no underlying device.
-    ep_devices[num_ep_devices++] = ep_device;
+    ORT_API_RETURN_IF_ERROR(add_device(factory->virtual_hw_device_, false));
+  }
+
+  for (auto& device : pending) {
+    ep_devices[(*p_num_ep_devices)++] = device.release();
   }
 
   return nullptr;
