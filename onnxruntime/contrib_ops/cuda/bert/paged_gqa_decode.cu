@@ -445,6 +445,9 @@ __global__ void __launch_bounds__(256) PagedGqaDecodeCombineKernel(const PagedGq
     }
     nvfp4_terms::Encode<Terms, 2>(values, *p.encoding_scale, p.encoded_output, q, ((hk * group + r) * kHead + d0) / 8,
                                   nvfp4_terms::TileRows(p.tokens), even);
+    const int block = (blockIdx.z * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x;
+    nvfp4_terms::ZeroPadding<Terms>(p.encoded_output, p.tokens, p.num_heads * kHead, block * blockDim.x + threadIdx.x,
+                                    gridDim.x * gridDim.y * gridDim.z * blockDim.x);
   }
 #endif
 }

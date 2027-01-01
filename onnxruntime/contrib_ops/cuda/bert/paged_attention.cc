@@ -178,9 +178,16 @@ PagedAttention<T, TK, TV>::PagedAttention(const OpKernelInfo& info)
     if (has_output(kEncodedOutput)) {
       encoding_terms_ = static_cast<int>(info.GetAttrOrDefault<int64_t>("terms", static_cast<int64_t>(0)));
       ORT_ENFORCE(encoding_terms_ == 2 || encoding_terms_ == 3, "PagedAttention: encoded_output needs terms = 2 or 3.");
-      ORT_ENFORCE(info.TryGetConstantInput(kEncodingScaleInput, &constant),
-                  "PagedAttention: encoded_output needs a constant encoding_scale.");
-      ORT_ENFORCE(!InputExists(info, 17), "PagedAttention: encoded_output is not supported with rel_query.");
+      ORT_ENFORCE(info.TryGetConstantInput(kEncodingScaleInput, &constant) && constant->Shape().Size() == 1,
+                  "PagedAttention: encoded_output needs a constant scalar encoding_scale.");
+    }
+    // The prologue may look up positions, cache slots and rotary angles before it waits for the kernel in front only where
+    // no kernel writes them: some (Concat) let the next kernel start before they write. A copy from the host lets none start.
+    for (auto edge = info.node().InputEdgesBegin(); edge != info.node().InputEdgesEnd(); ++edge) {
+      const int index = edge->GetDstArgIndex();
+      if (((index >= 5 && index <= 10) || index == 22 || index == 23) && edge->GetNode().OpType() != "MemcpyFromHost") {
+        metadata_inputs_ready_ = false;
+      }
     }
     qk_norm_weights_constant_ = info.TryGetConstantInput(12, &constant) && info.TryGetConstantInput(13, &constant);
   }
@@ -485,7 +492,8 @@ Status PagedAttention<T, TK, TV>::ComputeInternal(OpKernelContext* context) cons
                                  std::is_same_v<TV, MLFloat16> && rel_query_probe == nullptr &&
                                  (!k_format_.IsAuto() || !v_format_.IsAuto());
   if (use_kv_format_path_ || bf16_fp16_non_rel) {
-    ORT_RETURN_IF(encoding_terms_ > 0, "PagedAttention: encoded_output is not supported with KV cache formats.");
+    // Only the split decode of the standard path encodes its output.
+    if (encoding_terms_ > 0) context->Output(kEncodedOutput, TensorShape({0}));
     return ComputeKvFormat(context);
   }
   if constexpr (!std::is_same_v<TK, TV>) {
@@ -531,6 +539,7 @@ Status PagedAttention<T, TK, TV>::ComputeInternal(OpKernelContext* context) cons
     auto& device_prop = GetDeviceProp();
 
     if (rel_query != nullptr) {
+      if (encoding_terms_ > 0) context->Output(kEncodedOutput, TensorShape({0}));
       if (key == nullptr) {
         return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
                                "PagedAttention relative-position attention does not support packed QKV; provide 'key'.");
@@ -1615,7 +1624,8 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
     }
     Tensor* encoded_output = nullptr;
     if (encoding_terms_ > 0) {
-      const bool encodes = use_gqa_decode && skip_input_sanitizer_ &&
+      // A step that only appends to the cache writes no attention output to encode.
+      const bool encodes = use_gqa_decode && skip_input_sanitizer_ && !kv_append_only &&
                            PagedGqaDecodeCanEncode(gqa_decode_plan, parameters.token_count, parameters.num_heads,
                                                    encoding_terms_, device_prop.major * 10 + device_prop.minor);
       const size_t bytes = encodes ? nvfp4_terms::Bytes(parameters.token_count, parameters.hidden_size, encoding_terms_) : 0;
@@ -2043,6 +2053,7 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
     }
     data.k_scale_constant = k_scale_constant_;
     data.qk_norm_weights_constant = qk_norm_weights_constant_;
+    data.metadata_inputs_ready = metadata_inputs_ready_;
     data.vectorized_qk_prologue = enable_vectorized_qk_prologue_;
     data.use_cudnn_paged = use_cudnn_paged;
     if (softmax_lse_buffer != nullptr) {

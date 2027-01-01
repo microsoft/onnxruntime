@@ -40,6 +40,7 @@ SandwichNorm<T>::SandwichNorm(const OpKernelInfo& info)
   ORT_ENFORCE(terms_ == 0 || terms_ == 2 || terms_ == 3, "SandwichNorm: terms must be 0, 2 or 3.");
   encoding_scale_is_constant_ = info.TryGetConstantInput(4, &constant);
   ORT_ENFORCE(terms_ == 0 || info.GetInputCount() > 4, "SandwichNorm: encoding_scale is required with terms.");
+  ORT_ENFORCE(!encoding_scale_is_constant_ || constant->Shape().Size() == 1, "SandwichNorm: encoding_scale must be a scalar.");
 }
 
 template <typename T>
@@ -71,7 +72,12 @@ Status SandwichNorm<T>::ComputeInternal(OpKernelContext* context) const {
   if (context->OutputCount() > 2) {
     bool encodes = false;
     if constexpr (!std::is_same_v<T, float>) {
-      encodes = terms_ > 0 && constant_scales && encoding_scale_is_constant_ && CanEncodeSandwichNorm(rows, hidden, terms_);
+      // The encoding kernel accesses 16 bytes at a time, and the other kernel takes tensors that are not aligned for it.
+      const auto aligned = [](const void* p) { return p == nullptr || reinterpret_cast<uintptr_t>(p) % 16 == 0; };
+      encodes = terms_ > 0 && constant_scales && encoding_scale_is_constant_ && CanEncodeSandwichNorm(rows, hidden, terms_) &&
+                aligned(residual->DataRaw()) && aligned(update == nullptr ? nullptr : update->DataRaw()) &&
+                aligned(scale->DataRaw()) && aligned(update == nullptr ? nullptr : post_scale->DataRaw()) &&
+                aligned(output->DataRaw()) && aligned(residual_out == nullptr ? nullptr : residual_out->DataRaw());
     }
     const size_t bytes = encodes ? nvfp4_terms::Bytes(rows, hidden, terms_) : 0;
     Tensor* encoded = context->Output(2, TensorShape({static_cast<int64_t>(bytes)}));

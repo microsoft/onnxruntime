@@ -451,9 +451,9 @@ struct QkPrologueExtra {
   // fold_scale / the norm weights are constant initializers: read them before waiting for the query's producer.
   bool fold_scale_constant = false;
   bool norm_weight_constant = false;
-  // The sequence lengths, the block table and the tree are inputs of the operator, not the output of a kernel it launches. No
-  // kernel that lets the next one start early writes such integers, so they are complete when any kernel behind their writer
-  // starts, and positions and cache slots can be looked up before waiting for the query's producer.
+  // The sequence lengths, block table, slots, positions and rotary tables are complete before the kernel in front ends: no
+  // kernel writes them (they come from the host or are initializers) and no kernel this operator launches finds invalid rows.
+  // Positions and cache slots can then be looked up before waiting for the query's producer.
   bool metadata_complete = false;
   // Optional store of the second tensor (K) and of V into the paged cache, replacing ReshapeAndCache (derived slots
   // only). cache_kind: 0 = off, 1 = int8 quantization, 2 = copy into a cache of type T. Heads >= v_split_heads (after
@@ -3972,7 +3972,8 @@ Status PrepareQueryAndCache(cudaStream_t stream, contrib::PagedAttentionParamete
     extra.input2 = key;
     extra.norm_weight2 = data.k_norm_weight;
     extra.norm_weight_constant = data.qk_norm_weights_constant;
-    extra.metadata_complete = data.sequence_validity == nullptr && data.tree_row_invalid == nullptr;
+    extra.metadata_complete =
+        data.metadata_inputs_ready && data.sequence_validity == nullptr && data.tree_row_invalid == nullptr;
     if (data.prologue_q_out != nullptr) {
       extra.fold_scale = data.k_scale;
       extra.fold_scale_constant = data.k_scale_constant;

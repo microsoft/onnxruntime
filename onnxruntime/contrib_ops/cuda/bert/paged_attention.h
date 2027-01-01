@@ -95,6 +95,7 @@ class PagedAttention final : public CudaKernel {
   // Whether k_scale (input 14) and both QK-Norm weights (inputs 12, 13) are constant initializers.
   bool k_scale_constant_ = false;
   bool qk_norm_weights_constant_ = false;
+  bool metadata_inputs_ready_ = true;  // no kernel writes the sequence lengths, block table, slots, positions or rotary tables
   // NVFP4 values per element of the optional encoded_output, 0 for none.
   int encoding_terms_ = 0;
   // cuDNN paged SDPA (decode-only tier). Mirrors GroupQueryAttention: the standard sdpa_kernel bit

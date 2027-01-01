@@ -202,6 +202,10 @@ __global__ void __launch_bounds__(kEncodeThreads) SandwichNormEncodeKernel(
     float post_epsilon, const float* __restrict__ encoding_scale, uint8_t* __restrict__ encoded, int tile_rows) {
   SandwichNormRow<T, 8, 1, kEncodeThreads, Terms>(residual, update, scale, post_scale, output, residual_out, hidden,
                                                   epsilon, post_epsilon, encoding_scale, encoded, tile_rows);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+  nvfp4_terms::ZeroPadding<Terms>(encoded, gridDim.x, hidden, blockIdx.x * kEncodeThreads + threadIdx.x,
+                                  gridDim.x * kEncodeThreads);
+#endif
 }
 
 // ILP elements as SandwichNormRows holds them. Eight 16-bit elements stay packed in four registers, where element accesses
