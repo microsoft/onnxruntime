@@ -321,18 +321,21 @@ class PostReviewTest(unittest.TestCase):
 
     def test_failed_read_back_reports_posted_review_and_cause(self):
         review = self.review({"path": "src/a.cc", "line": 12, "body": "x"})
+
+        def make_runner(fail_graphql, gh):
+            def runner(args, stdin):
+                if args[3].partition("?")[0] == ("graphql" if fail_graphql else f"{PR}/reviews/99/comments"):
+                    if fail_graphql:
+                        return json.dumps({"errors": [{"message": "read-back unavailable"}]})
+                    raise post_review.ReviewError("HTTP 502: read-back unavailable")
+                return gh(args, stdin)
+
+            return runner
+
         for fail_graphql in (False, True):
             with self.subTest(fail_graphql=fail_graphql):
                 gh = FakeGh(posted=[{"node_id": "comment-x", "path": "src/a.cc", "position": 4, "body": "x"}])
-
-                def runner(args, stdin):
-                    if args[3].partition("?")[0] == ("graphql" if fail_graphql else f"{PR}/reviews/99/comments"):
-                        if fail_graphql:
-                            return json.dumps({"errors": [{"message": "read-back unavailable"}]})
-                        raise post_review.ReviewError("HTTP 502: read-back unavailable")
-                    return gh(args, stdin)
-
-                code, _, stderr = self.run_main(review, runner, "--post")
+                code, _, stderr = self.run_main(review, make_runner(fail_graphql, gh), "--post")
                 self.assertEqual(code, post_review.EXIT_ERROR)
                 self.assertIn("https://example/review/99 was posted, not verified", stderr)
                 self.assertIn("read-back unavailable", stderr)

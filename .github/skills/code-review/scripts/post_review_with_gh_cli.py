@@ -285,6 +285,7 @@ class GitHub:
                 return threads
             cursor = connection["pageInfo"]["endCursor"]
 
+
 def resolve_repo(repo: str | None, runner: GhRunner) -> Repository:
     args = ["repo", "view", "--json", "url,nameWithOwner", *(["--", repo] if repo else [])]
     try:
@@ -345,7 +346,9 @@ def validate(review: Review, github: GitHub, pr_endpoint: str, *, submitting: bo
             overlap = overlap or other[1:3] == (comment.line, comment.side)
         else:
             if overlap:
-                warnings.append(f"{comment.location()}: an existing review comment is on this line; check for duplicates")
+                warnings.append(
+                    f"{comment.location()}: an existing review comment is on this line; check for duplicates"
+                )
     if duplicates:
         message = "exact duplicate of an existing review comment at: " + ", ".join(duplicates)
         if submitting:
