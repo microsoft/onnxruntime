@@ -186,7 +186,7 @@ struct NvFp4TermsParams {
   const float* weight_scale_2;
   const float* input_scale;
   void* y;
-  void* rows;    // nvfp4_terms::Bytes(m, k, terms): the encoded activations, or room for them
+  void* rows;    // the encoded activations, nvfp4_terms::Bytes(m, k, terms), or GetNvFp4TermsRowBytes() of room for them
   bool encoded;  // `rows` holds them
   int m;
   int n;
@@ -197,6 +197,9 @@ struct NvFp4TermsParams {
 };
 // The weights, their scales and `input_scale` must be constant: the kernels read them before the kernel in front has finished.
 bool IsNvFp4TermsProductSupported(int m, int n, int k, int terms, const void* a, const void* b, const void* weight_scale);
+// Activations that this product encodes itself take the unit of each row's block scales from the row's largest magnitude, so
+// `input_scale` does not bound them; encoded ones keep the unit their producer used, `input_scale`.
+size_t GetNvFp4TermsRowBytes(int m, int k, int terms);
 Status LaunchNvFp4TermsProduct(const NvFp4TermsParams& params, cudaStream_t stream);
 
 // Both projections of a gated MLP as one pipeline: gate_up, whose `swiglu` product `down` takes; gate_up.y is not used and

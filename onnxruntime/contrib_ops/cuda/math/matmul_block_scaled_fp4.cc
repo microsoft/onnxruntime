@@ -132,7 +132,11 @@ bool NvFp4Product::UsesTerms([[maybe_unused]] const Operands& o, [[maybe_unused]
 
 const void* NvFp4Product::EncodedInput(const Tensor* encoded_a, int m, int k) const {
   const size_t bytes = nvfp4_terms::Bytes(m, k, terms_);
-  return encoded_a != nullptr && bytes != 0 && encoded_a->SizeInBytes() == bytes ? encoded_a->DataRaw() : nullptr;
+  // The kernels copy the encoded rows in bulk, which needs 16-byte alignment; other rows are encoded again.
+  return encoded_a != nullptr && bytes != 0 && encoded_a->SizeInBytes() == bytes &&
+                 reinterpret_cast<uintptr_t>(encoded_a->DataRaw()) % 16 == 0
+             ? encoded_a->DataRaw()
+             : nullptr;
 }
 
 template <typename T>
@@ -187,12 +191,15 @@ Status NvFp4Product::Multiply(OpKernelContext* context, const Operands& o, const
 
 #if defined(ORT_ENABLE_BLOCKQUANT_SM120)
   if (!weight_prepacked_ && o.constant_weights && bias == nullptr && block_size_ == 16) {
-    // Up to 16 rows the BF16 product is as fast, unless the activations come encoded.
+    // Up to 16 rows the BF16 product is as fast, unless the activations come encoded. Encoding them here pays off from the
+    // floor of tma_gemv::IsSupported on: smaller weights do not stream long enough (9 bytes hold 16 weights with their scale).
+    constexpr int64_t kMinWeightBytes = 14'000'000;
     const void* encoded = EncodedInput(encoded_a, m_i, k_i);
-    if ((encoded != nullptr || m_i > 16) && UsesTerms(o, a, m_i, n_i, k_i)) {
+    const bool encodes = m_i > 16 && static_cast<int64_t>(n_i) * k_i / 16 * 9 >= kMinWeightBytes;
+    if ((encoded != nullptr || encodes) && UsesTerms(o, a, m_i, n_i, k_i)) {
       IAllocatorUniquePtr<uint8_t> rows;
       if (encoded == nullptr) {
-        rows = GetScratchBuffer<uint8_t>(nvfp4_terms::Bytes(m_i, k_i, terms_), GetComputeStream(context));
+        rows = GetScratchBuffer<uint8_t>(GetNvFp4TermsRowBytes(m_i, k_i, terms_), GetComputeStream(context));
       }
       NvFp4TermsParams params{a, b->DataRaw(), weight_scale->DataRaw(), weight_scale_2->Data<float>(),
                               o.input_scale->Data<float>(), y, encoded != nullptr ? const_cast<void*>(encoded) : rows.get(),
@@ -245,8 +252,10 @@ Status NvFp4Product::Multiply(OpKernelContext* context, const Operands& o, const
   }
 
 #if defined(ORT_ENABLE_BLOCKQUANT_SM120)
+  // TMA copies B, and the scales are repacked four bytes at a time.
+  const auto aligned = [](const void* ptr, uintptr_t bytes) { return reinterpret_cast<uintptr_t>(ptr) % bytes == 0; };
   if (!weight_prepacked_ && w4a4_prefill_ && o.input_scale != nullptr && bias == nullptr && m_i >= kW4A4MinRows &&
-      IsNvFp4PromptProductSupported(n_i, k_i, a, y)) {
+      aligned(b->DataRaw(), 16) && aligned(weight_scale->DataRaw(), 4) && IsNvFp4PromptProductSupported(n_i, k_i, a, y)) {
     cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
     CUDA_RETURN_IF_ERROR(cudaStreamIsCapturing(Stream(context), &capture));
     if (capture == cudaStreamCaptureStatusNone) return MultiplyW4A4<T>(context, o, a, y, m_i, n_i, k_i);
@@ -392,12 +401,17 @@ GatedMlpBlockQuantizedFp4Weight::GatedMlpBlockQuantizedFp4Weight(const OpKernelI
 
 Status GatedMlpBlockQuantizedFp4Weight::ReadyWords(cudaStream_t stream, int words, uint32_t*& ready) const {
   const std::lock_guard<std::mutex> lock(ready_mutex_);
+  ready = nullptr;
   for (const auto& entry : ready_) {
     if (entry.stream == stream && entry.words >= words) {
       ready = entry.data.get();
       return Status::OK();
     }
   }
+  // No memory may be allocated while a CUDA graph is captured: the caller takes the two products then.
+  cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+  CUDA_RETURN_IF_ERROR(cudaStreamIsCapturing(stream, &capture));
+  if (capture != cudaStreamCaptureStatusNone) return Status::OK();
   ready_.push_back({stream, words, IAllocator::MakeUniquePtr<uint32_t>(allocator_, words, /*use_reserve=*/true)});
   ready = ready_.back().data.get();
   ORT_RETURN_IF(ready == nullptr, "GatedMlpBlockQuantizedFp4Weight: out of memory.");
@@ -428,17 +442,19 @@ Status GatedMlpBlockQuantizedFp4Weight::ComputeImpl(OpKernelContext* context) co
   const int n_i = SafeInt<int>(n), down_k_i = SafeInt<int>(down_k);
 
 #if defined(ORT_ENABLE_BLOCKQUANT_SM120)
+  uint32_t* ready = nullptr;
   if (UsesTerms(gate_up, a->DataRaw(), m_i, gate_up_n_i, k_i) &&
       UsesTerms(down, y->DataRaw(), m_i, n_i, down_k_i) &&
       IsNvFp4GatedMlpSupported(m_i, gate_up_n_i, down_k_i, GetDeviceProp().multiProcessorCount)) {
+    ORT_RETURN_IF_ERROR(ReadyWords(Stream(context), down_k_i / nvfp4_terms::kStepValues, ready));
+  }
+  if (ready != nullptr) {
     const void* encoded = EncodedInput(encoded_a, m_i, k_i);
     IAllocatorUniquePtr<uint8_t> rows;
     if (encoded == nullptr) {
-      rows = GetScratchBuffer<uint8_t>(nvfp4_terms::Bytes(m_i, k_i, terms_), GetComputeStream(context));
+      rows = GetScratchBuffer<uint8_t>(GetNvFp4TermsRowBytes(m_i, k_i, terms_), GetComputeStream(context));
     }
     auto product = GetScratchBuffer<uint8_t>(nvfp4_terms::Bytes(m_i, down_k_i, terms_), GetComputeStream(context));
-    uint32_t* ready = nullptr;
-    ORT_RETURN_IF_ERROR(ReadyWords(Stream(context), down_k_i / nvfp4_terms::kStepValues, ready));
     constexpr bool kIsBf16 = std::is_same_v<T, BFloat16>;
     const NvFp4TermsParams first{a->DataRaw(), gate_up.b->DataRaw(), gate_up.weight_scale->DataRaw(),
                                  gate_up.weight_scale_2->Data<float>(), gate_up.input_scale->Data<float>(), nullptr,
@@ -451,8 +467,11 @@ Status GatedMlpBlockQuantizedFp4Weight::ComputeImpl(OpKernelContext* context) co
   }
 #endif
 
+  // Without intermediate columns the down projection is an empty sum, and there is no gate and up product to compute.
   auto product = GetScratchBuffer<T>(SafeInt<size_t>(m_i) * down_k_i, GetComputeStream(context));
-  ORT_RETURN_IF_ERROR(Multiply<T>(context, gate_up, a->DataRaw(), encoded_a, product.get(), m_i, gate_up_n_i, k_i));
+  if (down_k_i > 0) {
+    ORT_RETURN_IF_ERROR(Multiply<T>(context, gate_up, a->DataRaw(), encoded_a, product.get(), m_i, gate_up_n_i, k_i));
+  }
   return Multiply<T>(context, down, product.get(), nullptr, y->MutableDataRaw(), m_i, n_i, down_k_i);
 }
 

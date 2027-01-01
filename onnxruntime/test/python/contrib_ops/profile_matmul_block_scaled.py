@@ -226,11 +226,32 @@ def _make_fp4_model(
     return _model_bytes([node], graph_inputs, graph_outputs, initializers, "MatMulBlockQuantizedFp4Weight_Profile")
 
 
-def _fp4_reference(a: torch.Tensor, b_dequantized: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+def _fp4_reference(
+    a: torch.Tensor, b_dequantized: torch.Tensor, bias: torch.Tensor | None, out_dtype: torch.dtype | None = None
+) -> torch.Tensor:
     result = a.float() @ b_dequantized.float().T
     if bias is not None:
         result += bias.float().reshape(1, -1)
-    return result.to(a.dtype).float()
+    return result.to(out_dtype or a.dtype).float()
+
+
+def _quantize_dequantize_activation_fp4(a: torch.Tensor, input_scale: float) -> torch.Tensor:
+    """Mirrors QuantizeRowsKernel with one term, in float32: E4M3 block scales in units of input_scale (1 unless it is a
+    positive normal number), values rounded to the nearest E2M1 code with ties to even and saturated."""
+    unit = input_scale if torch.finfo(torch.float32).tiny <= input_scale <= torch.finfo(torch.float32).max else 1.0
+    m, k = a.shape
+    blocks = a.float().reshape(m, k // 16, 16)
+    codes = (blocks.abs().amax(dim=-1) * (1.0 / unit) * (1.0 / 6.0)).clamp(max=448.0).to(torch.float8_e4m3fn)
+    scale = codes.float() * unit
+    multiplier = torch.where(scale > 0, 1.0 / scale, torch.zeros_like(scale)).unsqueeze(-1)
+    scaled = blocks * multiplier
+    values = _FP4_POS_VALUES.to(device=a.device)
+    distance = (scaled.abs().clamp(max=6.0).unsqueeze(-1) - values).abs()
+    # Ties go to the even code: 0.25 -> 0, 0.75 -> 1, 1.25 -> 1, 1.75 -> 2, 2.5 -> 2, 3.5 -> 4, 5 -> 4.
+    odd = (torch.arange(8, device=a.device) & 1).to(torch.float32)
+    nearest = torch.where(distance == distance.amin(dim=-1, keepdim=True), odd, 2.0).argmin(dim=-1)
+    quantized = values[nearest] * torch.where(scaled < 0, -1.0, 1.0)
+    return (quantized * scale.unsqueeze(-1)).reshape(m, k)
 
 
 def _env_enabled(name: str, default: bool) -> bool:
@@ -238,9 +259,11 @@ def _env_enabled(name: str, default: bool) -> bool:
     return default if value is None else value.lower() in {"1", "true", "yes", "on"}
 
 
-def _fp4_quantizes_prompts(case: Case) -> bool:
+def _fp4_quantizes_prompts(case: Case, cuda_graph: bool = False) -> bool:
+    # Products under CUDA graph capture keep the weight-only paths.
     return (
-        os.environ.get("ORT_MATMUL_FP4_W4A4_PREFILL") == "1"
+        not cuda_graph
+        and os.environ.get("ORT_MATMUL_FP4_W4A4_PREFILL") == "1"
         and torch.cuda.get_device_capability()[0] == 12
         and case.m >= 65
         and (case.block_size or 16) == 16
@@ -251,14 +274,14 @@ def _fp4_quantizes_prompts(case: Case) -> bool:
     )
 
 
-def _fp4_expected_path(case: Case) -> str:
+def _fp4_expected_path(case: Case, cuda_graph: bool = False) -> str:
     block_size = case.block_size or 16
     gemv_max_m = 8
     if torch.cuda.get_device_capability()[0] >= 8 and case.k % 128 == 0 and _env_enabled("ORT_FP4_GEMV_MMA", True):
         gemv_max_m = int(os.environ.get("ORT_FP4_GEMV_MAX_M", "32"))
     if case.m > 0 and case.m <= gemv_max_m and block_size == 16 and case.k % 32 == 0:
         return "fp4_gemv"
-    if _fp4_quantizes_prompts(case):
+    if _fp4_quantizes_prompts(case, cuda_graph):
         return "fp4_quantized_activations"
     return "fp4_dequant_cublas"
 
@@ -383,7 +406,7 @@ def _make_fp8_inputs(case: Case) -> tuple[bytes, torch.Tensor, torch.Tensor, str
     return model, a, reference, _fp8_expected_path(case)
 
 
-def _make_inputs(case: Case) -> tuple[bytes, torch.Tensor, torch.Tensor, str]:
+def _make_inputs(case: Case, cuda_graph: bool = False) -> tuple[bytes, torch.Tensor, torch.Tensor, str]:
     if case.op == "fp8":
         return _make_fp8_inputs(case)
 
@@ -398,15 +421,15 @@ def _make_inputs(case: Case) -> tuple[bytes, torch.Tensor, torch.Tensor, str]:
     bias = None
     if case.bias:
         bias = (torch.randn((case.n,), generator=generator, device="cuda") * 0.25).to(activation_dtype).contiguous()
-    quantizes = _fp4_quantizes_prompts(case)
+    quantizes = _fp4_quantizes_prompts(case, cuda_graph)
     input_scale = float(a.float().abs().max()) / (448 * 6) if quantizes else None
     model = _make_fp4_model(case, b_packed, weight_scale, bias, input_scale)
     if quantizes:
-        _, _, a_dequantized = _quantize_fp4(a.float(), block_size)
-        reference = _fp4_reference(a_dequantized.to(activation_dtype), b_dequantized, bias)
+        a_dequantized = _quantize_dequantize_activation_fp4(a, input_scale)
+        reference = _fp4_reference(a_dequantized, b_dequantized, bias, activation_dtype)
     else:
         reference = _fp4_reference(a, b_dequantized, bias)
-    return model, a, reference, _fp4_expected_path(case)
+    return model, a, reference, _fp4_expected_path(case, cuda_graph)
 
 
 def _error_metrics(actual: torch.Tensor, expected: torch.Tensor) -> dict[str, float]:
@@ -489,7 +512,7 @@ def _summarize_times(times_ms: list[float]) -> dict[str, float]:
 def run_case(
     case: Case, warmup: int, repeat: int, atol: float, rtol: float, cuda_graph: bool = False
 ) -> dict[str, Any]:
-    model, a, reference, expected_path = _make_inputs(case)
+    model, a, reference, expected_path = _make_inputs(case, cuda_graph)
     output_dtype = _torch_dtype(case.activation_dtype)
     y = torch.empty((case.m, case.n), dtype=output_dtype, device="cuda")
     torch.cuda.synchronize()

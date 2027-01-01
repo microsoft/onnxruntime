@@ -4097,8 +4097,9 @@ The output columns `N` and the contraction dimension `K` are derived from the we
         .Input(3, "weight_scale_2", "Global fp32 weight scale (scalar).", "T3")
         .Input(4, "input_scale",
                "Optional global fp32 activation scale (scalar), amax / 2688 as in quantized checkpoints. Where SM 12.x "
-               "encodes the activations in NVFP4, every 16 values share an E4M3 scale in units of it. It has no effect on "
-               "the FP16/BF16 activation paths.",
+               "encodes prompt activations in NVFP4, every 16 values share an E4M3 scale in units of it. Its presence also "
+               "lets 17 to 64 rows take three NVFP4 terms per activation, whose scales follow each row's own range. It has "
+               "no effect on the FP16/BF16 activation paths.",
                "T3", OpSchema::Optional)
         .Input(5, "bias", "Optional bias of shape [N].", "T", OpSchema::Optional)
         .Input(6, "encoded_A",

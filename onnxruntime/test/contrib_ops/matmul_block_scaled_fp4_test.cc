@@ -1383,9 +1383,10 @@ TEST(MatMulBlockQuantizedFp4WeightOpTest, PrefillDequantKNotMultipleOf8Bf16) {
   test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
 }
 
-// Constant weights large enough to stream from memory take the TMA kernels of SM 12.0: up to 16 rows in the type of the
+// Constant weights large enough to stream from memory take the TMA kernels of SM 12.x: up to 16 rows in the type of the
 // activations, 17 to 64 rows with two or three NVFP4 values per activation (`terms`), and prompts with one or two
-// (`input_terms`). Other devices compute the same product on their own routes.
+// (`input_terms`). Other devices compute the same product on their own routes. A third of the block scales are negative,
+// which the default layout allows, and the terms keep activations far outside the range `input_scale` was calibrated for.
 TEST(MatMulBlockQuantizedFp4WeightOpTest, LargeConstantWeights) {
   if (!HasCudaEnvironment(800)) {
     GTEST_SKIP() << "CUDA device is required for MatMulBlockQuantizedFp4Weight.";
@@ -1399,12 +1400,12 @@ TEST(MatMulBlockQuantizedFp4WeightOpTest, LargeConstantWeights) {
   std::vector<uint8_t> b(n * k / 2);
   for (auto& byte : b) byte = static_cast<uint8_t>(rng() & 0xFFu);
   std::vector<uint8_t> weight_scale(n * k / 16);
-  for (auto& s : weight_scale) s = static_cast<uint8_t>(0x30 + rng() % 0x10);  // E4M3: 0.5 to 1.875
+  for (auto& s : weight_scale) s = static_cast<uint8_t>(0x30 + rng() % 0x10 + (rng() % 3 == 0 ? 0x80 : 0));  // +-0.5 to 1.875
   const auto weight = [&](int64_t row, int64_t col) {
     const uint8_t byte = b[row * (k / 2) + col / 2];
     const int code = (col & 1) != 0 ? byte >> 4 : byte & 15;
     const uint8_t s = weight_scale[row * (k / 16) + col / 16];
-    const float scale = std::ldexp(1.0f + static_cast<float>(s & 7) / 8.0f, (s >> 3) - 7);
+    const float scale = std::ldexp((s & 0x80) != 0 ? -1.0f : 1.0f, ((s >> 3) & 15) - 7) * (1.0f + static_cast<float>(s & 7) / 8.0f);
     return ((code & 8) != 0 ? -kMagnitudes[code & 7] : kMagnitudes[code & 7]) * scale * kTensorScale;
   };
   std::vector<float> dequantized(n * k);
@@ -1413,10 +1414,12 @@ TEST(MatMulBlockQuantizedFp4WeightOpTest, LargeConstantWeights) {
   }
 
   std::normal_distribution<float> normal;
-  const auto run = [&](int64_t m, bool swiglu, int64_t input_terms, int64_t terms, double max_error) {
-    SCOPED_TRACE(MakeString("M=", m, " swiglu=", swiglu, " input_terms=", input_terms, " terms=", terms));
+  const auto run = [&](int64_t m, bool swiglu, int64_t input_terms, int64_t terms, double max_error, float magnitude = 1.0f,
+                      float input_scale = 6.0f / 2688.0f) {
+    SCOPED_TRACE(MakeString("M=", m, " swiglu=", swiglu, " input_terms=", input_terms, " terms=", terms,
+                            " magnitude=", magnitude, " input_scale=", input_scale));
     std::vector<float> values(m * k);
-    for (auto& v : values) v = normal(rng);
+    for (auto& v : values) v = normal(rng) * magnitude;
     const std::vector<BFloat16> a = FloatsToBFloat16s(values);
     const int64_t n_out = swiglu ? n / 2 : n;
     OpTester test("MatMulBlockQuantizedFp4Weight", 1, onnxruntime::kMSDomain);
@@ -1428,7 +1431,7 @@ TEST(MatMulBlockQuantizedFp4WeightOpTest, LargeConstantWeights) {
     test.AddInput<uint8_t>("B", {n, k / 2}, b, /*is_initializer=*/true);
     test.AddInput<uint8_t>("weight_scale", {n, k / 16}, weight_scale, /*is_initializer=*/true);
     test.AddInput<float>("weight_scale_2", {1}, {kTensorScale}, /*is_initializer=*/true);
-    test.AddInput<float>("input_scale", {1}, {6.0f / 2688.0f}, /*is_initializer=*/true);
+    test.AddInput<float>("input_scale", {1}, {input_scale}, /*is_initializer=*/true);
     test.AddOutput<BFloat16>("Y", {m, n_out}, std::vector<BFloat16>(m * n_out));
     test.SetCustomOutputVerifier([&](const std::vector<OrtValue>& fetches, const std::string&) {
       const auto& out = fetches[0].Get<Tensor>();
@@ -1470,6 +1473,15 @@ TEST(MatMulBlockQuantizedFp4WeightOpTest, LargeConstantWeights) {
     run(300, swiglu, 1, 3, 0.2);
     run(300, swiglu, 2, 3, 0.02);
   }
+  // Rows that the product encodes set the unit of their block scales themselves: neither large values clip nor small ones
+  // vanish.
+  for (const float magnitude : {1e3f, 1e-6f}) {
+    run(32, false, 1, 3, 0.008, magnitude);
+    run(64, true, 1, 3, 0.008, magnitude);
+  }
+  // An input_scale that is not a positive normal number gives its place to 1.
+  run(300, false, 1, 3, 0.2, 1.0f, 0.0f);
+  run(300, false, 1, 3, 0.2, 1.0f, -1.0f);
 }
 
 // GatedMlpBlockQuantizedFp4Weight is a gate/up and a down MatMulBlockQuantizedFp4Weight, and products give the same result
