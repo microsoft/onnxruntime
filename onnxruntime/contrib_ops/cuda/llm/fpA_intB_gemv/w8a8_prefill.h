@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 
 namespace onnxruntime::llm::kernels::w8a8_prefill {
 
@@ -26,6 +27,10 @@ struct Params {
   int block_size;
   int weight_bits;  // 4 or 8
   bool is_bf16;
+  // With a consumer, every launch writes at most max_rows_per_launch rows to the start of the output, and consume() queues
+  // the work that reads them before the next launch overwrites them. The weights are quantized once either way.
+  int max_rows_per_launch = 0;
+  std::function<void(int first_row, int num_rows)> consume;
 };
 
 constexpr size_t kAlignment = 32;  // of the input and the output

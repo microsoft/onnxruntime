@@ -72,12 +72,12 @@ function(onnxruntime_extract_sm_specific_cuda_sources CU_SRC_LIST)
   set(_list "${${CU_SRC_LIST}}")
 
   # Native SM120 sources (*_sm120.cu) must never be compiled in the default CUDA source list (e.g., SM86-only
-  # builds). Keep them only in SM120-specific object libraries when SM120 is requested. Those of
-  # MatMulBlockQuantizedFp4Weight and MoEPacked go with the SM120 TMA sources.
+  # builds). Keep them only in SM120-specific object libraries when SM120 is requested. Those that take a
+  # CUtensorMap (MatMulBlockQuantizedFp4Weight, MoEPacked, and the TMA decode GEMV) go with the SM120 TMA sources.
   set(_matmul_block_scaled_fp4_sm120_srcs)
   set(_sm120_kernel_candidate_srcs)
   foreach(_src IN LISTS _list)
-    if(_src MATCHES "(matmul_block_scaled_fp4_sm120|moe_packed_sm120)\\.cu$")
+    if(_src MATCHES "(matmul_block_scaled_fp4_sm120|moe_packed_sm120|tma_gemv_sm120)\\.cu$")
       list(APPEND _matmul_block_scaled_fp4_sm120_srcs "${_src}")
     elseif(_src MATCHES "_sm120\\.cu$")
       list(APPEND _sm120_kernel_candidate_srcs "${_src}")

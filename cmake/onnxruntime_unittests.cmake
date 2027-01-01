@@ -1778,6 +1778,22 @@ block()
     endif()
   endif()
 
+  # Let the MatMulNBits tests require the TMA GEMV and the fused W8A8 kernel of SM 12.0 on SM 12.0 devices in builds
+  # with native SM 12.0 code for them.
+  if (onnxruntime_USE_CUDA)
+    onnxruntime_cuda_archs_have_sass(_ort_test_sm120_sass 120 120 ${CMAKE_CUDA_ARCHITECTURES})
+    if (_ort_test_sm120_sass)
+      if (TARGET onnxruntime_providers_cuda_sm120_tma OR TARGET onnxruntime_providers_cuda_plugin_sm120_tma)
+        set_property(SOURCE ${TEST_SRC_DIR}/contrib_ops/matmul_nbits_fpa_intb_layout_test.cc APPEND PROPERTY
+          COMPILE_DEFINITIONS ORT_TEST_HAS_SM120_TMA_GEMV)
+      endif()
+      if (TARGET onnxruntime_providers_cuda_sm120 OR TARGET onnxruntime_providers_cuda_plugin_sm120)
+        set_property(SOURCE ${TEST_SRC_DIR}/contrib_ops/matmul_nbits_fpa_intb_layout_test.cc APPEND PROPERTY
+          COMPILE_DEFINITIONS ORT_TEST_HAS_SM120_FUSED_W8A8)
+      endif()
+    endif()
+  endif()
+
   # Match the non-plugin WebGPU test-source selection above.
   if (onnxruntime_USE_WEBGPU AND NOT onnxruntime_USE_EP_API_ADAPTERS)
     target_include_directories(${onnxruntime_provider_test_target} PRIVATE ${WGSL_GENERATED_ROOT})
