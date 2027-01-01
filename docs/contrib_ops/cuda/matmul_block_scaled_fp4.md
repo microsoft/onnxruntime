@@ -123,15 +123,15 @@ the gain is smaller on GPUs that wait for their memory. Prepacked weights with F
 ## 3. Dispatch Chain
 
 `MatMulBlockQuantizedFp4Weight::ComputeImpl` tries the cheapest applicable path first. For standard (`weight_prepacked == 0`)
-large constant weights on SM 12.0, the TMA GEMV / three-term verify kernels (section 4.1) run first. Next, the
+large constant weights on SM 12.x, the TMA GEMV (SM 12.0) / three-term verify (SM 12.x) kernels (section 4.1) run first. Next, the
 tensor-core decode kernel (`matmul_block_scaled_fp4_decode.cuh`) handles `M <= 16` (or `M <= 128` in passes of up to 32 rows
 for `weight_prepacked == 1` with BF16 activations) on SM80+ with `K % 128 == 0`, `N % 16 == 0`, and no bias
 (`ORT_FP4_DECODE_GEMV=0` turns it off for default-order weights). Then:
 
 ```mermaid
 flowchart TD
-  A[ComputeImpl] --> T{SM 12.0, constant weights,<br/>block_size == 16, no bias}
-  T -- "M <= 32, no input_scale,<br/>or M <= 16" --> TMA[TMA GEMV, 4.1]
+  A[ComputeImpl] --> T{SM 12.x, constant weights,<br/>block_size == 16, no bias}
+  T -- "SM 12.0, M <= 32, no input_scale,<br/>or M <= 16" --> TMA[TMA GEMV, 4.1]
   T -- "17 <= M <= 64<br/>and constant input_scale" --> V[three NVFP4 terms, 4.1]
   T -- no --> W{SM 12.x, prompt option,<br/>input_scale, M >= 65}
   W -- yes --> P[NVFP4 x NVFP4 product, 6]
@@ -272,7 +272,8 @@ have a column tile, two blocks of a cluster share the K range.
 
 - **1 to 16 rows** (up to 32 without `input_scale`): weights are dequantized to
   the type of the activations and multiplied on the FP16/BF16 tensor cores.
-- **17 to 64 rows** with a constant `input_scale`: the FP16/BF16 tensor cores of
+- **17 to 64 rows** with a constant `input_scale`, on any SM 12.x device (RTX 50,
+  RTX PRO Blackwell and the SM 12.1 RTX/DGX Spark): the FP16/BF16 tensor cores of
   an RTX 5090 run at an eighth of the FP4 rate and would limit the product. One
   kernel encodes every activation as three NVFP4 terms, which together are as
   exact as BF16, and the FP4 tensor cores multiply the stored weights with them.

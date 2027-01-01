@@ -69,6 +69,9 @@ MatMulBlockQuantizedFp4Weight::MatMulBlockQuantizedFp4Weight(const OpKernelInfo&
 #if defined(ORT_ENABLE_BLOCKQUANT_SM120)
   w4a4_prefill_ = w4a4 == "1" && sm_ / 10 == 12 && block_size_ == 16;
 #endif
+  dequant_slice_elements_ = ParseEnvironmentVariableWithDefault<int64_t>("ORT_FP4_DEQUANT_SLICE_ELEMENTS",
+                                                                         dequant_slice_elements_);
+  ORT_ENFORCE(dequant_slice_elements_ > 0, "ORT_FP4_DEQUANT_SLICE_ELEMENTS must be positive.");
 }
 
 template <typename T>
@@ -141,7 +144,7 @@ Status MatMulBlockQuantizedFp4Weight::ComputeImpl(OpKernelContext* context) cons
   ORT_ENFORCE(weight_scale_2->Shape().Size() == 1, "weight_scale_2 must be a scalar.");
   if (input_scale != nullptr) {
     ORT_ENFORCE(input_scale->Shape().Size() == 1, "input_scale must be a scalar.");
-    // Used where the activations are encoded in NVFP4: prompts with the W4A4 option, and 17 to 64 rows on SM 12.0.
+    // Used where the activations are encoded in NVFP4: prompts with the W4A4 option, and 17 to 64 rows on SM 12.x.
   }
   if (bias != nullptr) {
     ORT_ENFORCE(bias->Shape().NumDimensions() == 1 && bias->Shape()[0] == n,
@@ -201,7 +204,8 @@ Status MatMulBlockQuantizedFp4Weight::ComputeImpl(OpKernelContext* context) cons
     params.is_bf16 = std::is_same_v<T, BFloat16>;
     params.swiglu = swiglu_;
     static const bool enabled = ParseEnvironmentVariableWithDefault<int>("ORT_TMA_GEMV", 1) != 0;
-    if (enabled && constant_input_scale_ && sm_ == 120 &&
+    // The verify kernel runs on every SM 12.x device (the RTX Spark is SM 12.1); the TMA GEMV below checks the device itself.
+    if (enabled && constant_input_scale_ && sm_ / 10 == 12 &&
         IsNvFp4VerifyProductSupported(m_i, n_i, k_i, a->DataRaw(), b->DataRaw(), weight_scale->DataRaw())) {
       auto rows = GetScratchBuffer<uint8_t>(GetNvFp4VerifyRowBytes(m_i, k_i), GetComputeStream(context));
       NvFp4PromptParams verify{};
@@ -267,7 +271,7 @@ Status MatMulBlockQuantizedFp4Weight::ComputeImpl(OpKernelContext* context) cons
     staging = GetScratchBuffer<CudaT>(SafeInt<size_t>(m_i) * SafeInt<size_t>(columns), GetComputeStream(context));
     return staging.get();
   };
-  const auto activate = [&](int first_column, int columns) {
+  const auto activate = [&](int64_t first_column, int columns) {
     return LaunchSwiGLUBlock4<T>(Stream(context), m_i, columns, reinterpret_cast<const T*>(staging.get()), columns,
                                  Y->MutableData<T>() + first_column / 2, n / 2);
   };
@@ -297,15 +301,15 @@ Status MatMulBlockQuantizedFp4Weight::ComputeImpl(OpKernelContext* context) cons
 
   // Dequantize the weights of a slice of columns into a scratch buffer of the activation type and multiply. Wide matrices take
   // several slices, which bounds the scratch (a [39936, 6656] matrix has 532 MB). Smaller slices are slower on an H200.
-  constexpr int64_t kSliceElements = int64_t{64} << 20;
-  const int slice = static_cast<int>(std::min<int64_t>(n, std::max<int64_t>(kSliceElements / k / 128, 1) * 128));
+  const int slice = static_cast<int>(std::min<int64_t>(n, std::max<int64_t>(dequant_slice_elements_ / k / 128, 1) * 128));
   IAllocatorUniquePtr<CudaT> b_dequant = GetScratchBuffer<CudaT>(SafeInt<size_t>(slice) * SafeInt<size_t>(k),
                                                                  GetComputeStream(context));
   if (swiglu_) stage(slice);
   const CudaT alpha = ToCudaType<T>::FromFloat(1.f);
   const CudaT zero = ToCudaType<T>::FromFloat(0.f);
-  for (int first = 0; first < n_i; first += slice) {
-    const int columns = std::min(slice, n_i - first);
+  // A 64-bit counter: the step after the last slice can pass INT_MAX.
+  for (int64_t first = 0; first < n; first += slice) {
+    const int columns = static_cast<int>(std::min<int64_t>(slice, n - first));
     ORT_RETURN_IF_ERROR(LaunchDequantizeNvFp4(
         b_dequant.get(),
         b->Data<uint8_t>() + static_cast<int64_t>(first) * (k / 2),

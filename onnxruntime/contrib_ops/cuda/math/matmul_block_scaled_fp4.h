@@ -40,6 +40,8 @@ class MatMulBlockQuantizedFp4Weight final : public onnxruntime::cuda::CudaKernel
   bool constant_weights_{false};
   bool constant_input_scale_{false};
   int sm_{0};
+  // Weights the dequantized GEMM dequantizes at a time; ORT_FP4_DEQUANT_SLICE_ELEMENTS lowers it for tests.
+  int64_t dequant_slice_elements_{int64_t{64} << 20};
 };
 
 // Dequantizes NVFP4 (E2M1) weights with per-block E4M3 scales and a global fp32 scale into
