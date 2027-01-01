@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include "contrib_ops/cuda/math/fp4_prepacked_codes.cuh"
 #include "contrib_ops/cuda/math/matmul_block_scaled_fp4.h"
 
 #include <cuda.h>
@@ -265,7 +266,9 @@ struct Fp4Cvt<nv_bfloat16> {
 // advances once per block_size/2 bytes - tracked incrementally instead of by per-element division.
 // Fp4Cvt reproduces the intrinsic's bit pattern exactly, so the output is bitwise identical to
 // DequantizeNvFp4Kernel.
-template <typename T>
+//
+// kPrepacked reads the order of weight_prepacked = 1.
+template <typename T, bool kPrepacked>
 __global__ void DequantizeNvFp4Vec8Kernel(T* __restrict__ out,
                                           const uint8_t* __restrict__ b_packed,
                                           const uint8_t* __restrict__ weight_scale,
@@ -290,14 +293,29 @@ __global__ void DequantizeNvFp4Vec8Kernel(T* __restrict__ out,
   const float g = *weight_scale_2;
 
   for (int64_t row = blockIdx.y; row < n; row += gridDim.y) {
-    const uint32_t word = reinterpret_cast<const uint32_t*>(b_packed + static_cast<size_t>(row) * (k >> 1))[chunk];
     const uint8_t* srow = weight_scale + static_cast<size_t>(row) * k_blocks;
 
-    T2 pairs[4];
-    const uint32_t mag = word & 0x77777777u;
-    const uint32_t sgn = (word >> 3) & 0x11111111u;
-    Cvt::DecodeQuad(mag, sgn, pairs[0], pairs[1]);
-    Cvt::DecodeQuad(mag >> 16, sgn >> 16, pairs[2], pairs[3]);
+    float2 values[4];
+    if constexpr (kPrepacked) {
+      // Four columns have their 16 words of a 128-wide K step next to each other.
+      const size_t at = static_cast<size_t>(row >> 2) * (k >> 1) + static_cast<size_t>(chunk >> 4) * 64 +
+                        static_cast<size_t>(row & 3) * 16 + (chunk & 15);
+      uint32_t pairs[4];
+      fp4_prepacked::DecodePairs(reinterpret_cast<const uint32_t*>(b_packed)[at], pairs);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        values[j] = make_float2(bit_cast<float>(pairs[j] << 16) * 0x1p126f, bit_cast<float>(pairs[j] & 0xFFFF0000u) * 0x1p126f);
+      }
+    } else {
+      const uint32_t word = reinterpret_cast<const uint32_t*>(b_packed + static_cast<size_t>(row) * (k >> 1))[chunk];
+      T2 pairs[4];
+      const uint32_t mag = word & 0x77777777u;
+      const uint32_t sgn = (word >> 3) & 0x11111111u;
+      Cvt::DecodeQuad(mag, sgn, pairs[0], pairs[1]);
+      Cvt::DecodeQuad(mag >> 16, sgn >> 16, pairs[2], pairs[3]);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) values[j] = Cvt::ToFloat2(pairs[j]);
+    }
 
     int blk = blk0;
     int left = left0;
@@ -306,9 +324,8 @@ __global__ void DequantizeNvFp4Vec8Kernel(T* __restrict__ out,
     T outv[8];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const float2 v = Cvt::ToFloat2(pairs[j]);
-      outv[2 * j] = from_float<T>(v.x * s);
-      outv[2 * j + 1] = from_float<T>(v.y * s);
+      outv[2 * j] = from_float<T>(values[j].x * s);
+      outv[2 * j + 1] = from_float<T>(values[j].y * s);
       if (--left == 0) {
         ++blk;
         left = pairs_per_block;
@@ -826,6 +843,7 @@ Status LaunchDequantizeNvFp4(void* b_dequant,
                              int k,
                              int block_size,
                              bool is_bf16,
+                             bool prepacked,
                              cudaStream_t stream) {
 #if defined(CUDA_VERSION) && CUDA_VERSION >= 12080
   const int half_k = k >> 1;
@@ -850,16 +868,17 @@ Status LaunchDequantizeNvFp4(void* b_dequant,
     const unsigned int grid_y = static_cast<unsigned int>(n < 65535 ? n : 65535);
     const dim3 blocks{grid_x, grid_y};
     if (is_bf16) {
-      DequantizeNvFp4Vec8Kernel<nv_bfloat16><<<blocks, threads, 0, stream>>>(
-          reinterpret_cast<nv_bfloat16*>(b_dequant), bp, ws, weight_scale_2, n, k, k_blocks, block_size,
-          chunks_per_row);
+      const auto kernel = prepacked ? DequantizeNvFp4Vec8Kernel<nv_bfloat16, true> : DequantizeNvFp4Vec8Kernel<nv_bfloat16, false>;
+      kernel<<<blocks, threads, 0, stream>>>(reinterpret_cast<nv_bfloat16*>(b_dequant), bp, ws, weight_scale_2, n, k,
+                                             k_blocks, block_size, chunks_per_row);
     } else {
-      DequantizeNvFp4Vec8Kernel<half><<<blocks, threads, 0, stream>>>(
-          reinterpret_cast<half*>(b_dequant), bp, ws, weight_scale_2, n, k, k_blocks, block_size,
-          chunks_per_row);
+      const auto kernel = prepacked ? DequantizeNvFp4Vec8Kernel<half, true> : DequantizeNvFp4Vec8Kernel<half, false>;
+      kernel<<<blocks, threads, 0, stream>>>(reinterpret_cast<half*>(b_dequant), bp, ws, weight_scale_2, n, k, k_blocks,
+                                             block_size, chunks_per_row);
     }
     return CUDA_CALL(cudaGetLastError());
   }
+  ORT_RETURN_IF(prepacked, "Prepacked NVFP4 weights need K to be a multiple of 128 and an even block_size.");
 
   constexpr int kThreads = 256;
   const int blocks = static_cast<int>((total + kThreads - 1) / kThreads);
@@ -881,6 +900,7 @@ Status LaunchDequantizeNvFp4(void* b_dequant,
   ORT_UNUSED_PARAMETER(k);
   ORT_UNUSED_PARAMETER(block_size);
   ORT_UNUSED_PARAMETER(is_bf16);
+  ORT_UNUSED_PARAMETER(prepacked);
   ORT_UNUSED_PARAMETER(stream);
   return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "MatMulBlockQuantizedFp4Weight requires CUDA 12.8 or newer for NVFP4 support.");
 #endif
