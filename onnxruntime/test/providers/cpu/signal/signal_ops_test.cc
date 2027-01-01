@@ -1142,6 +1142,26 @@ void TestWebGpuDftAllModes(int64_t length, int64_t outer) {
 
 }  // namespace
 
+// A long length that is not a power of two, where the CPU kernel used to lose precision.
+TEST(SignalOpsTest, DFT20_Float_Bluestein_long_length) {
+  constexpr int64_t length = 48000;
+  const vector<float> input = RandomValues(static_cast<size_t>(length), 48000u);
+  const vector<std::complex<double>> signal(input.begin(), input.end());
+  vector<float> expected;
+  for (const auto& v : ReferenceTransform(signal, length, false)) {
+    expected.push_back(static_cast<float>(v.real()));
+    expected.push_back(static_cast<float>(v.imag()));
+  }
+
+  OpTester test("DFT", kOpsetVersion20);
+  test.AddInput<float>("input", {1, length, 1}, input);
+  test.AddInput<int64_t>("dft_length", {}, {length});
+  test.AddInput<int64_t>("axis", {}, {1});
+  test.AddOutput<float>("output", {1, length, 2}, expected);
+  test.SetOutputAbsErr("output", FftTolerance(expected, length));
+  test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+}
+
 // 13-smooth lengths that fit in workgroup memory: single-pass Stockham (radices 2..13), including
 // short transforms packed several per workgroup.
 TEST(SignalOpsTest, WebGpuDFT_SinglePass) {
