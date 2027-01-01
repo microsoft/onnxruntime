@@ -6,7 +6,14 @@
 #include <gtest/gtest.h>
 #include <cuda_runtime_api.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <memory>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
 
 #include "core/common/inlined_containers.h"  // InlinedVector
 #include "core/framework/allocator.h"        // OrtMemoryInfo, IAllocator, AllocatorStats, onnxruntime::CUDA
@@ -15,7 +22,14 @@
 #include "core/providers/cuda/cuda_provider_options.h"
 #include "core/providers/cuda/cuda_provider_factory.h"
 #include "core/providers/cuda/cuda_provider_factory_creator.h"
+#include "core/framework/TensorSeq.h"
+#include "core/graph/onnx_protobuf.h"
+#include "core/session/IOBinding.h"
+#include "core/session/inference_session.h"
+#include "test/unittest_util/framework_test_utils.h"
 #include "test/util/include/asserts.h"
+#include "test/util/include/inference_session_wrapper.h"
+#include "test/util/include/test_environment.h"
 
 namespace onnxruntime {
 namespace test {
@@ -99,6 +113,12 @@ static void TouchDevice(void* p, size_t bytes, ::cudaStream_t s, unsigned char v
   ASSERT_EQ(::cudaSuccess, ::cudaMemsetAsync(p, static_cast<int>(value), bytes, s));
 }
 
+// Keeps the stream busy, so that work queued on it afterwards is still pending when the caller continues.
+static void DelayStream(::cudaStream_t s) {
+  ASSERT_EQ(::cudaSuccess, ::cudaLaunchHostFunc(
+                               s, [](void*) { std::this_thread::sleep_for(std::chrono::milliseconds(200)); }, nullptr));
+}
+
 // --------- Test parameters ---------
 
 struct MPArenaParams {
@@ -115,12 +135,17 @@ OrtArenaCfg CreateArenaCfgFromParams(const MPArenaParams& params) {
   return cfg;
 }
 
-std::unique_ptr<IExecutionProvider> CreateCudaExecutionProvider(OrtArenaCfg& arena_cfg) {
+std::unique_ptr<IExecutionProvider> CreateCudaExecutionProvider(OrtArenaCfg& arena_cfg,
+                                                                bool use_ep_level_unified_stream = false,
+                                                                ::cudaStream_t user_compute_stream = nullptr) {
   OrtCUDAProviderOptionsV2 cuda_options;
   cuda_options.device_id = 0;  // single-device tests
   cuda_options.default_memory_arena_cfg = &arena_cfg;
   cuda_options.do_copy_in_default_stream = true;
   cuda_options.use_tf32 = false;
+  cuda_options.use_ep_level_unified_stream = use_ep_level_unified_stream;
+  cuda_options.has_user_compute_stream = user_compute_stream != nullptr;
+  cuda_options.user_compute_stream = user_compute_stream;
   if (auto factory = CudaProviderFactoryCreator::Create(&cuda_options))
     return factory->CreateProvider();
   return nullptr;
@@ -246,6 +271,176 @@ TEST_F(CudaMempoolArenaTest, AllocOnTwoStreams_OrderedFree) {
 
   ASSERT_EQ(::cudaSuccess, ::cudaGetLastError());
 }
+
+// Concurrent runs, and the parent and subgraphs of one run, can share a native stream through separate
+// Stream objects. Cleaning up after one of them must not detach the memory of the others from the stream.
+TEST_F(CudaMempoolArenaTest, ReleaseStreamBuffers_KeepsFreeOrderOnSharedStream) {
+  const size_t kBytes = 4 << 20;
+  // Non-blocking, like the streams the CUDA EP creates.
+  ::cudaStream_t s{};
+  ASSERT_EQ(::cudaSuccess, ::cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+  TestCudaStream active_run(s, mem_info_.device);
+  onnxruntime::Stream finished_run(s, mem_info_.device);
+
+  void* copy = arena_->Alloc(kBytes);
+  void* p = arena_->AllocOnStream(kBytes, &active_run);
+  TouchDevice(p, kBytes, s, 0x5A);
+  IArena::SafeArenaCast(arena_.get())->ReleaseStreamBuffers(&finished_run);
+
+  DelayStream(s);
+  ASSERT_EQ(::cudaSuccess, ::cudaMemcpyAsync(copy, p, kBytes, cudaMemcpyDeviceToDevice, s));
+  arena_->Free(p);
+
+  // If the free did not wait for the copy, this reuses the memory and overwrites it first.
+  void* other = arena_->Alloc(kBytes);
+  TouchDevice(other, kBytes, /*stream=*/0, 0xEE);
+  ASSERT_EQ(::cudaSuccess, ::cudaDeviceSynchronize());
+
+  std::vector<unsigned char> host(kBytes);
+  ASSERT_EQ(::cudaSuccess, ::cudaMemcpy(host.data(), copy, kBytes, cudaMemcpyDeviceToHost));
+  EXPECT_EQ(std::count(host.begin(), host.end(), 0x5A), static_cast<std::ptrdiff_t>(kBytes));
+
+  arena_->Free(other);
+  arena_->Free(copy);
+}
+
+#if !defined(USE_CUDA_MINIMAL)
+// Y = A + B, S = [A, B]
+static std::string TensorAndSequenceModelBytes() {
+  ONNX_NAMESPACE::ModelProto model;
+  model.set_ir_version(ONNX_NAMESPACE::IR_VERSION);
+  auto* opset = model.add_opset_import();
+  opset->set_domain("");
+  opset->set_version(17);
+  auto* graph = model.mutable_graph();
+  graph->set_name("tensor_and_sequence");
+  auto set_float_tensor = [](ONNX_NAMESPACE::TypeProto* type) {
+    type->mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+  };
+  for (const char* name : {"A", "B"}) {
+    auto* input = graph->add_input();
+    input->set_name(name);
+    set_float_tensor(input->mutable_type());
+  }
+  auto* tensor_output = graph->add_output();
+  tensor_output->set_name("Y");
+  set_float_tensor(tensor_output->mutable_type());
+  auto* sequence_output = graph->add_output();
+  sequence_output->set_name("S");
+  set_float_tensor(sequence_output->mutable_type()->mutable_sequence_type()->mutable_elem_type());
+  for (const auto& [op_type, output] : {std::pair{"Add", "Y"}, std::pair{"SequenceConstruct", "S"}}) {
+    auto* node = graph->add_node();
+    node->set_name(op_type);
+    node->set_op_type(op_type);
+    node->add_input("A");
+    node->add_input("B");
+    node->add_output(output);
+  }
+  return model.SerializeAsString();
+}
+
+// Loads TensorAndSequenceModelBytes() into `session` and runs it with both outputs on the device.
+static void RunWithDeviceOutputs(InferenceSession& session, std::unique_ptr<IExecutionProvider> cuda_ep,
+                                 const OrtDevice& device, const std::vector<float>& a, const std::vector<float>& b,
+                                 std::vector<OrtValue>& outputs) {
+  const std::string model_bytes = TensorAndSequenceModelBytes();
+  ASSERT_STATUS_OK(session.RegisterExecutionProvider(std::move(cuda_ep)));
+  ASSERT_STATUS_OK(session.Load(model_bytes.data(), static_cast<int>(model_bytes.size())));
+  ASSERT_STATUS_OK(session.Initialize());
+
+  std::unique_ptr<IOBinding> binding;
+  ASSERT_STATUS_OK(session.NewIOBinding(&binding));
+  const std::vector<int64_t> dims{static_cast<int64_t>(a.size())};
+  OrtValue a_value;
+  OrtValue b_value;
+  CreateMLValue<float>(CPUAllocator::DefaultInstance(), dims, a, &a_value);
+  CreateMLValue<float>(CPUAllocator::DefaultInstance(), dims, b, &b_value);
+  ASSERT_STATUS_OK(binding->BindInput("A", a_value));
+  ASSERT_STATUS_OK(binding->BindInput("B", b_value));
+  ASSERT_STATUS_OK(binding->BindOutput("Y", device));
+  ASSERT_STATUS_OK(binding->BindOutput("S", device));
+  ASSERT_STATUS_OK(session.Run(RunOptions{}, *binding));
+  outputs = binding->GetOutputs();
+  ASSERT_EQ(outputs.size(), 2u);
+}
+
+// Device outputs, a tensor and a sequence, are released after the session and its streams are gone, both
+// for streams owned by the runs and for one owned by the EP.
+TEST_F(CudaMempoolArenaTest, DeviceOutputsOutliveSession) {
+  const std::vector<float> a{1.f, 2.f, 3.f};
+  const std::vector<float> b{10.f, 20.f, 30.f};
+  auto read = [this](const Tensor& tensor) {
+    EXPECT_EQ(tensor.Location().device, mem_info_.device);
+    EXPECT_EQ(tensor.Location().name, mem_info_.name);
+    std::vector<float> values(static_cast<size_t>(tensor.Shape().Size()));
+    EXPECT_EQ(::cudaSuccess, ::cudaMemcpy(values.data(), tensor.DataRaw(), tensor.SizeInBytes(),
+                                          cudaMemcpyDeviceToHost));
+    return values;
+  };
+
+  for (bool unified_stream : {false, true}) {
+    SCOPED_TRACE(unified_stream ? "EP level unified stream" : "stream per run");
+    std::vector<OrtValue> outputs;
+    {
+      InferenceSession session(SessionOptions{}, GetEnvironment());
+      ASSERT_NO_FATAL_FAILURE(RunWithDeviceOutputs(session, CreateCudaExecutionProvider(arena_cfg_, unified_stream),
+                                                   mem_info_.device, a, b, outputs));
+    }
+
+    EXPECT_EQ(read(outputs[0].Get<Tensor>()), (std::vector<float>{11.f, 22.f, 33.f}));
+    const auto& sequence = outputs[1].Get<TensorSeq>();
+    ASSERT_EQ(sequence.Size(), 2u);
+    EXPECT_EQ(read(sequence.Get(0)), a);
+    EXPECT_EQ(read(sequence.Get(1)), b);
+
+    outputs.clear();
+    EXPECT_EQ(::cudaSuccess, ::cudaDeviceSynchronize());
+    EXPECT_EQ(::cudaSuccess, ::cudaGetLastError());
+  }
+}
+
+// The user can queue work that reads an output on their own stream and release the output right away.
+TEST_F(CudaMempoolArenaTest, OutputReleaseIsOrderedOnUserStream) {
+  const size_t kCount = 1 << 20;
+  const size_t kBytes = kCount * sizeof(float);
+  ::cudaStream_t s{};
+  ASSERT_EQ(::cudaSuccess, ::cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+  auto destroy_stream = gsl::finally([s] { DestroyCudaStream(s); });
+  void* copy = arena_->Alloc(kBytes);
+  auto free_copy = gsl::finally([&] { arena_->Free(copy); });
+
+  // The arena logs through the session's logger, so the session has to stay alive while the arena is used.
+  InferenceSessionWrapper session(SessionOptions{}, GetEnvironment());
+  std::vector<OrtValue> outputs;
+  ASSERT_NO_FATAL_FAILURE(RunWithDeviceOutputs(
+      session, CreateCudaExecutionProvider(arena_cfg_, /*use_ep_level_unified_stream*/ false, s), mem_info_.device,
+      std::vector<float>(kCount, 1.f), std::vector<float>(kCount, 2.f), outputs));
+  AllocatorPtr session_arena = session.GetSessionState().GetAllocator(mem_info_.device);
+  ASSERT_NE(session_arena, nullptr);
+
+  DelayStream(s);
+  ASSERT_EQ(::cudaSuccess, ::cudaMemcpyAsync(copy, outputs[0].Get<Tensor>().DataRaw(), kBytes,
+                                             cudaMemcpyDeviceToDevice, s));
+  outputs.clear();
+
+  // If the free did not wait for the copy, one of these reuses the memory and overwrites it first. There are
+  // more of them than the run made allocations, since they can also reuse its input copies.
+  InlinedVector<void*> others;
+  for (int i = 0; i < 8; ++i) {
+    others.push_back(session_arena->Alloc(kBytes));
+    TouchDevice(others.back(), kBytes, /*stream=*/0, 0xEE);
+  }
+  ASSERT_EQ(::cudaSuccess, ::cudaDeviceSynchronize());
+
+  std::vector<float> host(kCount);
+  ASSERT_EQ(::cudaSuccess, ::cudaMemcpy(host.data(), copy, kBytes, cudaMemcpyDeviceToHost));
+  EXPECT_EQ(std::count(host.begin(), host.end(), 3.f), static_cast<std::ptrdiff_t>(kCount));
+
+  for (void* other : others) {
+    session_arena->Free(other);
+  }
+}
+#endif  // !defined(USE_CUDA_MINIMAL)
 
 TEST_F(CudaMempoolArenaTest, Shrink_TrimsPool_And_AllowsFurtherUse) {
   const size_t kBytes = 2 << 20;

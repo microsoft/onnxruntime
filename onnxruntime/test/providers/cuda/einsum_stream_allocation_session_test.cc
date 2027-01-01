@@ -33,49 +33,12 @@
 #include "test/unittest_util/framework_test_utils.h"
 #include "test/util/include/asserts.h"
 #include "test/util/include/default_providers.h"
+#include "test/providers/cuda/stream_recording_cuda_allocator.h"
 
 namespace onnxruntime {
 namespace test {
 
 namespace {
-
-// A stream aware CUDA device allocator that records which entry point each allocation came in on.
-class StreamRecordingCudaAllocator : public IAllocator {
- public:
-  explicit StreamRecordingCudaAllocator(const OrtDevice& device)
-      : IAllocator(OrtMemoryInfo(CUDA, OrtDeviceAllocator, device, OrtMemTypeDefault)) {}
-
-  bool IsStreamAware() const override { return true; }
-
-  void* Alloc(size_t size) override {
-    ++untagged_allocs;
-    return CudaAlloc(size);
-  }
-
-  void* AllocOnStream(size_t size, Stream* stream) override {
-    ++stream_allocs;
-    streams.push_back(stream);
-    return CudaAlloc(size);
-  }
-
-  void Free(void* p) override { cudaFree(p); }
-
-  void Reset() {
-    untagged_allocs = 0;
-    stream_allocs = 0;
-    streams.clear();
-  }
-
-  int untagged_allocs = 0;
-  int stream_allocs = 0;
-  std::vector<Stream*> streams;
-
- private:
-  void* CudaAlloc(size_t size) {
-    void* p = nullptr;
-    return size == 0 || cudaMalloc(&p, size) == cudaSuccess ? p : nullptr;
-  }
-};
 
 template <typename T>
 ONNX_NAMESPACE::TensorProto_DataType ElemType();
@@ -177,6 +140,7 @@ class EinsumCudaSessionAllocationTest : public ::testing::Test {
     // One allocation per input copy and one for the output are made by the session; anything beyond
     // those comes from the kernel itself, so the recorder must have seen at least one of those too.
     EXPECT_EQ(recorder_->untagged_allocs, 0) << context;
+    EXPECT_EQ(recorder_->reserve_allocs, 0) << context;
     EXPECT_GT(recorder_->stream_allocs, static_cast<int>(inputs.size()) + 1) << context;
     for (Stream* stream : recorder_->streams) {
       EXPECT_NE(stream, nullptr) << context;
