@@ -391,14 +391,20 @@ void RunMatMulTest(int32_t opset_version) {
 }
 
 TEST(MathOpTest, MatMulFloatType) {
-  // TODO: Unskip when fixed #41968513
-  if (DefaultDmlExecutionProvider().get() != nullptr) {
-    GTEST_SKIP() << "Skipping because of the following error: Assertion failed: m_bufferTensorDesc.TotalTensorSizeInBytes >= ComputeByteSizeFromDimensions(nonBroadcastDimensions, dataType)";
-  }
   RunMatMulTest<float>(7, false, false);
   // Note. Xnnpack only supports matmul when Matrix B is constant
   RunMatMulTest<float>(7, false, true);
 }
+
+#ifdef USE_DML
+TEST(MathOpTest, MatMulDml1DRhs) {
+  OpTester test("MatMul", 13);
+  test.AddInput<float>("A", {2, 3}, {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f});
+  test.AddInput<float>("B", {3}, {1.0f, 10.0f, 100.0f});
+  test.AddOutput<float>("Y", {2}, {321.0f, 654.0f});
+  test.ConfigEp(DefaultDmlExecutionProvider()).RunWithConfig();
+}
+#endif
 
 TEST(MathOpTest, MatMulFloat16Cpu) {
   // M > 2 and a non-constant B exercise the regular HalfGemm dispatch path.
