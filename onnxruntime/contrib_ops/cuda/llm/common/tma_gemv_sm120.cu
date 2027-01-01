@@ -43,6 +43,8 @@ constexpr int kWeightBytes = kColumns * kChunk / 2;
 constexpr int kScaleBytes = 2048;
 constexpr int kStageBytes = kWeightBytes + kScaleBytes;
 constexpr int kActRowBytes = kChunk * 2;
+constexpr int kSwizzleSpan = 1024;
+static_assert(kStageBytes % kSwizzleSpan == 0, "Every stage of the weight ring starts a swizzle span.");
 
 __device__ __forceinline__ uint32_t SharedAddress(const void* p) { return static_cast<uint32_t>(__cvta_generic_to_shared(p)); }
 
@@ -139,7 +141,10 @@ __global__ void __launch_bounds__(kWarps * 32, 2) __cluster_dims__(Splits)
 #if __CUDA_ARCH__ >= 1200
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   constexpr int kRows = 8 * RowTiles;
-  extern __shared__ __align__(128) uint8_t staging[];
+  extern __shared__ __align__(128) uint8_t shared_bytes[];
+  // The 128-byte swizzle of the NVFP4 weight copies repeats every 1024 bytes of the shared address, and the reads below
+  // assume it starts at each stage. Static shared memory comes first, so the dynamic part is only 128-byte aligned.
+  uint8_t* const staging = shared_bytes + ((kSwizzleSpan - (SharedAddress(shared_bytes) & (kSwizzleSpan - 1))) & (kSwizzleSpan - 1));
   auto* const ring = reinterpret_cast<uint8_t (*)[kStageBytes]>(staging);
   auto* const acts = reinterpret_cast<uint8_t (*)[kRows][kActRowBytes]>(staging + Stages * kStageBytes);
   __shared__ __align__(16) float4 partial[RowTiles][kWarps][32];
@@ -362,7 +367,7 @@ bool EncodeMap(CUtensorMap& map, const void* base, CUtensorMapDataType type, uin
 template <WeightFormat F, typename T, int RowTiles, int Splits>
 bool LaunchKernel(const Params& p, const CUtensorMap& weight_map, const CUtensorMap& scale_map, cudaStream_t stream) {
   constexpr int kStages = 2;
-  constexpr int kStagingBytes = kStages * kStageBytes + 2 * 8 * RowTiles * kActRowBytes;
+  constexpr int kStagingBytes = kSwizzleSpan + kStages * kStageBytes + 2 * 8 * RowTiles * kActRowBytes;
   constexpr auto kKernel = &TmaGemvKernel<F, T, RowTiles, Splits, kStages>;
   static onnxruntime::cuda::CudaPerDeviceFlag runs;
   if (!runs.Get([kKernel](int /*device*/) {
@@ -433,7 +438,7 @@ bool IsSupported(const Params& p, int device_sm) {
   // 9 bytes hold 16 weights with their scales in both formats.
   constexpr int64_t kMinWeightBytes = 14'000'000;
   const auto aligned = [](const void* ptr, uintptr_t bytes) { return reinterpret_cast<uintptr_t>(ptr) % bytes == 0; };
-  return device_sm == 120 && p.m >= 1 && p.m <= kMaxRows && p.k % kChunk == 0 && p.n % 64 == 0 &&
+  return device_sm / 10 == 12 && p.m >= 1 && p.m <= kMaxRows && p.k % kChunk == 0 && p.n % 64 == 0 &&
          static_cast<int64_t>(p.n) * p.k / 16 * 9 >= kMinWeightBytes &&
          aligned(p.act, 16) && aligned(p.weights, 16) && aligned(p.weight_scales, 16);
 }

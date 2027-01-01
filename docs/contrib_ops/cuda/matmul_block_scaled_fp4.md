@@ -20,7 +20,7 @@ Source files:
 - [onnxruntime/contrib_ops/cuda/math/matmul_block_scaled_fp4.cu](../../../onnxruntime/contrib_ops/cuda/math/matmul_block_scaled_fp4.cu) - dequantization, bias add, and decode GEMV kernels.
 - [onnxruntime/contrib_ops/cuda/math/matmul_block_scaled_fp4_sm120.cu](../../../onnxruntime/contrib_ops/cuda/math/matmul_block_scaled_fp4_sm120.cu) - SM 12.x products on the FP4 tensor cores: prompts, and 2 to 64 rows.
 - [onnxruntime/contrib_ops/cuda/math/nvfp4_terms.h](../../../onnxruntime/contrib_ops/cuda/math/nvfp4_terms.h) - activations as sums of NVFP4 values: layout and encoder, also used by `SandwichNorm` and `PagedAttention`.
-- [onnxruntime/contrib_ops/cuda/llm/common/tma_gemv_sm120.cu](../../../onnxruntime/contrib_ops/cuda/llm/common/tma_gemv_sm120.cu) - SM 12.0 decode kernel for large constant weights, shared with `MatMulNBits`.
+- [onnxruntime/contrib_ops/cuda/llm/common/tma_gemv_sm120.cu](../../../onnxruntime/contrib_ops/cuda/llm/common/tma_gemv_sm120.cu) - SM 12.x decode kernel for large constant weights, shared with `MatMulNBits`.
 - [onnxruntime/test/python/contrib_ops/profile_matmul_block_scaled.py](../../../onnxruntime/test/python/contrib_ops/profile_matmul_block_scaled.py) - opt-in accuracy and latency harness.
 
 ---
@@ -31,7 +31,7 @@ Source files:
 2. [Weight Format](#2-weight-format)
 3. [Dispatch Chain](#3-dispatch-chain)
 4. [Decode Path - Fused GEMV](#4-decode-path---fused-gemv)
-   - [4.1 Large weights on SM 12.0](#41-large-weights-on-sm-120)
+   - [4.1 Large weights on SM 12.x](#41-large-weights-on-sm-12x)
    - [4.2 Encoded activations and the fused MLP](#42-encoded-activations-and-the-fused-mlp)
 5. [Default Path - Dequantize + cuBLAS](#5-default-path---dequantize--cublas)
    - [5.1 Vectorized dequantization](#51-vectorized-dequantization)
@@ -130,7 +130,7 @@ the gain is smaller on GPUs that wait for their memory. Prepacked weights with F
 ## 3. Dispatch Chain
 
 `MatMulBlockQuantizedFp4Weight::ComputeImpl` tries the cheapest applicable path first. For standard (`weight_prepacked == 0`)
-large constant weights on SM 12.x, the TMA GEMV (SM 12.0) / three-term verify (SM 12.x) kernels (section 4.1) run first. Next, the
+large constant weights on SM 12.x, the TMA GEMV / NVFP4 terms kernels (section 4.1) run first. Next, the
 tensor-core decode kernel (`matmul_block_scaled_fp4_decode.cuh`) handles `M <= 16` (or `M <= 128` in passes of up to 32 rows
 for `weight_prepacked == 1` with BF16 activations) on SM80+ with `K % 128 == 0`, `N % 16 == 0`, and no bias
 (`ORT_FP4_DECODE_GEMV=0` turns it off for default-order weights). Then:
@@ -138,7 +138,7 @@ for `weight_prepacked == 1` with BF16 activations) on SM80+ with `K % 128 == 0`,
 ```mermaid
 flowchart TD
   A[ComputeImpl] --> T{SM 12.x, constant weights,<br/>block_size == 16, no bias}
-  T -- "SM 12.0, M <= 32, no input_scale,<br/>or M <= 16" --> TMA[TMA GEMV, 4.1]
+  T -- "M <= 32, no input_scale,<br/>or M <= 16" --> TMA[TMA GEMV, 4.1]
   T -- "17 <= M <= 64, or encoded_A,<br/>and constant input_scale" --> V[2 or 3 NVFP4 terms, 4.1]
   T -- no --> W{SM 12.x, prompt option,<br/>input_scale, M >= 65}
   W -- yes --> P[NVFP4 x NVFP4 product, 6]
@@ -268,9 +268,10 @@ This kernel reads the original unswizzled `[N, K / 16]` scale layout. Experiment
 with the native SM120 swizzled scale layout for GEMV were slower; see
 [matmul_block_scaled_fp4_experiments.md](matmul_block_scaled_fp4_experiments.md).
 
-### 4.1 Large weights on SM 12.0
+### 4.1 Large weights on SM 12.x
 
-Products that stream at least 14 MB of constant weights take a kernel that is
+On every SM 12.x device (RTX 50, RTX PRO Blackwell and the SM 12.1 RTX/DGX Spark),
+products that stream at least 14 MB of constant weights take a kernel that is
 limited by the memory of the device (`tma_gemv_sm120.cu`). A block computes 128
 columns: TMA copies bring their weights in pieces of 256 K values, a second set of
 copies the activations once for all columns, and the first pieces are requested
@@ -279,8 +280,7 @@ have a column tile, two blocks of a cluster share the K range.
 
 - **1 to 16 rows** (up to 32 without `input_scale`): weights are dequantized to
   the type of the activations and multiplied on the FP16/BF16 tensor cores.
-- **17 to 64 rows** with a constant `input_scale`, on any SM 12.x device (RTX 50,
-  RTX PRO Blackwell and the SM 12.1 RTX/DGX Spark): the FP16/BF16 tensor cores of
+- **17 to 64 rows** with a constant `input_scale`: the FP16/BF16 tensor cores of
   an RTX 5090 run at an eighth of the FP4 rate and would limit the product. One
   kernel encodes every activation as `terms` NVFP4 values, and the FP4 tensor cores
   multiply the stored weights with them. Three are as exact as BF16 (error per value
