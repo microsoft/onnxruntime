@@ -4,8 +4,10 @@
 #include "contrib_ops/cuda/bert/sandwich_norm.h"
 
 #include <limits>
+#include <type_traits>
 
 #include "contrib_ops/cuda/bert/sandwich_norm_impl.h"
+#include "contrib_ops/cuda/math/nvfp4_terms.h"
 #include "core/providers/cuda/cuda_common.h"
 #include "core/providers/cuda/cuda_type_conversion.h"
 
@@ -34,6 +36,10 @@ SandwichNorm<T>::SandwichNorm(const OpKernelInfo& info)
   const Tensor* constant = nullptr;
   scale_is_constant_ = info.TryGetConstantInput(2, &constant);
   post_scale_is_constant_ = info.TryGetConstantInput(3, &constant);
+  terms_ = static_cast<int>(info.GetAttrOrDefault<int64_t>("terms", static_cast<int64_t>(0)));
+  ORT_ENFORCE(terms_ == 0 || terms_ == 2 || terms_ == 3, "SandwichNorm: terms must be 0, 2 or 3.");
+  encoding_scale_is_constant_ = info.TryGetConstantInput(4, &constant);
+  ORT_ENFORCE(terms_ == 0 || info.GetInputCount() > 4, "SandwichNorm: encoding_scale is required with terms.");
 }
 
 template <typename T>
@@ -61,6 +67,26 @@ Status SandwichNorm<T>::ComputeInternal(OpKernelContext* context) const {
   Tensor* output = context->Output(0, shape);
   Tensor* residual_out = context->Output(1, shape);
   const int64_t rows = shape.Size() / hidden;
+  const bool constant_scales = scale_is_constant_ && (update == nullptr || post_scale_is_constant_);
+  if (context->OutputCount() > 2) {
+    bool encodes = false;
+    if constexpr (!std::is_same_v<T, float>) {
+      encodes = terms_ > 0 && constant_scales && encoding_scale_is_constant_ && CanEncodeSandwichNorm(rows, hidden, terms_);
+    }
+    const size_t bytes = encodes ? nvfp4_terms::Bytes(rows, hidden, terms_) : 0;
+    Tensor* encoded = context->Output(2, TensorShape({static_cast<int64_t>(bytes)}));
+    if constexpr (!std::is_same_v<T, float>) {
+      if (encodes && encoded != nullptr) {
+        return LaunchSandwichNormEncode<CudaT>(
+            Stream(context), reinterpret_cast<const CudaT*>(residual->Data<T>()),
+            update == nullptr ? nullptr : reinterpret_cast<const CudaT*>(update->Data<T>()), scale->Data<float>(),
+            update == nullptr ? nullptr : post_scale->Data<float>(), reinterpret_cast<CudaT*>(output->MutableData<T>()),
+            residual_out == nullptr ? nullptr : reinterpret_cast<CudaT*>(residual_out->MutableData<T>()),
+            static_cast<int>(rows), static_cast<int>(hidden), epsilon_, post_epsilon_,
+            context->Input<Tensor>(4)->Data<float>(), terms_, encoded->MutableData<uint8_t>());
+      }
+    }
+  }
   if (rows == 0) {
     return Status::OK();
   }
@@ -71,7 +97,7 @@ Status SandwichNorm<T>::ComputeInternal(OpKernelContext* context) const {
       reinterpret_cast<CudaT*>(output->MutableData<T>()),
       residual_out == nullptr ? nullptr : reinterpret_cast<CudaT*>(residual_out->MutableData<T>()), rows,
       static_cast<int>(hidden), epsilon_, post_epsilon_,
-      /*allow_pdl=*/scale_is_constant_ && (update == nullptr || post_scale_is_constant_));
+      /*allow_pdl=*/constant_scales);
 }
 
 template class SandwichNorm<float>;

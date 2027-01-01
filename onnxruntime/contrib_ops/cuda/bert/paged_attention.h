@@ -95,6 +95,8 @@ class PagedAttention final : public CudaKernel {
   // Whether k_scale (input 14) and both QK-Norm weights (inputs 12, 13) are constant initializers.
   bool k_scale_constant_ = false;
   bool qk_norm_weights_constant_ = false;
+  // NVFP4 values per element of the optional encoded_output, 0 for none.
+  int encoding_terms_ = 0;
   // cuDNN paged SDPA (decode-only tier). Mirrors GroupQueryAttention: the standard sdpa_kernel bit
   // and ORT_ENABLE_CUDNN_FLASH_ATTENTION opt users in explicitly, and sm>=90 gets it automatically
   // via AllowCudnnFlashAttentionAuto(). ORT_ENABLE_CUDNN_FLASH_ATTENTION=0 is the shared kill switch

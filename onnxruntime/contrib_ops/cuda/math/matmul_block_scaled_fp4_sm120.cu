@@ -9,6 +9,7 @@
 // to the sums of a tile before anything is written.
 
 #include "contrib_ops/cuda/math/matmul_block_scaled_fp4.h"
+#include "contrib_ops/cuda/math/nvfp4_terms.h"
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -89,30 +90,31 @@ __device__ __forceinline__ void BulkCopy(uint32_t target, const void* source, ui
 __device__ __forceinline__ void TmaCopy(uint32_t target, const CUtensorMap* map, int x, int y, uint32_t barrier) {
   asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];" ::"r"(target), "l"(map), "r"(x), "r"(y), "r"(barrier) : "memory");
 }
+template <typename H>
+__device__ __forceinline__ void UnpackHalves(uint4 v, float (&out)[8]) {
+  const float2 p[4] = {H::Unpack(v.x), H::Unpack(v.y), H::Unpack(v.z), H::Unpack(v.w)};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    out[2 * i] = p[i].x;
+    out[2 * i + 1] = p[i].y;
+  }
+}
 template <typename T>
 struct Half;
 template <>
 struct Half<__nv_bfloat16> {
   static __device__ __forceinline__ float2 Unpack(uint32_t v) { return make_float2(__uint_as_float(v << 16), __uint_as_float(v & 0xFFFF0000u)); }
+  static __device__ __forceinline__ void Unpack(uint4 v, float (&out)[8]) { UnpackHalves<Half>(v, out); }
   static __device__ __forceinline__ uint16_t Bits(float v) { return __bfloat16_as_ushort(__float2bfloat16_rn(v)); }
   static __device__ __forceinline__ float Round(float v) { return __bfloat162float(__float2bfloat16_rn(v)); }
 };
 template <>
 struct Half<__half> {
   static __device__ __forceinline__ float2 Unpack(uint32_t v) { return __half22float2(*reinterpret_cast<const __half2*>(&v)); }
+  static __device__ __forceinline__ void Unpack(uint4 v, float (&out)[8]) { UnpackHalves<Half>(v, out); }
   static __device__ __forceinline__ uint16_t Bits(float v) { return __half_as_ushort(__float2half_rn(v)); }
   static __device__ __forceinline__ float Round(float v) { return __half2float(__float2half_rn(v)); }
 };
-
-// Eight FP32 values to eight E2M1 codes, value i in nibble i.
-__device__ __forceinline__ uint32_t ToE2M1(const float (&v)[8]) {
-  uint32_t codes;
-  asm("{\n.reg .b8 b0, b1, b2, b3;\n"
-      "cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\ncvt.rn.satfinite.e2m1x2.f32 b1, %4, %3;\n"
-      "cvt.rn.satfinite.e2m1x2.f32 b2, %6, %5;\ncvt.rn.satfinite.e2m1x2.f32 b3, %8, %7;\nmov.b32 %0, {b0, b1, b2, b3};\n}"
-      : "=r"(codes) : "f"(v[0]), "f"(v[1]), "f"(v[2]), "f"(v[3]), "f"(v[4]), "f"(v[5]), "f"(v[6]), "f"(v[7]));
-  return codes;
-}
 
 // One block per row, eight values per thread. A row tile is [stage][term]{codes [step][row][32 bytes], scales [step][row][4]}:
 // what a stage of the product needs is one contiguous copy. The word with values 8 i .. 8 i + 7 of a step is stored at
@@ -147,7 +149,7 @@ __global__ void __launch_bounds__(kThreads) QuantizeRowsKernel(const T* __restri
       float q[8];
 #pragma unroll
       for (int i = 0; i < 8; ++i) q[i] = v[i] * multiplier;
-      const uint32_t codes = ToE2M1(q);
+      const uint32_t codes = nvfp4_terms::ToE2M1(q);
       uint8_t* t = target + stage * stage_bytes + term * kActStageBytes;
       *reinterpret_cast<uint32_t*>(t + (s * kTileRows + local) * 32 + ((word & 3) * 2 + (word >> 2)) * 4) = codes;
       if ((group & 1) == 0) t[kActCodeBytes + (s * kTileRows + local) * 4 + (word >> 1)] = code;
@@ -276,26 +278,35 @@ __global__ void __launch_bounds__(kThreads, 1) MultiplyKernel(const __grid_const
   }
 }
 
-// ---- 17 to 64 rows, the verification of draft trees ----
+// ---- 2 to 64 rows, the verification of draft trees ----
 //
 // The tensor cores multiply BF16 at an eighth of the rate of FP4, so from about 24 rows on they, not the memory, would limit a
-// product in BF16. Three FP4 terms hold an activation as well as BF16 does. A block streams the weights of its 128 columns as
-// tma_gemv does, and the activations, which one kernel encodes for all blocks, with one bulk copy per 256 K values.
+// product in BF16. Two or three FP4 terms hold an activation (nvfp4_terms.h). A block streams the weights of its 128 columns
+// as tma_gemv does, and the activations with one bulk copy per 256 K values.
+//
+// The two projections of a gated MLP run as one pipeline. A block of the gate and up projection writes the activated product
+// of its tile in the encoding of the down projection and then sets the tile's word in `ready`. The blocks of the down
+// projection take the SMs as the first of these blocks leave them, with their weights on the way, and start on the K chunks
+// that are there. They launch as programmatic dependents, so only once every block they may wait for runs and has cleared its
+// words: those wait for nothing.
 
-constexpr int kVerifyChunk = 256;
-constexpr int kVerifySteps = kVerifyChunk / kStepValues;
-constexpr int kVerifyTerms = 3;
-constexpr int kVerifyCodeBytes = kTileColumns * kVerifyChunk / 2;
-constexpr int kVerifyScaleBytes = kTileColumns * kVerifyChunk / 16;
-constexpr int kVerifyStageBytes = kVerifyCodeBytes + kVerifyScaleBytes;
+using nvfp4_terms::kChunkValues;
+constexpr int kTermCodeBytes = kTileColumns * kChunkValues / 2;
+constexpr int kTermScaleBytes = kTileColumns * kChunkValues / 16;
+constexpr int kTermWeightBytes = kTermCodeBytes + kTermScaleBytes;
 
-__host__ __device__ constexpr int VerifyActBytes(int rows) { return kVerifySteps * rows * kRowStepBytes * kVerifyTerms; }
+enum class TermsMode { kPlain,
+                       kGateUp,
+                       kDown };
 
-struct VerifyArgs {
-  const uint8_t* rows;
+struct TermsArgs {
+  const uint8_t* rows;  // encoded activations
   const float* weight_scale;
   const float* input_scale;
-  void* out;
+  void* out;  // not used by the gate and up projection of a pipeline, which writes product_rows
+  uint8_t* product_rows;
+  const float* product_scale;
+  uint32_t* ready;  // a word per 64 values of the product
   int m;
   int n;
   int k;
@@ -306,103 +317,121 @@ __device__ __forceinline__ void TmaCopyCluster(uint32_t target, const CUtensorMa
   asm volatile(
       "cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];" ::"r"(target), "l"(map), "r"(x), "r"(y), "r"(barrier) : "memory");
 }
+// A word that another SM writes; past this SM's L1, which may still hold it from an earlier kernel.
+__device__ __forceinline__ uint32_t Acquire(const uint32_t* word) {
+  uint32_t v;
+  asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(word) : "memory");
+  return v;
+}
 
-// A thread encodes eight values. Chunk layout: [term]{codes [step][row][32 bytes], scales [step][row][4]}; the word with the
-// values 8 i .. 8 i + 7 of a step is stored at 2 (i % 4) + i / 4, so that the fragments of a lane are one 8-byte load.
-template <typename T>
+template <typename T, int Terms>
 __global__ void __launch_bounds__(256, 8) EncodeTermsKernel(const T* __restrict__ input, const float* __restrict__ input_scale, uint8_t* __restrict__ rows, int m, int k, int tile_rows) {
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-  const float unit = *input_scale, inverse_unit = 1.0f / unit;
+  const float unit = *input_scale;
   asm volatile("griddepcontrol.wait;" ::: "memory");
   const int parts = gridDim.x / m, row = blockIdx.x / parts, group = (blockIdx.x % parts) * 256 + threadIdx.x;
   if (group >= k / 8) return;  // k is a multiple of 256: whole warps
   const uint4 packed = *reinterpret_cast<const uint4*>(input + static_cast<size_t>(row) * k + 8 * group);
-  const float2 p[4] = {Half<T>::Unpack(packed.x), Half<T>::Unpack(packed.y), Half<T>::Unpack(packed.z), Half<T>::Unpack(packed.w)};
   float v[8];
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    v[2 * i] = p[i].x;
-    v[2 * i + 1] = p[i].y;
-  }
-  const int chunk = group / 32, step = (group >> 3) & 3, word = group & 7;
-  uint8_t* target = rows + static_cast<size_t>(chunk) * (kVerifySteps * kRowStepBytes * kVerifyTerms) * tile_rows;
-#pragma unroll
-  for (int term = 0; term < kVerifyTerms; ++term) {
-    float block_max = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) block_max = fmaxf(block_max, fabsf(v[i]));
-    block_max = fmaxf(block_max, __shfl_xor_sync(0xFFFFFFFFu, block_max, 1));
-    const uint8_t code = static_cast<uint8_t>(__nv_cvt_float_to_fp8(block_max * inverse_unit * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3));
-    const float scale = __half2float(__half(__nv_cvt_fp8_to_halfraw(code, __NV_E4M3))) * unit;
-    const float multiplier = scale > 0.0f ? 1.0f / scale : 0.0f;
-    float q[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) q[i] = v[i] * multiplier;
-    const uint32_t codes = ToE2M1(q);
-    uint8_t* t = target + term * (kVerifySteps * kRowStepBytes) * tile_rows;
-    *reinterpret_cast<uint32_t*>(t + (step * tile_rows + row) * 32 + ((word & 3) * 2 + (word >> 2)) * 4) = codes;
-    if ((group & 1) == 0) t[kVerifySteps * tile_rows * 32 + (step * tile_rows + row) * 4 + (word >> 1)] = code;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      const uint32_t c = (codes >> (4 * i)) & 15u, mag = c & 7u;
-      const float value = mag < 4 ? 0.5f * mag : (mag == 4 ? 2.0f : mag == 5 ? 3.0f
-                                                                : mag == 6   ? 4.0f
-                                                                             : 6.0f);
-      v[i] -= (c & 8u ? -value : value) * scale;
-    }
-  }
+  Half<T>::Unpack(packed, v);
+  nvfp4_terms::Encode<Terms>(v, unit, rows, row, group, tile_rows);
 }
 
-template <typename T, int RowTiles, int Splits>
+// Stages of the weight ring. No warp waits for the arithmetic of another one: a stage is loaded again when every warp has left
+// it, so they may be two chunks apart. More than half of the shared memory also keeps a second block off the SM: one that
+// shares it is slow to its end and the whole launch waits for it.
+constexpr int TermStages(int row_tiles) { return row_tiles <= 4 ? 3 : 2; }
+constexpr int kTermActStages = 2;
+
+template <typename T, TermsMode Mode, int Terms, int RowTiles, int Splits>
 __global__ void __launch_bounds__(kThreads, 1) __cluster_dims__(Splits)
-    VerifyKernel(const __grid_constant__ CUtensorMap weight_map, const __grid_constant__ CUtensorMap scale_map, const VerifyArgs p) {
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-  constexpr int kStages = 2, kRows = 8 * RowTiles, kActs = VerifyActBytes(kRows), kTermBytes = kActs / kVerifyTerms;
+    TermsKernel(const __grid_constant__ CUtensorMap weight_map, const __grid_constant__ CUtensorMap scale_map, const TermsArgs p) {
+  constexpr bool kGateUp = Mode == TermsMode::kGateUp, kDown = Mode == TermsMode::kDown;
+  if constexpr (!kGateUp) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  constexpr int kStages = TermStages(RowTiles), kActStages = kTermActStages, kRows = 8 * RowTiles;
+  constexpr int kActs = nvfp4_terms::ChunkBytes(kRows, Terms), kTermBytes = kActs / Terms, kSteps = nvfp4_terms::kSteps;
   extern __shared__ __align__(128) uint8_t staging[];
-  auto* const ring = reinterpret_cast<uint8_t (*)[kVerifyStageBytes]>(staging);
-  auto* const acts = reinterpret_cast<uint8_t (*)[kActs]>(staging + kStages * kVerifyStageBytes);
+  auto* const ring = reinterpret_cast<uint8_t (*)[kTermWeightBytes]>(staging);
+  auto* const acts = reinterpret_cast<uint8_t (*)[kActs]>(staging + kStages * kTermWeightBytes);
   __shared__ __align__(16) float4 partial[Splits > 1 ? RowTiles : 1][kWarps][32];
-  __shared__ uint64_t barrier[kStages], act_barrier[kStages];
+  __shared__ __align__(16) uint16_t product[kGateUp ? kRows : 1][kTileColumns / 2];
+  __shared__ uint64_t barrier[kStages], act_barrier[kActStages], empty[kStages];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
   const int split = Splits > 1 ? static_cast<int>(blockIdx.x) % Splits : 0, cluster = blockIdx.x / Splits, clusters = gridDim.x / Splits;
-  const int all_chunks = p.k / kVerifyChunk, tiles = (p.n + kTileColumns - 1) / kTileColumns;
+  const int all_chunks = p.k / kChunkValues, tiles = (p.n + kTileColumns - 1) / kTileColumns;
   const int first_chunk = split * all_chunks / Splits, chunks = (split + 1) * all_chunks / Splits - first_chunk;
   const int items = (tiles - cluster + clusters - 1) / clusters, total = items * chunks;
+  // A chunk of the down projection takes the product of four tiles. Both K halves of its clusters get chunks from the first
+  // tiles on.
+  const auto tile_of = [&](int item) {
+    const int slot = cluster + item * clusters;
+    if constexpr (!kGateUp) return slot;
+    const int chunk = slot / 4;
+    return ((chunk & 1) ? (tiles / 4 + 1) / 2 + chunk / 2 : chunk / 2) * 4 + slot % 4;
+  };
   const auto expect = [&](uint64_t* b, uint32_t bytes) { asm volatile("mbarrier.arrive.expect_tx.shared::cluster.b64 _, [%0], %1;" ::"r"(Shared(b)), "r"(bytes) : "memory"); };
   const auto request = [&](int q) {
-    const int tile = cluster + (q / chunks) * clusters, chunk = first_chunk + q % chunks, s = q % kStages;
-    expect(&barrier[s], kVerifyStageBytes);
-    TmaCopyCluster(Shared(ring[s]), &weight_map, chunk * (kVerifyChunk / 2), tile * kTileColumns, Shared(&barrier[s]));
-    TmaCopyCluster(Shared(ring[s] + kVerifyCodeBytes), &scale_map, chunk * (kVerifyChunk / 16), tile * kTileColumns, Shared(&barrier[s]));
+    const int tile = tile_of(q / chunks), chunk = first_chunk + q % chunks, s = q % kStages;
+    expect(&barrier[s], kTermWeightBytes);
+    TmaCopyCluster(Shared(ring[s]), &weight_map, chunk * (kChunkValues / 2), tile * kTileColumns, Shared(&barrier[s]));
+    TmaCopyCluster(Shared(ring[s] + kTermCodeBytes), &scale_map, chunk * (kChunkValues / 16), tile * kTileColumns, Shared(&barrier[s]));
+  };
+  // The first warp of the down projection: until the product has the chunk of step q. One round trip looks at 8 chunks.
+  int known = kDown ? 0 : total;
+  const auto await_product = [&](int q) {
+    if (q < known) return;
+    do {
+      const int look = known * 4 + lane;
+      const uint32_t there = __ballot_sync(0xffffffffu, look >= chunks * 4 || Acquire(p.ready + first_chunk * 4 + look) != 0);
+      known += there == 0xffffffffu ? 8 : (__ffs(static_cast<int>(~there)) - 1) / 4;
+    } while (q >= known);
+    if (known >= chunks) known = total;
+    // The blocks that said so wrote the chunks through the generic proxy.
+    if (lane == 0) asm volatile("fence.proxy.async;" ::: "memory");
+    __syncwarp();
   };
   const auto request_acts = [&](int q) {
-    const int chunk = first_chunk + q % chunks, s = q % kStages;
+    if (warp != 0) return;
+    if constexpr (kDown) await_product(q);
+    if (lane != 0) return;
+    const int chunk = first_chunk + q % chunks, s = q % kActStages;
     expect(&act_barrier[s], kActs);
     asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(Shared(acts[s])), "l"(p.rows + static_cast<size_t>(chunk) * kActs), "r"(kActs), "r"(Shared(&act_barrier[s])) : "memory");
   };
+  if constexpr (kGateUp) {
+    if (tid < items) *const_cast<volatile uint32_t*>(p.ready + tile_of(tid)) = 0;
+    __threadfence();
+    __syncthreads();
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  }
   if (tid == 0) {
 #pragma unroll
-    for (int s = 0; s < kStages; ++s) {
-      asm volatile("mbarrier.init.shared.b64 [%0], 1;" ::"r"(Shared(&barrier[s])) : "memory");
-      asm volatile("mbarrier.init.shared.b64 [%0], 1;" ::"r"(Shared(&act_barrier[s])) : "memory");
-    }
+    for (int s = 0; s < kStages; ++s) BarrierInit(Shared(&barrier[s]), 1);
+#pragma unroll
+    for (int s = 0; s < kActStages; ++s) BarrierInit(Shared(&act_barrier[s]), 1);
+#pragma unroll
+    for (int s = 0; s < kStages; ++s) BarrierInit(Shared(&empty[s]), kWarps);
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     for (int s = 0; s < kStages && s < total; ++s) request(s);
   }
   __syncthreads();
-  asm volatile("griddepcontrol.wait;" ::: "memory");
-  if (tid == 0)
-    for (int s = 0; s < kStages && s < total; ++s) request_acts(s);
+  if constexpr (!kDown) asm volatile("griddepcontrol.wait;" ::: "memory");
+  for (int s = 0; s < kActStages && s < total; ++s) request_acts(s);
   float acc[RowTiles][4] = {};
   const int r0 = warp * 16 + g;
-  T* out = static_cast<T*>(p.out);
   for (int q = 0; q < total; ++q) {
-    const int s = q % kStages, parity = (q / kStages) & 1;
-    BarrierWait(Shared(&act_barrier[s]), parity);
-    BarrierWait(Shared(&barrier[s]), parity);
-    const uint8_t *w = ring[s], *sc = ring[s] + kVerifyCodeBytes;
+    const int s = q % kStages, x_stage = q % kActStages;
+    if (warp == 0 && q > 0) {
+      const int left = q - 1;
+      if (lane == 0) BarrierWait(Shared(&empty[left % kStages]), (left / kStages) & 1);
+      if (lane == 0 && left + kStages < total) request(left + kStages);
+      if (left + kActStages < total) request_acts(left + kActStages);
+    }
+    BarrierWait(Shared(&act_barrier[x_stage]), (q / kActStages) & 1);
+    BarrierWait(Shared(&barrier[s]), (q / kStages) & 1);
+    const uint8_t *w = ring[s], *sc = ring[s] + kTermCodeBytes;
 #pragma unroll
-    for (int step = 0; step < kVerifySteps; ++step) {
+    for (int step = 0; step < kSteps; ++step) {
       uint32_t c[4];
       // The 128-byte swizzle of the copy: piece j of a row is stored at j ^ (row % 8).
       const uint8_t* a = w + r0 * 128 + 16 * ((2 * step) ^ g) + 4 * t;
@@ -413,22 +442,19 @@ __global__ void __launch_bounds__(kThreads, 1) __cluster_dims__(Splits)
       c[3] = *reinterpret_cast<const uint32_t*>(b + 8 * 128);
       const uint32_t ws = *reinterpret_cast<const uint32_t*>(sc + (r0 + 8 * (t & 1)) * 16 + 4 * step);
 #pragma unroll
-      for (int term = 0; term < kVerifyTerms; ++term) {
-        const uint8_t* x = acts[s] + term * kTermBytes;
+      for (int term = 0; term < Terms; ++term) {
+        const uint8_t* x = acts[x_stage] + term * kTermBytes;
 #pragma unroll
         for (int r = 0; r < RowTiles; ++r) {
           const int row = step * kRows + 8 * r + g;
-          Mma(acc[r], c, *reinterpret_cast<const uint2*>(x + row * 32 + 8 * t), ws, *reinterpret_cast<const uint32_t*>(x + kVerifySteps * kRows * 32 + row * 4));
+          Mma(acc[r], c, *reinterpret_cast<const uint2*>(x + row * 32 + 8 * t), ws, *reinterpret_cast<const uint32_t*>(x + kSteps * kRows * 32 + row * 4));
         }
       }
     }
-    __syncthreads();
-    if (tid == 0 && q + kStages < total) {
-      request(q + kStages);
-      request_acts(q + kStages);
-    }
+    __syncwarp();
+    if (lane == 0) BarrierArrive(Shared(&empty[s]));
     if (q % chunks != chunks - 1) continue;
-    const int tile = cluster + (q / chunks) * clusters, column = tile * kTileColumns + r0;
+    const int tile = tile_of(q / chunks), column = tile * kTileColumns + r0;
     if constexpr (Splits > 1) {
 #pragma unroll
       for (int r = 0; r < RowTiles; ++r) partial[r][warp][lane] = make_float4(acc[r][0], acc[r][1], acc[r][2], acc[r][3]);
@@ -450,13 +476,17 @@ __global__ void __launch_bounds__(kThreads, 1) __cluster_dims__(Splits)
         }
       }
     }
+    // Behind the last chunk of the product, so this waits for little. The output may take the memory of what the gate and up
+    // projection reads, and what follows this kernel may rely on the end of both.
+    if constexpr (kDown) asm volatile("griddepcontrol.wait;" ::: "memory");
     if (split == 0) {
       const float scale = *p.weight_scale * *p.input_scale;
+      uint16_t* out = static_cast<uint16_t*>(p.out);
 #pragma unroll
       for (int r = 0; r < RowTiles; ++r) {
         const float v[4] = {acc[r][0] * scale, acc[r][1] * scale, acc[r][2] * scale, acc[r][3] * scale};
         const int row = 8 * r + 2 * t;
-        if (p.swiglu) {
+        if (kGateUp || p.swiglu) {
           float up[4];
 #pragma unroll
           for (int i = 0; i < 4; ++i) up[i] = Half<T>::Round(__shfl_xor_sync(0xffffffffu, v[i], 16));
@@ -465,17 +495,33 @@ __global__ void __launch_bounds__(kThreads, 1) __cluster_dims__(Splits)
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
               const float gate = Half<T>::Round(v[i]);
-              if (row + (i & 1) < p.m && column + 8 * (i >> 1) < p.n)
-                reinterpret_cast<uint16_t*>(out)[static_cast<int64_t>(row + (i & 1)) * (p.n / 2) + col + 4 * (i >> 1)] = Half<T>::Bits(gate / (1.f + expf(-gate)) * up[i]);
+              const uint16_t bits = Half<T>::Bits(gate / (1.f + expf(-gate)) * up[i]);
+              if constexpr (kGateUp) {
+                product[row + (i & 1)][col + 4 * (i >> 1) - tile * (kTileColumns / 2)] = bits;
+              } else if (row + (i & 1) < p.m && column + 8 * (i >> 1) < p.n) {
+                out[static_cast<int64_t>(row + (i & 1)) * (p.n / 2) + col + 4 * (i >> 1)] = bits;
+              }
             }
           }
         } else {
 #pragma unroll
           for (int i = 0; i < 4; ++i)
             if (row + (i & 1) < p.m && column + 8 * (i >> 1) < p.n)
-              reinterpret_cast<uint16_t*>(out)[static_cast<int64_t>(row + (i & 1)) * p.n + column + 8 * (i >> 1)] = Half<T>::Bits(v[i]);
+              out[static_cast<int64_t>(row + (i & 1)) * p.n + column + 8 * (i >> 1)] = Half<T>::Bits(v[i]);
         }
       }
+    }
+    if constexpr (kGateUp) {
+      __syncthreads();
+      // Rows of 64 values, one step of a chunk of the down projection. Rows behind the last one are encoded too: whole warps.
+      for (int i = tid; i < kRows * 8; i += kThreads) {
+        float v[8];
+        Half<T>::Unpack(*reinterpret_cast<const uint4*>(&product[i >> 3][(i & 7) * 8]), v);
+        nvfp4_terms::Encode<Terms>(v, *p.product_scale, p.product_rows, i >> 3, tile * 8 + (i & 7), kRows);
+      }
+      __threadfence();
+      __syncthreads();
+      if (tid == 0) *const_cast<volatile uint32_t*>(p.ready + tile) = 1;
     }
     if constexpr (Splits > 1) asm volatile("barrier.cluster.arrive.release.aligned;\n\tbarrier.cluster.wait.acquire.aligned;" ::: "memory");
 #pragma unroll
@@ -486,8 +532,7 @@ __global__ void __launch_bounds__(kThreads, 1) __cluster_dims__(Splits)
 int StageCount(int k) { return k / (kStepValues * kStageSteps); }
 
 template <typename... KernelArgsT, typename... Args>
-Status LaunchBlocks(void (*kernel)(KernelArgsT...), int blocks, int shared_bytes, cudaStream_t stream,
-                    const Args&... args) {
+Status LaunchBlocks(void (*kernel)(KernelArgsT...), int blocks, int shared_bytes, cudaStream_t stream, const Args&... args) {
   cudaLaunchConfig_t config{};
   config.gridDim = dim3(blocks);
   config.blockDim = dim3(kThreads);
@@ -499,8 +544,8 @@ Status LaunchBlocks(void (*kernel)(KernelArgsT...), int blocks, int shared_bytes
 template <typename T, int Terms>
 Status LaunchTyped(const NvFp4PromptParams& p, const CUtensorMap& weight_map, const KernelArgs& args,
                    cudaStream_t stream) {
-  ORT_RETURN_IF_ERROR(LaunchBlocks(QuantizeRowsKernel<T, Terms>, p.m, 0, stream, static_cast<const T*>(p.a),
-                                   p.input_scale, static_cast<uint8_t*>(p.rows), p.m, p.k));
+  ORT_RETURN_IF_ERROR(LaunchBlocks(QuantizeRowsKernel<T, Terms>, p.m, 0, stream, static_cast<const T*>(p.a), p.input_scale,
+                                   static_cast<uint8_t*>(p.rows), p.m, p.k));
   const int blocks = ((p.m + kTileRows - 1) / kTileRows) * ((p.n + kTileColumns - 1) / kTileColumns);
   constexpr int kSharedBytes = MultiplyStages(Terms) * MultiplyStageBytes(Terms);
   const auto kernel = p.swiglu ? MultiplyKernel<T, Terms, true> : MultiplyKernel<T, Terms, false>;
@@ -519,67 +564,119 @@ bool EncodeWeightMap(CUtensorMap& map, const void* base, uint64_t width, int row
                                 CU_TENSOR_MAP_L2_PROMOTION_NONE, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
 
-int VerifyRowTiles(int m) { return m <= 32 ? 4 : (m <= 48 ? 6 : 8); }
+struct TermsMaps {
+  CUtensorMap weights;
+  CUtensorMap scales;
+};
 
-template <typename T, int RowTiles, int Splits>
-Status LaunchVerify(const NvFp4PromptParams& p, const CUtensorMap& weight_map, const CUtensorMap& scale_map, int num_sms,
-                    cudaStream_t stream) {
-  const int parts = (p.k / 8 + 255) / 256;
-  CUDA_RETURN_IF_ERROR(onnxruntime::cuda::LaunchKernel(
-      &EncodeTermsKernel<T>, dim3(p.m * parts), dim3(256), stream, true, static_cast<const T*>(p.a), p.input_scale,
-      static_cast<uint8_t*>(p.rows), p.m, p.k, 8 * RowTiles));
-  constexpr auto kKernel = &VerifyKernel<T, RowTiles, Splits>;
-  constexpr int kSharedBytes = 2 * kVerifyStageBytes + 2 * VerifyActBytes(8 * RowTiles);
+template <typename T, TermsMode Mode, int Terms, int RowTiles, int Splits>
+Status LaunchTermsKernel(const TermsMaps& maps, const TermsArgs& args, int num_sms, cudaStream_t stream) {
+  constexpr auto kKernel = &TermsKernel<T, Mode, Terms, RowTiles, Splits>;
+  constexpr int kSharedBytes = TermStages(RowTiles) * kTermWeightBytes +
+                               kTermActStages * nvfp4_terms::ChunkBytes(8 * RowTiles, Terms);
   CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(kKernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSharedBytes));
   onnxruntime::cuda::PreferSharedMemory<kKernel>();
-  const int tiles = (p.n + kTileColumns - 1) / kTileColumns;
+  const int tiles = (args.n + kTileColumns - 1) / kTileColumns;
   const int max_clusters = num_sms / Splits;
   const int items = (tiles + max_clusters - 1) / max_clusters;
   const int clusters = (tiles + items - 1) / items;
-  const VerifyArgs args{static_cast<const uint8_t*>(p.rows), p.weight_scale_2, p.input_scale, p.y, p.m, p.n, p.k, p.swiglu};
   static onnxruntime::cuda::CudaPerDeviceFlag image;
-  return CUDA_CALL(onnxruntime::cuda::LaunchKernelPdl(image, kKernel, dim3(clusters * Splits), dim3(kThreads),
-                                                      kSharedBytes, stream, weight_map, scale_map, args));
+  return CUDA_CALL(onnxruntime::cuda::LaunchKernelPdl(image, kKernel, dim3(clusters * Splits), dim3(kThreads), kSharedBytes,
+                                                      stream, maps.weights, maps.scales, args));
 }
 
-template <typename T>
-Status LaunchVerifyTyped(const NvFp4PromptParams& p, const CUtensorMap& weight_map, const CUtensorMap& scale_map,
-                         int num_sms, cudaStream_t stream) {
-  switch (VerifyRowTiles(p.m)) {
-    case 4:
-      return p.k >= 2 * kVerifyChunk && (p.n + kTileColumns - 1) / kTileColumns * 2 <= num_sms
-                 ? LaunchVerify<T, 4, 2>(p, weight_map, scale_map, num_sms, stream)
-                 : LaunchVerify<T, 4, 1>(p, weight_map, scale_map, num_sms, stream);
-    case 6:
-      return LaunchVerify<T, 6, 1>(p, weight_map, scale_map, num_sms, stream);
-    default:
-      return LaunchVerify<T, 8, 1>(p, weight_map, scale_map, num_sms, stream);
+// Splits K where the column tiles alone would leave SMs without work.
+template <typename T, TermsMode Mode, int Terms>
+Status LaunchTermsRows(const TermsMaps& maps, const TermsArgs& args, int num_sms, cudaStream_t stream) {
+  // The gate and up projection is never split: its blocks write what they compute.
+  constexpr int kSplits = Mode == TermsMode::kGateUp ? 1 : 2;
+  const bool split = kSplits > 1 && args.k >= kSplits * kChunkValues &&
+                     (args.n + kTileColumns - 1) / kTileColumns * kSplits <= num_sms;
+  if (args.m <= 16) {
+    return split ? LaunchTermsKernel<T, Mode, Terms, 2, kSplits>(maps, args, num_sms, stream)
+                 : LaunchTermsKernel<T, Mode, Terms, 2, 1>(maps, args, num_sms, stream);
+  }
+  if (args.m <= 32) {
+    return split ? LaunchTermsKernel<T, Mode, Terms, 4, kSplits>(maps, args, num_sms, stream)
+                 : LaunchTermsKernel<T, Mode, Terms, 4, 1>(maps, args, num_sms, stream);
+  }
+  if constexpr (Mode != TermsMode::kPlain) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "The MLP pipeline takes up to 32 rows.");
+  } else {
+    return args.m <= 48 ? LaunchTermsKernel<T, Mode, Terms, 6, 1>(maps, args, num_sms, stream)
+                        : LaunchTermsKernel<T, Mode, Terms, 8, 1>(maps, args, num_sms, stream);
   }
 }
 
-}  // namespace
-
-bool IsNvFp4VerifyProductSupported(int m, int n, int k, const void* a, const void* b, const void* weight_scale) {
-  const auto aligned = [](const void* ptr) { return reinterpret_cast<uintptr_t>(ptr) % 16 == 0; };
-  return m > 16 && m <= 64 && k % kVerifyChunk == 0 && aligned(b) && aligned(weight_scale) &&
-         IsNvFp4PromptProductSupported(n, k, a, a);
+template <typename T, int Terms>
+Status LaunchEncodeTerms(const NvFp4TermsParams& p, cudaStream_t stream) {
+  const int parts = (p.k / 8 + 255) / 256;
+  onnxruntime::cuda::PreferSharedMemory<&EncodeTermsKernel<T, Terms>>();
+  return CUDA_CALL(onnxruntime::cuda::LaunchKernel(
+      &EncodeTermsKernel<T, Terms>, dim3(p.m * parts), dim3(256), stream, true, static_cast<const T*>(p.a), p.input_scale,
+      static_cast<uint8_t*>(p.rows), p.m, p.k, nvfp4_terms::TileRows(p.m)));
 }
 
-size_t GetNvFp4VerifyRowBytes(int m, int k) {
-  return static_cast<size_t>(k / kVerifyChunk) * VerifyActBytes(8 * VerifyRowTiles(m));
+template <typename T, int Terms>
+Status LaunchTermsProduct(const NvFp4TermsParams& p, const TermsMaps& maps, const NvFp4TermsParams* down,
+                          const TermsMaps& down_maps, uint32_t* ready, int num_sms, cudaStream_t stream) {
+  if (!p.encoded) ORT_RETURN_IF_ERROR((LaunchEncodeTerms<T, Terms>(p, stream)));
+  TermsArgs args{static_cast<const uint8_t*>(p.rows), p.weight_scale_2, p.input_scale, p.y, nullptr, nullptr, nullptr,
+                 p.m, p.n, p.k, p.swiglu};
+  if (down == nullptr) return LaunchTermsRows<T, TermsMode::kPlain, Terms>(maps, args, num_sms, stream);
+  args.product_rows = static_cast<uint8_t*>(down->rows);
+  args.product_scale = down->input_scale;
+  args.ready = ready;
+  ORT_RETURN_IF_ERROR((LaunchTermsRows<T, TermsMode::kGateUp, Terms>(maps, args, num_sms, stream)));
+  const TermsArgs down_args{static_cast<const uint8_t*>(down->rows), down->weight_scale_2, down->input_scale, down->y,
+                            nullptr, nullptr, ready, down->m, down->n, down->k, false};
+  return LaunchTermsRows<T, TermsMode::kDown, Terms>(down_maps, down_args, num_sms, stream);
 }
 
-Status LaunchNvFp4VerifyProduct(const NvFp4PromptParams& p, cudaStream_t stream) {
+Status EncodeTermsMaps(const NvFp4TermsParams& p, TermsMaps& maps) {
+  ORT_RETURN_IF_NOT(EncodeWeightMap(maps.weights, p.b, p.k / 2, p.n, kChunkValues / 2, true) &&
+                        EncodeWeightMap(maps.scales, p.weight_scale, p.k / 16, p.n, kChunkValues / 16, false),
+                    "cuTensorMapEncodeTiled rejected the NVFP4 weights");
+  return Status::OK();
+}
+
+Status LaunchTerms(const NvFp4TermsParams& p, const NvFp4TermsParams* down, uint32_t* ready, cudaStream_t stream) {
   int device = 0;
   int num_sms = 0;
   CUDA_RETURN_IF_ERROR(cudaGetDevice(&device));
   CUDA_RETURN_IF_ERROR(cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, device));
-  CUtensorMap weight_map, scale_map;
-  ORT_RETURN_IF_NOT(EncodeWeightMap(weight_map, p.b, p.k / 2, p.n, kVerifyChunk / 2, true) &&
-                        EncodeWeightMap(scale_map, p.weight_scale, p.k / 16, p.n, kVerifyChunk / 16, false),
-                    "cuTensorMapEncodeTiled rejected the NVFP4 weights");
-  return p.is_bf16 ? LaunchVerifyTyped<nv_bfloat16>(p, weight_map, scale_map, num_sms, stream)
-                   : LaunchVerifyTyped<half>(p, weight_map, scale_map, num_sms, stream);
+  TermsMaps maps{}, down_maps{};
+  ORT_RETURN_IF_ERROR(EncodeTermsMaps(p, maps));
+  if (down != nullptr) ORT_RETURN_IF_ERROR(EncodeTermsMaps(*down, down_maps));
+  const auto typed = [&](auto type) {
+    using T = decltype(type);
+    return p.terms == 2 ? LaunchTermsProduct<T, 2>(p, maps, down, down_maps, ready, num_sms, stream)
+                        : LaunchTermsProduct<T, 3>(p, maps, down, down_maps, ready, num_sms, stream);
+  };
+  return p.is_bf16 ? typed(nv_bfloat16{}) : typed(half{});
+}
+
+}  // namespace
+
+bool IsNvFp4TermsProductSupported(int m, int n, int k, int terms, const void* a, const void* b, const void* weight_scale) {
+  const auto aligned = [](const void* ptr) { return reinterpret_cast<uintptr_t>(ptr) % 16 == 0; };
+  return nvfp4_terms::Bytes(m, k, terms) != 0 && aligned(b) && aligned(weight_scale) &&
+         IsNvFp4PromptProductSupported(n, k, a, a);
+}
+
+Status LaunchNvFp4TermsProduct(const NvFp4TermsParams& p, cudaStream_t stream) {
+  return LaunchTerms(p, nullptr, nullptr, stream);
+}
+
+bool IsNvFp4GatedMlpSupported(int m, int n, int down_k, int num_sms) {
+  // Every block of the gate and up projection must be able to run at once, one on an SM, and a chunk of the down projection
+  // must be four whole tiles of the product.
+  return m <= 32 && n == 2 * down_k && down_k % kChunkValues == 0 && num_sms >= 2;
+}
+
+Status LaunchNvFp4GatedMlp(const NvFp4TermsParams& gate_up, const NvFp4TermsParams& down, uint32_t* ready,
+                           cudaStream_t stream) {
+  return LaunchTerms(gate_up, &down, ready, stream);
 }
 
 bool IsNvFp4PromptProductSupported(int n, int k, const void* a, const void* y) {

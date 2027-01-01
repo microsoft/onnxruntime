@@ -13,16 +13,24 @@
 #include <algorithm>
 #include <cmath>
 #include <random>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "core/graph/model.h"
+#include "core/graph/node_attr_utils.h"
+#include "core/session/inference_session.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/common/cuda_op_test_utils.h"
 #include "test/common/tensor_op_test_utils.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/unittest_util/conversion.h"
+#include "test/unittest_util/framework_test_utils.h"
+#include "test/unittest_util/graph_transform_test_builder.h"
+#include "test/util/include/default_providers.h"
+#include "test/util/include/test_environment.h"
 
 namespace onnxruntime::test {
 
@@ -1168,8 +1176,8 @@ TEST(MatMulBlockQuantizedFp4WeightOpTest, PrefillDequantKNotMultipleOf8Bf16) {
 }
 
 // Constant weights large enough to stream from memory take the TMA kernels of SM 12.0: up to 16 rows in the type of the
-// activations, 17 to 64 rows with three NVFP4 terms per activation, and prompts with one or two (`input_terms`). Other
-// devices compute the same product on their own routes.
+// activations, 17 to 64 rows with two or three NVFP4 values per activation (`terms`), and prompts with one or two
+// (`input_terms`). Other devices compute the same product on their own routes.
 TEST(MatMulBlockQuantizedFp4WeightOpTest, LargeConstantWeights) {
   if (!HasCudaEnvironment(800)) {
     GTEST_SKIP() << "CUDA device is required for MatMulBlockQuantizedFp4Weight.";
@@ -1197,15 +1205,16 @@ TEST(MatMulBlockQuantizedFp4WeightOpTest, LargeConstantWeights) {
   }
 
   std::normal_distribution<float> normal;
-  const auto run = [&](int64_t m, bool swiglu, int64_t terms, double max_error) {
-    SCOPED_TRACE(MakeString("M=", m, " swiglu=", swiglu, " input_terms=", terms));
+  const auto run = [&](int64_t m, bool swiglu, int64_t input_terms, int64_t terms, double max_error) {
+    SCOPED_TRACE(MakeString("M=", m, " swiglu=", swiglu, " input_terms=", input_terms, " terms=", terms));
     std::vector<float> values(m * k);
     for (auto& v : values) v = normal(rng);
     const std::vector<BFloat16> a = FloatsToBFloat16s(values);
     const int64_t n_out = swiglu ? n / 2 : n;
     OpTester test("MatMulBlockQuantizedFp4Weight", 1, onnxruntime::kMSDomain);
     test.AddAttribute<int64_t>("block_size", 16);
-    test.AddAttribute<int64_t>("input_terms", terms);
+    test.AddAttribute<int64_t>("input_terms", input_terms);
+    test.AddAttribute<int64_t>("terms", terms);
     if (swiglu) test.AddAttribute<std::string>("activation", "swiglu");
     test.AddInput<BFloat16>("A", {m, k}, a);
     test.AddInput<uint8_t>("B", {n, k / 2}, b, /*is_initializer=*/true);
@@ -1248,9 +1257,121 @@ TEST(MatMulBlockQuantizedFp4WeightOpTest, LargeConstantWeights) {
   };
 
   for (const bool swiglu : {false, true}) {
-    for (const int64_t m : {1, 7, 16, 17, 32, 45, 64}) run(m, swiglu, 1, 0.008);
-    run(300, swiglu, 1, 0.2);
-    run(300, swiglu, 2, 0.02);
+    for (const int64_t m : {1, 7, 16, 17, 32, 45, 64}) run(m, swiglu, 1, 3, 0.008);
+    for (const int64_t m : {17, 32, 64}) run(m, swiglu, 1, 2, 0.02);
+    run(300, swiglu, 1, 3, 0.2);
+    run(300, swiglu, 2, 3, 0.02);
+  }
+}
+
+// GatedMlpBlockQuantizedFp4Weight is a gate/up and a down MatMulBlockQuantizedFp4Weight, and products give the same result
+// when the norm before them hands over its output in NVFP4 values. 1 and 65 rows have no such values, 2 to 64 rows take
+// tiles of 16, 32, 48 and 64 rows on SM 12.0.
+TEST(MatMulBlockQuantizedFp4WeightOpTest, GatedMlpAndEncodedActivations) {
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "CUDA device is required for MatMulBlockQuantizedFp4Weight.";
+  }
+  constexpr int64_t kHidden = 2048;
+  constexpr int64_t kIntermediate = 6144;
+  std::mt19937 rng(20261228u);
+  const auto random_bytes = [&](int64_t count, int low, int range) {
+    std::vector<uint8_t> bytes(count);
+    for (auto& b : bytes) b = static_cast<uint8_t>(low + rng() % range);
+    return bytes;
+  };
+  const auto gate_up_b = random_bytes(kIntermediate * kHidden, 0, 256);
+  const auto gate_up_scale = random_bytes(2 * kIntermediate * kHidden / 16, 0x30, 0x10);
+  const auto down_b = random_bytes(kHidden * kIntermediate / 2, 0, 256);
+  const auto down_scale = random_bytes(kHidden * kIntermediate / 16, 0x30, 0x10);
+
+  for (const int64_t terms : {2, 3}) {
+    Model model("gated_mlp", false, ModelMetaData(), PathString(), IOnnxRuntimeOpSchemaRegistryList(),
+                {{kOnnxDomain, 21}, {kMSDomain, 1}}, {}, DefaultLoggingManager().DefaultLogger());
+    auto& graph = model.MainGraph();
+    ModelTestBuilder builder(graph);
+    const auto attribute = [](const char* name, int64_t value) {
+      return std::pair<const std::string, ONNX_NAMESPACE::AttributeProto>(name, utils::MakeAttribute(name, value));
+    };
+    ONNX_NAMESPACE::TypeProto activation_type;
+    activation_type.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16);
+    activation_type.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_param("rows");
+    activation_type.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(kHidden);
+    auto* x = &graph.GetOrCreateNodeArg("x", &activation_type);
+    auto* none = builder.MakeEmptyInput();
+    auto* norm_scale = builder.MakeInitializer<float>({kHidden}, std::vector<float>(kHidden, 1.0f));
+    std::vector<NodeArg*> gate_up{builder.MakeInitializer<uint8_t>({2 * kIntermediate, kHidden / 2}, gate_up_b),
+                                  builder.MakeInitializer<uint8_t>({2 * kIntermediate, kHidden / 16}, gate_up_scale),
+                                  builder.MakeInitializer<float>({}, {0.002f}),
+                                  builder.MakeInitializer<float>({}, {6.0f / 2688.0f})};
+    std::vector<NodeArg*> down{builder.MakeInitializer<uint8_t>({kHidden, kIntermediate / 2}, down_b),
+                               builder.MakeInitializer<uint8_t>({kHidden, kIntermediate / 16}, down_scale),
+                               builder.MakeInitializer<float>({}, {0.002f}),
+                               builder.MakeInitializer<float>({}, {24.0f / 2688.0f})};
+    const auto inputs = [](NodeArg* a, const std::vector<NodeArg*>& first, const std::vector<NodeArg*>& second = {},
+                           const std::vector<NodeArg*>& third = {}) {
+      std::vector<NodeArg*> all{a};
+      for (const auto* part : {&first, &second, &third}) all.insert(all.end(), part->begin(), part->end());
+      return all;
+    };
+    auto* y = builder.MakeIntermediate();
+    auto* encoded = builder.MakeIntermediate();
+    const NodeAttributes norm_attributes{attribute("terms", terms)};
+    builder.AddNode("SandwichNorm", {x, none, norm_scale, none, gate_up[3]}, {y, none, encoded}, kMSDomain, &norm_attributes);
+
+    const NodeAttributes product_attributes{attribute("block_size", 16), attribute("terms", terms)};
+    NodeAttributes swiglu_attributes = product_attributes;
+    swiglu_attributes["activation"] = utils::MakeAttribute("activation", std::string("swiglu"));
+    std::vector<NodeArg*> outputs;
+    const auto add = [&](const char* op, const std::vector<NodeArg*>& in, const NodeAttributes& attributes) {
+      outputs.push_back(builder.MakeOutput());
+      builder.AddNode(op, in, {outputs.back()}, kMSDomain, &attributes);
+      return outputs.back();
+    };
+    constexpr const char* kProduct = "MatMulBlockQuantizedFp4Weight";
+    constexpr const char* kMlp = "GatedMlpBlockQuantizedFp4Weight";
+    auto* product = add(kProduct, inputs(y, gate_up), swiglu_attributes);
+    add(kProduct, inputs(y, gate_up, {none, encoded}), swiglu_attributes);
+    add(kProduct, inputs(product, down), product_attributes);
+    add(kMlp, inputs(y, gate_up, down), product_attributes);
+    add(kMlp, inputs(y, gate_up, down, {encoded}), product_attributes);
+    builder.SetGraphOutputs();
+    ASSERT_STATUS_OK(graph.Resolve());
+    std::stringstream stream;
+    ASSERT_TRUE(model.ToProto().SerializeToOstream(&stream));
+    InferenceSession session(SessionOptions{}, GetEnvironment());
+    ASSERT_STATUS_OK(session.RegisterExecutionProvider(DefaultCudaExecutionProvider()));
+    ASSERT_STATUS_OK(session.Load(stream));
+    ASSERT_STATUS_OK(session.Initialize());
+
+    std::vector<std::string> names;
+    for (const auto* output : outputs) names.push_back(output->Name());
+    std::normal_distribution<float> normal;
+    for (const int64_t rows : {1, 2, 16, 17, 32, 45, 64, 65}) {
+      std::vector<float> values(rows * kHidden);
+      for (auto& v : values) v = normal(rng);
+      OrtValue feed;
+      CreateMLValue<BFloat16>(TestCPUExecutionProvider()->CreatePreferredAllocators()[0], {rows, kHidden},
+                              FloatsToBFloat16s(values), &feed);
+      std::vector<OrtValue> fetches;
+      ASSERT_STATUS_OK(session.Run(RunOptions{}, NameMLValMap{{"x", feed}}, names, &fetches));
+      const auto difference = [&](size_t actual, size_t expected) {
+        const auto a = fetches[actual].Get<Tensor>().DataAsSpan<BFloat16>();
+        const auto e = fetches[expected].Get<Tensor>().DataAsSpan<BFloat16>();
+        EXPECT_EQ(a.size(), e.size());
+        double error = 0.0, reference = 0.0;
+        for (size_t i = 0; i < std::min(a.size(), e.size()); ++i) {
+          error += std::pow(static_cast<double>(a[i].ToFloat()) - e[i].ToFloat(), 2);
+          reference += std::pow(static_cast<double>(e[i].ToFloat()), 2);
+        }
+        EXPECT_GT(reference, 0.0);
+        return std::sqrt(error / reference);
+      };
+      SCOPED_TRACE(MakeString("terms=", terms, " rows=", rows));
+      const double max_error = terms == 2 ? 0.03 : 0.012;
+      EXPECT_LT(difference(1, 0), max_error);
+      EXPECT_LT(difference(3, 2), max_error);
+      EXPECT_LT(difference(4, 2), max_error);
+    }
   }
 }
 

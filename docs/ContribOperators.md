@@ -48,6 +48,7 @@ Do not modify directly.*
   * <a href="#com.microsoft.GatedDeltaNetMixer">com.microsoft.GatedDeltaNetMixer</a>
   * <a href="#com.microsoft.GatedDeltaNetStateReplay">com.microsoft.GatedDeltaNetStateReplay</a>
   * <a href="#com.microsoft.GatedLowRankUpdate">com.microsoft.GatedLowRankUpdate</a>
+  * <a href="#com.microsoft.GatedMlpBlockQuantizedFp4Weight">com.microsoft.GatedMlpBlockQuantizedFp4Weight</a>
   * <a href="#com.microsoft.GatedRMSNorm">com.microsoft.GatedRMSNorm</a>
   * <a href="#com.microsoft.GatedRelativePositionBias">com.microsoft.GatedRelativePositionBias</a>
   * <a href="#com.microsoft.GatherBlockQuantized">com.microsoft.GatherBlockQuantized</a>
@@ -3127,6 +3128,73 @@ This version of the operator has been available since version 1 of the 'com.micr
 </dl>
 
 
+### <a name="com.microsoft.GatedMlpBlockQuantizedFp4Weight"></a><a name="com.microsoft.gatedmlpblockquantizedfp4weight">**com.microsoft.GatedMlpBlockQuantizedFp4Weight**</a>
+
+  MLP with SwiGLU and NVFP4 (E2M1) weights: Y = (SiLU(A * G^T) x (A * U^T)) * D^T.
+  
+  The same as two MatMulBlockQuantizedFp4Weight nodes, the first with activation = 'swiglu' and the rows of the gate weights G
+  and the up weights U interleaved in blocks of four. As one operator, products of a few rows on CUDA SM 12.0 start the second
+  projection on the parts of the activated product that are finished.
+
+#### Version
+
+This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
+
+#### Attributes
+
+<dl>
+<dt><tt>block_size</tt> : int</dt>
+<dd>Number of consecutive K values that share one E4M3 weight scale. Default 16.</dd>
+<dt><tt>input_terms</tt> : int</dt>
+<dd>See MatMulBlockQuantizedFp4Weight. For both projections.</dd>
+<dt><tt>terms</tt> : int</dt>
+<dd>See MatMulBlockQuantizedFp4Weight. For both projections.</dd>
+</dl>
+
+#### Inputs (8 - 10)
+
+<dl>
+<dt><tt>A</tt> : T</dt>
+<dd>Row-major FP16/BF16 activation of shape [..., K].</dd>
+<dt><tt>gate_up_B</tt> : T1</dt>
+<dd>Packed NVFP4 weight of the gate and up projection, shape [2 * H, K / 2].</dd>
+<dt><tt>gate_up_weight_scale</tt> : T1</dt>
+<dd>Its E4M3 scales, shape [2 * H, ceil(K / block_size)].</dd>
+<dt><tt>gate_up_weight_scale_2</tt> : T2</dt>
+<dd>Its global scale (scalar).</dd>
+<dt><tt>gate_up_input_scale</tt> (optional) : T2</dt>
+<dd>Optional scale of its activations (scalar).</dd>
+<dt><tt>down_B</tt> : T1</dt>
+<dd>Packed NVFP4 weight of the down projection, shape [N, H / 2].</dd>
+<dt><tt>down_weight_scale</tt> : T1</dt>
+<dd>Its E4M3 scales, shape [N, ceil(H / block_size)].</dd>
+<dt><tt>down_weight_scale_2</tt> : T2</dt>
+<dd>Its global scale (scalar).</dd>
+<dt><tt>down_input_scale</tt> (optional) : T2</dt>
+<dd>Optional scale of its activations (scalar).</dd>
+<dt><tt>encoded_A</tt> (optional) : T1</dt>
+<dd>Optional second form of A, see MatMulBlockQuantizedFp4Weight.</dd>
+</dl>
+
+#### Outputs
+
+<dl>
+<dt><tt>Y</tt> : T</dt>
+<dd>Output of shape [..., N] in the activation type.</dd>
+</dl>
+
+#### Type Constraints
+
+<dl>
+<dt><tt>T</tt> : tensor(float16), tensor(bfloat16)</dt>
+<dd>Constrain activations to FP16 or BF16.</dd>
+<dt><tt>T1</tt> : tensor(uint8)</dt>
+<dd>Constrain NVFP4 values and E4M3 scales to uint8.</dd>
+<dt><tt>T2</tt> : tensor(float)</dt>
+<dd>Constrain scalar scales to FP32.</dd>
+</dl>
+
+
 ### <a name="com.microsoft.GatedRMSNorm"></a><a name="com.microsoft.gatedrmsnorm">**com.microsoft.GatedRMSNorm**</a>
 
   Gated RMS normalization as used by Mamba2 / gated DeltaNet attention outputs:
@@ -4596,11 +4664,13 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Number of consecutive K values that share one E4M3 weight scale. Default 16.</dd>
 <dt><tt>input_terms</tt> : int</dt>
 <dd>NVFP4 values per activation where prompts round the activations to NVFP4 (an option on CUDA SM 12.x): 1 (default) or 2. The second one holds what the first leaves, for nodes not trained with 4-bit activations.</dd>
+<dt><tt>terms</tt> : int</dt>
+<dd>NVFP4 values per activation where products of a few rows encode the activations (CUDA SM 12.0): 2, as exact as 8-bit activations, or 3 (default), as exact as BF16.</dd>
 <dt><tt>weight_prepacked</tt> : int</dt>
 <dd>Order of the codes in B. 0 (default): row by row, low nibble first. 1: the order that the CUDA decode kernels read fastest; needs block_size 16, N a multiple of 16 and K of 128. B then is a [N / 4, K / 128, 4, 64] byte array reshaped to [N, K / 2]: for 4 rows and 128 K values the 64 bytes of each row. In each of their little-endian 32-bit words the 2-bit fields of the two halves alternate: fields 2 i and 2 i + 1 are fields i and i + 8 of the word in the default order. weight_scale keeps its order and must not have negative values.</dd>
 </dl>
 
-#### Inputs (4 - 6)
+#### Inputs (4 - 7)
 
 <dl>
 <dt><tt>A</tt> : T</dt>
@@ -4615,6 +4685,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Optional global fp32 activation scale (scalar), amax / 2688 as in quantized checkpoints. Where SM 12.x encodes the activations in NVFP4, every 16 values share an E4M3 scale in units of it. It has no effect on the FP16/BF16 activation paths.</dd>
 <dt><tt>bias</tt> (optional) : T</dt>
 <dd>Optional bias of shape [N].</dd>
+<dt><tt>encoded_A</tt> (optional) : T1</dt>
+<dd>Optional second form of A: its NVFP4 values as the operator that computed A wrote them, with the same `terms` and scale, for example `encoded_Y` of SandwichNorm. Only used where its size fits the product.</dd>
 </dl>
 
 #### Outputs
@@ -4630,7 +4702,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>T</tt> : tensor(float16), tensor(bfloat16)</dt>
 <dd>Constrain activation, bias and output to FP16 or BF16.</dd>
 <dt><tt>T1</tt> : tensor(uint8)</dt>
-<dd>Constrain packed NVFP4 weight to uint8.</dd>
+<dd>Constrain packed NVFP4 values to uint8.</dd>
 <dt><tt>T2</tt> : tensor(uint8)</dt>
 <dd>Constrain E4M3 weight scales to uint8.</dd>
 <dt><tt>T3</tt> : tensor(float)</dt>
@@ -7028,6 +7100,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Custom scale will be used if specified. Default value is 1/sqrt(head_size)</dd>
 <dt><tt>softcap</tt> : float</dt>
 <dd>Softcap value for attention weights. Default value is 0.</dd>
+<dt><tt>terms</tt> : int</dt>
+<dd>NVFP4 values per element of encoded_output: 2 or 3. Default value is 0, for none.</dd>
 <dt><tt>v_cache_dtype</tt> : string</dt>
 <dd>Logical element type stored in 'value_cache', with the same values and packing rule as 'k_cache_dtype'. Default value is '' (use the cache tensor's element type).</dd>
 <dt><tt>v_cache_format</tt> : string</dt>
@@ -7044,7 +7118,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Epsilon of the parameterless V RMSNorm enabled by 'v_rms_norm'. Must be finite and positive. Default value is 1e-6.</dd>
 </dl>
 
-#### Inputs (8 - 25)
+#### Inputs (8 - 26)
 
 <dl>
 <dt><tt>query</tt> : T</dt>
@@ -7097,9 +7171,11 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Optional 1D int32 tensor [num_tokens] for speculative tree verification. For each non-empty sequence: if local index 0 equals -2, every token in that sequence must be -2 and standard linear masking is used; otherwise the sequence must have length <= 32 and every local index t must satisfy -1 <= tree_parent_ids[t] < t (strict topological order: -1 for root or an earlier ancestor). Supported on CUDA (XQA speculative decode and portable paged decode), but not with relative-position attention. The CUDA EP returns an error for invalid values in an eager run. CUDA graph replay skips that check and instead validates each sequence on device: a malformed sequence gets NaN in all of its output rows and its K/V is not written to the cache.</dd>
 <dt><tt>cptc_cache_generation</tt> (optional) : TI64</dt>
 <dd>Optional CPU int64 scalar identifying the contents of the bound SealKV CPTC page pool. Use the same generation for ordinary continuations and a new generation before reading externally recycled or restored pages, even if the addresses and packed contents are unchanged. Without this input, CPTC uses only the packed cache.</dd>
+<dt><tt>encoding_scale</tt> (optional) : T_PARAM</dt>
+<dd>Scalar unit of encoded_output, the input_scale of the operator that takes it. Must be constant. Required with encoded_output.</dd>
 </dl>
 
-#### Outputs (1 - 5)
+#### Outputs (1 - 6)
 
 <dl>
 <dt><tt>output</tt> : T</dt>
@@ -7112,6 +7188,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Updated k_scale when it is a dynamic per-row side plane; may alias k_scale or be a separate copy.</dd>
 <dt><tt>v_scale_out</tt> (optional) : T_V_SCALE</dt>
 <dd>Updated v_scale when it is a dynamic per-row side plane; may alias v_scale or be a separate copy.</dd>
+<dt><tt>encoded_output</tt> (optional) : tensor(uint8)</dt>
+<dd>Optional second form of output: 'terms' NVFP4 values per element, the encoded_A of MatMulBlockQuantizedFp4Weight. One-dimensional, and empty where the kernels do not write it: it is a shortcut for speculative decoding on CUDA SM 12.0.</dd>
 </dl>
 
 #### Type Constraints
@@ -9166,6 +9244,10 @@ This version of the operator has been available since version 1 of the 'com.micr
   All arithmetic is in float and T(.) marks a rounding to the activation type, which matches a reference that
   normalizes in float and stores activations in T. The scales are float, so offset-parameterized norm weights
   (1 + w) keep full precision. residual_out returns r.
+  
+  With terms = 2 or 3, encoded_Y also returns Y as that many NVFP4 values per element, the encoded_A of
+  MatMulBlockQuantizedFp4Weight and GatedMlpBlockQuantizedFp4Weight, in units of encoding_scale. It is empty where
+  those would not use it: on other devices than CUDA SM 12.0 and for other than 2 to 64 rows.
 
 #### Version
 
@@ -9178,9 +9260,11 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Epsilon of the norm that produces Y.</dd>
 <dt><tt>post_epsilon</tt> : float</dt>
 <dd>Epsilon of the norm applied to update.</dd>
+<dt><tt>terms</tt> : int</dt>
+<dd>NVFP4 values per element of encoded_Y: 0 (default, none), 2 or 3.</dd>
 </dl>
 
-#### Inputs (3 - 4)
+#### Inputs (3 - 5)
 
 <dl>
 <dt><tt>residual</tt> : T</dt>
@@ -9191,15 +9275,19 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Scale of the norm that produces Y, with shape (H).</dd>
 <dt><tt>post_scale</tt> (optional) : tensor(float)</dt>
 <dd>Scale of the norm applied to update, with shape (H). Required with update.</dd>
+<dt><tt>encoding_scale</tt> (optional) : tensor(float)</dt>
+<dd>input_scale of the operators that take encoded_Y (scalar). Required with terms.</dd>
 </dl>
 
-#### Outputs (1 - 2)
+#### Outputs (1 - 3)
 
 <dl>
 <dt><tt>Y</tt> : T</dt>
 <dd>Normalized updated residual with the residual's shape.</dd>
 <dt><tt>residual_out</tt> (optional) : T</dt>
 <dd>Updated residual r with the residual's shape.</dd>
+<dt><tt>encoded_Y</tt> (optional) : tensor(uint8)</dt>
+<dd>Y in NVFP4 values, one-dimensional.</dd>
 </dl>
 
 #### Type Constraints

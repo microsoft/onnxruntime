@@ -2416,6 +2416,10 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
               "positional suffix of the latent row. Default value is 0.",
               AttributeProto::INT,
               OPTIONAL_VALUE)
+        .Attr("terms",
+              "NVFP4 values per element of encoded_output: 2 or 3. Default value is 0, for none.",
+              AttributeProto::INT,
+              OPTIONAL_VALUE)
         .Attr("output_gate_packed",
               "When 1, the packed QKV 'query' carries the output gate after V: its rows are "
               "(num_heads + 2 * kv_num_heads + num_heads) * head_size wide, and the trailing num_heads * head_size "
@@ -2641,6 +2645,12 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "uses only the packed cache.",
                "TI64",
                OpSchema::Optional)
+        .Input(25,
+               "encoding_scale",
+               "Scalar unit of encoded_output, the input_scale of the operator that takes it. Must be constant. Required "
+               "with encoded_output.",
+               "T_PARAM",
+               OpSchema::Optional)
         .Output(0,
                 "output",
                 "2D output tensor with shape (num_tokens, num_heads * v_head_size), which is "
@@ -2667,6 +2677,13 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                 "Updated v_scale when it is a dynamic per-row side plane; may alias v_scale or be a separate copy.",
                 "T_V_SCALE",
                 OpSchema::Optional)
+        .Output(5,
+                "encoded_output",
+                "Optional second form of output: 'terms' NVFP4 values per element, the encoded_A of "
+                "MatMulBlockQuantizedFp4Weight. One-dimensional, and empty where the kernels do not write it: it is a "
+                "shortcut for speculative decoding on CUDA SM 12.0.",
+                "tensor(uint8)",
+                OpSchema::Optional)
         .TypeConstraint("T", {"tensor(float16)", "tensor(bfloat16)"}, "Constrain input and output to float tensors.")
         .TypeConstraint("T_CACHE_K",
                         {"tensor(float16)", "tensor(bfloat16)", "tensor(int8)", "tensor(float8e4m3fn)", "tensor(uint8)"},
@@ -2687,6 +2704,12 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
           PagedAttentionTypeAndShapeInference(ctx);
           PropagatePagedSideOutputs(ctx, 14, 15);
+          if (ctx.getNumOutputs() > 5) {
+            updateOutputElemType(ctx, 5, ONNX_NAMESPACE::TensorProto::UINT8);
+            ONNX_NAMESPACE::TensorShapeProto encoded_shape;
+            encoded_shape.add_dim();
+            updateOutputShape(ctx, 5, encoded_shape);
+          }
         }));
 
 static OpSchema PackedSparseAttentionIndexerMergeSchema() {
@@ -7373,6 +7396,10 @@ the last axis of size H:
 All arithmetic is in float and T(.) marks a rounding to the activation type, which matches a reference that
 normalizes in float and stores activations in T. The scales are float, so offset-parameterized norm weights
 (1 + w) keep full precision. residual_out returns r.
+
+With terms = 2 or 3, encoded_Y also returns Y as that many NVFP4 values per element, the encoded_A of
+MatMulBlockQuantizedFp4Weight and GatedMlpBlockQuantizedFp4Weight, in units of encoding_scale. It is empty where
+those would not use it: on other devices than CUDA SM 12.0 and for other than 2 to 64 rows.
 )DOC";
 
 ONNX_MS_OPERATOR_SET_SCHEMA(
@@ -7381,14 +7408,19 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .SetDoc(SandwichNorm_ver1_doc)
         .Attr("epsilon", "Epsilon of the norm that produces Y.", AttributeProto::FLOAT, 1e-5f)
         .Attr("post_epsilon", "Epsilon of the norm applied to update.", AttributeProto::FLOAT, 1e-6f)
+        .Attr("terms", "NVFP4 values per element of encoded_Y: 0 (default, none), 2 or 3.", AttributeProto::INT,
+              static_cast<int64_t>(0))
         .Input(0, "residual", "Residual stream with shape (..., H).", "T")
         .Input(1, "update", "Optional sublayer output with the residual's shape, normalized and added to it.", "T",
                OpSchema::Optional)
         .Input(2, "scale", "Scale of the norm that produces Y, with shape (H).", "tensor(float)")
         .Input(3, "post_scale", "Scale of the norm applied to update, with shape (H). Required with update.",
                "tensor(float)", OpSchema::Optional)
+        .Input(4, "encoding_scale", "input_scale of the operators that take encoded_Y (scalar). Required with terms.",
+               "tensor(float)", OpSchema::Optional)
         .Output(0, "Y", "Normalized updated residual with the residual's shape.", "T")
         .Output(1, "residual_out", "Updated residual r with the residual's shape.", "T", OpSchema::Optional)
+        .Output(2, "encoded_Y", "Y in NVFP4 values, one-dimensional.", "tensor(uint8)", OpSchema::Optional)
         .TypeConstraint("T", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
                         "Constrain the activations to floating-point tensors.")
         .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
@@ -7397,6 +7429,12 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
           if (ctx.getNumOutputs() > 1) {
             propagateElemTypeFromInputToOutput(ctx, 0, 1);
             propagateShapeFromInputToOutput(ctx, 0, 1);
+          }
+          if (ctx.getNumOutputs() > 2) {
+            updateOutputElemType(ctx, 2, ONNX_NAMESPACE::TensorProto::UINT8);
+            ONNX_NAMESPACE::TensorShapeProto encoded_shape;
+            encoded_shape.add_dim();
+            updateOutputShape(ctx, 2, encoded_shape);
           }
         }));
 

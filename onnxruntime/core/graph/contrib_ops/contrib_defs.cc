@@ -4122,6 +4122,10 @@ The output columns `N` and the contraction dimension `K` are derived from the we
               "NVFP4 values per activation where prompts round the activations to NVFP4 (an option on CUDA SM 12.x): 1 "
               "(default) or 2. The second one holds what the first leaves, for nodes not trained with 4-bit activations.",
               AttributeProto::INT, static_cast<int64_t>(1))
+        .Attr("terms",
+              "NVFP4 values per activation where products of a few rows encode the activations (CUDA SM 12.0): 2, as exact "
+              "as 8-bit activations, or 3 (default), as exact as BF16.",
+              AttributeProto::INT, static_cast<int64_t>(3))
         .Attr("weight_prepacked",
               "Order of the codes in B. 0 (default): row by row, low nibble first. 1: the order that the CUDA decode kernels read "
               "fastest; needs block_size 16, N a multiple of 16 and K of 128. B then is a [N / 4, K / 128, 4, 64] byte array "
@@ -4143,10 +4147,14 @@ The output columns `N` and the contraction dimension `K` are derived from the we
                "the FP16/BF16 activation paths.",
                "T3", OpSchema::Optional)
         .Input(5, "bias", "Optional bias of shape [N].", "T", OpSchema::Optional)
+        .Input(6, "encoded_A",
+               "Optional second form of A: its NVFP4 values as the operator that computed A wrote them, with the same "
+               "`terms` and scale, for example `encoded_Y` of SandwichNorm. Only used where its size fits the product.",
+               "T1", OpSchema::Optional)
         .Output(0, "Y", "Output of shape [..., N], or [..., N / 2] with activation, in the activation type.", "T")
         .TypeConstraint("T", {"tensor(float16)", "tensor(bfloat16)"},
                         "Constrain activation, bias and output to FP16 or BF16.")
-        .TypeConstraint("T1", {"tensor(uint8)"}, "Constrain packed NVFP4 weight to uint8.")
+        .TypeConstraint("T1", {"tensor(uint8)"}, "Constrain packed NVFP4 values to uint8.")
         .TypeConstraint("T2", {"tensor(uint8)"}, "Constrain E4M3 weight scales to uint8.")
         .TypeConstraint("T3", {"tensor(float)"}, "Constrain scalar scales to FP32.")
         .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
@@ -4175,6 +4183,47 @@ The output columns `N` and the contraction dimension `K` are derived from the we
           } else if (b_shape.dim(0).has_dim_value()) {
             columns->set_dim_value(b_shape.dim(0).dim_value() / 2);
           }
+          updateOutputShape(ctx, 0, output_shape);
+        }));
+
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    GatedMlpBlockQuantizedFp4Weight, 1,
+    OpSchema()
+        .SetDoc(R"DOC(MLP with SwiGLU and NVFP4 (E2M1) weights: Y = (SiLU(A * G^T) x (A * U^T)) * D^T.
+
+The same as two MatMulBlockQuantizedFp4Weight nodes, the first with activation = 'swiglu' and the rows of the gate weights G
+and the up weights U interleaved in blocks of four. As one operator, products of a few rows on CUDA SM 12.0 start the second
+projection on the parts of the activated product that are finished.)DOC")
+        .Attr("block_size", "Number of consecutive K values that share one E4M3 weight scale. Default 16.",
+              AttributeProto::INT, static_cast<int64_t>(16))
+        .Attr("input_terms", "See MatMulBlockQuantizedFp4Weight. For both projections.", AttributeProto::INT,
+              static_cast<int64_t>(1))
+        .Attr("terms", "See MatMulBlockQuantizedFp4Weight. For both projections.", AttributeProto::INT,
+              static_cast<int64_t>(3))
+        .Input(0, "A", "Row-major FP16/BF16 activation of shape [..., K].", "T")
+        .Input(1, "gate_up_B", "Packed NVFP4 weight of the gate and up projection, shape [2 * H, K / 2].", "T1")
+        .Input(2, "gate_up_weight_scale", "Its E4M3 scales, shape [2 * H, ceil(K / block_size)].", "T1")
+        .Input(3, "gate_up_weight_scale_2", "Its global scale (scalar).", "T2")
+        .Input(4, "gate_up_input_scale", "Optional scale of its activations (scalar).", "T2", OpSchema::Optional)
+        .Input(5, "down_B", "Packed NVFP4 weight of the down projection, shape [N, H / 2].", "T1")
+        .Input(6, "down_weight_scale", "Its E4M3 scales, shape [N, ceil(H / block_size)].", "T1")
+        .Input(7, "down_weight_scale_2", "Its global scale (scalar).", "T2")
+        .Input(8, "down_input_scale", "Optional scale of its activations (scalar).", "T2", OpSchema::Optional)
+        .Input(9, "encoded_A", "Optional second form of A, see MatMulBlockQuantizedFp4Weight.", "T1", OpSchema::Optional)
+        .Output(0, "Y", "Output of shape [..., N] in the activation type.", "T")
+        .TypeConstraint("T", {"tensor(float16)", "tensor(bfloat16)"}, "Constrain activations to FP16 or BF16.")
+        .TypeConstraint("T1", {"tensor(uint8)"}, "Constrain NVFP4 values and E4M3 scales to uint8.")
+        .TypeConstraint("T2", {"tensor(float)"}, "Constrain scalar scales to FP32.")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          propagateElemTypeFromInputToOutput(ctx, 0, 0);
+          if (!hasInputShape(ctx, 0) || !hasInputShape(ctx, 5)) return;
+          const auto& a_shape = getInputShape(ctx, 0);
+          const auto& down_shape = getInputShape(ctx, 5);
+          if (a_shape.dim_size() < 1 || down_shape.dim_size() != 2) {
+            fail_shape_inference("A must have rank at least 1 and down_B must have rank 2.");
+          }
+          ONNX_NAMESPACE::TensorShapeProto output_shape = a_shape;
+          *output_shape.mutable_dim(a_shape.dim_size() - 1) = down_shape.dim(0);
           updateOutputShape(ctx, 0, output_shape);
         }));
 

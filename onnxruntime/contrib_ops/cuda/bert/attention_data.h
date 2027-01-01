@@ -358,6 +358,10 @@ struct PagedAttentionData {
   bool gqa_decode_wgmma = false;  // PagedGqaDecodePlan::wgmma
   float* gqa_partial_o = nullptr;
   float* gqa_partial_ml = nullptr;
+  // Its output in NVFP4 values as well (PagedGqaDecodeParams::encoded_output), or null.
+  int encoding_terms = 0;
+  const float* encoding_scale = nullptr;
+  uint8_t* encoded_output = nullptr;
   // cuDNN paged SDPA decode kernel. Opt-in on H100+ for one-token-per-sequence decode when the
   // cache is unquantized and none of the fused options (softcap / head sink / sliding window /
   // bias) are requested. Takes precedence over use_flash_attention when set.
