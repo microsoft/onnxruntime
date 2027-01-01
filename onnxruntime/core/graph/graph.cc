@@ -4341,7 +4341,9 @@ void Graph::RemoveInitializedTensor(const std::string& tensor_name) {
   bool found = false;
   auto iter = name_to_initial_tensor_.find(tensor_name);
   found = iter != name_to_initial_tensor_.end();
+  const TensorProto* initializer = nullptr;
   if (found) {
+    initializer = iter->second;
     name_to_initial_tensor_.erase(iter);
 #if !defined(DISABLE_SPARSE_TENSORS)
     sparse_tensor_names_.erase(tensor_name);
@@ -4359,8 +4361,12 @@ void Graph::RemoveInitializedTensor(const std::string& tensor_name) {
   }
 
   auto& mutable_initializers = *(graph_proto_->mutable_initializer());
+  // name_to_initial_tensor_ points into graph_proto_, so compare addresses where possible: comparing the name of
+  // every initializer is slow in models with many of them.
   auto proto_entry = std::find_if(mutable_initializers.begin(), mutable_initializers.end(),
-                                  [&tensor_name](const TensorProto& entry) { return entry.name() == tensor_name; });
+                                  [&tensor_name, initializer](const TensorProto& entry) {
+                                    return initializer != nullptr ? &entry == initializer : entry.name() == tensor_name;
+                                  });
 
   if (proto_entry != mutable_initializers.end()) {
     RemoveRepeatedFieldEntry(mutable_initializers, proto_entry);
