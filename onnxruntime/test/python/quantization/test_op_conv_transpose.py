@@ -214,6 +214,44 @@ class TestOpConvTranspose(unittest.TestCase):
                 )
                 np.testing.assert_allclose(actual, expected, atol=0.02 * np.ptp(expected))
 
+    def test_quantize_grouped_conv_transpose_and_conv_with_shared_weight(self):
+        """
+        Conv changes the quantization axis of the shared weight to 0, so the groups don't share its scales.
+        """
+        rng = np.random.default_rng(0)
+        initializers = [
+            numpy_helper.from_array(rng.standard_normal(shape).astype(np.float32), name)
+            for name, shape in (("weight", (4, 2, 3, 3)), ("bias1", (4,)), ("bias2", (4,)))
+        ]
+        graph = helper.make_graph(
+            [
+                helper.make_node("ConvTranspose", ["input", "weight", "bias1"], ["output1"], group=2),
+                helper.make_node("Conv", ["input", "weight", "bias2"], ["output2"], group=2),
+            ],
+            "shared_weight_test",
+            [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 4, 5, 5])],
+            [
+                helper.make_tensor_value_info("output1", TensorProto.FLOAT, [1, 4, 7, 7]),
+                helper.make_tensor_value_info("output2", TensorProto.FLOAT, [1, 4, 3, 3]),
+            ],
+            initializer=initializers,
+        )
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)], ir_version=7)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            model_path = os.path.join(temp_dir, "model.onnx")
+            quantized_path = os.path.join(temp_dir, "quantized.onnx")
+            onnx.save(model, model_path)
+
+            feeds = {"input": rng.standard_normal((1, 4, 5, 5)).astype(np.float32)}
+            quantize_static(model_path, quantized_path, TestDataFeeds([feeds]), per_channel=True)
+
+            all_expected, all_actual = (
+                onnxruntime.InferenceSession(path, providers=["CPUExecutionProvider"]).run(None, feeds)
+                for path in (model_path, quantized_path)
+            )
+        for expected, actual in zip(all_expected, all_actual, strict=True):
+            np.testing.assert_allclose(actual, expected, atol=0.03 * np.ptp(expected))
+
 
 if __name__ == "__main__":
     unittest.main()
