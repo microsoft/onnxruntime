@@ -1,3 +1,6 @@
+from ..onnx_model import get_subgraph_outer_scope_inputs
+
+
 class QuantOperatorBase:
     def __init__(self, onnx_quantizer, onnx_node):
         self.quantizer = onnx_quantizer
@@ -17,7 +20,8 @@ class QuantOperatorBase:
             parameter new_nodes_list: List of new nodes created before processing current node
             return: List of new nodes created
         """
-        for _, node_input in enumerate(self.node.input):
+        # Values read inside a subgraph of this node (e.g. an If branch) also need their float version.
+        for node_input in [*self.node.input, *get_subgraph_outer_scope_inputs(self.node)]:
             dequantize_node = self.quantizer._dequantize_value(node_input)
             if dequantize_node is not None:
                 self.quantizer.new_nodes.append(dequantize_node)

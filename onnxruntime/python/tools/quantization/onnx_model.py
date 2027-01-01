@@ -12,6 +12,30 @@ from onnx.onnx_pb import ModelProto
 from .quant_utils import attribute_to_kwarg, find_by_name
 
 
+def _graph_outer_scope_inputs(graph):
+    """Names that nodes of a graph, or of subgraphs nested in it, read but that the graph doesn't define."""
+    defined = {value.name for value in graph.input} | {init.name for init in graph.initializer}
+    used = []
+    for node in graph.node:
+        names = list(node.input)
+        names.extend(get_subgraph_outer_scope_inputs(node))
+        used.extend(name for name in names if name and name not in defined and name not in used)
+        defined.update(node.output)
+    return used
+
+
+def get_subgraph_outer_scope_inputs(node):
+    """Names that the subgraphs of a node (e.g. the branches of an If) read from the graph that holds the node."""
+    names = []
+    for attr in node.attribute:
+        if attr.type == onnx.AttributeProto.GRAPH:
+            names.extend(_graph_outer_scope_inputs(attr.g))
+        elif attr.type == onnx.AttributeProto.GRAPHS:
+            for subgraph in attr.graphs:
+                names.extend(_graph_outer_scope_inputs(subgraph))
+    return list(dict.fromkeys(names))
+
+
 def _clean_initializers_helper(graph, model):
     """Clean unused initializers from graph.
 
@@ -550,16 +574,22 @@ class ONNXModel:
         deps_count = [0] * len(self.nodes())  # dependency count of each node
         deps_to_nodes = {}  # input to node indice
         sorted_nodes = []  # initialize sorted_nodes
+        produced_names = {output for node in self.nodes() for output in node.output if output}
         for node_idx, node in enumerate(self.nodes()):
             # CANNOT use len(node.input) directly because input can be optional
-            deps_count[node_idx] = sum(1 for _ in node.input if _)
+            input_names = [name for name in node.input if name]
+            # A value that a subgraph of this node reads from this graph must be produced before the node too.
+            input_names.extend(
+                name
+                for name in get_subgraph_outer_scope_inputs(node)
+                if name in produced_names and name not in input_names
+            )
+            deps_count[node_idx] = len(input_names)
             if deps_count[node_idx] == 0:  # Constant doesn't depend on any inputs
                 sorted_nodes.append(self.nodes()[node_idx])
                 continue
 
-            for input_name in node.input:
-                if not input_name:
-                    continue
+            for input_name in input_names:
                 if input_name not in deps_to_nodes:
                     deps_to_nodes[input_name] = [node_idx]
                 else:
