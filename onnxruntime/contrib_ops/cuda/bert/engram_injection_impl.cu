@@ -5,15 +5,15 @@
 //
 // The first kernel has a block per row and branch: it finishes the streams of the hyper connection, gates the value and
 // normalizes it. The second one runs the causal convolution of the normalized values, adds everything up and writes the
-// states. It overlaps the first one, which lets it start only after its own wait: whatever ran before the first kernel
-// has finished then, so the second one reads the old state and the tree before it waits.
+// states. It may start before the first one finishes, but waits before reading its outputs, the old state, or the tree.
 //
 // A decode step runs these kernels once, between gigabytes of weights that replace the contents of the L2 cache. The
-// kernels therefore fetch their instructions from device memory, which takes longer than running them. So the code is
-// short, and the blocks of a short step run it twice: first while they wait for the kernel in front of them, without
-// storing anything.
+// kernels therefore fetch their instructions from device memory, which takes longer than running them. The gate
+// kernel warms its register path on short steps, and the convolution preloads only constant weights before its wait.
 
 #include "contrib_ops/cuda/bert/engram_injection_impl.h"
+
+#include <algorithm>
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -108,7 +108,7 @@ __global__ void __launch_bounds__(kGateThreads) EngramGateKernel(Args<T> a, int 
     }
     Vec<T> x{}, key{}, value{}, block{};
     float block_gate = 0.0f;
-    if (used) {
+    if (used && stores) {
       x = Load<kAligned>(a.streams + stream_offset);
       key = Load<kAligned>(memory + scale_offset);
       value = Load<kAligned>(memory + channels + column);
@@ -140,8 +140,11 @@ __global__ void __launch_bounds__(kGateThreads) EngramGateKernel(Args<T> a, int 
     score = BlockSum(score, partial);
     // The signed square root of the score, behind a sigmoid.
     const float s = F(static_cast<T>(F(static_cast<T>(score)) / F(static_cast<T>(a.score_divisor))));
-    const float root = F(static_cast<T>(sqrtf(fmaxf(fabsf(s), F(static_cast<T>(a.score_epsilon))))));
-    const float logit = s > 0.0f ? root : (s < 0.0f ? -root : 0.0f);
+    const float magnitude = fabsf(s);
+    const float root = F(static_cast<T>(sqrtf(magnitude < F(static_cast<T>(a.score_epsilon))
+                                                  ? F(static_cast<T>(a.score_epsilon))
+                                                  : magnitude)));
+    const float logit = s > 0.0f ? root : (s < 0.0f ? -root : s);
     const float exponent = expf(-fabsf(logit));
     const T gate = static_cast<T>((logit > 0.0f ? 1.0f : exponent) / (1.0f + exponent));
     if (threadIdx.x == 0 && stores) a.gates[row * a.branches + branch] = gate;
@@ -196,37 +199,43 @@ __global__ void __launch_bounds__(kConvThreads) EngramConvKernel(Args<T> a, int 
 
   if (position >= a.length) {
     const int slot = position - a.length;
-    const int source = position - a.state_length;
-    T value = used && source < 0 ? old_value(source) : static_cast<T>(0.0f);
     GridWait();
     if (used) {
-      if (source >= 0) value = rows[static_cast<int64_t>(source) * channels];
-      a.present_state[state_offset + slot] = value;
+      if (slot < a.state_length) {
+        const int source = position - a.state_length;
+        const T value = source < 0 ? old_value(source) : rows[static_cast<int64_t>(source) * channels];
+        a.present_state[state_offset + slot] = value;
+      }
+      if (a.state_update != nullptr && slot < a.state_update_capacity) {
+        a.state_update[(batch * a.state_update_capacity + slot) * channels + channel] = static_cast<T>(0.0f);
+      }
     }
     return;
   }
 
-  bool tree = false;
-  if (a.tree_parents != nullptr) {
-    if (threadIdx.x < a.length) parents[threadIdx.x] = a.tree_parents[first_row + threadIdx.x];
-    __syncthreads();
-    tree = parents[0] != -2;
-  }
   float weight[kTaps]{}, input[kTaps]{};
-  int source[kTaps];
+  int source[kTaps]{};
 #pragma unroll
   for (int tap = 0; tap < kTaps; ++tap) {
-    source[tap] = SourceRow(parents, tree, position, (kTaps - 1 - tap) * a.dilation);
-    if (used) {
-      weight[tap] = F(a.conv_weight[static_cast<int64_t>(channel) * kTaps + tap]);
-      if (source[tap] < 0) input[tap] = F(old_value(source[tap]));
-    }
+    if (used) weight[tap] = F(a.conv_weight[static_cast<int64_t>(channel) * kTaps + tap]);
   }
   const int64_t row = first_row + position;
 #pragma unroll 1
   for (int pass = first_pass; pass < 2; ++pass) {
     const bool stores = pass == 1;
-    if (stores) GridWait();
+    if (!stores) continue;
+    GridWait();
+    bool tree = false;
+    if (a.tree_parents != nullptr) {
+      if (threadIdx.x < a.length) parents[threadIdx.x] = a.tree_parents[first_row + threadIdx.x];
+      __syncthreads();
+      tree = parents[0] != -2;
+    }
+#pragma unroll
+    for (int tap = 0; tap < kTaps; ++tap) {
+      source[tap] = SourceRow(parents, tree, position, (kTaps - 1 - tap) * a.dilation);
+      if (used && source[tap] < 0) input[tap] = F(old_value(source[tap]));
+    }
     if (!used) continue;
     const T own = rows[static_cast<int64_t>(position) * channels];
 #pragma unroll
@@ -254,9 +263,13 @@ __global__ void __launch_bounds__(kConvThreads) EngramConvKernel(Args<T> a, int 
 template <auto kKernel, typename T>
 cudaError_t LaunchBlocks(cudaStream_t stream, dim3 grid, int threads, bool programmatic, const Args<T>& args) {
   onnxruntime::cuda::PreferSharedMemory<kKernel>();
+  static onnxruntime::cuda::CudaPerDeviceFlag sm90_image;
+  const bool overlap =
+      programmatic &&
+      sm90_image.Get([](int device) { return onnxruntime::cuda::DeviceRunsSm90Kernels(device, kKernel); });
   // The blocks of a prompt do not wait long, and there are many.
-  const int first_pass = programmatic && args.length <= kMaxTreeRows ? 0 : 1;
-  if (programmatic) {
+  const int first_pass = overlap && args.length <= kMaxTreeRows ? 0 : 1;
+  if (overlap) {
     return onnxruntime::cuda::LaunchOverlapped<kKernel>(grid, dim3(threads), stream, args, first_pass);
   }
   return onnxruntime::cuda::LaunchKernel(kKernel, grid, dim3(threads), stream, false, args, first_pass);
@@ -267,14 +280,6 @@ cudaError_t LaunchBlocks(cudaStream_t stream, dim3 grid, int threads, bool progr
 template <typename T>
 Status Launch(cudaStream_t stream, const Args<T>& args, bool constant_weights) {
   const int channels = args.branches * args.hidden;
-  if (args.state_update != nullptr && args.length < args.state_update_capacity) {
-    // The rows behind the step must not show old contents of the memory.
-    const size_t row_bytes = static_cast<size_t>(channels) * sizeof(T);
-    CUDA_RETURN_IF_ERROR(cudaMemset2DAsync(args.state_update + static_cast<size_t>(args.length) * channels,
-                                           args.state_update_capacity * row_bytes, 0,
-                                           (args.state_update_capacity - args.length) * row_bytes,
-                                           static_cast<size_t>(args.batch), stream));
-  }
   const auto address = [](const void* p) { return reinterpret_cast<uintptr_t>(p); };
   const bool aligned = ((address(args.streams) | address(args.block_output) | address(args.memory) |
                          address(args.output) | address(args.normed)) &
@@ -286,9 +291,10 @@ Status Launch(cudaStream_t stream, const Args<T>& args, bool constant_weights) {
                            ? LaunchBlocks<kAlignedGate>(stream, gate_grid, kGateThreads, constant_weights, args)
                            : LaunchBlocks<kGate>(stream, gate_grid, kGateThreads, constant_weights, args));
   onnxruntime::cuda::StreamLaunchOrder::NoteBarrier(stream);
-  const dim3 conv_grid((channels + kConvThreads - 1) / kConvThreads, args.length + args.state_length, args.batch);
+  const dim3 conv_grid((channels + kConvThreads - 1) / kConvThreads,
+                       args.length + std::max(args.state_length, args.state_update_capacity), args.batch);
   constexpr auto kConv = EngramConvKernel<T>;
-  CUDA_RETURN_IF_ERROR(LaunchBlocks<kConv>(stream, conv_grid, kConvThreads, true, args));
+  CUDA_RETURN_IF_ERROR(LaunchBlocks<kConv>(stream, conv_grid, kConvThreads, constant_weights, args));
   return Status::OK();
 }
 

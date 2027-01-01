@@ -21,7 +21,7 @@ def _node(op, inputs, outputs, domain=_MS, **attributes):
     return helper.make_node(op, inputs, outputs, domain=domain, **attributes)
 
 
-def _fused_nodes(feeds, capacity):
+def _fused_nodes(feeds, capacity, score_divisor=_DIVISOR):
     names = ["streams", "block_output", "post_gate", "memory", "key_scale", "query_scale", "value_scale", "conv_weight"]
     names += ["past_state", "tree_parent_ids"]
     return [
@@ -31,7 +31,7 @@ def _fused_nodes(feeds, capacity):
             ["output", "present_state", "state_update"],
             num_branches=_BRANCHES,
             epsilon=1e-6,
-            score_divisor=_DIVISOR,
+            score_divisor=score_divisor,
             score_epsilon=1e-6,
             dilation=_DILATION,
             state_length=_STATE,
@@ -40,7 +40,7 @@ def _fused_nodes(feeds, capacity):
     ]
 
 
-def _separate_nodes(feeds, capacity, hidden):
+def _separate_nodes(feeds, capacity, hidden, score_divisor=_DIVISOR):
     channels = _BRANCHES * hidden
     constants = {
         "split": np.array([channels, hidden], np.int64),
@@ -48,7 +48,7 @@ def _separate_nodes(feeds, capacity, hidden):
         "to_3d": np.array([0, 0, -1], np.int64),
         "last": np.array([-1], np.int64),
         "before_last": np.array([-2], np.int64),
-        "divisor_f32": np.array(_DIVISOR, np.float32),
+        "divisor_f32": np.array(score_divisor, np.float32),
         "score_epsilon_f32": np.array(1e-6, np.float32),
     }
 
@@ -204,6 +204,39 @@ class TestEngramInjection(unittest.TestCase):
                         self.assertGreater(np.abs(y).max(), 0, name)
                         np.testing.assert_allclose(x, y, rtol=0, atol=2 * ulp * np.abs(y).max(), err_msg=name)
                         self.assertLess(np.mean(x != y), 0.02, name)
+
+    def test_zero_state_update_capacity_keeps_requested_output(self):
+        elem_type = TensorProto.FLOAT16
+        hidden = 4
+        channels = _BRANCHES * hidden
+        feeds = {
+            "streams": np.zeros((1, 1, channels), np.float16),
+            "memory": np.zeros((1, 1, channels + hidden), np.float16),
+            "conv_weight": np.zeros((channels, 1, 4), np.float16),
+            "key_scale": np.ones(channels, np.float32),
+            "query_scale": np.ones(channels, np.float32),
+            "value_scale": np.ones(channels, np.float32),
+        }
+        got = _run(_fused_nodes(feeds, 0), [], feeds, elem_type, constant_weights=False)
+        self.assertEqual(got[2].shape, (1, 0, channels))
+
+    def test_nan_score_matches_separate_operators_when_half_divisor_underflows(self):
+        elem_type = TensorProto.FLOAT16
+        hidden = 4
+        channels = _BRANCHES * hidden
+        feeds = {
+            "streams": np.zeros((1, 1, channels), np.float16),
+            "memory": np.zeros((1, 1, channels + hidden), np.float16),
+            "conv_weight": np.zeros((channels, 1, 4), np.float16),
+            "key_scale": np.ones(channels, np.float32),
+            "query_scale": np.ones(channels, np.float32),
+            "value_scale": np.ones(channels, np.float32),
+        }
+        divisor = 1e-8
+        want = _run(*_separate_nodes(feeds, 1, hidden, divisor), feeds, elem_type, constant_weights=False)
+        got = _run(_fused_nodes(feeds, 1, divisor), [], feeds, elem_type, constant_weights=False)
+        for actual, expected in zip(got, want, strict=True):
+            np.testing.assert_array_equal(np.isnan(actual), np.isnan(expected))
 
 
 if __name__ == "__main__":

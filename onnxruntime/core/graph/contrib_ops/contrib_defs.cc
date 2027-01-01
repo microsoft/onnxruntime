@@ -1012,7 +1012,9 @@ has a key for every branch and one value: [key_0, .., key_(R-1), value]. Branch 
 RMSNorm is that of BranchwiseRMSNorm, with epsilon. The convolution is depthwise over all R * H channels, and its states
 and trees are those of CausalConvWithState with channels_last = 1 and state_channels_last = 0: present_state has the last
 state_length rows of n, state_update the first state_update_capacity rows, zero behind the step. tree_parent_ids has the
-parent of every row of a speculative tree, -1 for the root, and starts with -2 when the rows are a sequence.
+parent of every row of a speculative tree, -1 for the root, and starts with -2 when the rows are a sequence. H must be a
+multiple of 4 and at most 2048; the convolution has 4 taps. Trees with more than 32 rows are treated as sequences.
+batch and length + max(state_length, state_update_capacity) must each be less than 65536.
 )DOC")
         .Attr("num_branches", "Streams of the hyper connection, R.", AttributeProto::INT)
         .Attr("epsilon", "Epsilon of the normalizations.", AttributeProto::FLOAT, 1e-6f)

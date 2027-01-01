@@ -3,6 +3,7 @@
 
 #include "contrib_ops/cuda/bert/engram_injection.h"
 
+#include <algorithm>
 #include <type_traits>
 
 #include "contrib_ops/cuda/bert/engram_injection_impl.h"
@@ -76,8 +77,10 @@ Status EngramInjection<T>::ComputeInternal(OpKernelContext* context) const {
   ORT_RETURN_IF_NOT(channels > 0 && channels % num_branches_ == 0 && hidden % engram::kVector == 0 &&
                         hidden <= engram::kMaxHidden,
                     "EngramInjection supports a hidden size that is a multiple of 4 up to ", engram::kMaxHidden);
-  // The convolution maps positions and the rows of the state to grid.y and batches to grid.z, which CUDA caps at 65535.
-  ORT_RETURN_IF_NOT(batch < 65536 && length + state_length_ < 65536, "EngramInjection: too many positions");
+  // The convolution maps positions and state rows to grid.y and batches to grid.z, which CUDA caps at 65535.
+  const int64_t state_rows = std::max(state_length_, state_update_capacity_);
+  ORT_RETURN_IF_NOT(batch < 65536 && state_rows < 65536 && length < 65536 - state_rows,
+                    "EngramInjection: too many positions");
   ORT_RETURN_IF_NOT((block_output == nullptr) == (post_gate == nullptr),
                     "block_output and post_gate must be given together");
   if (block_output != nullptr) {
@@ -103,7 +106,7 @@ Status EngramInjection<T>::ComputeInternal(OpKernelContext* context) const {
 
   Tensor* output = context->Output(0, shape);
   Tensor* present_state = context->Output(1, state_shape);
-  Tensor* state_update = state_update_capacity_ > 0 && context->OutputCount() > 2
+  Tensor* state_update = context->OutputCount() > 2
                              ? context->Output(2, TensorShape({batch, state_update_capacity_, channels}))
                              : nullptr;
   if (batch == 0) return Status::OK();
