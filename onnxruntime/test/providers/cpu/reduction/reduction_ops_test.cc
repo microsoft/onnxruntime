@@ -2110,6 +2110,42 @@ TEST(ReductionOpTest, ReduceMean_int32_native_cuda) {
   execution_providers.push_back(DefaultCudaExecutionProvider());
   test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
 }
+
+// The sums are above the largest fp16 value (65504), but the results are not.
+TEST(ReductionOpTest, ReduceMean_ReduceLogSum_float16_large_sum_cuda) {
+  // The dim of `kept_axis` is 2, and output i is reduced from copies of values[i].
+  const auto run = [](const char* op, const std::vector<int64_t>& dims, const std::vector<int64_t>& axes,
+                      size_t kept_axis, const std::vector<float>& values, const std::vector<float>& expected) {
+    SCOPED_TRACE(::testing::Message() << op << " " << TensorShape(dims));
+    const size_t inner = static_cast<size_t>(TensorShape(dims).SizeFromDimension(kept_axis + 1));
+    std::vector<float> data(static_cast<size_t>(TensorShape(dims).Size()));
+    for (size_t i = 0; i < data.size(); ++i) {
+      data[i] = values[(i / inner) % 2];
+    }
+
+    OpTester test(op, 18);
+    test.AddAttribute("keepdims", static_cast<int64_t>(0));
+    test.AddInput<MLFloat16>("data", dims, FloatsToMLFloat16s(data));
+    test.AddInput<int64_t>("axes", {static_cast<int64_t>(axes.size())}, axes, true);
+    test.AddOutput<MLFloat16>("reduced", {2}, FloatsToMLFloat16s(expected));
+
+    std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+    execution_providers.push_back(DefaultCudaExecutionProvider());
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+  };
+
+  // Column kernel. The element count is above 65504 too.
+  run("ReduceMean", {2, 70000}, {1}, 0, {1.5f, -2.0f}, {1.5f, -2.0f});
+  run("ReduceLogSum", {2, 70000}, {1}, 0, {1.0f, 2.0f}, {std::log(70000.0f), std::log(140000.0f)});
+  // Row kernel with several blocks per column.
+  run("ReduceMean", {70000, 2}, {0}, 1, {1.5f, -2.0f}, {1.5f, -2.0f});
+  run("ReduceLogSum", {70000, 2}, {0}, 1, {1.0f, 2.0f}, {std::log(70000.0f), std::log(140000.0f)});
+  // Row kernel with one block per column.
+  run("ReduceMean", {2, 2}, {0}, 1, {60000.0f, -48000.0f}, {60000.0f, -48000.0f});
+  run("ReduceLogSum", {2, 2}, {0}, 1, {60000.0f, 48000.0f}, {std::log(120000.0f), std::log(96000.0f)});
+  // cuDNN, because the reduced axes are not contiguous.
+  run("ReduceLogSum", {200, 2, 200}, {0, 2}, 1, {2.0f, 3.0f}, {std::log(80000.0f), std::log(120000.0f)});
+}
 #endif
 
 #ifdef USE_DNNL
