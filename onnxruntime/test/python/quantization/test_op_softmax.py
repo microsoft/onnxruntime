@@ -17,6 +17,7 @@ import onnx
 from onnx import TensorProto, helper, numpy_helper
 from op_test_utils import TestDataFeeds, check_model_correctness, check_op_type_count, check_qtype_by_node_type
 
+from onnxruntime import GraphOptimizationLevel, InferenceSession, SessionOptions
 from onnxruntime.quantization import QuantFormat, QuantType, quantize_static
 
 
@@ -208,6 +209,41 @@ class TestOpSoftmax(unittest.TestCase):
 
         data_reader.rewind()
         check_model_correctness(self, model_fp32_path, model_qdq_path, data_reader.get_next())
+
+    def test_quantize_softmax_qop_axis(self):
+        model_fp32_path = "softmax_axis_fp32.onnx"
+        model_q8_path = "softmax_axis_q8.onnx"
+        inputs = {"input": np.array([[[1, 2, 3], [4, 5, 6]]], dtype=np.float32)}
+        input_tensor = helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 2, 3])
+        output_tensor = helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 2, 3])
+        session_options = SessionOptions()
+        session_options.graph_optimization_level = GraphOptimizationLevel.ORT_DISABLE_ALL
+        for opset, attributes, expected_axis in ((11, {}, 1), (12, {}, 1), (11, {"axis": -1}, -1), (13, {}, -1)):
+            with self.subTest(opset=opset, attributes=attributes):
+                node = helper.make_node("Softmax", ["input"], ["output"], **attributes)
+                graph = helper.make_graph([node], "SoftmaxAxis", [input_tensor], [output_tensor])
+                model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)], ir_version=7)
+                onnx.save(model, model_fp32_path)
+                quantize_static(
+                    model_fp32_path,
+                    model_q8_path,
+                    TestDataFeeds([inputs]),
+                    quant_format=QuantFormat.QOperator,
+                    activation_type=QuantType.QUInt8,
+                    weight_type=QuantType.QUInt8,
+                )
+                check_op_type_count(self, model_q8_path, QLinearSoftmax=1, Softmax=0)
+                qnode = next(node for node in onnx.load(model_q8_path).graph.node if node.op_type == "QLinearSoftmax")
+                qattributes = {attr.name: helper.get_attribute_value(attr) for attr in qnode.attribute}
+                self.assertEqual(opset, qattributes["opset"])
+                self.assertEqual(expected_axis, qattributes.get("axis", -1))
+                if "axis" in attributes:
+                    self.assertEqual(attributes["axis"], qattributes["axis"])
+                expected, actual = (
+                    InferenceSession(path, session_options, providers=["CPUExecutionProvider"]).run(None, inputs)[0]
+                    for path in (model_fp32_path, model_q8_path)
+                )
+                np.testing.assert_allclose(actual, expected, atol=0.01, rtol=0)
 
     def test_quantize_softmax(self):
         self.quantize_softmax_test_qop(QuantType.QUInt8, QuantType.QUInt8)

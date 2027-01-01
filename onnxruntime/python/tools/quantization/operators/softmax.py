@@ -53,6 +53,9 @@ class QLinearSoftmax(QuantOperatorBase):
         kwargs["domain"] = ms_domain
         # make qlinearsoft has the real opset_version, its default SinceVersion would be 1
         kwargs["opset"] = self.quantizer.opset_version
+        # Softmax before opset 13 defaults to axis 1, unlike QLinearSoftmax.
+        if self.quantizer.opset_version < 13:
+            kwargs.setdefault("axis", 1)
         qlinear_node_name = node.name + "_quant" if node.name else ""
         qnode = onnx.helper.make_node(
             "QLinear" + node.op_type,
