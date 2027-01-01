@@ -1023,12 +1023,19 @@ class QMoESessionController {
     }
   }
 
+  enum class ElasticReclaimMode { kAbsolute,
+                                  kEvictMore,
+                                  kRestoreSome };
+
   common::Status TrySetSessionElasticReclaimBytes(uint64_t target_reclaim_bytes,
                                                   uint64_t& out_evicted_bytes,
                                                   bool from_run_controls = false,
-                                                  bool* out_has_elastic_slab = nullptr) noexcept {
+                                                  bool* out_has_elastic_slab = nullptr,
+                                                  ElasticReclaimMode mode = ElasticReclaimMode::kAbsolute,
+                                                  uint64_t* out_changed_bytes = nullptr) noexcept {
     out_evicted_bytes = 0;
     if (out_has_elastic_slab) *out_has_elastic_slab = false;
+    if (out_changed_bytes) *out_changed_bytes = 0;
     try {
       std::vector<onnxruntime::moe_offload::IMoeOffloadNode*> nodes;
       std::unordered_map<const onnxruntime::moe_offload::IMoeOffloadNode*, int32_t> fmt_priorities;
@@ -1087,7 +1094,30 @@ class QMoESessionController {
       if (out_has_elastic_slab) *out_has_elastic_slab = has_elastic_slab;
 
       common::Status first_err = common::Status::OK();
+      uint64_t current = sum_evicted();
+      const uint64_t initial = current;
+      if (mode == ElasticReclaimMode::kRestoreSome) {
+        for (auto* node : nodes) {
+          if (initial - current >= target_reclaim_bytes) break;
+          if (!node || node->CurrentElasticEvictedBytes() == 0) continue;
+          size_t restored = 0;
+          common::Status st = node->TryRestoreElasticBytes(restored);
+          current = sum_evicted();
+          if (!st.IsOK()) {
+            first_err = st;
+            break;
+          }
+        }
+        out_evicted_bytes = current;
+        if (out_changed_bytes) *out_changed_bytes = initial - current;
+        return first_err;
+      }
+      if (mode == ElasticReclaimMode::kEvictMore) {
+        // Resolve a relative target only after excluding concurrent session run-control reclaim.
+        target_reclaim_bytes = current + std::min(target_reclaim_bytes, std::numeric_limits<uint64_t>::max() - current);
+      }
       if (target_reclaim_bytes == 0) {
+        if (mode == ElasticReclaimMode::kEvictMore) return common::Status::OK();
         for (auto* node : nodes) {
           if (!node) continue;
           size_t restored = 0;
@@ -1102,7 +1132,6 @@ class QMoESessionController {
         return first_err;
       }
 
-      uint64_t current = sum_evicted();
       if (current > target_reclaim_bytes) {
         for (auto* node : nodes) {
           if (!node || current <= target_reclaim_bytes) break;
@@ -1188,6 +1217,7 @@ class QMoESessionController {
         }
       }
       out_evicted_bytes = sum_evicted();
+      if (out_changed_bytes) *out_changed_bytes = out_evicted_bytes - initial;
       return first_err;
     } catch (const std::exception& ex) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "TrySetSessionElasticReclaimBytes failed: ", ex.what());
@@ -1214,9 +1244,11 @@ class QMoESessionController {
 
   // Serializes device-wide elastic VRAM operations (Set/EnsureFree/Restore) so concurrent callers cannot
   // observe stale evicted totals and undo each other's evictions or restorations.
-  static std::mutex& DeviceElasticReclaimMutex() noexcept {
-    static std::mutex mu;
-    return mu;
+  static std::mutex& DeviceElasticReclaimMutex(int device_id) {
+    static std::mutex registry_mutex;
+    static std::map<int, std::mutex> device_mutexes;
+    std::lock_guard<std::mutex> lock(registry_mutex);
+    return device_mutexes.try_emplace(device_id).first->second;
   }
 
   // The active controllers on a device, kept from being removed for the lifetime of the object.
@@ -1357,7 +1389,7 @@ class QMoESessionController {
     out_evicted_bytes = 0;
     try {
       ORT_RETURN_IF_ERROR(CheckDeviceId(device_id));
-      std::lock_guard<std::mutex> dev_op_lock(DeviceElasticReclaimMutex());
+      std::lock_guard<std::mutex> dev_op_lock(DeviceElasticReclaimMutex(device_id));
       const DeviceControllerLeases leases(device_id);
       return TrySetDeviceElasticReclaimBytesForLeases(device_id, leases.controllers, target_reclaim_bytes,
                                                       out_evicted_bytes);
@@ -1382,23 +1414,26 @@ class QMoESessionController {
     out_evicted_bytes = 0;
     try {
       ORT_RETURN_IF_ERROR(CheckDeviceId(device_id));
-      std::lock_guard<std::mutex> dev_op_lock(DeviceElasticReclaimMutex());
+      std::lock_guard<std::mutex> dev_op_lock(DeviceElasticReclaimMutex(device_id));
       const DeviceControllerLeases leases(device_id);
       out_evicted_bytes = leases.EvictedBytes();
       uint64_t usable = 0;
-      QueryPlatformUsableDeviceMemory(device_id, &usable);
+      ORT_RETURN_IF_ERROR(QueryUsableDeviceMemoryForReclaim(device_id, usable));
       while (usable < min_free_bytes) {
-        const uint64_t before = out_evicted_bytes;
-        const uint64_t shortfall = min_free_bytes - usable;
-        const uint64_t target_reclaim =
-            (shortfall > std::numeric_limits<uint64_t>::max() - before)
-                ? std::numeric_limits<uint64_t>::max()
-                : (before + shortfall);
-        ORT_RETURN_IF_ERROR(TrySetDeviceElasticReclaimBytesForLeases(device_id, leases.controllers, target_reclaim,
-                                                                     out_evicted_bytes));
-        QueryPlatformUsableDeviceMemory(device_id, &usable);
+        bool made_progress = false;
+        for (auto* ctrl : leases.controllers) {
+          uint64_t evicted = 0;
+          uint64_t changed = 0;
+          common::Status st = ctrl->TrySetSessionElasticReclaimBytes(
+              min_free_bytes - usable, evicted, false, nullptr, ElasticReclaimMode::kEvictMore, &changed);
+          out_evicted_bytes = leases.EvictedBytes();
+          ORT_RETURN_IF_ERROR(st);
+          ORT_RETURN_IF_ERROR(QueryUsableDeviceMemoryForReclaim(device_id, usable));
+          if (usable >= min_free_bytes) break;
+          made_progress |= changed != 0;
+        }
         if (usable >= min_free_bytes) break;
-        if (out_evicted_bytes <= before) {
+        if (!made_progress) {
           return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Only ", usable, " of ", min_free_bytes,
                                  " bytes are usable on CUDA device ", device_id, " after evicting ",
                                  out_evicted_bytes, " bytes of MoE experts.");
@@ -1419,16 +1454,22 @@ class QMoESessionController {
     out_evicted_bytes = 0;
     try {
       ORT_RETURN_IF_ERROR(CheckDeviceId(device_id));
-      std::lock_guard<std::mutex> dev_op_lock(DeviceElasticReclaimMutex());
+      std::lock_guard<std::mutex> dev_op_lock(DeviceElasticReclaimMutex(device_id));
       const DeviceControllerLeases leases(device_id);
       out_evicted_bytes = leases.EvictedBytes();
+      if (out_evicted_bytes == 0) return common::Status::OK();
       uint64_t usable = 0;
-      QueryPlatformUsableDeviceMemory(device_id, &usable);
-      if (out_evicted_bytes == 0 || usable <= keep_free_bytes) return common::Status::OK();
-      const uint64_t restorable = std::min(out_evicted_bytes, usable - keep_free_bytes);
-      const uint64_t target_reclaim = out_evicted_bytes - restorable;
-      return TrySetDeviceElasticReclaimBytesForLeases(device_id, leases.controllers, target_reclaim,
-                                                      out_evicted_bytes);
+      ORT_RETURN_IF_ERROR(QueryUsableDeviceMemoryForReclaim(device_id, usable));
+      for (auto* ctrl : leases.controllers) {
+        if (usable <= keep_free_bytes) break;
+        uint64_t evicted = 0;
+        common::Status st = ctrl->TrySetSessionElasticReclaimBytes(
+            usable - keep_free_bytes, evicted, false, nullptr, ElasticReclaimMode::kRestoreSome);
+        out_evicted_bytes = leases.EvictedBytes();
+        ORT_RETURN_IF_ERROR(st);
+        ORT_RETURN_IF_ERROR(QueryUsableDeviceMemoryForReclaim(device_id, usable));
+      }
+      return common::Status::OK();
     } catch (const std::exception& ex) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "TryRestoreDeviceExperts failed: ", ex.what());
     } catch (...) {
@@ -1610,6 +1651,13 @@ class QMoESessionController {
     peer_seq_by_annotation_id_.clear();
   }
 
+  static common::Status QueryUsableDeviceMemoryForReclaim(int device_id, uint64_t& usable) {
+    uint64_t total = 0;
+    QueryPlatformUsableDeviceMemory(device_id, &usable, &total);
+    ORT_RETURN_IF_NOT(total != 0, "Failed to query usable memory on CUDA device ", device_id, ".");
+    return common::Status::OK();
+  }
+
   static void QueryPlatformUsableDeviceMemory(int device_id,
                                               uint64_t* out_usable_free_bytes,
                                               uint64_t* out_total_bytes = nullptr,
@@ -1619,9 +1667,11 @@ class QMoESessionController {
     if (out_non_local_usage_bytes) *out_non_local_usage_bytes = 0;
 
     int prev_dev = 0;
-    const bool restore_dev = (cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != device_id);
-    if (restore_dev) {
-      static_cast<void>(cudaSetDevice(device_id));
+    const bool have_prev = cudaGetDevice(&prev_dev) == cudaSuccess;
+    const bool restore_dev = have_prev && prev_dev != device_id;
+    if ((!have_prev || restore_dev) && cudaSetDevice(device_id) != cudaSuccess) {
+      static_cast<void>(cudaGetLastError());
+      return;
     }
     size_t cuda_free = 0;
     size_t cuda_total = 0;

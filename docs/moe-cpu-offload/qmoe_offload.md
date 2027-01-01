@@ -343,7 +343,8 @@ consumes another session's signals, and the library never calls `setenv` while o
 - **Decode-as-handoff behavior**: When a decode `Run()` (eager `ComputeSharedAsync` or CUDA-graph `StepBetweenRuns`)
   follows a prefill on the same turn, `FinalizeQMoEPrefillAndSeedDecode` treats it as a completed hand-off even if the
   caller did not attach `ep.cuda.qmoe_prefill_handoff_done="1"`. This preserves adaptive GPU expert placements learned
-  before and during the prompt instead of resetting every layer back to its initial experts. Explicit new-turn signals
+  before and during the prompt instead of resetting every layer back to its initial experts, including when histogram
+  seeding is disabled (`ORT_QMOE_PREFILL_WARM_SEED=0`). Explicit new-turn signals
   (`ep.cuda.qmoe_prefill_new_turn="1"`) and deterministic replay (`ORT_QMOE_DETERMINISTIC_REPLAY=1` /
   `ORT_FORCE_DETERMINISTIC_MOE=1`) continue to reset to the initial placement.
 - A malformed value (a flag other than `"0"`/`"1"`, or a negative or non-numeric token count) fails that run with
@@ -462,12 +463,14 @@ OrtErrorCode OrtCudaMoeRestoreVram(int device_id, uint64_t keep_free_bytes,
     satisfied);
   - `ORT_INVALID_ARGUMENT` (`2`) for an invalid or unavailable `device_id` (writing `0` to `*out_evicted_bytes` when
     non-null);
-  - `ORT_FAIL` (`1`) when no active session/elastic slab can free enough memory to reach `min_free_bytes`
+  - `ORT_FAIL` (`1`) when the usable VRAM query fails or no active session/elastic slab can free enough memory
+    to reach `min_free_bytes`
     (`*out_evicted_bytes` still reports the actual bytes currently evicted).
 - **`OrtCudaMoeRestoreVram(device_id, keep_free_bytes, &out_evicted_bytes)`** brings previously evicted elastic experts
   back into usable VRAM beyond `keep_free_bytes`, writing the remaining evicted bytes to `*out_evicted_bytes` (when
   non-null). Restoration is performed per layer as a whole, so the last restored layer may consume part of
-  `keep_free_bytes`. Returns `ORT_OK` immediately when nothing is evicted or usable VRAM is at most `keep_free_bytes`.
+  `keep_free_bytes`; this API never re-evicts a layer to meet the threshold. Returns `ORT_OK` when nothing is evicted or
+  usable VRAM is at most `keep_free_bytes`, and `ORT_FAIL` if the usable VRAM query fails.
 
 #### Adaptive Promotion & Hot-Expert Preservation with Elastic Tails
 
@@ -484,13 +487,14 @@ Two invariants keep adaptive placement effective across elastic tails:
 - **Promotion slot bounds with large elastic tails**: Without a separate host RAM cache, promotions normally protect the
   first 75% of resident slots from eviction. With an elastic slab, that protection floor is clamped to
   `core_resident_slots` (`LimitToPermanentCore`), so spare slots immediately following the permanent core remain
-  reachable even when the elastic tail exceeds 25% of total resident slots.
+  reachable even when the elastic tail exceeds 25% of total resident slots. The floor protects occupied slots only;
+  an empty core slot is still a valid promotion destination.
 - **Hot-expert preservation during elastic eviction**: Because adaptive promotions place newly hot experts into the
   elastic tail, `TryEvictElasticBytes` compares leaving tail experts against kept experts in `[0, target_phys)` before
   unmapping (when deterministic replay and host-complement mode are disabled). Whenever a leaving expert outscores a
-  kept expert by `resident_margin_percent`, its banks are copied device-to-device into the kept slot and the slot table
-  is updated atomically before unmapping the tail, keeping the hottest experts GPU-resident while colder experts move to
-  CPU.
+  kept expert by `resident_margin_percent` in the active scoring phase, its banks are copied device-to-device into the
+  kept slot and the slot table is published before unmapping the tail. If relocation or slot-table publication fails,
+  subsequent runs fail rather than use potentially stale routing; recreate the session.
 
 #### Full-GPU Integer-Bank Prompt Tiles
 
