@@ -45,7 +45,9 @@ static bool GetTransposePerms(const Node& transpose_node, std::vector<int64_t>& 
 //   the input tensor is in shape [b0,...,bn,K,M], Transpose perm=[0,...,rank-3,rank-1,rank-2]
 // is_trans=True , is_trans_batch=True:
 //   the input tensor is in shape [K,b0,...,bn,M], Transpose perm=[1,...,rank-2,rank-1,0]
-static Node* GetTransposeNodeFromOutput(Graph& graph, NodeArg& node_arg, bool& is_trans, bool& is_trans_batch) {
+// Returns nullptr if the Transpose needs is_trans_batch=True but allow_trans_batch is False.
+static Node* GetTransposeNodeFromOutput(Graph& graph, NodeArg& node_arg, bool allow_trans_batch, bool& is_trans,
+                                        bool& is_trans_batch) {
   is_trans = is_trans_batch = false;
 
   // Skip if not a Transpose node or it has graph output.
@@ -86,8 +88,13 @@ static Node* GetTransposeNodeFromOutput(Graph& graph, NodeArg& node_arg, bool& i
     }
   }
 
+  const bool needs_trans_batch = rank >= 3 && perms[0] == 1;
+  if (needs_trans_batch && !allow_trans_batch) {
+    return nullptr;
+  }
+
   is_trans = last_axis_index == rank - 2;
-  is_trans_batch = rank >= 3 && perms[0] == 1;
+  is_trans_batch = needs_trans_batch;
   return trans_node;
 }
 
@@ -137,13 +144,14 @@ static size_t UpdateConsumerCount(Graph& graph, NodeArg* target, InlinedHashMap<
 static Node* ReorderCastAndTranspose(Graph& graph, Node* cast,
                                      InlinedHashMap<NodeArg*, size_t>& consumer_count,
                                      std::deque<onnxruntime::NodeIndex>& removed_nodes,
-                                     bool& is_trans, bool& is_trans_batch) {
+                                     bool allow_trans_batch, bool& is_trans, bool& is_trans_batch) {
   ORT_ENFORCE(cast != nullptr);
   if (graph.NodeProducesGraphOutput(*cast)) {
     return nullptr;
   }
 
-  auto transpose = GetTransposeNodeFromOutput(graph, *cast->MutableInputDefs()[0], is_trans, is_trans_batch);
+  auto transpose = GetTransposeNodeFromOutput(graph, *cast->MutableInputDefs()[0], allow_trans_batch, is_trans,
+                                              is_trans_batch);
   if (transpose == nullptr) {
     return nullptr;
   }
@@ -341,17 +349,25 @@ Status MatmulTransposeFusion::ApplyImpl(Graph& graph, bool& modified, int graph_
       continue;
     }
 
+    // When the rank of two inputs are not equal, we need to pad 1 to one of them for MutMul.
+    // For example, if padding 1 is the "M" dim for left input, set is_trans_batch to true is not correct logically.
+    // To keep it simple, is_trans_batch requires both sides to have the same rank. This has to be decided before
+    // ReorderCastAndTranspose changes the graph.
+    const auto* shape_left = left_input->Shape();
+    const auto* shape_right = right_input->Shape();
+    const bool allow_trans_batch = shape_left && shape_right && shape_left->dim_size() == shape_right->dim_size();
+
     bool is_trans_left = false;
     bool is_trans_batch_left = false;
     Node* left = nullptr;
     // If it's already a FusedMatMul with transBatchA is true, don't fuse it.
     if (node.OpType() != "FusedMatMul" || node.GetAttributes().at("transBatchA").i() == 0) {
-      left = GetTransposeNodeFromOutput(graph, *left_input, is_trans_left, is_trans_batch_left);
+      left = GetTransposeNodeFromOutput(graph, *left_input, allow_trans_batch, is_trans_left, is_trans_batch_left);
       if (!left) {
         Node* left_node = graph.GetMutableProducerNode(left_input->Name());
         if (left_node && left_node->OpType() == "Cast") {
-          left = ReorderCastAndTranspose(graph, left_node, consumer_count, removed_nodes, is_trans_left,
-                                         is_trans_batch_left);
+          left = ReorderCastAndTranspose(graph, left_node, consumer_count, removed_nodes, allow_trans_batch,
+                                         is_trans_left, is_trans_batch_left);
         }
       }
     }
@@ -361,30 +377,12 @@ Status MatmulTransposeFusion::ApplyImpl(Graph& graph, bool& modified, int graph_
     Node* right = nullptr;
     // If it's already a FusedMatMul with transBatchB is true, don't fuse it.
     if (node.OpType() != "FusedMatMul" || node.GetAttributes().at("transBatchB").i() == 0) {
-      right = GetTransposeNodeFromOutput(graph, *right_input, is_trans_right, is_trans_batch_right);
+      right = GetTransposeNodeFromOutput(graph, *right_input, allow_trans_batch, is_trans_right, is_trans_batch_right);
       if (!right) {
         Node* right_node = graph.GetMutableProducerNode(right_input->Name());
         if (right_node && right_node->OpType() == "Cast") {
-          right = ReorderCastAndTranspose(graph, right_node, consumer_count, removed_nodes, is_trans_right,
-                                          is_trans_batch_right);
-        }
-      }
-    }
-
-    // When the rank of two inputs are not equal, we need to pad 1 to one of them for MutMul.
-    // For example, if padding 1 is the "M" dim for left input, set is_trans_batch to true is not correct logically.
-    // To keep it simple, if any side of is_trans_batch is true, we require both side has same rank.
-    if (is_trans_batch_left || is_trans_batch_right) {
-      auto shape_left = left_input->Shape();
-      auto shape_right = right_input->Shape();
-      if (!shape_left || !shape_right || shape_left->dim_size() != shape_right->dim_size()) {
-        if (is_trans_batch_left) {
-          is_trans_left = is_trans_batch_left = false;
-          left = nullptr;
-        }
-        if (is_trans_batch_right) {
-          is_trans_right = is_trans_batch_right = false;
-          right = nullptr;
+          right = ReorderCastAndTranspose(graph, right_node, consumer_count, removed_nodes, allow_trans_batch,
+                                          is_trans_right, is_trans_batch_right);
         }
       }
     }
