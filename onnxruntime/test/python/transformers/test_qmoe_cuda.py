@@ -2225,7 +2225,7 @@ class TestSwigluQMoEBf16(unittest.TestCase):
         # Route with the clean activations so only the expert inputs carry the non-finite value.
         router_logits = moe.gate(clean).detach()
 
-        finite_rows = torch.arange(rows) != bad_row
+        finite_rows = torch.ones(rows, dtype=torch.bool)
         for bad_value, model_bytes in (
             (float("nan"), unlimited_model_bytes),
             (float("inf"), limited_model_bytes),
@@ -2233,19 +2233,27 @@ class TestSwigluQMoEBf16(unittest.TestCase):
         ):
             with self.subTest(bad_value=bad_value):
                 hidden = clean.clone()
-                hidden[bad_row, 7] = bad_value
+                bad_rows = list(range(64)) if math.isnan(bad_value) else [bad_row]
+                hidden[bad_rows, 7] = bad_value
+                finite_rows[:] = True
+                finite_rows[bad_rows] = False
                 off = self._run_w4a8(model_bytes, hidden, router_logits, "off")
-                on = self._run_w4a8(model_bytes, hidden, router_logits, "on")
-                self.assertFalse(torch.equal(on[finite_rows], off[finite_rows]), "W4A8 prefill did not dispatch")
-                if math.isnan(bad_value):
-                    self.assertTrue(torch.isnan(off[bad_row]).all())
-                    self.assertTrue(torch.isnan(on[bad_row]).all())
-                else:
-                    self.assertTrue(torch.isfinite(off[bad_row]).all())
-                    torch.testing.assert_close(on[bad_row], off[bad_row], rtol=5e-2, atol=5e-2, equal_nan=True)
-                self.assertTrue(torch.isfinite(on[finite_rows]).all())
-                # INT8 activations add about 1% of each row's range.
-                torch.testing.assert_close(on[finite_rows], off[finite_rows], rtol=5e-2, atol=5e-2)
+                with patch.dict(os.environ, {"ORT_QMOE_W4A8_NONFINITE_FIXUP_ROW_PARALLEL": "0"}):
+                    on = self._run_w4a8(model_bytes, hidden, router_logits, "on")
+                with patch.dict(os.environ, {"ORT_QMOE_W4A8_NONFINITE_FIXUP_ROW_PARALLEL": "1"}):
+                    on_row_parallel = self._run_w4a8(model_bytes, hidden, router_logits, "on")
+                for actual in (on, on_row_parallel):
+                    self.assertFalse(torch.equal(actual[finite_rows], off[finite_rows]), "W4A8 prefill did not dispatch")
+                    if math.isnan(bad_value):
+                        self.assertTrue(torch.isnan(off[bad_rows]).all())
+                        self.assertTrue(torch.isnan(actual[bad_rows]).all())
+                    else:
+                        self.assertTrue(torch.isfinite(off[bad_rows]).all())
+                        torch.testing.assert_close(actual[bad_rows], off[bad_rows], rtol=5e-2, atol=5e-2, equal_nan=True)
+                    self.assertTrue(torch.isfinite(actual[finite_rows]).all())
+                    # INT8 activations add about 1% of each row's range.
+                    torch.testing.assert_close(actual[finite_rows], off[finite_rows], rtol=5e-2, atol=5e-2)
+                torch.testing.assert_close(on_row_parallel, on, rtol=5e-2, atol=5e-2, equal_nan=True)
 
     def test_swiglu_qmoe_w4a8_prefill_tiny_rows(self):
         """INT4 block-32 prefill on the W4A8 INT8 path with activations so small that 127 / max_abs overflows FP32.

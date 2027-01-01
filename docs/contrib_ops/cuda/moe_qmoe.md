@@ -336,11 +336,14 @@ kernel images target SM80+.
   ~36 KB static shared memory, 2 CTAs/SM) queues two future async loads and
   waits until at most one remains pending before multiplication. One
   `__syncthreads()` per K tile protects the prior stage.
-- **Batched non-finite fallback**: `FixNonFiniteW4A8RowsKernel` checks 64
+- **Non-finite fallback**: by default, `FixNonFiniteW4A8RowsKernel` checks 64
   expanded rows per CTA (including partial tail blocks `< 64`) and exits
-  immediately when all scales are finite; rows carrying NaN/Inf inputs are
-  recomputed from BF16 inputs and dequantized weights so infinities preserve
-  their signs through clipped SwiGLU.
+  immediately when all scales are finite. A CTA repairs its flagged rows
+  serially, which favors the sparse exceptional case. Set
+  `ORT_QMOE_W4A8_NONFINITE_FIXUP_ROW_PARALLEL=1` before running to use one CTA
+  per expanded row when many rows need repair. Both modes recompute from BF16
+  inputs and dequantized weights so infinities preserve their signs through
+  clipped SwiGLU.
 
 Regression tests in [test_qmoe_cuda.py](onnxruntime/test/python/transformers/test_qmoe_cuda.py)
 (`test_swiglu_qmoe_w4a8_prefill_nonfinite_row`,

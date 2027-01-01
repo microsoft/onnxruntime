@@ -22,6 +22,7 @@
 #include <cuda_runtime.h>
 #include <math_constants.h>
 
+#include <cstdlib>
 #include <cstdint>
 #include <limits>
 #include <type_traits>
@@ -366,7 +367,8 @@ __global__ void FixNonFiniteW4A8RowsKernel(const __nv_bfloat16* __restrict__ src
                                            int64_t weight_expert_stride,
                                            int64_t scale_expert_stride,
                                            float swiglu_alpha, float swiglu_beta, float swiglu_limit,
-                                           bool swiglu_limit_after_activation, bool is_situ) {
+                                           bool swiglu_limit_after_activation, bool row_parallel_fixup,
+                                           bool is_situ) {
   const int num_groups = K >> 5;
   const auto source_row = [&](int64_t row) {
     return (src_row_map != nullptr) ? static_cast<int64_t>(src_row_map[row]) % num_src_rows : row;
@@ -381,18 +383,19 @@ __global__ void FixNonFiniteW4A8RowsKernel(const __nv_bfloat16* __restrict__ src
       return static_cast<bool>(isnan(A_scales[source_row(row)]));
     }
   };
-  const int64_t first_row = static_cast<int64_t>(blockIdx.x) * kFixRowsPerBlock;
+  const int rows_per_block = row_parallel_fixup ? 1 : kFixRowsPerBlock;
+  const int64_t first_row = static_cast<int64_t>(blockIdx.x) * rows_per_block;
   __shared__ bool s_nonfinite[kFixRowsPerBlock];
   bool any = false;
   const int tid = static_cast<int>(threadIdx.x);
-  if (tid < kFixRowsPerBlock) {
+  if (tid < rows_per_block) {
     const int64_t row = first_row + tid;
     any = row < num_rows && is_nonfinite(row);
     s_nonfinite[tid] = any;
   }
   if (__syncthreads_or(any) == 0) return;
 
-  for (int r = 0; r < kFixRowsPerBlock; ++r) {
+  for (int r = 0; r < rows_per_block; ++r) {
     if (!s_nonfinite[r]) continue;
     const int64_t row = first_row + r;
     int lo = 0;
@@ -791,12 +794,17 @@ inline void LaunchW4A8PrefillPipeline(
       static_cast<__nv_bfloat16*>(fc1_result_ws), tiles, d_num_tiles,
       fc1_n, hidden_size, fc1_w_stride, fc1_s_stride,
       swiglu_alpha, swiglu_beta, swiglu_limit, swiglu_limit_after_activation, is_situ);
-  const unsigned fix_blocks = static_cast<unsigned>((expanded_num_rows + kFixRowsPerBlock - 1) / kFixRowsPerBlock);
+  const char* row_parallel_setting = std::getenv("ORT_QMOE_W4A8_NONFINITE_FIXUP_ROW_PARALLEL");
+  const bool row_parallel_fixup = row_parallel_setting != nullptr && row_parallel_setting[0] == '1' &&
+                                  row_parallel_setting[1] == '\0';
+  const unsigned fix_blocks =
+      static_cast<unsigned>(row_parallel_fixup ? expanded_num_rows
+                                               : (expanded_num_rows + kFixRowsPerBlock - 1) / kFixRowsPerBlock);
   FixNonFiniteW4A8RowsKernel<true, kFc1PerGroup><<<fix_blocks, 128, 0, stream>>>(
       input_activations, permuted_row_to_unpermuted_row, num_rows, a1_sc, expert_first_token_offset,
       num_experts, fc1_weights, fc1_scales, fc1_bias, static_cast<__nv_bfloat16*>(fc1_result_ws),
       expanded_num_rows, fc1_n, hidden_size, fc1_w_stride, fc1_s_stride,
-      swiglu_alpha, swiglu_beta, swiglu_limit, swiglu_limit_after_activation, is_situ);
+      swiglu_alpha, swiglu_beta, swiglu_limit, swiglu_limit_after_activation, row_parallel_fixup, is_situ);
 
   // 4. Quantize FC1 SwiGLU output [expanded_num_rows, inter_size] -> permuted INT8.
   const int q2_threads = (fc2_groups >= 32) ? 64 : 32;
@@ -816,7 +824,7 @@ inline void LaunchW4A8PrefillPipeline(
       static_cast<const __nv_bfloat16*>(fc1_result_ws), nullptr, expanded_num_rows, exp_a2_sc,
       expert_first_token_offset, num_experts, fc2_weights, fc2_scales, nullptr, fc2_out,
       expanded_num_rows, hidden_size, inter_size, fc2_w_stride, fc2_s_stride,
-      1.0f, 0.0f, std::numeric_limits<float>::infinity(), false, false);
+      1.0f, 0.0f, std::numeric_limits<float>::infinity(), false, row_parallel_fixup, false);
 }
 
 #endif  // defined(__CUDACC__)
