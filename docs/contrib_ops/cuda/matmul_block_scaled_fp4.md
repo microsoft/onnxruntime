@@ -54,7 +54,7 @@ Source files:
 | `B` | 1 | UINT8 | Packed NVFP4 E2M1 weight, shape `[N, K / 2]`. Two FP4 values per byte, low nibble first. |
 | `weight_scale` | 2 | UINT8 | Raw E4M3 per-block scales, shape `[N, ceil(K / block_size)]`. |
 | `weight_scale_2` | 3 | FP32 scalar | Global weight scale. |
-| `input_scale` | 4 | Optional FP32 scalar | Unit of the NVFP4 block scales of the activations: their calibrated largest magnitude over 2688 (448 x 6). Needed wherever activations are encoded in NVFP4 (sections 4.1 and 6); other paths ignore it. |
+| `input_scale` | 4 | Optional FP32 scalar | Unit of the NVFP4 block scales of the activations: their calibrated largest magnitude over 2688 (448 x 6). Used where prompts are encoded in NVFP4 (section 6; a value that is not a positive normal number counts as 1), and marks products whose 17 to 64 rows may take three NVFP4 terms (section 4.1), which derive the unit of each row from the row itself; other paths ignore it. |
 | `bias` | 5 | Optional FP16/BF16 | Bias of shape `[N]`, same type as `A`. |
 
 Output `Y` has the same leading dimensions as `A` and last dimension `N`. Its
@@ -277,6 +277,10 @@ have a column tile, two blocks of a cluster share the K range.
   an RTX 5090 run at an eighth of the FP4 rate and would limit the product. One
   kernel encodes every activation as three NVFP4 terms, which together are as
   exact as BF16, and the FP4 tensor cores multiply the stored weights with them.
+  The unit of a row's block scales is its largest magnitude over 2688, found by a
+  cluster of eight blocks per row, so no value clips and the E4M3 scales of the
+  later terms keep the range of the row. Negative E4M3 weight scales, which the
+  default layout allows, move their sign into the FP4 codes of their block.
 
 RTX 5090, times in us, BF16 (one graph of 16 products; with the encoding):
 

@@ -10,12 +10,14 @@
 
 #include "contrib_ops/cuda/math/matmul_block_scaled_fp4.h"
 
+#include <cooperative_groups.h>
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
 #include <algorithm>
+#include <cfloat>
 
 #include "core/providers/cuda/cu_inc/pdl.cuh"
 #include "core/providers/cuda/cu_inc/programmatic_launch.cuh"
@@ -74,6 +76,27 @@ __device__ __forceinline__ void Mma(float (&d)[4], const uint32_t (&w)[4], uint2
       : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
       : "r"(w[0]), "r"(w[1]), "r"(w[2]), "r"(w[3]), "r"(x.x), "r"(x.y), "r"(weight_scales), "r"(row_scales), "h"(zero));
 }
+
+// The MMA reads the block scales as UE4M3, but the default layout of the weights allows negative E4M3 scales: the sign of such
+// a scale moves to the FP4 codes of its block. The fragments are those of Mma: w[0] and w[2] of weight row g, w[1] and w[3] of
+// row g + 8, w[0] and w[1] in block t / 2 of the step, w[2] and w[3] in block 2 + t / 2; `scales` of row g + 8 (t % 2).
+__device__ __forceinline__ void FoldScaleSigns(uint32_t (&w)[4], uint32_t& scales) {
+  if (!__any_sync(0xFFFFFFFFu, scales & 0x80808080u)) return;
+  const int lane = threadIdx.x & 31, t = lane & 3;
+  const uint32_t low = __shfl_sync(0xFFFFFFFFu, scales, lane & ~1), high = __shfl_sync(0xFFFFFFFFu, scales, lane | 1);
+  const int first = 8 * (t >> 1) + 7, second = first + 16;
+  w[0] ^= ((low >> first) & 1u) * 0x88888888u;
+  w[1] ^= ((high >> first) & 1u) * 0x88888888u;
+  w[2] ^= ((low >> second) & 1u) * 0x88888888u;
+  w[3] ^= ((high >> second) & 1u) * 0x88888888u;
+  scales &= 0x7F7F7F7Fu;
+}
+
+// The unit of the block scales of the activations: `input_scale` where it is a positive normal number, else 1.
+__device__ __forceinline__ float ActivationUnit(const float* input_scale) {
+  const float s = *input_scale;
+  return s >= FLT_MIN && s <= FLT_MAX ? s : 1.0f;
+}
 __device__ __forceinline__ void BarrierInit(uint32_t a, int count) { asm volatile("mbarrier.init.shared.b64 [%0], %1;" ::"r"(a), "r"(count) : "memory"); }
 __device__ __forceinline__ void BarrierExpect(uint32_t a, uint32_t bytes) { asm volatile("mbarrier.arrive.expect_tx.shared.b64 _, [%0], %1;" ::"r"(a), "r"(bytes) : "memory"); }
 __device__ __forceinline__ void BarrierArrive(uint32_t a) { asm volatile("mbarrier.arrive.shared.b64 _, [%0];" ::"r"(a) : "memory"); }
@@ -124,7 +147,7 @@ __global__ void __launch_bounds__(kThreads) QuantizeRowsKernel(const T* __restri
   const uint4* source = reinterpret_cast<const uint4*>(input + static_cast<size_t>(row) * k);
   const int64_t stage_bytes = static_cast<int64_t>(kActStageBytes) * Terms;
   uint8_t* target = rows + static_cast<size_t>(tile) * (k / (kStepValues * kStageSteps)) * stage_bytes;
-  const float unit = *input_scale, inverse_unit = 1.0f / unit;
+  const float unit = ActivationUnit(input_scale), inverse_unit = 1.0f / unit;
   for (int group = threadIdx.x; group < k / 8; group += kThreads) {
     const uint4 packed = source[group];
     const float2 p[4] = {Half<T>::Unpack(packed.x), Half<T>::Unpack(packed.y), Half<T>::Unpack(packed.z), Half<T>::Unpack(packed.w)};
@@ -218,6 +241,7 @@ __global__ void __launch_bounds__(kThreads, 1) MultiplyKernel(const __grid_const
         w[i][3] = *reinterpret_cast<const uint32_t*>(a + 16 + 8 * 32 * kStageSteps);
         const int sr = r + 8 * (t & 1);
         ws[i] = *reinterpret_cast<const uint32_t*>(stage + kWeightCodeBytes + step * 512 + (sr & 31) * 16 + (sr >> 5) * 4);
+        FoldScaleSigns(w[i], ws[i]);
       }
 #pragma unroll
       for (int term = 0; term < Terms; ++term) {
@@ -242,7 +266,7 @@ __global__ void __launch_bounds__(kThreads, 1) MultiplyKernel(const __grid_const
   // The output tile goes through the ring, which nothing reads any more, so that rows are stored 16 bytes at a time.
   constexpr int kOutColumns = SwiGlu ? kTileColumns / 2 : kTileColumns;
   uint16_t* tile = reinterpret_cast<uint16_t*>(ring);
-  const float scale = *p.weight_scale * *p.input_scale;
+  const float scale = *p.weight_scale * ActivationUnit(p.input_scale);
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
     const int c = first_column + 16 * i + g;
@@ -293,10 +317,13 @@ static_assert(kVerifyStageBytes % kSwizzleSpan == 0, "Every stage of the weight 
 
 __host__ __device__ constexpr int VerifyActBytes(int rows) { return kVerifySteps * rows * kRowStepBytes * kVerifyTerms; }
 
+// Blocks that encode a row, one cluster: together they find the largest magnitude of the row.
+constexpr int kEncodeParts = 8;
+
 struct VerifyArgs {
   const uint8_t* rows;
   const float* weight_scale;
-  const float* input_scale;
+  const float* units;  // of the block scales of each row
   void* out;
   int m;
   int n;
@@ -309,48 +336,88 @@ __device__ __forceinline__ void TmaCopyCluster(uint32_t target, const CUtensorMa
       "cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];" ::"r"(target), "l"(map), "r"(x), "r"(y), "r"(barrier) : "memory");
 }
 
-// A thread encodes eight values. Chunk layout: [term]{codes [step][row][32 bytes], scales [step][row][4]}; the word with the
-// values 8 i .. 8 i + 7 of a step is stored at 2 (i % 4) + i / 4, so that the fragments of a lane are one 8-byte load.
+// A thread encodes eight values at a time. Chunk layout: [term]{codes [step][row][32 bytes], scales [step][row][4]}; the
+// word with the values 8 i .. 8 i + 7 of a step is stored at 2 (i % 4) + i / 4, so that the fragments of a lane are one
+// 8-byte load. The unit of the block scales of a row is its largest magnitude over 2688 (448 x 6): the first term reaches
+// every value, and the E4M3 scales of the others keep the range of the row. The cluster of a row finds that magnitude.
 template <typename T>
-__global__ void __launch_bounds__(256, 8) EncodeTermsKernel(const T* __restrict__ input, const float* __restrict__ input_scale, uint8_t* __restrict__ rows, int m, int k, int tile_rows) {
+__global__ void __launch_bounds__(256) __cluster_dims__(kEncodeParts)
+    EncodeTermsKernel(const T* __restrict__ input, uint8_t* __restrict__ rows, float* __restrict__ units, int k, int tile_rows) {
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-  const float unit = *input_scale, inverse_unit = 1.0f / unit;
+  __shared__ float warp_max[8];
+  __shared__ float block_max;
+  const int row = blockIdx.x / kEncodeParts, part = blockIdx.x % kEncodeParts;
+  // k / 8 is a multiple of 32, and so is every bound of a part: whole warps.
+  const int groups = k / 8, per = (groups / 32 + kEncodeParts - 1) / kEncodeParts * 32;
+  const int begin = min(groups, part * per), end = min(groups, begin + per);
+  const uint4* source = reinterpret_cast<const uint4*>(input + static_cast<size_t>(row) * k);
+  const auto load = [&](int group, float (&v)[8]) {
+    const uint4 packed = source[group];
+    const float2 p[4] = {Half<T>::Unpack(packed.x), Half<T>::Unpack(packed.y), Half<T>::Unpack(packed.z), Half<T>::Unpack(packed.w)};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      v[2 * i] = p[i].x;
+      v[2 * i + 1] = p[i].y;
+    }
+  };
   asm volatile("griddepcontrol.wait;" ::: "memory");
-  const int parts = gridDim.x / m, row = blockIdx.x / parts, group = (blockIdx.x % parts) * 256 + threadIdx.x;
-  if (group >= k / 8) return;  // k is a multiple of 256: whole warps
-  const uint4 packed = *reinterpret_cast<const uint4*>(input + static_cast<size_t>(row) * k + 8 * group);
-  const float2 p[4] = {Half<T>::Unpack(packed.x), Half<T>::Unpack(packed.y), Half<T>::Unpack(packed.z), Half<T>::Unpack(packed.w)};
-  float v[8];
+  float largest = 0.0f;
+  for (int group = begin + threadIdx.x; group < end; group += 256) {
+    float v[8];
+    load(group, v);
 #pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    v[2 * i] = p[i].x;
-    v[2 * i + 1] = p[i].y;
+    for (int i = 0; i < 8; ++i) largest = fmaxf(largest, fabsf(v[i]));
   }
-  const int chunk = group / 32, step = (group >> 3) & 3, word = group & 7;
-  uint8_t* target = rows + static_cast<size_t>(chunk) * (kVerifySteps * kRowStepBytes * kVerifyTerms) * tile_rows;
 #pragma unroll
-  for (int term = 0; term < kVerifyTerms; ++term) {
-    float block_max = 0.0f;
+  for (int offset = 16; offset > 0; offset >>= 1) largest = fmaxf(largest, __shfl_xor_sync(0xFFFFFFFFu, largest, offset));
+  if ((threadIdx.x & 31) == 0) warp_max[threadIdx.x >> 5] = largest;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float b = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) block_max = fmaxf(block_max, fabsf(v[i]));
-    block_max = fmaxf(block_max, __shfl_xor_sync(0xFFFFFFFFu, block_max, 1));
-    const uint8_t code = static_cast<uint8_t>(__nv_cvt_float_to_fp8(block_max * inverse_unit * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3));
-    const float scale = __half2float(__half(__nv_cvt_fp8_to_halfraw(code, __NV_E4M3))) * unit;
-    const float multiplier = scale > 0.0f ? 1.0f / scale : 0.0f;
-    float q[8];
+    for (int w = 0; w < 8; ++w) b = fmaxf(b, warp_max[w]);
+    block_max = b;
+  }
+  namespace cg = cooperative_groups;
+  const cg::cluster_group cluster = cg::this_cluster();
+  cluster.sync();
+  float row_max = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) q[i] = v[i] * multiplier;
-    const uint32_t codes = ToE2M1(q);
-    uint8_t* t = target + term * (kVerifySteps * kRowStepBytes) * tile_rows;
-    *reinterpret_cast<uint32_t*>(t + (step * tile_rows + row) * 32 + ((word & 3) * 2 + (word >> 2)) * 4) = codes;
-    if ((group & 1) == 0) t[kVerifySteps * tile_rows * 32 + (step * tile_rows + row) * 4 + (word >> 1)] = code;
+  for (int r = 0; r < kEncodeParts; ++r) row_max = fmaxf(row_max, *cluster.map_shared_rank(&block_max, r));
+  cluster.sync();  // the other blocks have read `block_max`
+  float unit = row_max * (1.0f / 2688.0f);
+  if (!(unit >= FLT_MIN && unit <= FLT_MAX)) unit = 1.0f;
+  const float inverse_unit = 1.0f / unit;
+  if (part == 0 && threadIdx.x == 0) units[row] = unit;
+  for (int group = begin + threadIdx.x; group < end; group += 256) {
+    float v[8];
+    load(group, v);
+    const int chunk = group / 32, step = (group >> 3) & 3, word = group & 7;
+    uint8_t* target = rows + static_cast<size_t>(chunk) * (kVerifySteps * kRowStepBytes * kVerifyTerms) * tile_rows;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      const uint32_t c = (codes >> (4 * i)) & 15u, mag = c & 7u;
-      const float value = mag < 4 ? 0.5f * mag : (mag == 4 ? 2.0f : mag == 5 ? 3.0f
-                                                                : mag == 6   ? 4.0f
-                                                                             : 6.0f);
-      v[i] -= (c & 8u ? -value : value) * scale;
+    for (int term = 0; term < kVerifyTerms; ++term) {
+      float block_largest = 0.0f;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) block_largest = fmaxf(block_largest, fabsf(v[i]));
+      block_largest = fmaxf(block_largest, __shfl_xor_sync(0xFFFFFFFFu, block_largest, 1));
+      const uint8_t code = static_cast<uint8_t>(__nv_cvt_float_to_fp8(block_largest * inverse_unit * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3));
+      const float scale = __half2float(__half(__nv_cvt_fp8_to_halfraw(code, __NV_E4M3))) * unit;
+      const float multiplier = scale > 0.0f ? 1.0f / scale : 0.0f;
+      float q[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) q[i] = v[i] * multiplier;
+      const uint32_t codes = ToE2M1(q);
+      uint8_t* t = target + term * (kVerifySteps * kRowStepBytes) * tile_rows;
+      *reinterpret_cast<uint32_t*>(t + (step * tile_rows + row) * 32 + ((word & 3) * 2 + (word >> 2)) * 4) = codes;
+      if ((group & 1) == 0) t[kVerifySteps * tile_rows * 32 + (step * tile_rows + row) * 4 + (word >> 1)] = code;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const uint32_t c = (codes >> (4 * i)) & 15u, mag = c & 7u;
+        const float value = mag < 4 ? 0.5f * mag : (mag == 4 ? 2.0f : mag == 5 ? 3.0f
+                                                                  : mag == 6   ? 4.0f
+                                                                               : 6.0f);
+        v[i] -= (c & 8u ? -value : value) * scale;
+      }
     }
   }
 }
@@ -416,7 +483,8 @@ __global__ void __launch_bounds__(kThreads, 1) __cluster_dims__(Splits)
       c[1] = *reinterpret_cast<const uint32_t*>(a + 8 * 128);
       c[2] = *reinterpret_cast<const uint32_t*>(b);
       c[3] = *reinterpret_cast<const uint32_t*>(b + 8 * 128);
-      const uint32_t ws = *reinterpret_cast<const uint32_t*>(sc + (r0 + 8 * (t & 1)) * 16 + 4 * step);
+      uint32_t ws = *reinterpret_cast<const uint32_t*>(sc + (r0 + 8 * (t & 1)) * 16 + 4 * step);
+      FoldScaleSigns(c, ws);
 #pragma unroll
       for (int term = 0; term < kVerifyTerms; ++term) {
         const uint8_t* x = acts[s] + term * kTermBytes;
@@ -456,11 +524,14 @@ __global__ void __launch_bounds__(kThreads, 1) __cluster_dims__(Splits)
       }
     }
     if (split == 0) {
-      const float scale = *p.weight_scale * *p.input_scale;
+      const float weight_scale = *p.weight_scale;
 #pragma unroll
       for (int r = 0; r < RowTiles; ++r) {
-        const float v[4] = {acc[r][0] * scale, acc[r][1] * scale, acc[r][2] * scale, acc[r][3] * scale};
         const int row = 8 * r + 2 * t;
+        // Rows behind the last one are never stored.
+        const float first = row < p.m ? weight_scale * p.units[row] : 0.0f;
+        const float second = row + 1 < p.m ? weight_scale * p.units[row + 1] : 0.0f;
+        const float v[4] = {acc[r][0] * first, acc[r][1] * second, acc[r][2] * first, acc[r][3] * second};
         if (p.swiglu) {
           float up[4];
 #pragma unroll
@@ -526,13 +597,16 @@ bool EncodeWeightMap(CUtensorMap& map, const void* base, uint64_t width, int row
 
 int VerifyRowTiles(int m) { return m <= 32 ? 4 : (m <= 48 ? 6 : 8); }
 
+// The encoded rows, then the units of their block scales.
+size_t VerifyCodeBytes(int m, int k) { return static_cast<size_t>(k / kVerifyChunk) * VerifyActBytes(8 * VerifyRowTiles(m)); }
+
 template <typename T, int RowTiles, int Splits>
 Status LaunchVerify(const NvFp4PromptParams& p, const CUtensorMap& weight_map, const CUtensorMap& scale_map, int num_sms,
                     cudaStream_t stream) {
-  const int parts = (p.k / 8 + 255) / 256;
+  float* const units = reinterpret_cast<float*>(static_cast<uint8_t*>(p.rows) + VerifyCodeBytes(p.m, p.k));
   CUDA_RETURN_IF_ERROR(onnxruntime::cuda::LaunchKernel(
-      &EncodeTermsKernel<T>, dim3(p.m * parts), dim3(256), stream, true, static_cast<const T*>(p.a), p.input_scale,
-      static_cast<uint8_t*>(p.rows), p.m, p.k, 8 * RowTiles));
+      &EncodeTermsKernel<T>, dim3(p.m * kEncodeParts), dim3(256), stream, onnxruntime::cuda::DensePdlEnabled(),
+      static_cast<const T*>(p.a), static_cast<uint8_t*>(p.rows), units, p.k, 8 * RowTiles));
   constexpr auto kKernel = &VerifyKernel<T, RowTiles, Splits>;
   constexpr int kSharedBytes = kSwizzleSpan + 2 * kVerifyStageBytes + 2 * VerifyActBytes(8 * RowTiles);
   CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(kKernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSharedBytes));
@@ -541,7 +615,7 @@ Status LaunchVerify(const NvFp4PromptParams& p, const CUtensorMap& weight_map, c
   const int max_clusters = num_sms / Splits;
   const int items = (tiles + max_clusters - 1) / max_clusters;
   const int clusters = (tiles + items - 1) / items;
-  const VerifyArgs args{static_cast<const uint8_t*>(p.rows), p.weight_scale_2, p.input_scale, p.y, p.m, p.n, p.k, p.swiglu};
+  const VerifyArgs args{static_cast<const uint8_t*>(p.rows), p.weight_scale_2, units, p.y, p.m, p.n, p.k, p.swiglu};
   static onnxruntime::cuda::CudaPerDeviceFlag image;
   return CUDA_CALL(onnxruntime::cuda::LaunchKernelPdl(image, kKernel, dim3(clusters * Splits), dim3(kThreads),
                                                       kSharedBytes, stream, weight_map, scale_map, args));
@@ -565,14 +639,15 @@ Status LaunchVerifyTyped(const NvFp4PromptParams& p, const CUtensorMap& weight_m
 }  // namespace
 
 bool IsNvFp4VerifyProductSupported(int m, int n, int k, const void* a, const void* b, const void* weight_scale) {
+  // The floor of tma_gemv::IsSupported: smaller weights do not stream long enough to pay for the encoding (9 bytes hold 16
+  // weights with their scale).
+  constexpr int64_t kMinWeightBytes = 14'000'000;
   const auto aligned = [](const void* ptr) { return reinterpret_cast<uintptr_t>(ptr) % 16 == 0; };
-  return m > 16 && m <= 64 && k % kVerifyChunk == 0 && aligned(b) && aligned(weight_scale) &&
-         IsNvFp4PromptProductSupported(n, k, a, a);
+  return m > 16 && m <= 64 && k % kVerifyChunk == 0 && static_cast<int64_t>(n) * k / 16 * 9 >= kMinWeightBytes &&
+         aligned(b) && aligned(weight_scale) && IsNvFp4PromptProductSupported(n, k, a, a);
 }
 
-size_t GetNvFp4VerifyRowBytes(int m, int k) {
-  return static_cast<size_t>(k / kVerifyChunk) * VerifyActBytes(8 * VerifyRowTiles(m));
-}
+size_t GetNvFp4VerifyRowBytes(int m, int k) { return VerifyCodeBytes(m, k) + sizeof(float) * m; }
 
 Status LaunchNvFp4VerifyProduct(const NvFp4PromptParams& p, cudaStream_t stream) {
   int device = 0;

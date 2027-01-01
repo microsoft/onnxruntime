@@ -119,9 +119,10 @@ size_t GetNvFp4PromptRowBytes(int m, int k, int terms);
 size_t GetNvFp4PromptScaleBytes(int n, int k);
 Status LaunchNvFp4PromptProduct(const NvFp4PromptParams& params, cudaStream_t stream);
 
-// The same product for 17..64 rows with three NVFP4 terms per activation, which is as exact as BF16 (`terms`, `scales` and
-// the terms of the prompts do not matter). The weights, their scales and `input_scale` must be constant: the kernels read
-// them before the kernel in front has finished. Needs K % 256 == 0; `rows` holds GetNvFp4VerifyRowBytes().
+// The same product for 17..64 rows with three NVFP4 terms per activation, which is as exact as BF16 (`input_scale`, `terms`,
+// `scales` and the terms of the prompts do not matter: the unit of a row's block scales comes from its largest magnitude).
+// The weights and their scales must be constant: the kernels read them before the kernel in front has finished. Needs
+// K % 256 == 0 and at least 14 MB of weights; `rows` holds GetNvFp4VerifyRowBytes().
 bool IsNvFp4VerifyProductSupported(int m, int n, int k, const void* a, const void* b, const void* weight_scale);
 size_t GetNvFp4VerifyRowBytes(int m, int k);
 Status LaunchNvFp4VerifyProduct(const NvFp4PromptParams& params, cudaStream_t stream);

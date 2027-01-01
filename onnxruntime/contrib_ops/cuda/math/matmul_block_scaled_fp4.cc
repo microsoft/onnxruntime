@@ -213,7 +213,6 @@ Status MatMulBlockQuantizedFp4Weight::ComputeImpl(OpKernelContext* context) cons
       verify.b = b->DataRaw();
       verify.weight_scale = weight_scale->DataRaw();
       verify.weight_scale_2 = weight_scale_2->Data<float>();
-      verify.input_scale = input_scale->Data<float>();
       verify.y = Y->MutableDataRaw();
       verify.rows = rows.get();
       verify.m = m_i;
@@ -255,7 +254,10 @@ Status MatMulBlockQuantizedFp4Weight::ComputeImpl(OpKernelContext* context) cons
   }
 
 #if defined(ORT_ENABLE_BLOCKQUANT_SM120)
+  // TMA copies B, and the scales are repacked four bytes at a time.
+  const auto aligned = [](const void* ptr, uintptr_t bytes) { return reinterpret_cast<uintptr_t>(ptr) % bytes == 0; };
   if (!weight_prepacked_ && w4a4_prefill_ && input_scale != nullptr && bias == nullptr && m_i >= kW4A4MinRows &&
+      aligned(b->DataRaw(), 16) && aligned(weight_scale->DataRaw(), 4) &&
       IsNvFp4PromptProductSupported(n_i, k_i, a->DataRaw(), Y->DataRaw())) {
     cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
     CUDA_RETURN_IF_ERROR(cudaStreamIsCapturing(Stream(context), &capture));
