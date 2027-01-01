@@ -172,7 +172,7 @@ struct PrepackedCodes {
 
   static __device__ __forceinline__ Scale DecodeScale(uint32_t byte) {
     // The NaN 0x7F would be 480 below.
-    const uint32_t s = (byte & 0x7Fu) == 0x7Fu ? 0x7FC07FC0u : byte * 0x00100010u;          // times 2^-120
+    const uint32_t s = (byte & 0x7Fu) == 0x7Fu ? 0x7FC07FC0u : byte * 0x00100010u;           // times 2^-120
     return Ops<T>::Fma(Ops<T>::Fma(s, 0x7B807B80u, 0x80008000u), 0x7A807A80u, 0x80008000u);  // 2^120 and 2^118
   }
 
