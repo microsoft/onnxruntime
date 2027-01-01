@@ -9,6 +9,13 @@
 
 namespace onnxruntime {
 
+namespace {
+template <typename T>
+bool IsNegative(const Initializer& initializer) {
+  return *initializer.data<T>() < T{0};
+}
+}  // namespace
+
 Status FuseReluClip::Apply(Graph& graph, Node& node, RewriteRuleEffect& rule_effect, const logging::Logger&) const {
   const auto& next_node = *node.OutputNodesBegin();
 
@@ -79,8 +86,24 @@ Status FuseReluClip::Apply(Graph& graph, Node& node, RewriteRuleEffect& rule_eff
             replace_min = true;
           }
           break;
+        case ONNX_NAMESPACE::TensorProto_DataType_DOUBLE:
+          replace_min = IsNegative<double>(i);
+          break;
+        case ONNX_NAMESPACE::TensorProto_DataType_INT8:
+          replace_min = IsNegative<int8_t>(i);
+          break;
+        case ONNX_NAMESPACE::TensorProto_DataType_INT16:
+          replace_min = IsNegative<int16_t>(i);
+          break;
+        case ONNX_NAMESPACE::TensorProto_DataType_INT32:
+          replace_min = IsNegative<int32_t>(i);
+          break;
+        case ONNX_NAMESPACE::TensorProto_DataType_INT64:
+          replace_min = IsNegative<int64_t>(i);
+          break;
         default:
-          ORT_THROW("Unexpected data type for Clip 'min' input of ", initializer->data_type());
+          // Not a type Relu supports. Leave the nodes as they are.
+          return Status::OK();
       }
     }
 
