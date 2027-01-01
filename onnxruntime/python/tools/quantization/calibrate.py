@@ -1091,7 +1091,7 @@ class HistogramCollector(CalibrationDataCollector):
                 thresholds_dict[tensor] = (min_value, thresholds_dict[tensor][1])
             if thresholds_dict[tensor][1] > max_value:
                 thresholds_dict[tensor] = (thresholds_dict[tensor][0], max_value)
-            thresholds_dict[tensor] = (*thresholds_dict[tensor], *hist[:2])
+            thresholds_dict[tensor] = (*thresholds_dict[tensor], hist, hist_edges)
             # Plot histogram for debug only
             if os.environ.get("QUANTIZATION_DEBUG", "0") in (1, "1"):
                 apply_plot(hist, hist_edges)
