@@ -256,7 +256,7 @@ void ExpectW8A8Output(const std::vector<T>& a, const std::vector<uint8_t>& b, co
     EXPECT_TRUE(printed("kernel=w8a8_int8_tc")) << receipts;
     // A build without code for the device runs cuBLAS in both cases.
     const bool no_fused_kernel = printed("no fused kernel in this build");
-#if defined(HAS_SM120_OR_LATER)
+#if defined(ORT_TEST_HAS_SM120_FUSED_W8A8)
     EXPECT_FALSE(no_fused_kernel && GetCudaArchitecture() == 1200) << receipts;
 #endif
     EXPECT_EQ(printed("kernel=w8a8_int8_tc fused"), fused && !no_fused_kernel) << receipts;
@@ -783,8 +783,19 @@ std::string SelectedFpAIntBKernel(const std::string& debug_output) {
   return debug_output.substr(begin, end - begin);
 }
 
-// Copies the tactic cache file of nodes without an activation as one of nodes with activation="swiglu".
-void CopyTacticsForSwiGlu(const std::filesystem::path& from, const std::filesystem::path& to) {
+// Whether the SM 12.0 TMA GEMV takes up to 32 rows of an INT4 [n, k] node with short scales (tma_gemv::IsSupported).
+bool ExpectTmaGemv([[maybe_unused]] int64_t n, [[maybe_unused]] int64_t k, [[maybe_unused]] bool short_scales) {
+#if defined(ORT_TEST_HAS_SM120_TMA_GEMV)
+  return short_scales && GetCudaArchitecture() == 1200 && k % 256 == 0 && n % 64 == 0 && n * k / 16 * 9 >= 14'000'000;
+#else
+  return false;
+#endif
+}
+
+// Copies a tactic cache file with its swiglu column set to `swiglu`: "1" hands the tactics of a node without an
+// activation to one with activation="swiglu", "0" the other way round.
+void CopyTacticsForSwiGlu(const std::filesystem::path& from, const std::filesystem::path& to,
+                          const char* swiglu = "1") {
   std::ifstream input(from);
   ORT_ENFORCE(input.is_open(), "No tactic cache file ", from.string());
   std::ofstream output(to);
@@ -800,7 +811,7 @@ void CopyTacticsForSwiGlu(const std::filesystem::path& from, const std::filesyst
     if (columns.empty()) {
       columns = fields;
     } else {
-      fields.at(std::find(columns.begin(), columns.end(), "swiglu") - columns.begin()) = "1";
+      fields.at(std::find(columns.begin(), columns.end(), "swiglu") - columns.begin()) = swiglu;
     }
     for (size_t i = 0; i < fields.size(); ++i) output << (i == 0 ? "" : "\t") << fields[i];
     output << "\n";
@@ -814,12 +825,19 @@ void CopyTacticsForSwiGlu(const std::filesystem::path& from, const std::filesyst
 // thread blocks, the second one partly filled. `paired_k` is ep.cuda.fpa_intb_gemv_paired_k of the SwiGLU node, which
 // must never select the paired-K GEMV.
 //
-// The profiler times the two nodes separately and may pick kernels that round a projection differently. So the SwiGLU
-// node first runs the unfused node's tactic, handed over in a tactic cache file, for a strict comparison, then its own.
+// The profiler times the two nodes separately and may pick kernels that round a projection differently: the scalar
+// GEMV accumulates in T, so its sums drift from the FP32 ones with K. So the SwiGLU node first runs the unfused node's
+// tactic, handed over in a tactic cache file, for a strict comparison. Then it runs its own tactic, which is handed
+// back to an unfused node whose output is the strict reference of that run. The unfused projections are checked against
+// a host sum of the same inputs.
+//
+// On SM 12.0, builds with the TMA GEMV must run up to 32 rows of weights large enough for it in that kernel, whatever
+// the tactic.
 template <typename T>
 void ExpectInt4SwiGluMatchesUnfusedProjection(const char* paired_k, std::initializer_list<int64_t> row_counts,
-                                              int64_t kSwiGluK = 1024, bool short_scales = false) {
-  constexpr int64_t kSwiGluN = 4224, kBlock = 32;
+                                              int64_t kSwiGluK = 1024, bool short_scales = false,
+                                              int64_t kSwiGluN = 4224) {
+  constexpr int64_t kBlock = 32;
   const int64_t kBlocks = kSwiGluK / kBlock;
   std::mt19937 rng(20261219u);
   std::vector<uint8_t> b(static_cast<size_t>(kSwiGluN * kBlocks * kBlock / 2));
@@ -867,10 +885,13 @@ void ExpectInt4SwiGluMatchesUnfusedProjection(const char* paired_k, std::initial
     set_option(kOrtSessionOptionsCudaFpAIntBProfileM, std::to_string(m));
     set_option(kOrtSessionOptionsCudaFpAIntBGemvPairedK, swiglu ? paired_k : "0");
     set_option(kOrtSessionOptionsCudaFpAIntBShortGemm, "0");  // an SM 12.x kernel without a fused epilogue
+    set_option(kOrtSessionOptionsCudaDisableFpAIntBGemvTc, "0");
     if (!tactics.empty()) {
       set_option("ep.cuda.gemm_tactic_cache_prefix", PathToUTF8String(tactics.native()));
     }
-    ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{{"ORT_FPA_INTB_DEBUG", "1"}}};
+    // The TMA GEMV needs programmatic launches.
+    ScopedEnvironmentVariables scoped_env_vars{
+        EnvVarMap{{"ORT_FPA_INTB_DEBUG", "1"}, {"ORT_MATMUL_NBITS_PDL", "1"}}};
     testing::internal::CaptureStdout();
     tester.Run(so, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
     result.kernel = SelectedFpAIntBKernel(testing::internal::GetCapturedStdout());
@@ -891,11 +912,21 @@ void ExpectInt4SwiGluMatchesUnfusedProjection(const char* paired_k, std::initial
     CopyTacticsForSwiGlu(with_suffix("_projection.matmulnbits_fpa_intb.tsv"),
                          with_suffix("_swiglu.matmulnbits_fpa_intb.tsv"));
     const Result fused = run(m, a, /*swiglu=*/true, with_suffix("_swiglu"));
-    const Result own_tactic = run(m, a, /*swiglu=*/true, {});
+    const Result own_tactic = run(m, a, /*swiglu=*/true, with_suffix("_own_swiglu"));
+    CopyTacticsForSwiGlu(with_suffix("_own_swiglu.matmulnbits_fpa_intb.tsv"),
+                         with_suffix("_own_projection.matmulnbits_fpa_intb.tsv"), "0");
+    const Result own_projected = run(m, a, /*swiglu=*/false, with_suffix("_own_projection"));
     ASSERT_NE(projected.kernel, "");
     ASSERT_EQ(fused.kernel, projected.kernel);
+    ASSERT_EQ(own_projected.kernel, own_tactic.kernel);
     EXPECT_EQ(own_tactic.kernel.find("cuda kernel variant: 1"), std::string::npos) << own_tactic.kernel;
+    if (m <= 32 && ExpectTmaGemv(kSwiGluN, kSwiGluK, short_scales)) {
+      for (const Result* result : {&projected, &fused, &own_tactic, &own_projected}) {
+        EXPECT_EQ(result->kernel, " kernel=tma GEMV");
+      }
+    }
     ASSERT_EQ(projected.y.size(), static_cast<size_t>(m * kSwiGluN));
+    ASSERT_EQ(own_projected.y.size(), projected.y.size());
     ASSERT_EQ(fused.y.size(), static_cast<size_t>(m * kSwiGluN / 2));
     ASSERT_EQ(own_tactic.y.size(), fused.y.size());
     for (int64_t row = 0; row < m; ++row) {
@@ -910,27 +941,30 @@ void ExpectInt4SwiGluMatchesUnfusedProjection(const char* paired_k, std::initial
           want += term;
           magnitude += std::abs(term);
         }
-        ASSERT_NEAR(projected.y[static_cast<size_t>(row * kSwiGluN + col)].ToFloat(), want, 2e-3f * magnitude)
-            << "row " << row << " column " << col;
+        const size_t index = static_cast<size_t>(row * kSwiGluN + col);
+        ASSERT_NEAR(projected.y[index].ToFloat(), want, 2e-3f * magnitude)
+            << "row " << row << " column " << col << projected.kernel;
+        ASSERT_NEAR(own_projected.y[index].ToFloat(), want, 2e-3f * magnitude)
+            << "row " << row << " column " << col << own_projected.kernel;
       }
     }
-    for (int64_t row = 0; row < m; ++row) {
-      for (int64_t j = 0; j < kSwiGluN / 8; ++j) {
-        for (int64_t i = 0; i < 4; ++i) {
-          const float gate = projected.y[static_cast<size_t>(row * kSwiGluN + 8 * j + i)].ToFloat();
-          const float up = projected.y[static_cast<size_t>(row * kSwiGluN + 8 * j + 4 + i)].ToFloat();
-          const float expected = T(gate / (1.0f + std::exp(-gate)) * up).ToFloat();
-          const size_t index = static_cast<size_t>(row * kSwiGluN / 2 + 4 * j + i);
-          // The kernels evaluate the same expression; allow one BF16 rounding step for host / device expf.
-          ASSERT_NEAR(fused.y[index].ToFloat(), expected, 1e-6f + 8e-3f * std::abs(expected))
-              << "row " << row << " output column " << 4 * j + i;
-          // The scalar GEMV accumulates in T, and tactics with a split K round their partial sums to T. Any two tactics
-          // stayed within 0.6 of this limit on random data.
-          ASSERT_NEAR(own_tactic.y[index].ToFloat(), expected, 0.4f + 0.08f * std::abs(expected))
-              << "row " << row << " output column " << 4 * j + i << own_tactic.kernel;
+    // The kernels evaluate the same expression; allow one T rounding step for host / device expf.
+    const auto expect_swiglu_of = [&](const Result& projection, const Result& swiglu) {
+      for (int64_t row = 0; row < m; ++row) {
+        for (int64_t j = 0; j < kSwiGluN / 8; ++j) {
+          for (int64_t i = 0; i < 4; ++i) {
+            const float gate = projection.y[static_cast<size_t>(row * kSwiGluN + 8 * j + i)].ToFloat();
+            const float up = projection.y[static_cast<size_t>(row * kSwiGluN + 8 * j + 4 + i)].ToFloat();
+            const float expected = T(gate / (1.0f + std::exp(-gate)) * up).ToFloat();
+            const size_t index = static_cast<size_t>(row * kSwiGluN / 2 + 4 * j + i);
+            ASSERT_NEAR(swiglu.y[index].ToFloat(), expected, 1e-6f + 8e-3f * std::abs(expected))
+                << "row " << row << " output column " << 4 * j + i << swiglu.kernel;
+          }
         }
       }
-    }
+    };
+    expect_swiglu_of(projected, fused);
+    expect_swiglu_of(own_projected, own_tactic);
   }
 }
 
@@ -951,6 +985,120 @@ TEST(MatMulNBitsFpAIntBLayoutTest, Fp16Int4SwiGluActivationIgnoresForcedPairedK)
     GTEST_SKIP() << "MatMulNBits activation requires CUDA SM80+.";
   }
   ExpectInt4SwiGluMatchesUnfusedProjection<MLFloat16>("force", {5, 8, 64});
+}
+
+// The TMA GEMV of SM 12.0 with and without SwiGLU, for 8, 16 and 32 rows of tiles: N = 12224 has 96 column tiles, the
+// last one half full, with one block per tile on parts with fewer than 192 SMs; N = 1216 has 10, the last one half
+// full, with the K range split between two blocks on parts with 20 SMs or more.
+TEST(MatMulNBitsFpAIntBLayoutTest, Int4TmaGemvPartialTilesMatchUnfusedProjection) {
+  if (!ExpectTmaGemv(12224, 2048, /*short_scales=*/true)) {
+    GTEST_SKIP() << "Requires an SM 12.0 device and a build with its TMA GEMV.";
+  }
+  for (const auto& [n, k] : {std::pair<int64_t, int64_t>{12224, 2048}, std::pair<int64_t, int64_t>{1216, 20480}}) {
+    SCOPED_TRACE(MakeString("N=", n));
+    ExpectInt4SwiGluMatchesUnfusedProjection<BFloat16>("0", {1, 9, 32}, k, /*short_scales=*/true, n);
+    ExpectInt4SwiGluMatchesUnfusedProjection<MLFloat16>("0", {1, 9, 32}, k, /*short_scales=*/true, n);
+  }
+}
+
+namespace {
+
+// Runs A[m, kK] through an INT4 node on the W8A8 route (option "2") and returns its output and kernel receipt.
+template <typename T>
+std::pair<std::vector<T>, std::string> RunW8A8Int4(int64_t m, const std::vector<T>& a, const std::vector<uint8_t>& b,
+                                                   const std::vector<T>& scales, bool swiglu) {
+  constexpr int64_t kBlock = 32;
+  const int64_t n_out = swiglu ? kN / 2 : kN;
+  OpTester test("MatMulNBits", 1, kMSDomain);
+  test.AddAttribute<int64_t>("K", kK);
+  test.AddAttribute<int64_t>("N", kN);
+  test.AddAttribute<int64_t>("bits", 4);
+  test.AddAttribute<int64_t>("block_size", kBlock);
+  if (swiglu) {
+    test.AddAttribute<std::string>("activation", "swiglu");
+  }
+  test.AddInput<T>("A", {m, kK}, a);
+  test.AddInput<uint8_t>("B", {kN, kK / kBlock, kBlock / 2}, b, /*is_initializer=*/true);
+  test.AddInput<T>("scales", {kN, kK / kBlock}, scales, /*is_initializer=*/true);
+  test.AddOutput<T>("Y", {m, n_out}, std::vector<T>(static_cast<size_t>(m * n_out)));
+  std::vector<T> y;
+  test.SetCustomOutputVerifier([&](const std::vector<OrtValue>& fetches, const std::string&) {
+    const auto& out = fetches[0].Get<Tensor>();
+    ASSERT_EQ(out.Shape(), TensorShape({m, n_out}));
+    y.assign(out.Data<T>(), out.Data<T>() + m * n_out);
+  });
+  SessionOptions so;
+  ORT_THROW_IF_ERROR(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  ORT_THROW_IF_ERROR(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBGemm, "1"));
+  ORT_THROW_IF_ERROR(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaMatMulNBitsW8A8Prefill, "2"));
+  // Ordinary GEMM launches are capped at 256 rows, fewer than one staged SwiGLU chunk.
+  ScopedEnvironmentVariables env{EnvVarMap{{"ORT_FPA_INTB_W8A8_MIN_M", "512"},
+                                           {"ORT_FPA_INTB_W8A8_FUSED", "1"},
+                                           {"ORT_FPA_INTB_DEBUG", "1"},
+                                           {"ORT_MATMULNBITS_M_CHUNK_SIZE", "256"},
+                                           {"ORT_MATMULNBITS_FORCE_CHUNKED", "1"}}};
+  std::vector<std::unique_ptr<IExecutionProvider>> eps;
+  eps.push_back(DefaultCudaExecutionProvider());
+  testing::internal::CaptureStdout();
+  test.Run(so, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+  return {std::move(y), SelectedFpAIntBKernel(testing::internal::GetCapturedStdout())};
+}
+
+// The fused W8A8 kernel of SM 12.x stages at most 1024 rows of an activation="swiglu" product at a time: 1025 and 2049
+// rows end with a one-row launch. The SwiGLU output must equal the SwiGLU of an unfused node's W8A8 projection.
+template <typename T>
+void ExpectW8A8Int4SwiGluMatchesUnfusedProjection() {
+  constexpr int64_t kBlock = 32;
+  std::mt19937 rng(20261231u);
+  std::vector<uint8_t> b(static_cast<size_t>(kN * kK / 2));
+  for (auto& byte : b) byte = static_cast<uint8_t>(rng() & 0xFFu);
+  std::vector<T> scales(static_cast<size_t>(kN * kK / kBlock));
+  for (auto& sc : scales) sc = T(((rng() & 1u) ? 1.0f : -1.0f) * static_cast<float>(1 + rng() % 15) / 256.0f);
+  for (const int64_t m : {1024, 1025, 2049}) {
+    SCOPED_TRACE(MakeString("M=", m));
+    std::vector<T> a(static_cast<size_t>(m * kK));
+    for (auto& v : a) v = T(static_cast<float>(static_cast<int>(rng() % 33) - 16) * 0.125f);
+    const auto [projection, projection_kernel] = RunW8A8Int4(m, a, b, scales, /*swiglu=*/false);
+    // 4-bit weights have no W8A8 route without the fused kernel, which needs native SM 12.0 code.
+    if (projection_kernel != " kernel=w8a8_int8_tc fused") {
+#if defined(ORT_TEST_HAS_SM120_FUSED_W8A8)
+      ASSERT_NE(GetCudaArchitecture(), 1200) << projection_kernel;
+#endif
+      GTEST_SKIP() << "No fused W8A8 kernel for this device: " << projection_kernel;
+    }
+    const auto [swiglu, swiglu_kernel] = RunW8A8Int4(m, a, b, scales, /*swiglu=*/true);
+    ASSERT_EQ(swiglu_kernel, " kernel=w8a8_int8_tc fused");
+    ASSERT_EQ(projection.size(), static_cast<size_t>(m * kN));
+    ASSERT_EQ(swiglu.size(), static_cast<size_t>(m * kN / 2));
+    for (int64_t row = 0; row < m; ++row) {
+      for (int64_t j = 0; j < kN / 8; ++j) {
+        for (int64_t i = 0; i < 4; ++i) {
+          const float gate = projection[static_cast<size_t>(row * kN + 8 * j + i)].ToFloat();
+          const float up = projection[static_cast<size_t>(row * kN + 8 * j + 4 + i)].ToFloat();
+          const float expected = T(gate / (1.0f + std::exp(-gate)) * up).ToFloat();
+          const size_t index = static_cast<size_t>(row * kN / 2 + 4 * j + i);
+          ASSERT_NEAR(swiglu[index].ToFloat(), expected, 1e-6f + 8e-3f * std::abs(expected))
+              << "row " << row << " output column " << 4 * j + i;
+        }
+      }
+    }
+  }
+}
+
+}  // namespace
+
+TEST(MatMulNBitsFpAIntBLayoutTest, W8A8Int4SwiGluMatchesUnfusedProjection) {
+  if (GetCudaArchitecture() / 100 != 12) {
+    GTEST_SKIP() << "The fused W8A8 kernel with the SwiGLU consumer requires SM 12.x.";
+  }
+  {
+    SCOPED_TRACE("fp16");
+    ExpectW8A8Int4SwiGluMatchesUnfusedProjection<MLFloat16>();
+  }
+  {
+    SCOPED_TRACE("bf16");
+    ExpectW8A8Int4SwiGluMatchesUnfusedProjection<BFloat16>();
+  }
 }
 
 namespace {

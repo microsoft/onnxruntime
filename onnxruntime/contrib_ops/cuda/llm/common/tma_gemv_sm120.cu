@@ -9,6 +9,7 @@
 // block order. A row's result does not depend on the other rows or their number.
 
 #include "contrib_ops/cuda/llm/common/tma_gemv.h"
+#include "contrib_ops/cuda/math/swiglu_activation.cuh"
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -18,10 +19,8 @@
 #include <algorithm>
 #include <type_traits>
 
-#include "core/common/common.h"
 #include "core/providers/cuda/cu_inc/pdl.cuh"
 #include "core/providers/cuda/cu_inc/programmatic_launch.cuh"
-#include "core/providers/cuda/cuda_common.h"
 #include "core/providers/cuda/cuda_per_device_flag.h"
 
 namespace onnxruntime::llm::kernels::tma_gemv {
@@ -216,9 +215,11 @@ __global__ void __launch_bounds__(kWarps * 32, 2) __cluster_dims__(Splits)
     uint4 w0[2], w1[2];
     uint32_t s0 = 0, s1 = 0;
     if constexpr (F == WeightFormat::kNvfp4) {
+      // A 128B TMA swizzle repeats every 1024 bytes; the stage base need not be 1024B aligned.
+      const int swizzle = (g + static_cast<int>(SharedAddress(w) >> 7)) & 7;
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
-        const int piece = (2 * t + j) ^ g;  // the 128-byte swizzle of the copy; g = row % 8
+        const int piece = (2 * t + j) ^ swizzle;
         w0[j] = *reinterpret_cast<const uint4*>(w + r0 * 128 + 16 * piece);
         w1[j] = *reinterpret_cast<const uint4*>(w + (r0 + 8) * 128 + 16 * piece);
       }
@@ -324,8 +325,10 @@ __global__ void __launch_bounds__(kWarps * 32, 2) __cluster_dims__(Splits)
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
               const float gate = Ops<T>::Round(v[i]);
-              if (row + (i & 1) < p.m && column + 8 * (i >> 1) < p.n)
-                out[static_cast<int64_t>(row + (i & 1)) * (p.n / 2) + col + 4 * (i >> 1)] = Ops<T>::Out(gate / (1.f + expf(-gate)) * up[i]);
+              if (row + (i & 1) < p.m && column + 8 * (i >> 1) < p.n) {
+                const float activated = onnxruntime::contrib::cuda::SwiGluActivation<T>(gate, up[i], 0.f, 1.f, 0.f);
+                out[static_cast<int64_t>(row + (i & 1)) * (p.n / 2) + col + 4 * (i >> 1)] = Ops<T>::Out(activated);
+              }
             }
           }
         } else {

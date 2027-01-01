@@ -152,6 +152,20 @@ constexpr int kW8A8DefaultMinM = 512;
 // Rows of an activation="swiglu" product that are staged at a time, so that the [rows, N] product stays in the L2 cache.
 constexpr int kW8A8SwiGluRows = 1024;
 constexpr int64_t kW8A8MaxCBytes = 128 * 1024 * 1024;
+constexpr int64_t kW8A8CublasMaxWeightElements = 128LL * 1024 * 1024;
+constexpr int64_t kW8A8FusedMaxWeightElements = 512LL * 1024 * 1024;
+
+inline bool IsW8A8WeightSizeSupported(int64_t n, int64_t k, int64_t max_weight_elements) {
+  return n > 0 && k > 0 && n <= max_weight_elements / k;
+}
+
+inline bool CanUseW8A8Cublas(int64_t n, int64_t k, int64_t nbits, bool swiglu) {
+  return nbits == 8 && !swiglu && IsW8A8WeightSizeSupported(n, k, kW8A8CublasMaxWeightElements);
+}
+
+inline int64_t MatMulNBitsW8A8SwiGluStagingRows(int64_t m) {
+  return std::min<int64_t>(m, kW8A8SwiGluRows);
+}
 
 inline bool IsValidW8A8PrefillOption(const std::string& option) {
   return option.empty() || option == "0" || option == "1" || option == "2";
@@ -176,11 +190,11 @@ inline int ComputeMatMulNBitsW8A8MinM(int min_m_env, int device_sm, int packing_
   constexpr int64_t kMaxK = std::numeric_limits<int32_t>::max() / (127 * 127);
   const bool accuracy_ok =
       accuracy_level == 4 || (accuracy_level == 0 && (w8a8_prefill == "1" || w8a8_prefill == "2"));
-  const bool bits_ok = nbits == 8 || (nbits == 4 && fused && w8a8_prefill == "2");
-  // The cuBLAS W8A8 route has no SwiGLU epilogue; the fused SM 12.x kernel stages kW8A8SwiGluRows rows at a time.
-  const bool supported = bits_ok && accuracy_ok && k <= kMaxK && !has_zero_points && !has_bias &&
-                         (fused || !swiglu) && packing_sm == 80 && n % 16 == 0 && k % 64 == 0 &&
-                         n * k <= (fused ? 512LL : 128LL) * 1024 * 1024;
+  const bool weights_ok = fused ? (nbits == 8 || (nbits == 4 && w8a8_prefill == "2")) &&
+                                      IsW8A8WeightSizeSupported(n, k, kW8A8FusedMaxWeightElements)
+                                : CanUseW8A8Cublas(n, k, nbits, swiglu);
+  const bool supported = weights_ok && accuracy_ok && k <= kMaxK && !has_zero_points && !has_bias &&
+                         packing_sm == 80 && n % 16 == 0 && k % 64 == 0;
   return supported ? min_m : 0;
 }
 
@@ -211,21 +225,23 @@ enum class W8A8Kernel {
 
 // The W8A8 kernel for one call, by the alignment of its tensors. fused is the result of UseFusedW8A8 for the node. The
 // cuBLAS route reads A in 16-byte and writes Y in 8-byte vectors, while the fused kernel uses 32-byte vectors for both.
-inline W8A8Kernel SelectW8A8Kernel(bool fused, int64_t nbits, const void* a, const void* y) {
+inline W8A8Kernel SelectW8A8Kernel(bool fused, int64_t nbits, int64_t n, int64_t k, bool swiglu,
+                                   const void* a, const void* y) {
   const auto aligned = [](const void* p, size_t alignment) { return reinterpret_cast<uintptr_t>(p) % alignment == 0; };
   constexpr size_t kFusedAlignment = onnxruntime::llm::kernels::w8a8_prefill::kAlignment;
   if (fused && aligned(a, kFusedAlignment) && aligned(y, kFusedAlignment)) {
     return W8A8Kernel::kFused;
   }
-  return nbits == 8 && aligned(a, 16) && aligned(y, 8) ? W8A8Kernel::kCublas : W8A8Kernel::kNone;
+  return CanUseW8A8Cublas(n, k, nbits, swiglu) && aligned(a, 16) && aligned(y, 8) ? W8A8Kernel::kCublas
+                                                                                  : W8A8Kernel::kNone;
 }
 
 // Scratch that covers every kernel SelectW8A8Kernel can return for a node, for both workspace estimates: they do not
 // know the alignment of the tensors.
-inline size_t MatMulNBitsW8A8ScratchBytes(int64_t m, int64_t n, int64_t k, int64_t nbits, bool fused,
+inline size_t MatMulNBitsW8A8ScratchBytes(int64_t m, int64_t n, int64_t k, int64_t nbits, bool fused, bool swiglu,
                                           const cudaDeviceProp& device_prop) {
   return std::max(fused ? MatMulNBitsW8A8FusedScratchBytes(m, n, k, device_prop) : 0,
-                  nbits == 8 ? MatMulNBitsW8A8CublasScratchBytes(m, n, k) : 0);
+                  CanUseW8A8Cublas(n, k, nbits, swiglu) ? MatMulNBitsW8A8CublasScratchBytes(m, n, k) : 0);
 }
 
 // Opt-in FP8 prefill for INT4 nodes on SM 9.0 (kOrtSessionOptionsCudaMatMulNBitsFp8Prefill, else this env var): the

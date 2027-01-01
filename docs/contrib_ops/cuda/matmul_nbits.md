@@ -1235,8 +1235,8 @@ columns with a maximum below `2^-64` are multiplied by `2^64` before
 `K % 64 == 0`, `M >= 512` (`ORT_FPA_INTB_W8A8_MIN_M`; the default is off on SM 12.1
 and other devices). INT8 activations have to be allowed: `accuracy_level = 4`, or
 `accuracy_level = 0` with `ep.cuda.matmul_nbits_w8a8_prefill = 1`. INT4 weights take
-the route on SM 12.x with the value `2` only, and not with `activation = "swiglu"`
-(§6.8). Deterministic compute and CUDA graph capture keep CUTLASS. The alignment of
+the route on SM 12.x with the value `2` only. `activation = "swiglu"` also requires
+the fused kernel (§6.8). Deterministic compute and CUDA graph capture keep CUTLASS. The alignment of
 `A` and `Y` decides per call: the fused kernel needs 32 bytes for both, the cuBLAS
 route 16 bytes for `A` and 8 for `Y`. INT8 weights take the first of the two that
 fits and INT4 weights the fused kernel only; other tensors keep CUTLASS.
@@ -1258,12 +1258,13 @@ more bytes per output value through memory. The results are the same bits:
 - Fused `activation = "swiglu"` is supported by the SM 12.x fused W8A8 kernel: it
   stages at most `kW8A8SwiGluRows` (1024) output rows at a time and runs
   `LaunchSwiGLUBlock4` before the next launch overwrites the staging buffer. The
-  fused kernel also raises the weight-size cap from 128M to 512M elements.
+  fused kernel accepts up to 512M weight elements. The cuBLAS route retains its
+  128M-element cap, including when alignment prevents using the fused kernel.
 
 ### 6.11 SM 12.0 TMA decode GEMV (`tma_gemv_sm120.cu`)
 
 For large 4-bit weights (at least 14 MB of codes + scales, `K % 256 == 0`,
-`N % 64 == 0`) and `1 <= M <= 32` rows on SM 12.0, `MatMulNBits` (symmetric INT4,
+`N % 64 == 0`) and `1 <= M <= 32` rows on SM 12.0, `MatMulNBits` (constant symmetric INT4,
 `block_size = 32`, SM80 layout, `short_scales` where `-24 * scale` is exact, no bias,
 PDL and tensor-core GEMV enabled) dispatches to the shared TMA decode kernel in
 [tma_gemv_sm120.cu](../../../onnxruntime/contrib_ops/cuda/llm/common/tma_gemv_sm120.cu)
