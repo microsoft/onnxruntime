@@ -304,7 +304,10 @@ inline Plan SelectPlan(const Descriptor& desc, size_t smem_per_block_optin) {
         const size_t prep = SplitPrepareSmemBytes(bt, desc.head_size_qk, desc.head_size_v);
         const int narrow = 32;
         const size_t scan_narrow = SplitScanSmemBytes(bt, desc.head_size_qk, narrow);
-        const int dvb = (2 * scan_narrow <= smem_per_block_optin ||
+        // An explicit request also runs where only the narrow block fits, such as on SM 8.6 (99 KB).
+        const bool forced_narrow = desc.preferred_engine == Engine::kChunkedSplit &&
+                                   SplitScanSmemBytes(bt, desc.head_size_qk, 64) > smem_per_block_optin;
+        const int dvb = (2 * scan_narrow <= smem_per_block_optin || forced_narrow ||
                          (bt == 32 && is_sm120_discrete && batch * desc.num_heads_v * 2 <= 96))
                             ? narrow
                             : 64;

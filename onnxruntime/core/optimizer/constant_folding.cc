@@ -3,6 +3,7 @@
 
 #include <cassert>
 #include <limits>
+#include <optional>
 #include <string>
 
 #include "core/optimizer/constant_folding.h"
@@ -106,19 +107,13 @@ static bool ConstantFoldShapeNode(Graph& graph, Node& node) {
   return is_concrete_shape;  // convert to constant if this is true
 }
 
-// This function inlines the appropriate subgraph. It does not literally fold it.
-static Status ConstantFoldIfNode(Graph& graph, Node& if_node, const logging::Logger& logger, bool& folded) {
-  folded = false;
-  // First, find out which subgraph to inline
-  // We need to fetch the constant argument.
+static Status GetConstantIfCondition(const Graph& graph, const Node& if_node, std::optional<bool>& condition_value) {
   assert(if_node.InputDefs().size() == 1);
   const auto* condition_def = if_node.InputDefs()[0];
 
-  // We need to check if the condition is a constant.
-  constexpr bool check_outer_scope_true = true;
-  const ONNX_NAMESPACE::TensorProto* initializer =
-      graph.GetConstantInitializer(condition_def->Name(), check_outer_scope_true);
+  const auto* initializer = graph.GetConstantInitializer(condition_def->Name(), /*check_outer_scope=*/true);
   if (initializer == nullptr) {
+    condition_value.reset();
     return Status::OK();
   }
 
@@ -127,8 +122,11 @@ static Status ConstantFoldIfNode(Graph& graph, Node& if_node, const logging::Log
   ORT_RETURN_IF_NOT(condition.size() == 1, "If node condition initializer: `", condition_def->Name(),
                     "' is expected to have a single boolean element");
 
-  const bool condition_value = *condition.data<bool>();
+  condition_value = *condition.data<bool>();
+  return Status::OK();
+}
 
+static Status ConstantFoldIfNode(Graph& graph, Node& if_node, const logging::Logger& logger, bool condition_value) {
   auto status = graph.InlineIfSubgraph(condition_value, if_node, logger);
 
   if (!status.IsOK()) {
@@ -141,7 +139,6 @@ static Status ConstantFoldIfNode(Graph& graph, Node& if_node, const logging::Log
   graph_utils::RemoveNodeOutputEdges(graph, if_node);
   graph.RemoveNode(if_node.Index());
 
-  folded = true;
   return status;
 }
 
@@ -397,7 +394,28 @@ static int64_t GetConstantFoldingMaxOutputSize(const ConfigOptions& config_optio
 }
 
 Status ConstantFolding::ApplyImpl(Graph& graph, bool& modified, int graph_level, const logging::Logger& logger) const {
-  bool have_updated_nodes = false;
+  return ApplyImplInternal(graph, modified, graph_level, logger, {});
+}
+
+Status ConstantFolding::ApplyImplInternal(Graph& graph,
+                                          bool& modified,
+                                          int graph_level,
+                                          const logging::Logger& logger,
+                                          const InlinedHashSet<const NodeArg*>& dirty_outer_args) const {
+  // Track folded constants, updated shapes and restored shape values to limit downstream
+  // re-inference. Inlining an If requires full re-inference because it introduces nodes
+  // and edges outside the original topological order.
+  bool force_update_all_shapes = false;
+  InlinedHashSet<const NodeArg*> updated_node_args;
+  // Captures have their own NodeArgs. Merge the enclosing graph's latest shape as Resolve
+  // would, so Shape can fold a captured runtime tensor before the next Resolve.
+  for (const NodeArg* outer_arg : dirty_outer_args) {
+    if (NodeArg* local_arg = graph.GetNodeArg(outer_arg->Name()); local_arg != nullptr && local_arg->Exists()) {
+      ORT_RETURN_IF_ERROR(local_arg->UpdateTypeAndShape(*outer_arg, /*strict=*/true, /*override_types=*/false,
+                                                        graph.GetLogger()));
+      updated_node_args.insert(local_arg);
+    }
+  }
   GraphViewer graph_viewer(graph);
   auto& order = graph_viewer.GetNodesInTopologicalOrder();
 
@@ -415,31 +433,95 @@ Status ConstantFolding::ApplyImpl(Graph& graph, bool& modified, int graph_level,
       continue;
     }
 
-    ORT_RETURN_IF_ERROR(Recurse(*node, modified, graph_level, logger));
+    if (node->ContainsSubgraph()) {
+      // A newly folded capture can make shape inference fail in an unreachable branch.
+      // Select the same branch for recursion and inlining before forwarding those changes.
+      std::optional<bool> if_condition;
+      if (node->OpType() == "If") {
+        ORT_RETURN_IF_ERROR(GetConstantIfCondition(graph, *node, if_condition));
+      }
 
-    // Updating a node may allow shape inferencing to infer output shapes of following nodes,
-    // so re-run the shape inferencing. use have_updated_nodes as that only applies to this Graph
-    // (vs. 'modified' which is passed into subgraphs and applies to the main graph and all subgraphs)
-    // Ignore any control flow node containing subgraphs as UpdateShapeInference is not intended to be used on it.
-    if (have_updated_nodes && !node->ContainsSubgraph()) {
-      ORT_RETURN_IF_ERROR(graph.UpdateShapeInference(*node));
+      bool subgraph_modified = false;
+      InlinedHashSet<const NodeArg*> child_dirty_outer_args;
+      for (const NodeArg* implicit_input_def : node->ImplicitInputDefs()) {
+        if (implicit_input_def == nullptr || !implicit_input_def->Exists()) {
+          continue;
+        }
+        // A nested capture with no local NodeArg refers directly to its ancestor's NodeArg.
+        if (force_update_all_shapes || updated_node_args.count(implicit_input_def) != 0 ||
+            dirty_outer_args.count(implicit_input_def) != 0) {
+          child_dirty_outer_args.insert(implicit_input_def);
+        }
+      }
+      const int subgraph_level = graph_level + 1;
+      for (const auto& [name, subgraph] : node->GetAttributeNameToMutableSubgraphMap()) {
+        if (if_condition.has_value() && name != (*if_condition ? "then_branch" : "else_branch")) {
+          continue;
+        }
+        ORT_RETURN_IF_ERROR(
+            ApplyImplInternal(*subgraph, subgraph_modified, subgraph_level, logger, child_dirty_outer_args));
+      }
+      if (if_condition.has_value()) {
+        ORT_RETURN_IF_ERROR(ConstantFoldIfNode(graph, *node, logger, *if_condition));
+        modified = true;
+        force_update_all_shapes = true;
+        continue;
+      }
+      if (subgraph_modified) {
+        modified = true;
+      }
+
+      // UpdateShapeInference does not handle control flow. Propagate changes through
+      // unfolded nodes so their downstream consumers still get re-inferred.
+      if (!force_update_all_shapes) {
+        bool subgraph_node_dirty = subgraph_modified || !child_dirty_outer_args.empty();
+        if (!subgraph_node_dirty && !updated_node_args.empty()) {
+          for (const NodeArg* input_def : node->InputDefs()) {
+            if (input_def != nullptr && input_def->Exists() && updated_node_args.count(input_def) != 0) {
+              subgraph_node_dirty = true;
+              break;
+            }
+          }
+        }
+        if (subgraph_node_dirty) {
+          for (const NodeArg* output_def : node->OutputDefs()) {
+            if (output_def != nullptr && output_def->Exists()) {
+              updated_node_args.insert(output_def);
+            }
+          }
+        }
+      }
+      continue;
+    }
+
+    if (force_update_all_shapes || !updated_node_args.empty()) {
+      bool needs_shape_update = force_update_all_shapes;
+      if (!needs_shape_update) {
+        for (const NodeArg* input_def : node->InputDefs()) {
+          if (input_def != nullptr && input_def->Exists() && updated_node_args.count(input_def) != 0) {
+            needs_shape_update = true;
+            break;
+          }
+        }
+      }
+      // Resolve clears temporary shape values. Shape can regenerate them from unchanged
+      // input metadata (e.g., a concrete slice of a symbolic shape). Propagate any restored
+      // values so they reach consumers of a separately folded input in this pass.
+      if (needs_shape_update || node->OpType() == "Shape") {
+        ORT_RETURN_IF_ERROR(graph.UpdateShapeInference(*node));
+        if (!force_update_all_shapes) {
+          for (const NodeArg* output_def : node->OutputDefs()) {
+            if (output_def != nullptr && output_def->Exists() &&
+                (needs_shape_update || output_def->GetInferredShapeValues().has_value())) {
+              updated_node_args.insert(output_def);
+            }
+          }
+        }
+      }
     }
 
     bool converted_to_constant = false;
-    if (node->OpType().compare("If") == 0) {
-      // This process constant folds the If node only,
-      // but inlines the nodes of the corresponding branch graph.
-      // It does not convert the node to a constant in a common sense.
-      // We call it constant folding because the `If` node constant condition
-      // may enable us to inline the corresponding branch graph.
-      bool folded = false;
-      ORT_RETURN_IF_ERROR(ConstantFoldIfNode(graph, *node, logger, folded));
-      if (folded) {
-        // Node removal is done within ConstantFoldIfNode()
-        modified = true;
-        have_updated_nodes = true;
-      }
-    } else if (node->OpType().compare("Shape") == 0) {
+    if (node->OpType().compare("Shape") == 0) {
       converted_to_constant = ConstantFoldShapeNode(graph, *node);
     } else {
       InitializedTensorSet constant_inputs;
@@ -450,7 +532,7 @@ Status ConstantFolding::ApplyImpl(Graph& graph, bool& modified, int graph_level,
                optimizer_utils::IsOperationDeterministic(n.Domain(), n.OpType()) &&
                // constant folding does not support executing a node that includes subgraphs (control flow operators,
                // such as If/Loop/Scan, fall into this category). individual nodes in the subgraph will be processed
-               // by the Recurse call above
+               // by the subgraph recursion above
                !n.ContainsSubgraph() &&
                (skip_inputs_constant_check ||
                 graph_utils::AllNodeInputsAreConstant(graph, n, constant_inputs, excluded_initializers_));
@@ -699,6 +781,14 @@ Status ConstantFolding::ApplyImpl(Graph& graph, bool& modified, int graph_level,
     }
 
     if (converted_to_constant) {
+      if (!force_update_all_shapes) {
+        for (const NodeArg* output_def : node->OutputDefs()) {
+          if (output_def != nullptr && output_def->Exists()) {
+            updated_node_args.insert(output_def);
+          }
+        }
+      }
+
       // Remove single-output node chain for inputs of the node
       auto p_ip_node = node->InputNodesBegin();
       const auto p_ip_node_end = node->InputNodesEnd();
@@ -714,7 +804,6 @@ Status ConstantFolding::ApplyImpl(Graph& graph, bool& modified, int graph_level,
       graph_utils::RemoveNodeOutputEdges(graph, *node);
       graph.RemoveNode(node->Index());
       modified = true;
-      have_updated_nodes = true;
     }
   }
 

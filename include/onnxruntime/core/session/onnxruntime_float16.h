@@ -192,7 +192,8 @@ struct Float16Impl {
       // IEEE defines that NaN is not equal to anything, including itself.
       return false;
     }
-    return val == rhs.val;
+    // IEEE defines that positive and negative zero are equal.
+    return val == rhs.val || AreZero(*this, rhs);
   }
 
   bool operator!=(const Float16Impl& rhs) const noexcept { return !(*this == rhs); }

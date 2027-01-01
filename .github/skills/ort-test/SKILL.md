@@ -125,12 +125,11 @@ A green result is not always a real pass. Watch for all five modes:
 5. **Arch-portability false-green (verified on only one GPU arch).** A CUDA kernel that
    launches on a large-dynamic-smem arch (e.g. sm90/H100, ~227KB) can **fail to launch** on a
    smaller opt-in cap (sm86/89 ~99KB, sm80 ~163KB) with `CUDA failure 1: invalid argument` —
-   and a path with no fallback (e.g. ORT's MEA) turns that into a hard error, not a silent
-   degrade. So a green run on your local GPU can mask a launch failure on CI's arch. Verify
-   arch-portability, or pick a config whose shared-memory footprint fits **every** target arch
-   (e.g. a small `head_size`). Concrete instance: CUTLASS MEA `head_size=512` FP16 exceeds
-   sm86's smem opt-in cap and dies at launch — live bug #28388 (the
-   `cuda-attention-kernel-patterns` skill §1 has the dispatch detail).
+   and a path with no fallback turns that into a hard error, not a silent degrade. So a green
+   run on your local GPU can mask a launch failure on CI's arch. Verify arch-portability, or
+   pick a config whose shared-memory footprint fits **every** target arch. Compute the footprint
+   (`sizeof(SharedStorage)`) before blaming the cap: a kernel above 48 KiB that is launched
+   without the `cudaFuncSetAttribute` opt-in fails with the same error on every arch (#28388).
 
 ## Verify which path/kernel actually executed
 

@@ -18,6 +18,68 @@
 namespace onnxruntime {
 namespace test {
 
+#if USE_MEMORY_EFFICIENT_ATTENTION
+static void TestMeaDifferentHeadSizeBuckets(int qk_head_size, int v_head_size) {
+  // The kernel accumulates the output over tiles of 128 keys. Each tile has its own logit and value, so that dropping,
+  // repeating or not rescaling the partial result of the first tile changes the output.
+  constexpr int kTileKeys = 128;
+  constexpr int kSeq = 2 * kTileKeys;
+  SCOPED_TRACE(::testing::Message() << "QK=" << qk_head_size << " V=" << v_head_size);
+  std::vector<float> q(kSeq * qk_head_size, 0.0f);
+  std::vector<float> k(kSeq * qk_head_size, 0.0f);
+  std::vector<float> v(kSeq * v_head_size, 0.0f);
+  for (int s = 0; s < kSeq; ++s) {
+    const float tile = static_cast<float>(s / kTileKeys);
+    for (int h = v_head_size; h < qk_head_size; ++h) {
+      q[s * qk_head_size + h] = 1.0f;
+      k[s * qk_head_size + h] = tile;
+    }
+    for (int h = 0; h < v_head_size; ++h) {
+      v[s * v_head_size + h] = 1.0f + 2.0f * tile;
+    }
+  }
+
+  OpTester test("MultiHeadAttention", 1, onnxruntime::kMSDomain);
+  test.AddAttribute<int64_t>("num_heads", 1);
+  test.AddAttribute<float>("scale", 1.0f / (qk_head_size - v_head_size));
+  test.AddInput<MLFloat16>("query", {1, kSeq, qk_head_size}, ToFloat16(q));
+  test.AddInput<MLFloat16>("key", {1, kSeq, qk_head_size}, ToFloat16(k));
+  test.AddInput<MLFloat16>("value", {1, kSeq, v_head_size}, ToFloat16(v));
+  // Half of the keys have logit 0 and value 1, the other half logit 1 and value 3.
+  const float e = std::exp(1.0f);
+  std::vector<float> expected(kSeq * v_head_size, (1.0f + 3.0f * e) / (1.0f + e));
+  test.AddOutput<MLFloat16>("output", {1, kSeq, v_head_size}, ToFloat16(expected), false, 0, 0.02f);
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCudaExecutionProvider());
+  testing::internal::CaptureStdout();
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+  const std::string debug_output = testing::internal::GetCapturedStdout();
+  std::cout << debug_output;  // Includes the failure messages of Run.
+  EXPECT_NE(debug_output.find("SdpaKernel=EFFICIENT_ATTENTION"), std::string::npos);
+}
+#endif
+
+TEST(MultiHeadAttentionTest, MemoryEfficientDifferentHeadSizeBuckets) {
+#if !USE_MEMORY_EFFICIENT_ATTENTION
+  GTEST_SKIP() << "Memory Efficient Attention not compiled";
+#else
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "Requires CUDA SM 8.0 or newer";
+  }
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{onnxruntime::contrib::attention::kDisableFlashAttention, "1"},
+                {onnxruntime::contrib::attention::kDisableTrtFlashAttention, "1"},
+                {onnxruntime::contrib::attention::kDisableFusedSelfAttention, "1"},
+                {onnxruntime::contrib::attention::kDisableFusedCrossAttention, "1"},
+                {onnxruntime::contrib::attention::kDisableMemoryEfficientAttention, "0"},
+                {onnxruntime::contrib::attention::kEnableCudnnFlashAttention, "0"},
+                {onnxruntime::contrib::attention::kEnableAttentionKernelDebugInfo, "1"}}};
+  TestMeaDifferentHeadSizeBuckets(128, 64);
+  TestMeaDifferentHeadSizeBuckets(192, 128);
+#endif
+}
+
 static void RunMultiHeadAttentionTest(
     const std::vector<float>& query_data,               // query:                 [batch_size, sequence_length, hidden_size]
     const std::vector<float>& key_data,                 // key:                   [batch_size, kv_sequence_length, hidden_size]
@@ -668,6 +730,74 @@ TEST(MultiHeadAttentionTest, CudaMask1DKeySeqLenStartSanitizesNegativeAndDescend
 }
 
 #endif
+
+static void RunPresentValueUsesValueHeadSizeTest(std::unique_ptr<IExecutionProvider> execution_provider) {
+  constexpr int64_t batch_size = 1;
+  constexpr int64_t sequence_length = 2;
+  constexpr int64_t num_heads = 2;
+  constexpr int64_t qk_head_size = 1;
+  constexpr int64_t v_head_size = 3;
+
+  OpTester tester("MultiHeadAttention", 1, onnxruntime::kMSDomain);
+  tester.AddAttribute<int64_t>("num_heads", num_heads);
+
+  // A zero query gives uniform attention, so each output row is the per-head mean of the value rows.
+  tester.AddInput<float>("query", {batch_size, sequence_length, num_heads * qk_head_size},
+                         std::vector<float>(sequence_length * num_heads * qk_head_size, 0.0f));
+  tester.AddInput<float>("key", {batch_size, sequence_length, num_heads * qk_head_size},
+                         {1.0f, 10.0f, 2.0f, 20.0f});
+  tester.AddInput<float>("value", {batch_size, sequence_length, num_heads * v_head_size},
+                         {1.0f, 2.0f, 3.0f, 10.0f, 20.0f, 30.0f,
+                          3.0f, 4.0f, 5.0f, 30.0f, 40.0f, 50.0f});
+
+  tester.AddOutput<float>("output", {batch_size, sequence_length, num_heads * v_head_size},
+                          {2.0f, 3.0f, 4.0f, 20.0f, 30.0f, 40.0f,
+                           2.0f, 3.0f, 4.0f, 20.0f, 30.0f, 40.0f});
+  tester.AddOutput<float>("present_key", {batch_size, num_heads, sequence_length, qk_head_size},
+                          {1.0f, 2.0f, 10.0f, 20.0f});
+  tester.AddOutput<float>("present_value", {batch_size, num_heads, sequence_length, v_head_size},
+                          {1.0f, 2.0f, 3.0f, 3.0f, 4.0f, 5.0f,
+                           10.0f, 20.0f, 30.0f, 30.0f, 40.0f, 50.0f});
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(std::move(execution_provider));
+  tester.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
+TEST(MultiHeadAttentionTest, PresentValueUsesValueHeadSizeWithoutPast) {
+  RunPresentValueUsesValueHeadSizeTest(DefaultCpuExecutionProvider());
+  if (auto cuda_ep = DefaultCudaExecutionProvider()) {
+    RunPresentValueUsesValueHeadSizeTest(std::move(cuda_ep));
+  }
+}
+
+TEST(MultiHeadAttentionTest, CudaPastRejectsDistinctValueHeadSize) {
+  auto cuda_ep = DefaultCudaExecutionProvider();
+  if (cuda_ep == nullptr) {
+    GTEST_SKIP() << "CUDA execution provider is not available.";
+  }
+
+  OpTester tester("MultiHeadAttention", 1, onnxruntime::kMSDomain);
+  tester.AddAttribute<int64_t>("num_heads", 1);
+
+  tester.AddInput<float>("query", {1, 1, 4}, std::vector<float>(4, 0.0f));
+  tester.AddInput<float>("key", {1, 1, 4}, std::vector<float>(4, 1.0f));
+  tester.AddInput<float>("value", {1, 1, 2}, std::vector<float>(2, 1.0f));
+  tester.AddOptionalInputEdge<float>();
+  tester.AddOptionalInputEdge<int32_t>();
+  tester.AddOptionalInputEdge<float>();
+  tester.AddInput<float>("past_key", {1, 1, 4, 4}, std::vector<float>(16, 1.0f));
+  tester.AddInput<float>("past_value", {1, 1, 4, 4}, std::vector<float>(16, 1.0f));
+
+  tester.AddOutput<float>("output", {1, 1, 2}, std::vector<float>(2, 0.0f));
+  tester.AddOutput<float>("present_key", {1, 1, 5, 4}, std::vector<float>(20, 0.0f));
+  tester.AddOutput<float>("present_value", {1, 1, 5, 4}, std::vector<float>(20, 0.0f));
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(std::move(cuda_ep));
+  tester.Run(OpTester::ExpectResult::kExpectFailure, "Input 'value' head size (2) should be same as head_size (4)",
+             {}, nullptr, &execution_providers);
+}
 
 TEST(MultiHeadAttentionTest, CacheIndirectionBatchBeamNotDivisibleByNumBeams) {
   // num_beams = 2 does not evenly divide batch_beam_size = 3.

@@ -8,6 +8,8 @@
 #include "core/providers/cuda/cuda_type_conversion.h"
 #include "core/providers/cuda/shared_inc/cuda_utils.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <limits>
 
 namespace onnxruntime {
@@ -279,11 +281,21 @@ Status VarlenCausalConvWithState<T>::ComputeInternal(OpKernelContext* context) c
   }
   if (pending_state_update_tensor != nullptr && state_update_tensor != nullptr) {
     // state_update is cleared before the pending values are read, so the two must not share memory.
-    const auto* pending_begin = static_cast<const char*>(pending_state_update_tensor->DataRaw());
-    const auto* update_begin = static_cast<const char*>(state_update_tensor->DataRaw());
-    ORT_RETURN_IF(pending_begin < update_begin + state_update_tensor->SizeInBytes() &&
-                      update_begin < pending_begin + pending_state_update_tensor->SizeInBytes(),
+    const auto pending_begin = reinterpret_cast<uintptr_t>(pending_state_update_tensor->DataRaw());
+    const auto pending_end = pending_begin + pending_state_update_tensor->SizeInBytes();
+    const auto update_begin = reinterpret_cast<uintptr_t>(state_update_tensor->DataRaw());
+    const auto update_end = update_begin + state_update_tensor->SizeInBytes();
+    ORT_RETURN_IF(std::max(pending_begin, update_begin) < std::min(pending_end, update_end),
                   "VarlenCausalConvWithState: pending_state_update must not share memory with state_update");
+  }
+  if (pending_state_update_tensor != nullptr && final_state_tensor != nullptr) {
+    // Threads write final_state while other threads still read pending values.
+    const auto pending_begin = reinterpret_cast<uintptr_t>(pending_state_update_tensor->DataRaw());
+    const auto pending_end = pending_begin + pending_state_update_tensor->SizeInBytes();
+    const auto state_begin = reinterpret_cast<uintptr_t>(final_state_tensor->DataRaw());
+    const auto state_end = state_begin + final_state_tensor->SizeInBytes();
+    ORT_RETURN_IF(std::max(pending_begin, state_begin) < std::min(pending_end, state_end),
+                  "VarlenCausalConvWithState: pending_state_update must not share memory with final_state");
   }
   if (!use_extended && state_update_capacity_ > 0 && state_update_tensor != nullptr) {
     const size_t count = SafeInt<size_t>(batch_size) * state_update_capacity_ * out_state_channels;

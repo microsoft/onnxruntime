@@ -1234,6 +1234,56 @@ TEST(ResizeOpTest, ResizeOpNearestDownSampleTest_tf_crop_and_resize_with_extrapo
   test.Run();
 }
 
+TEST(ResizeOpTest, ResizeOpNearestCachedRoiCuda) {
+  if (!DefaultCudaExecutionProvider()) {
+    GTEST_SKIP() << "CUDA EP not available";
+  }
+
+  const std::vector<float> x = {
+      1, 2, 3, 4, 5,
+      6, 7, 8, 9, 10,
+      11, 12, 13, 14, 15,
+      16, 17, 18, 19, 20,
+      21, 22, 23, 24, 25};
+  const std::vector<float> y = {7, 8, 9, 12, 13, 14, 17, 18, 19};
+
+  for (bool use_axes : {false, true}) {
+    for (bool use_sizes : {false, true}) {
+      for (bool constant_roi : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "axes=" << use_axes << ", sizes=" << use_sizes
+                                          << ", constant_roi=" << constant_roi);
+        OpTester test("Resize", use_axes ? 18 : 17);
+        test.AddAttribute("mode", "nearest");
+        test.AddAttribute("coordinate_transformation_mode", "tf_crop_and_resize");
+        test.AddAttribute("nearest_mode", "floor");
+        if (use_axes) {
+          test.AddAttribute<std::vector<int64_t>>("axes", {2, 3});
+        }
+        const std::vector<float> roi = use_axes
+                                           ? std::vector<float>{0.25f, 0.25f, 0.75f, 0.75f}
+                                           : std::vector<float>{0, 0, 0.25f, 0.25f, 1, 1, 0.75f, 0.75f};
+        test.AddInput<float>("X", {1, 1, 5, 5}, x);
+        test.AddInput<float>("roi", {static_cast<int64_t>(roi.size())}, roi, constant_roi);
+        if (use_sizes) {
+          const std::vector<int64_t> sizes = use_axes ? std::vector<int64_t>{3, 3}
+                                                      : std::vector<int64_t>{1, 1, 3, 3};
+          test.AddOptionalInputEdge<float>();
+          test.AddInput<int64_t>("sizes", {static_cast<int64_t>(sizes.size())}, sizes, true);
+        } else {
+          const std::vector<float> scales = use_axes ? std::vector<float>{0.6f, 0.6f}
+                                                     : std::vector<float>{1, 1, 0.6f, 0.6f};
+          test.AddInput<float>("scales", {static_cast<int64_t>(scales.size())}, scales, true);
+        }
+        test.AddOutput<float>("Y", {1, 1, 3, 3}, y);
+
+        std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+        execution_providers.push_back(DefaultCudaExecutionProvider());
+        test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+      }
+    }
+  }
+}
+
 TEST(ResizeOpTest, ResizeOpNearestDownSample5dTest_tf_crop_and_resize_with_extrapolation) {
   OpTester test("Resize", 13);
   std::vector<float> scales{1.0f, 1.0f, 1.0f, 0.8f, 0.8f};

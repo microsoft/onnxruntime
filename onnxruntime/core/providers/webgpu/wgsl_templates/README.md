@@ -195,6 +195,46 @@ python tools/python/wgsl_gen.py \
 * `static-cpp` (Release): emits short `__str_N` identifiers backed by a `string_table.h` for shader-string deduplication.
 * `static-cpp-literal` (Debug): inlines string literals; easier to read while debugging.
 
+### Read-only integer arrays
+
+Append `[]` to a parameter name to supply a host array. Scalar parameters
+can share the same directive.
+
+```wgsl
+#param axes[] count
+#use loop
+
+loop(k, 0, count) {
+  a[axes[k]] = i[k];
+}
+```
+
+Pass a contiguous range of `int64_t` values, such as an
+`InlinedVector<int64_t>`, in parameter name order.
+
+```cpp
+const int64_t axes[] = {2, 0, 1};
+return WGSL_TEMPLATE_APPLY(shader, "example.wgsl.template",
+                           WGSL_TEMPLATE_INT_ARRAY(axes, axes),
+                           WGSL_TEMPLATE_PARAMETER(count, 3));
+```
+
+`ApplyTemplate` borrows a `std::span<const int64_t>` for the duration of the
+call. It emits the three assignments equivalent to `a[2] = i[0]`,
+`a[0] = i[1]` and `a[1] = i[2]`. Only the integer literals reach WGSL.
+Include the full permutation in the program cache key. The cache retains
+no reference to the array.
+
+- In shader expressions and helper arguments, use a signed decimal literal
+  such as `axes[0]` or an active template loop index such as `axes[k]`.
+  Keep the access on one line. Ordinary WGSL indexing stays shader-side.
+- Template generation rejects bare array names, dynamic WGSL indices,
+  index arithmetic, and array reads in directives or loop bounds.
+- Indices and values must fit signed int32. The generator checks literal
+  indices. At each executed read, `ApplyTemplate` returns an error for a
+  negative or out-of-bounds index or a value outside the supported range.
+  Empty spans are valid until read. Empty loops perform no reads.
+
 ### Template loops
 
 Enable the `loop` block utility to repeat template content during C++ shader
@@ -269,7 +309,7 @@ indices `(0, 0)` through `(1, 2)`. Inner loop bounds can also reference an
 outer loop index, such as `loop(col, row, TILE_COLS)`.
 
 - Put the header on its own line, with the opening brace on that line.
-- Bounds accept unsuffixed decimal integers, `#param` values, outer loop
+- Bounds accept unsuffixed decimal integers, scalar `#param` values, outer loop
   indices, and enabled integer metadata properties such as `output.rank`.
   Parentheses, addition, and subtraction are supported. Shader uniforms
   cannot supply bounds because their values are unavailable during shader generation.

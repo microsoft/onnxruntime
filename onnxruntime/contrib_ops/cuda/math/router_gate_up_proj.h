@@ -52,6 +52,7 @@ class RouterGateUpProj final : public CudaKernel {
   mutable int sm80_slots_used_ = 0;
   int64_t packed_k_ = 0;
   int64_t packed_n_ = 0;
+  int resident_units_ = 0;  // see RouterGateUpProjResidentUnits; only used with Q8 weights
 };
 
 }  // namespace cuda

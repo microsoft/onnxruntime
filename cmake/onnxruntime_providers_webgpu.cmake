@@ -367,9 +367,9 @@
     endif()
     file(GLOB_RECURSE WGSL_TEMPLATE_FILES CONFIGURE_DEPENDS ${WGSL_SEARCH_PATHS})
 
-    # Removals and backdated additions change the list without making any template newer than the indices.
-    set(WGSL_TEMPLATE_MANIFEST "${WGSL_GENERATED_ROOT}/templates.txt")
-    file(CONFIGURE OUTPUT "${WGSL_TEMPLATE_MANIFEST}" CONTENT "@WGSL_TEMPLATE_FILES@\n" @ONLY)
+    # Removals and additions of older files can change the list without making any input newer.
+    set(WGSL_TEMPLATE_LIST "${WGSL_GENERATED_ROOT}/template_inputs.txt")
+    file(CONFIGURE OUTPUT "${WGSL_TEMPLATE_LIST}" CONTENT "${WGSL_TEMPLATE_FILES}\n")
 
     # Set wgsl-gen command line options as a list
     set(WGSL_GEN_OPTIONS
@@ -393,7 +393,7 @@
     add_custom_command(
       OUTPUT ${WGSL_GENERATED_INDEX_H} ${WGSL_GENERATED_INDEX_IMPL_H}
       COMMAND ${Python_EXECUTABLE} "${WGSL_GEN_PYTHON_DIR}/wgsl_gen.py" ${WGSL_GEN_OPTIONS}
-      DEPENDS "${WGSL_TEMPLATE_MANIFEST}" ${WGSL_TEMPLATE_FILES}
+      DEPENDS ${WGSL_TEMPLATE_FILES} "${WGSL_TEMPLATE_LIST}"
       WORKING_DIRECTORY ${WGSL_GEN_PYTHON_DIR}
       COMMENT "Generating WGSL templates from *.wgsl.template files (Python)"
       COMMAND_EXPAND_LISTS

@@ -115,25 +115,26 @@ std::optional<contrib::cuda::PackedAttentionWorkspaceAggregate> EstimatePackedAt
 #if !defined(USE_CUDA_MINIMAL) && !defined(DISABLE_CONTRIB_OPS)
 std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryForTest(
     const void* node, const cudaDeviceProp& device_prop,
-    contrib::cuda::MatMulNBitsMemoryEstimateOptions options) {
-  return contrib::cuda::EstimateMatMulNBitsMemory(*static_cast<const Node*>(node), device_prop, options);
+    contrib::cuda::MatMulNBitsMemoryEstimateOptions options, int device_id) {
+  return contrib::cuda::EstimateMatMulNBitsMemory(*static_cast<const Node*>(node), device_id, device_prop, options);
 }
 
 std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryForTest(
     const void* node, gsl::span<const int64_t> input_shape, const cudaDeviceProp& device_prop,
-    contrib::cuda::MatMulNBitsMemoryEstimateOptions options) {
+    contrib::cuda::MatMulNBitsMemoryEstimateOptions options, int device_id) {
   return contrib::cuda::EstimateMatMulNBitsMemory(
-      *static_cast<const Node*>(node), input_shape, device_prop, options);
+      *static_cast<const Node*>(node), input_shape, device_id, device_prop, options);
 }
 
 std::optional<size_t> EstimateMatMulNBitsWorkspaceForTest(
     const void* node, const cudaDeviceProp& device_prop) {
-  return contrib::cuda::EstimateMatMulNBitsWorkspace(*static_cast<const Node*>(node), device_prop);
+  return contrib::cuda::EstimateMatMulNBitsWorkspace(*static_cast<const Node*>(node), /*device_id=*/0, device_prop);
 }
 
 std::optional<size_t> EstimateMatMulNBitsWorkspaceForTest(
     const void* node, gsl::span<const int64_t> input_shape, const cudaDeviceProp& device_prop) {
-  return contrib::cuda::EstimateMatMulNBitsWorkspace(*static_cast<const Node*>(node), input_shape, device_prop);
+  return contrib::cuda::EstimateMatMulNBitsWorkspace(
+      *static_cast<const Node*>(node), input_shape, /*device_id=*/0, device_prop);
 }
 #endif
 

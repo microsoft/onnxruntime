@@ -53,6 +53,40 @@ namespace contrib {
 namespace cuda {
 using namespace onnxruntime::cuda;
 
+#if USE_FPA_INTB_GEMM
+bool HasFusedW8A8Kernel([[maybe_unused]] int device_id, [[maybe_unused]] int device_sm) {
+#if defined(ORT_ENABLE_SM120_KERNELS)
+  return device_sm / 10 == 12 && onnxruntime::llm::kernels::w8a8_prefill::IsAvailable(device_id);
+#else
+  return false;
+#endif
+}
+
+bool UseFusedW8A8([[maybe_unused]] int device_id, [[maybe_unused]] int device_sm, [[maybe_unused]] int64_t n,
+                  [[maybe_unused]] int64_t k, [[maybe_unused]] int64_t block_size) {
+#if defined(ORT_ENABLE_SM120_KERNELS)
+  return n <= std::numeric_limits<int>::max() && k <= std::numeric_limits<int>::max() &&
+         onnxruntime::llm::kernels::w8a8_prefill::IsSupported(static_cast<int>(n), static_cast<int>(k),
+                                                              static_cast<int>(block_size)) &&
+         ParseEnvironmentVariableWithDefault<int>(kW8A8FusedEnvVar, 1) != 0 &&
+         HasFusedW8A8Kernel(device_id, device_sm);
+#else
+  return false;
+#endif
+}
+
+size_t MatMulNBitsW8A8FusedScratchBytes([[maybe_unused]] int64_t m, [[maybe_unused]] int64_t n,
+                                        [[maybe_unused]] int64_t k,
+                                        [[maybe_unused]] const cudaDeviceProp& device_prop) {
+#if defined(ORT_ENABLE_SM120_KERNELS)
+  return onnxruntime::llm::kernels::w8a8_prefill::GetWorkspaceSize(
+      m, static_cast<int>(n), static_cast<int>(k), device_prop.multiProcessorCount, device_prop.integrated != 0);
+#else
+  return 0;
+#endif
+}
+#endif  // USE_FPA_INTB_GEMM
+
 namespace {
 
 #if ORT_MATMUL_NBITS_FP8_PREFILL
@@ -552,7 +586,7 @@ static std::optional<int64_t> StaticLeadingDimProduct(const NodeArg* input_a) {
 }
 
 static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
-    const Node& node, const cudaDeviceProp& device_prop, std::optional<int64_t> m,
+    const Node& node, [[maybe_unused]] int device_id, const cudaDeviceProp& device_prop, std::optional<int64_t> m,
     MatMulNBitsMemoryEstimateOptions options) {
   auto get_attr = [&node](const std::string& name, int64_t default_value) -> int64_t {
     // Iterate rather than use attrs.find(): in the provider-bridge (shared library) build,
@@ -715,6 +749,23 @@ static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
     const int packing_ratio = onnxruntime::llm::kernels::weight_only::FP16_BITS / SafeInt<int>(nbits);
     const int packed_n = SafeInt<int>(N) / packing_ratio;
     const int original_n = packed_n * packing_ratio;
+    using onnxruntime::llm::kernels::fpA_intB_gemv::KernelType;
+    const KernelType gemv_type = input0_elem_type == ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16
+                                     ? (nbits == 8   ? KernelType::BF16Int8Groupwise
+                                        : nbits == 4 ? KernelType::BF16Int4Groupwise
+                                                     : KernelType::BF16Int2Groupwise)
+                                     : (nbits == 8   ? KernelType::FP16Int8Groupwise
+                                        : nbits == 4 ? KernelType::FP16Int4Groupwise
+                                                     : KernelType::FP16Int2Groupwise);
+    // Resolved like the kernel constructor does. An invalid value fails the session, so the node gets no estimate.
+    const bool tensor_core_gemv =
+        ResolveCudaSessionOption(options.disable_gemv_tc.has_value()
+                                     ? std::optional<std::string>{std::string{*options.disable_gemv_tc}}
+                                     : std::nullopt,
+                                 kOrtSessionOptionsCudaDisableFpAIntBGemvTc, kDisableFpAIntBGemvTcEnvVar, 0, 0, 1) == 0;
+    const onnxruntime::llm::kernels::weight_only::WeightStreamingTraits streaming_traits{
+        gemv_type, SafeInt<int>(block_size), /*sm80_layout=*/weight_prepacked != kMatMulNBitsWeightPrepackedSm90,
+        has_zero_points, has_bias, device_sm, tensor_core_gemv, static_cast<size_t>(device_prop.l2CacheSize)};
     const auto compute_profiler_scratch = [&](int profile_bucket_m) -> std::optional<size_t> {
       const auto profiler_runner_workspace =
           onnxruntime::llm::kernels::cutlass_kernels::ComputeFpAIntBGemmWorkspaceSize(
@@ -726,10 +777,7 @@ static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
       return onnxruntime::llm::kernels::weight_only::ComputeWeightOnlyGemmProfilerScratchSize(
           profile_bucket_m, SafeInt<size_t>(packed_n), SafeInt<size_t>(K), SafeInt<int>(nbits),
           SafeInt<size_t>(block_size), *profiler_runner_workspace,
-          profile_bucket_m == 1 && nbits == 4 && block_size == 32 && !has_bias && !has_zero_points &&
-                  weight_prepacked != kMatMulNBitsWeightPrepackedSm90
-              ? static_cast<size_t>(device_prop.l2CacheSize)
-              : 0,
+          onnxruntime::llm::kernels::weight_only::GetProfilerStreamingL2Bytes(streaming_traits, profile_bucket_m),
           swiglu);
     };
 
@@ -777,55 +825,50 @@ static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
               device_prop.multiProcessorCount);
     }
 
-    std::optional<int> lazy_profile_m;
+    // The M buckets that a run can still profile.
+    std::vector<int> lazy_profile_m;
+    const auto initial_profile_m =
+        WeightOnlyGroupwiseQuantGemmPluginProfiler::GetInitialProfileMBuckets(1, constructor_profile_max_m, profile_m);
+    const auto initially_profiled = [&initial_profile_m](int64_t rows) {
+      return std::find(initial_profile_m.begin(), initial_profile_m.end(), rows) != initial_profile_m.end();
+    };
+    const auto add_missing_buckets = [&](int maximum_profile_m) {
+      for (int candidate_m = 1; candidate_m <= maximum_profile_m; candidate_m *= 2) {
+        if (!initially_profiled(candidate_m)) {
+          lazy_profile_m.push_back(candidate_m);
+        }
+      }
+    };
     if (!m.has_value() && !maximum_runtime_rows.has_value()) {
       // A dynamic M can request any rounded bucket at runtime.
-      lazy_profile_m = onnxruntime::llm::kernels::weight_only::kMaxProfileM;
+      add_missing_buckets(onnxruntime::llm::kernels::weight_only::kMaxProfileM);
     } else if (maximum_runtime_rows.value_or(0) > 0) {
-      const auto initial_profile_m =
-          WeightOnlyGroupwiseQuantGemmPluginProfiler::GetInitialProfileMBuckets(
-              1, constructor_profile_max_m, profile_m);
+      const int runtime_profile_m =
+          onnxruntime::llm::kernels::weight_only::RoundUpProfileM(
+              SafeInt<int>(*maximum_runtime_rows),
+              onnxruntime::llm::kernels::weight_only::kMaxProfileM);
       const bool rows_are_upper_bound =
           options.input_shape_is_upper_bound ||
           !m.has_value() ||
           *maximum_runtime_rows != *m;
       if (rows_are_upper_bound) {
-        const int maximum_runtime_profile_m =
-            onnxruntime::llm::kernels::weight_only::RoundUpProfileM(
-                SafeInt<int>(*maximum_runtime_rows),
-                onnxruntime::llm::kernels::weight_only::kMaxProfileM);
-        // M=1 is always profiled at construction. Scratch for the remaining
-        // buckets is nondecreasing in M, so retain the largest missing bucket.
-        for (int candidate_m = 1; candidate_m <= maximum_runtime_profile_m; candidate_m *= 2) {
-          if (std::find(initial_profile_m.begin(), initial_profile_m.end(), candidate_m) ==
-              initial_profile_m.end()) {
-            lazy_profile_m = candidate_m;
-          }
-          if (candidate_m == maximum_runtime_profile_m) {
-            break;
-          }
-        }
-      } else {
-        const int runtime_profile_m =
-            onnxruntime::llm::kernels::weight_only::RoundUpProfileM(
-                SafeInt<int>(*maximum_runtime_rows),
-                onnxruntime::llm::kernels::weight_only::kMaxProfileM);
-        const bool initially_profiled =
-            std::find(initial_profile_m.begin(), initial_profile_m.end(),
-                      *maximum_runtime_rows) != initial_profile_m.end() ||
-            std::find(initial_profile_m.begin(), initial_profile_m.end(), runtime_profile_m) != initial_profile_m.end();
-        if (!initially_profiled) {
-          lazy_profile_m = runtime_profile_m;
-        }
+        add_missing_buckets(runtime_profile_m);
+      } else if (!initially_profiled(*maximum_runtime_rows) && !initially_profiled(runtime_profile_m)) {
+        lazy_profile_m.push_back(runtime_profile_m);
       }
     }
 
-    if (lazy_profile_m.has_value()) {
-      const auto lazy_profile_scratch = compute_profiler_scratch(*lazy_profile_m);
-      if (!lazy_profile_scratch.has_value()) {
-        return std::nullopt;
+    if (!lazy_profile_m.empty()) {
+      // The scratch does not grow with M: small buckets time rotating copies of the weights.
+      size_t lazy_profile_scratch = 0;
+      for (const int profile_bucket_m : lazy_profile_m) {
+        const auto scratch = compute_profiler_scratch(profile_bucket_m);
+        if (!scratch.has_value()) {
+          return std::nullopt;
+        }
+        lazy_profile_scratch = std::max(lazy_profile_scratch, *scratch);
       }
-      SafeInt<size_t> runtime_preparation_peak = *lazy_profile_scratch;
+      SafeInt<size_t> runtime_preparation_peak = lazy_profile_scratch;
       const bool can_chunk =
           m_chunk_size > 0 &&
           (!m.has_value() ||
@@ -884,16 +927,18 @@ static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
           options.w8a8_prefill.has_value()
               ? std::string{*options.w8a8_prefill}
               : ParseEnvironmentVariableWithDefault<std::string>(kW8A8PrefillEnvVar, "");
-      if (!w8a8_prefill.empty() && w8a8_prefill != "0" && w8a8_prefill != "1") {
+      if (!IsValidW8A8PrefillOption(w8a8_prefill)) {
         return std::nullopt;
       }
+      const bool w8a8_fused = UseFusedW8A8(device_id, device_sm, N, K, block_size);
       const int w8a8_min_m = ComputeMatMulNBitsW8A8MinM(
           ParseEnvironmentVariableWithDefault<int>(kW8A8MinMEnvVar, -1), device_sm, sm, N, K, nbits,
-          get_attr("accuracy_level", 0), w8a8_prefill == "1", has_zero_points, has_bias);
+          get_attr("accuracy_level", 0), w8a8_prefill, w8a8_fused, has_zero_points, has_bias, swiglu);
       if (w8a8_min_m > 0 && (!m.has_value() || *m >= w8a8_min_m)) {
         estimate->runtime_workspace_bytes = std::max(
             *estimate->runtime_workspace_bytes,
-            MatMulNBitsW8A8ScratchBytes(m.value_or(std::numeric_limits<int64_t>::max()), N, K));
+            MatMulNBitsW8A8ScratchBytes(m.value_or(std::numeric_limits<int64_t>::max()), N, K, nbits, w8a8_fused,
+                                        device_prop));
       }
 
       // activation="swiglu" stages up to [rows per launch, N] products next to the GEMM or dequantized weights.
@@ -923,34 +968,34 @@ static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
 }
 
 std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemory(
-    const Node& node, const cudaDeviceProp& device_prop,
+    const Node& node, int device_id, const cudaDeviceProp& device_prop,
     MatMulNBitsMemoryEstimateOptions options) {
   const auto& input_defs = node.InputDefs();
   const NodeArg* input_a = input_defs.empty() ? nullptr : input_defs[0];
   return EstimateMatMulNBitsMemoryImpl(
-      node, device_prop, StaticLeadingDimProduct(input_a), options);
+      node, device_id, device_prop, StaticLeadingDimProduct(input_a), options);
 }
 
 std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemory(
-    const Node& node, gsl::span<const int64_t> input_a_shape, const cudaDeviceProp& device_prop,
+    const Node& node, gsl::span<const int64_t> input_a_shape, int device_id, const cudaDeviceProp& device_prop,
     MatMulNBitsMemoryEstimateOptions options) {
   const auto& input_defs = node.InputDefs();
   const NodeArg* input_a = input_defs.empty() ? nullptr : input_defs[0];
   options.input_shape_is_upper_bound =
       options.input_shape_is_upper_bound && !StaticLeadingDimProduct(input_a).has_value();
   return EstimateMatMulNBitsMemoryImpl(
-      node, device_prop, ComputeMatMulNBitsLeadingDimProduct(input_a_shape), options);
+      node, device_id, device_prop, ComputeMatMulNBitsLeadingDimProduct(input_a_shape), options);
 }
 
 std::optional<size_t> EstimateMatMulNBitsWorkspace(
-    const Node& node, const cudaDeviceProp& device_prop) {
-  const auto estimate = EstimateMatMulNBitsMemory(node, device_prop);
+    const Node& node, int device_id, const cudaDeviceProp& device_prop) {
+  const auto estimate = EstimateMatMulNBitsMemory(node, device_id, device_prop);
   return estimate.has_value() ? estimate->runtime_workspace_bytes : std::nullopt;
 }
 
 std::optional<size_t> EstimateMatMulNBitsWorkspace(
-    const Node& node, gsl::span<const int64_t> input_a_shape, const cudaDeviceProp& device_prop) {
-  const auto estimate = EstimateMatMulNBitsMemory(node, input_a_shape, device_prop);
+    const Node& node, gsl::span<const int64_t> input_a_shape, int device_id, const cudaDeviceProp& device_prop) {
+  const auto estimate = EstimateMatMulNBitsMemory(node, input_a_shape, device_id, device_prop);
   return estimate.has_value() ? estimate->runtime_workspace_bytes : std::nullopt;
 }
 
@@ -1148,6 +1193,7 @@ void MatMulNBits<T>::InitGemmProfiler(int sm) {
   gemmProfiler_->setWaveAwareGemv(wave_aware_gemv_);
   gemmProfiler_->setTensorCoreGemv(tensor_core_gemv_);
   gemmProfiler_->setSwiGlu(swiglu_);
+  gemmProfiler_->setProgrammaticLaunch(programmatic_launch_);
   gemmProfiler_->setL2CacheBytes(static_cast<size_t>(this->GetDeviceProp().l2CacheSize));
   gemmProfiler_->setDeviceInfo(device_prop.major * 10 + device_prop.minor, device_prop.multiProcessorCount);
   gemmProfiler_->setQuant(static_cast<int>(nbits_), has_bias_, has_zero_points_);
@@ -1206,6 +1252,7 @@ void MatMulNBits<T>::RunGemmProfile(bool hasWeightOnlyCudaKernel, int min_m, int
   gemmId_.tensor_core = tensor_core_gemv_;
   gemmId_.swiglu = swiglu_;
   gemmId_.short_scales = short_scales_;
+  gemmId_.overlapped = programmatic_launch_;
   gemmProfiler_->setShortScales(short_scales_);
   gemmProfiler_->profileTactics(weightOnlyGemmRunner_, gemmId_.dtype, dims, gemmId_, hasWeightOnlyCudaKernel);
 }
@@ -1448,9 +1495,10 @@ Status MatMulNBits<T>::DeclareWorkspaceRequirements(
       if (dequant_gemm_min_m_ > 0 && (!has_m || m_or_max >= dequant_gemm_min_m_)) {
         declared_bytes = std::max(declared_bytes, DequantGemmScratchBytes());
       }
-      // The W8A8 route also applies to total M; its scratch grows with M up to one INT32 output chunk.
+      // The W8A8 route also applies to total M; its scratch grows with M up to the rows of one launch.
       if (w8a8_min_m_ > 0 && (!has_m || m_or_max >= w8a8_min_m_)) {
-        declared_bytes = std::max(declared_bytes, MatMulNBitsW8A8ScratchBytes(m_or_max, N_, K_));
+        declared_bytes = std::max(declared_bytes, MatMulNBitsW8A8ScratchBytes(m_or_max, N_, K_, nbits_, w8a8_fused_,
+                                                                              this->GetDeviceProp()));
       }
       // The FP8 prefill route replaces the dequantize + cuBLAS route at the same M; its scratch grows with M up to one
       // chunk of FP8 activation rows.
@@ -1714,7 +1762,7 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
           onnxruntime::llm::kernels::fpA_intB_gemv::Params params(
               a_data, nullptr, fpA_intB_weight, fpA_intB_scale_buffer_.get(), nullptr, nullptr, out_data, 1.f, m, n, k,
               static_cast<int>(block_size_), cuda_kernel_type);
-          params.constant_weights = is_prepacked_weight_ || b_is_constant_;
+          SetOverlap(params);
           params.short_scales = short_scales_;
           params.device_sm = sm_;
           params.device_sm_count = GetDeviceProp().multiProcessorCount;
@@ -1722,7 +1770,8 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
             last_compute_workspace_bytes_.store(0, std::memory_order_relaxed);
             if (fpA_intB_debug) {
               std::cout << "[fpA_intB_debug] M=" << m << " N=" << n << " K=" << k << " nbits=" << nbits_
-                        << " block_size=" << block_size_ << " kernel=int4 tc GEMV (wide)" << std::endl;
+                        << " block_size=" << block_size_ << " kernel=int4 tc GEMV (wide)"
+                        << " overlap=" << params.overlapped << std::endl;
             }
             return Status::OK();
           }
@@ -1751,6 +1800,7 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
               1.f, m, n, k, static_cast<int>(block_size_), cuda_kernel_type);
           params.device_sm = sm_;
           params.device_sm_count = GetDeviceProp().multiProcessorCount;
+          SetOverlap(params);
           const int max_short_m = want_explicit_short ? 16 : 32;
           const bool launched = std::is_same_v<T, BFloat16>
                                     ? onnxruntime::llm::kernels::fpA_intB_gemv::LaunchBf16Int4ShortGemm(
@@ -1763,7 +1813,7 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
               std::cout << "[fpA_intB_debug] M=" << m << " N=" << n << " K=" << k << " nbits=" << nbits_
                         << " block_size=" << block_size_
                         << (want_explicit_short ? " kernel=short GEMM" : " kernel=int4 tc short GEMM")
-                        << std::endl;
+                        << " overlap=" << params.overlapped << std::endl;
             }
             return CUDA_CALL(cudaGetLastError());
           }
@@ -1771,6 +1821,27 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
       }
 
       if constexpr (std::is_same_v<T, BFloat16>) {
+        // The tactic profiler times a kernel alone, so it cannot see that this one overlaps its neighbors. Launches that
+        // cannot overlap them, or have activations bound at an element offset, use the tuned tactic below.
+        if (programmatic_launch_ && tensor_core_gemv_ && nbits_ == 8 && m <= 8 && k >= 2048 && !has_zero_points_ &&
+            !bias_data && FpAIntBPackingSmForKernel() == 80 && !ctx->GetUseDeterministicCompute()) {
+          onnxruntime::llm::kernels::fpA_intB_gemv::Params params(
+              a_data, nullptr, fpA_intB_weight, fpA_intB_scale_buffer_.get(), nullptr, nullptr, out_data,
+              1.f, m, n, k, static_cast<int>(block_size_), cuda_kernel_type);
+          params.device_sm = sm_;
+          params.device_sm_count = GetDeviceProp().multiProcessorCount;
+          params.tensor_core = true;
+          params.debug = fpA_intB_debug;
+          SetOverlap(params);
+          if (onnxruntime::llm::kernels::fpA_intB_gemv::LaunchBf16Int8TcGemvOverlapping(params, stream)) {
+            last_compute_workspace_bytes_.store(0, std::memory_order_relaxed);
+            if (fpA_intB_debug) {
+              std::cout << "[fpA_intB_debug] M=" << m << " N=" << n << " K=" << k << " nbits=" << nbits_
+                        << " block_size=" << block_size_ << " kernel=int8 tc GEMV" << std::endl;
+            }
+            return Status::OK();
+          }
+        }
         static const bool int8_short_gemm =
             ParseEnvironmentVariableWithDefault<int>("ORT_INT8_TC_SHORT_GEMM", 1) != 0;
         if (int8_short_gemm && tensor_core_gemv_ && nbits_ == 8 && m > 8 && m <= 32 &&
@@ -1805,28 +1876,53 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
         }
       };
 
-      // SM120+ W8A8 INT8 Tensor Core fast path for large-M (prefill) 8-bit MatMulNBits:
-      // Consumer Blackwell delivers 4x higher INT8 TOPS (CUBLAS_COMPUTE_32I) than BF16 FP32-acc TFLOPS.
-      // Unpack SM80 groupwise INT8 weights once into per-row INT8 + scales, quantize activation rows to INT8,
-      // run chunked cublasGemmEx(CUDA_R_8I -> CUDA_R_32I), and apply the row/col scale epilogue.
+      // W8A8 INT8 Tensor Core fast path for large-M (prefill) MatMulNBits:
+      // Consumer Blackwell delivers 4x higher INT8 TOPS than BF16 FP32-acc TFLOPS.
+      // Unpack SM80 groupwise weights once into INT8 with one scale per output column, quantize activation rows to
+      // INT8, multiply with INT32 sums and apply the row and column scales. SM 12.x keeps the sums in registers; other
+      // devices, and less aligned tensors, run chunked cublasGemmEx(CUDA_R_8I -> CUDA_R_32I) with an epilogue kernel.
       {
-        // quantize_rows_to_int8 needs 16-byte aligned A rows and the epilogue writes 8-byte vectors to Y;
-        // tensors bound at an element offset fall back to the paths below.
-        const bool w8a8_aligned = reinterpret_cast<uintptr_t>(a_data) % 16 == 0 &&
-                                  reinterpret_cast<uintptr_t>(out_data) % 8 == 0;
+        // Tensors bound at an offset that no W8A8 kernel can take fall back to the paths below.
+        const W8A8Kernel w8a8_kernel = SelectW8A8Kernel(w8a8_fused_, nbits_, a_data, out_data);
         // Rounding activations to INT8 is allowed when the node asks for INT8 compute (accuracy_level 4)
-        // or when explicitly opted in via ep.cuda.matmul_nbits_w8a8_prefill=1 on default accuracy_level 0;
+        // or when explicitly opted in via ep.cuda.matmul_nbits_w8a8_prefill on default accuracy_level 0;
         // w8a8_min_m_ is 0 otherwise.
-        if (w8a8_min_m_ > 0 && m >= w8a8_min_m_ && w8a8_aligned && !stream_is_capturing &&
+        if (w8a8_min_m_ > 0 && m >= w8a8_min_m_ && w8a8_kernel != W8A8Kernel::kNone && !stream_is_capturing &&
             !ctx->GetUseDeterministicCompute()) {
           profile_capture_fallback();
+#if defined(ORT_ENABLE_SM120_KERNELS)
+          if (w8a8_kernel == W8A8Kernel::kFused) {
+            namespace fused = onnxruntime::llm::kernels::w8a8_prefill;
+            const cudaDeviceProp& device_prop = this->GetDeviceProp();
+            const size_t scratch_bytes = MatMulNBitsW8A8FusedScratchBytes(m, n, k, device_prop);
+            auto scratch = this->template GetScratchBuffer<uint8_t>(scratch_bytes, this->GetComputeStream(ctx));
+            fused::Params params{};
+            params.input = a_data;
+            params.weights = static_cast<const uint8_t*>(fpA_intB_weight);
+            params.weight_scales = fpA_intB_scale_buffer_.get();
+            params.output = out_data;
+            params.num_rows = static_cast<int>(m);
+            params.n = static_cast<int>(n);
+            params.k = static_cast<int>(k);
+            params.block_size = static_cast<int>(block_size_);
+            params.weight_bits = static_cast<int>(nbits_);
+            params.is_bf16 = std::is_same_v<T, BFloat16>;
+            fused::Launch(params, scratch.get(), device_prop.multiProcessorCount, device_prop.integrated != 0, stream);
+            last_compute_workspace_bytes_.store(scratch_bytes, std::memory_order_relaxed);
+            if (fpA_intB_debug) {
+              std::cout << "[fpA_intB_debug] M=" << m << " N=" << n << " K=" << k << " nbits=" << nbits_
+                        << " block_size=" << block_size_ << " kernel=w8a8_int8_tc fused" << std::endl;
+            }
+            return Status::OK();
+          }
+#endif
           auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t{255u}; };
           const int w8a8_chunk_m = static_cast<int>(MatMulNBitsW8A8ChunkRows(m, n));
           const size_t w_i8_bytes = align256(static_cast<size_t>(n) * k);
           const size_t w_sc_bytes = align256(static_cast<size_t>(n) * sizeof(float));
           const size_t a_i8_bytes = align256(static_cast<size_t>(w8a8_chunk_m) * k);
           const size_t a_sc_bytes = align256(static_cast<size_t>(w8a8_chunk_m) * sizeof(float));
-          const size_t total_scratch = MatMulNBitsW8A8ScratchBytes(m, n, k);
+          const size_t total_scratch = MatMulNBitsW8A8CublasScratchBytes(m, n, k);
           auto scratch = this->template GetScratchBuffer<uint8_t>(total_scratch, this->GetComputeStream(ctx));
           uint8_t* base = scratch.get();
           int8_t* w_i8 = reinterpret_cast<int8_t*>(base);
@@ -1840,7 +1936,11 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
             last_compute_workspace_bytes_.store(total_scratch, std::memory_order_relaxed);
             if (fpA_intB_debug) {
               std::cout << "[fpA_intB_debug] M=" << m << " N=" << n << " K=" << k << " nbits=" << nbits_
-                        << " block_size=" << block_size_ << " kernel=w8a8_int8_tc" << std::endl;
+                        << " block_size=" << block_size_ << " kernel=w8a8_int8_tc"
+                        << (sm_ / 10 == 12 && !HasFusedW8A8Kernel(this->GetDeviceId(), sm_)
+                                ? " (no fused kernel in this build)"
+                                : "")
+                        << std::endl;
             }
             const int32_t i1 = 1;
             const int32_t i0 = 0;
@@ -2045,9 +2145,7 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
           params.swiglu = swiglu_;
           params.wave_aware = wave_aware_gemv_;
           params.tensor_core = tensor_core_gemv_;
-          // Under PDL the tensor-core GEMVs read the weight before waiting for the previous kernel, which is only safe
-          // when nothing earlier in the stream writes it: the ORT-owned prepacked buffer or a constant B.
-          params.constant_weights = is_prepacked_weight_ || b_is_constant_;
+          SetOverlap(params);
           params.short_scales = short_scales_;
           const auto& device_prop = GetDeviceProp();
           params.device_sm = device_prop.major * 10 + device_prop.minor;

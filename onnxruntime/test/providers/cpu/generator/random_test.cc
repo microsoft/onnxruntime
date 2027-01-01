@@ -55,7 +55,7 @@ static void RunRandomNormal2DDouble(int opset_version) {
   // The expected_output is generated using std lib, which is used by CPU kernel only.
   // So we need to exclude other EPs here. Ditto for other places.
   test.Run(OpTester::ExpectResult::kExpectSuccess, "",
-           {kCudaExecutionProvider, kCudaNHWCExecutionProvider});
+           {kCudaExecutionProvider, kCudaNHWCExecutionProvider, kWebGpuExecutionProvider});
 }
 
 TEST(Random, RandomNormal2DDouble) {
@@ -106,7 +106,7 @@ void RunRandomNormalLike3DFloat(bool infer_dtype = false, int opset_version = 7)
 
   // TensorRT does not support manual seed overrides and there will be result mismatch
   test.Run(OpTester::ExpectResult::kExpectSuccess, "",
-           {kCudaExecutionProvider, kCudaNHWCExecutionProvider, kTensorrtExecutionProvider});
+           {kCudaExecutionProvider, kCudaNHWCExecutionProvider, kTensorrtExecutionProvider, kWebGpuExecutionProvider});
 }
 
 TEST(Random, RandomNormalLike3DDouble) {
@@ -153,7 +153,7 @@ static void RunRandomUniform1DFloat(int opset_version) {
 
   // TensorRT does not support manual seed overrides and there will be result mismatch
   test.Run(OpTester::ExpectResult::kExpectSuccess, "",
-           {kCudaExecutionProvider, kCudaNHWCExecutionProvider, kTensorrtExecutionProvider});
+           {kCudaExecutionProvider, kCudaNHWCExecutionProvider, kTensorrtExecutionProvider, kWebGpuExecutionProvider});
 }
 
 TEST(Random, RandomUniform1DFloat) {
@@ -200,7 +200,7 @@ void RunRandomUniformLikeTest(bool infer_dtype = false, int opset_version = 7) {
 
   // TensorRT does not support seed parameter and there will be result mismatch
   test.Run(OpTester::ExpectResult::kExpectSuccess, "",
-           {kCudaExecutionProvider, kCudaNHWCExecutionProvider, kTensorrtExecutionProvider});
+           {kCudaExecutionProvider, kCudaNHWCExecutionProvider, kTensorrtExecutionProvider, kWebGpuExecutionProvider});
 }
 
 TEST(Random, RandomUniformLike2DDouble) {

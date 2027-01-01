@@ -28,6 +28,7 @@ _PARENT_DIR = _THIS_DIR.parent.parent
 if str(_PARENT_DIR) not in sys.path:
     sys.path.insert(0, str(_PARENT_DIR))
 
+from wgsl_template import build  # noqa: E402
 from wgsl_template.code_generator import resolve_code_generator  # noqa: E402
 from wgsl_template.errors import WgslTemplateGenerateError  # noqa: E402
 from wgsl_template.generator import generate  # noqa: E402
@@ -93,6 +94,123 @@ class GeneratorBasicTest(unittest.TestCase):
                 self.assertTrue(any(line.endswith("|") for line in references))
                 self.assertTrue(any(line.endswith("let value = 1;") for line in references))
                 self.assertTrue(all(line == line.rstrip() for line in out.splitlines()))
+
+
+class GeneratorArrayTest(unittest.TestCase):
+    def test_invalid_access(self) -> None:
+        for mode in ("static-cpp", "static-cpp-literal"):
+            for expr in ("perm", "perm[]", "perm[k]", "perm[global_idx]", "perm[1 + 2]", "perm[2147483648]"):
+                with self.subTest(mode=mode, expr=expr), self.assertRaisesRegex(WgslTemplateGenerateError, "perm"):
+                    _gen(f"#param perm[]\nlet x = {expr};", generator=mode)
+            with self.assertRaisesRegex(WgslTemplateGenerateError, "different type"):
+                _gen("#param perm[] perm", generator=mode)
+            for directive in ("#if perm[0]\n#endif", "loop(k, 0, perm[0]) {\n}"):
+                with (
+                    self.subTest(mode=mode, directive=directive),
+                    self.assertRaisesRegex(WgslTemplateGenerateError, "perm"),
+                ):
+                    _gen(f"#param perm[]\n#use loop\n{directive}", generator=mode)
+
+    def test_array_expansion(self) -> None:
+        compiler = find_cpp_compiler()
+        for mode in ("static-cpp", "static-cpp-literal"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                _write(
+                    root / "src/test.wgsl.template",
+                    """#param begin end perm[]
+#use loop .offsetToIndices
+loop(k, begin, end) {
+  {
+    a[perm[k]] = i[k];
+    let x = -perm[ 0 ] + vector[j] + uniforms.perm[j];
+    let y = output.offsetToIndices(perm[k]);
+  }
+}
+""",
+                )
+                out = root / "wgsl_template_gen"
+                build(source_dirs=[root / "src"], out_dir=out, generator=mode)
+                index = (out / "index.h").read_text(encoding="utf-8")
+                self.assertIn("int param_begin;", index)
+                self.assertIn("std::span<const int64_t> param_perm;", index)
+                if not compiler:
+                    self.skipTest("C++ compiler unavailable")
+                # Exercise the real parameter macros and both generated headers with a minimal ORT host.
+                _write(
+                    root / "core/common/common.h",
+                    r"""
+#include <iostream>
+#include <sstream>
+namespace absl {
+template <typename... T> std::string StrCat(T&&... args) {
+  std::ostringstream ss;
+  (ss << ... << args);
+  return ss.str();
+}
+}
+namespace onnxruntime {
+namespace common { struct Status { std::string error; static Status OK() { return {}; } }; }
+using common::Status;
+namespace webgpu {
+struct ShaderHelper {
+  std::ostringstream ss;
+  auto& AdditionalImplementation() { return ss; }
+};
+class ShaderIndicesHelper {
+ public:
+  std::string OffsetToIndices(std::string_view arg) const { return "offset(" + std::string(arg) + ")"; }
+};
+class ShaderVariableHelper : public ShaderIndicesHelper {};
+}
+}
+#define ORT_RETURN_IF_NOT(cond, message, ...) if (!(cond)) return {message};
+""",
+                )
+                header = _THIS_DIR.parents[3] / "onnxruntime/core/providers/webgpu/wgsl_templates/wgsl_gen.h"
+                _write(
+                    root / "test.cc",
+                    f'#include "{header.as_posix()}"\n'
+                    r"""
+namespace onnxruntime::webgpu::wgsl_gen {
+#define INCLUDED_BY_WGSL_GEN_IMPL
+#include "wgsl_template_gen/index_impl.h"
+}
+std::string run(int begin, int end, std::span<const int64_t> perm) {
+  onnxruntime::webgpu::ShaderHelper shader;
+  onnxruntime::webgpu::ShaderVariableHelper output;
+  auto status = WGSL_TEMPLATE_APPLY(shader, "test.wgsl.template",
+      WGSL_TEMPLATE_PARAMETER(begin, begin), WGSL_TEMPLATE_PARAMETER(end, end),
+      WGSL_TEMPLATE_INT_ARRAY(perm, perm), WGSL_TEMPLATE_VARIABLE(output, output));
+  return status.error.empty() ? shader.ss.str() : status.error;
+}
+int main() {
+  const int64_t axes[] = {2, 0, 1};
+  const int64_t limits[] = {INT32_MIN, INT32_MAX, INT64_MIN, INT64_MAX};
+  if (run(0, 0, {}).find_first_not_of(" \t\r\n") != std::string::npos) return 1;
+  for (auto error : {run(0, 1, {}), run(-1, 0, axes), run(0, 4, axes)})
+    if (error.find("perm") == std::string::npos || error.find("bounds") == std::string::npos) return 2;
+  for (int k : {2, 3})
+    if (run(k, k + 1, limits).find("int32") == std::string::npos) return 3;
+  std::cout << run(0, 3, axes) << run(0, 2, limits);
+}
+""",
+                )
+                cmd = (
+                    [compiler, "/nologo", "/EHsc", "/std:c++20", "/I.", "test.cc"]
+                    if Path(compiler).stem.lower() == "cl"
+                    else [compiler, "-std=c++20", "-I.", "test.cc", "-o", "test.exe"]
+                )
+                compiled = subprocess.run(cmd, cwd=root, check=False, capture_output=True, text=True)
+                self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
+                result = subprocess.run([str(root / "test.exe")], check=True, capture_output=True, text=True)
+                self.assertEqual(
+                    re.findall(r"a\[\((-?\d+)\)\] = i\[\((\d+)\)\];", result.stdout),
+                    [("2", "0"), ("0", "1"), ("1", "2"), ("-2147483648", "0"), ("2147483647", "1")],
+                )
+                self.assertEqual(result.stdout.count("-(2) + vector[j] + uniforms.perm[j]"), 3)
+                self.assertIn("-(-2147483648)", result.stdout)
+                self.assertIn("let y = offset((-2147483648));", result.stdout)
 
 
 class GeneratorLoopTest(unittest.TestCase):

@@ -403,7 +403,10 @@ Status Upsample<T>::ComputeInternal(OpKernelContext* context) const {
   auto input_dims = X->Shape().GetDims();
 
   TensorShapeVector output_dims(input_dims.size());
-  InlinedVector<float> roi_array(input_dims.size() * 2, 0.0f);
+  InlinedVector<float> roi_array(roi_);
+  if (roi_array.empty()) {
+    roi_array.resize(input_dims.size() * 2, 0.0f);
+  }
   if (!roi_cached_) {
     bool use_default_roi = true;
     if (need_roi_input_) {

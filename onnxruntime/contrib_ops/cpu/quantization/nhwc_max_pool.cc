@@ -49,6 +49,10 @@ Status NhwcMaxPool<T8Bits>::Compute(OpKernelContext* context) const {
   // Compute the output size and effective padding for this pooling operation.
   TensorShapeVector output_dims({N});
   TensorShapeVector pads = pool_attrs_.pads;
+  // The kernel volume sizes the indirection buffer of pointers, so cap it at what that buffer can hold.
+  constexpr int64_t max_kernel_size = static_cast<int64_t>(
+      std::min<uint64_t>(std::numeric_limits<size_t>::max() / sizeof(const T8Bits*),
+                         static_cast<uint64_t>(std::numeric_limits<int64_t>::max())));
   int64_t kernel_size = 1;
   int64_t input_image_size = 1;
   int64_t output_image_size = 1;
@@ -56,6 +60,8 @@ Status NhwcMaxPool<T8Bits>::Compute(OpKernelContext* context) const {
     int64_t kernel = pool_attrs_.kernel_shape[dim];
     int64_t input_dim = input_shape[dim + 1];
 
+    ORT_RETURN_IF_NOT(kernel <= max_kernel_size / kernel_size,
+                      "kernel_shape volume exceeds the supported range");
     kernel_size *= kernel;
     input_image_size *= input_dim;
 
@@ -73,15 +79,18 @@ Status NhwcMaxPool<T8Bits>::Compute(OpKernelContext* context) const {
   }
   output_dims.push_back(C);
 
-  Tensor* Y = context->Output(0, output_dims);
-
   constexpr int64_t output_batch_count = 512;
+  const int64_t col_buffer_batch_count = std::min(output_image_size, output_batch_count);
+  // The indirection buffer holds kernel_size pointers for each of up to output_batch_count output windows.
+  ORT_RETURN_IF_NOT(col_buffer_batch_count <= 0 || kernel_size <= max_kernel_size / col_buffer_batch_count,
+                    "kernel_shape volume exceeds the supported range");
+
+  Tensor* Y = context->Output(0, output_dims);
 
   // Allocate indirection buffer pointers and prepare a padding vector for the
   // im2col transform.
   AllocatorPtr alloc;
   ORT_RETURN_IF_ERROR(context->GetTempSpaceAllocator(&alloc));
-  int64_t col_buffer_batch_count = std::min(output_image_size, output_batch_count);
   auto* col_data = alloc->Alloc(SafeInt<size_t>(sizeof(const T8Bits*)) * kernel_size * col_buffer_batch_count);
   BufferUniquePtr col_buffer(col_data, BufferDeleter(std::move(alloc)));
   std::vector<T8Bits> padding_data(static_cast<size_t>(C), std::numeric_limits<T8Bits>::lowest());

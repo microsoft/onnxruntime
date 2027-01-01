@@ -26,6 +26,7 @@
 #include "test/common/cuda_op_test_utils.h"
 #include "test/common/tensor_op_test_utils.h"
 #include "contrib_ops/cuda/bert/gated_delta_net_plan.h"
+#include "test/contrib_ops/gated_delta_net_test_inputs.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/unittest_util/framework_test_utils.h"
 #include "test/util/include/default_providers.h"
@@ -59,14 +60,9 @@ TEST(GatedDeltaNetTest, WebGpuSubgroupCapabilityFallback) {
 
 namespace {
 
-struct Geometry {
-  int total_tokens;
-  int batch;
-  int hq;  // == hk
-  int hv;
-  int dk;
-  int dv;
-};
+using gated_delta_net::Geometry;
+using gated_delta_net::Inputs;
+using gated_delta_net::MakeInputs;
 
 struct Options {
   std::string update_rule = "gated_delta";
@@ -78,13 +74,6 @@ struct Options {
   float scale = 0.0f;
   float gate_lower_bound = -5.0f;
   bool gates_in_input_type = false;
-};
-
-struct Inputs {
-  std::vector<float> q, k, v, decay, beta, state0, a_log, dt_bias;
-  std::vector<int32_t> cu_seqlens;  // empty means uniform packing
-  std::vector<int32_t> capture_count;
-  std::vector<int32_t> state_update_active;
 };
 
 void VerifyPackedQkvShapeInference(const std::vector<int64_t>& packed_qkv_shape,
@@ -263,44 +252,6 @@ TEST(GatedDeltaNetShapeInferenceTest, StateUpdateWithUnknownRankDecay) {
       EXPECT_FALSE(state_update.Shape()->dim(1).has_dim_value());
     }
   }
-}
-
-Inputs MakeInputs(const Geometry& g, uint32_t seed, bool with_state = true) {
-  std::mt19937 rng(seed);
-  std::uniform_real_distribution<float> u(-1.0f, 1.0f);
-  Inputs in;
-  in.q.resize(static_cast<size_t>(g.total_tokens) * g.hq * g.dk);
-  in.k.resize(static_cast<size_t>(g.total_tokens) * g.hq * g.dk);
-  in.v.resize(static_cast<size_t>(g.total_tokens) * g.hv * g.dv);
-  in.decay.resize(static_cast<size_t>(g.total_tokens) * g.hv);
-  in.beta.resize(static_cast<size_t>(g.total_tokens) * g.hv);
-  in.a_log.resize(g.hv);
-  in.dt_bias.resize(g.hv);
-  for (auto& x : in.q) x = u(rng) * 0.5f;
-  for (auto& x : in.k) x = u(rng) * 0.5f;
-  // The delta family needs L2-normalized keys: without them (I + M) is arbitrarily
-  // ill-conditioned and the recurrence diverges. Real callers either normalize upstream or
-  // set qk_l2_norm=1.
-  for (int t = 0; t < g.total_tokens; ++t) {
-    for (int h = 0; h < g.hq; ++h) {
-      float* kp = in.k.data() + (static_cast<size_t>(t) * g.hq + h) * g.dk;
-      float n = 0.0f;
-      for (int i = 0; i < g.dk; ++i) n += kp[i] * kp[i];
-      n = 1.0f / std::sqrt(n + 1e-12f);
-      for (int i = 0; i < g.dk; ++i) kp[i] *= n;
-    }
-  }
-  for (auto& x : in.v) x = u(rng) * 0.5f;
-  // Decay must be <= 0 in log space so the recurrence contracts.
-  for (auto& x : in.decay) x = -0.05f * (u(rng) + 1.2f);
-  for (auto& x : in.beta) x = 0.5f + 0.25f * u(rng);
-  for (auto& x : in.a_log) x = 0.1f * u(rng);
-  for (auto& x : in.dt_bias) x = 0.1f * u(rng);
-  if (with_state) {
-    in.state0.resize(static_cast<size_t>(g.batch) * g.hv * g.dv * g.dk);
-    for (auto& x : in.state0) x = 0.05f * u(rng);
-  }
-  return in;
 }
 
 float SoftPlus(float x) { return x > 20.0f ? x : std::log1p(std::exp(x)); }
@@ -2163,6 +2114,42 @@ TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16RestoresOverflowedHistoryAfter
   ASSERT_EQ(fetches.size(), 3u);
   const double expected = 0x1p66 / std::sqrt(static_cast<double>(g.dk));
   EXPECT_NEAR(fetches[0].Get<Tensor>().Data<BFloat16>()[g.dv].ToFloat() / expected, 1.0, 0.01);
+}
+
+TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16FastDecayMatchesReference) {
+  if (NeedSkipGatedDeltaNetSplitTest()) return;
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+
+  Geometry g{149, 1, 1, 3, kDim, kDim};
+  RunTypedCase<BFloat16>(g, Options{}, gated_delta_net::FastDecayInputs(g), 3e-2f, 3e-2f);
+}
+
+constexpr Geometry kReg16UnderflowGeometry{64, 1, 1, 1, kDim, kDim};
+
+// The first value of a token of the output, against its expected value before the scale 1 / sqrt(128).
+void CheckReg16Underflow(const Inputs& in, int token, double expected) {
+  if (NeedSkipGatedDeltaNetSplitTest()) return;
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+
+  std::vector<OrtValue> fetches;
+  RunTypedCase<BFloat16>(kReg16UnderflowGeometry, Options{}, in, 3e-2f, 3e-2f, false, &fetches);
+  ASSERT_EQ(fetches.size(), 3u);
+  expected /= std::sqrt(static_cast<double>(kDim));
+  EXPECT_NEAR(fetches[0].Get<Tensor>().Data<BFloat16>()[token * kDim].ToFloat() / expected, 1.0, 0.01);
+}
+
+TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16RestoresUnderflowedHistoryOfModerateState) {
+  CheckReg16Underflow(gated_delta_net::UnderflowedHistoryInputs(kReg16UnderflowGeometry), 1, std::exp(-82.0));
+}
+
+TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16RestoresUnderflowedPrediction) {
+  CheckReg16Underflow(gated_delta_net::UnderflowedPredictionInputs(kReg16UnderflowGeometry), 2, -std::exp(-82.0));
+}
+
+TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16RestoresUnderflowedPredictionBehindCancelledValues) {
+  CheckReg16Underflow(gated_delta_net::CancelledValuesInputs(kReg16UnderflowGeometry), 3, 0x1p119 * std::exp(-82.0));
 }
 
 // A large state with no decay on token 0 and a strong decay afterwards: scaling the state by the first-token decay
@@ -4402,6 +4389,24 @@ TEST(GatedDeltaNetPlanTest, SplitEngineIsTwoCtasPerSmAndBoundedWorkspace) {
   EXPECT_EQ(sm86_auto.chunk_size, 32);
   EXPECT_EQ(sm86_auto.v_block, 64);
 
+  // An explicit request splits on every device where the narrow block fits, also with more heads than automatic
+  // selection splits.
+  for (const auto& [major, minor] : {std::pair{8, 6}, std::pair{8, 9}, std::pair{12, 0}, std::pair{12, 1}}) {
+    SCOPED_TRACE("SM " + std::to_string(major) + "." + std::to_string(minor));
+    gdn::Descriptor d_wide = d;
+    d_wide.sm_major = major;
+    d_wide.sm_minor = minor;
+    d_wide.num_heads_v = 64;
+    const gdn::Plan forced = gdn::SelectPlan(d_wide, 101376);
+    EXPECT_EQ(forced.engine, gdn::Engine::kChunkedSplit);
+    EXPECT_EQ(forced.chunk_size, 32);
+    EXPECT_EQ(forced.v_block, 32);
+    EXPECT_LE(forced.smem_bytes, 101376u);
+    EXPECT_LE(forced.smem_bytes_prepare, 101376u);
+    d_wide.preferred_engine = gdn::Engine::kAuto;
+    EXPECT_EQ(gdn::SelectPlan(d_wide, 101376).engine, gdn::Engine::kChunked);
+  }
+
   // Where neither split chunk fits, the request degrades rather than failing.
   const gdn::Plan tiny = gdn::SelectPlan(d, 48 * 1024);
   EXPECT_TRUE(tiny.supported);
@@ -5210,6 +5215,150 @@ TEST(GatedDeltaNetTest, KdaSplitSingleFiniteResetPreservesRelativeDecay) {
       SCOPED_TRACE(MakeString("reset_token=", reset_token, ", native_state=", native_state));
       RunKdaSingleFiniteResetCase<MLFloat16>(reset_token, native_state);
       RunKdaSingleFiniteResetCase<BFloat16>(reset_token, native_state);
+    }
+  }
+}
+
+TEST(GatedDeltaNetTest, PendingStateUpdateRejectsFinalStateOverlap) {
+  auto run_case = [&](bool use_cuda, bool overlap_final_state) {
+    std::unique_ptr<IExecutionProvider> ep =
+        use_cuda ? DefaultCudaExecutionProvider() : DefaultCpuExecutionProvider();
+    if (!ep) return;
+    if (use_cuda && !HasCudaEnvironment(0)) return;
+    IExecutionProvider* ep_ptr = ep.get();
+
+    constexpr int64_t kTokens = 2;
+    constexpr int64_t kBatch = 1;
+    constexpr int64_t kHq = 1;
+    constexpr int64_t kHv = 1;
+    constexpr int64_t kDk = 4;
+    constexpr int64_t kDv = 4;
+    constexpr int64_t kCap = 2;
+    const int64_t state_elems = kBatch * kHv * kDv * kDk;
+    const int64_t update_elems = kBatch * kCap * (kHv + kHq * kDk + kHv * kDv);
+
+    std::unordered_map<std::string, int> domain_to_version = {{kMSDomain, 1}};
+    std::vector<ONNX_NAMESPACE::FunctionProto> functions;
+    auto model = std::make_unique<Model>(
+        "gdn_pending_overlap", true, ModelMetaData(), PathString(),
+        IOnnxRuntimeOpSchemaRegistryList(), domain_to_version, functions,
+        DefaultLoggingManager().DefaultLogger(), ModelOptions(true, true));
+    auto& graph = model->MainGraph();
+    std::vector<ONNX_NAMESPACE::TypeProto> types;
+    types.reserve(16);
+    auto make_type = [&](int elem_type, std::initializer_list<int64_t> dims) {
+      types.emplace_back();
+      auto* t = &types.back();
+      t->mutable_tensor_type()->set_elem_type(elem_type);
+      for (int64_t d : dims) t->mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(d);
+      return t;
+    };
+    auto& q_arg = graph.GetOrCreateNodeArg("q", make_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT, {kTokens, kHq, kDk}));
+    auto& k_arg = graph.GetOrCreateNodeArg("k", make_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT, {kTokens, kHq, kDk}));
+    auto& v_arg = graph.GetOrCreateNodeArg("v", make_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT, {kTokens, kHv, kDv}));
+    auto& empty = graph.GetOrCreateNodeArg("", nullptr);
+    auto& d_arg = graph.GetOrCreateNodeArg("d", make_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT, {kTokens, kHv}));
+    auto& b_arg = graph.GetOrCreateNodeArg("b", make_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT, {kTokens, kHv}));
+    auto& s0_arg = graph.GetOrCreateNodeArg("s0", make_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT, {kBatch, kHv, kDv, kDk}));
+    auto& cap_arg = graph.GetOrCreateNodeArg("cap", make_type(ONNX_NAMESPACE::TensorProto_DataType_INT32, {kBatch}));
+    auto& pend_arg = graph.GetOrCreateNodeArg("pending", make_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT, {kBatch, update_elems}));
+    auto& pcnt_arg = graph.GetOrCreateNodeArg("pending_count", make_type(ONNX_NAMESPACE::TensorProto_DataType_INT32, {kBatch}));
+    auto& out_arg = graph.GetOrCreateNodeArg("out", make_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT, {kTokens, kHv, kDv}));
+    auto& fs_arg = graph.GetOrCreateNodeArg("final_state", make_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT, {kBatch, kHv, kDv, kDk}));
+    auto& su_arg = graph.GetOrCreateNodeArg("state_update", make_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT, {kBatch, update_elems}));
+    auto& node = graph.AddNode(
+        "gdn", "GatedDeltaNet", "overlap test",
+        {&q_arg, &k_arg, &v_arg, &empty, &d_arg, &b_arg, &s0_arg, &empty, &empty, &cap_arg, &empty, &pend_arg, &pcnt_arg},
+        {&out_arg, &fs_arg, &su_arg}, nullptr, kMSDomain);
+    node.AddAttribute("state_update_capacity", kCap);
+    node.SetExecutionProviderType(ep->Type());
+    ASSERT_STATUS_OK(graph.Resolve());
+
+    std::string serialized;
+    ASSERT_TRUE(model->ToProto().SerializeToString(&serialized));
+    std::stringstream stream(serialized);
+    SessionOptions options;
+    InferenceSession session(options, GetEnvironment());
+    if (use_cuda) ASSERT_STATUS_OK(session.RegisterExecutionProvider(std::move(ep)));
+    ASSERT_STATUS_OK(session.Load(stream));
+    ASSERT_STATUS_OK(session.Initialize());
+
+    auto cpu_alloc = TestCPUExecutionProvider()->CreatePreferredAllocators()[0];
+    OrtMemoryInfo mem_info = cpu_alloc->Info();
+    if (use_cuda) {
+      for (const auto& candidate : ep_ptr->CreatePreferredAllocators()) {
+        if (candidate->Info().device.Type() == OrtDevice::GPU && candidate->Info().mem_type == OrtMemTypeDefault) {
+          mem_info = candidate->Info();
+        }
+      }
+    }
+    auto alloc = use_cuda ? session.GetAllocator(mem_info) : cpu_alloc;
+    ASSERT_NE(alloc, nullptr);
+
+    const int64_t backing_elems = std::max(state_elems, update_elems) + 4;
+    void* backing = alloc->Alloc(static_cast<size_t>(backing_elems) * sizeof(float));
+    ASSERT_NE(backing, nullptr);
+    auto wrap = [&](void* ptr, MLDataType dt, const TensorShape& shape) {
+      OrtValue val;
+      Tensor::InitOrtValue(dt, shape, ptr, mem_info, val);
+      return val;
+    };
+    Tensor q_t(DataTypeImpl::GetType<float>(), {kTokens, kHq, kDk}, alloc);
+    Tensor k_t(DataTypeImpl::GetType<float>(), {kTokens, kHq, kDk}, alloc);
+    Tensor v_t(DataTypeImpl::GetType<float>(), {kTokens, kHv, kDv}, alloc);
+    Tensor d_t(DataTypeImpl::GetType<float>(), {kTokens, kHv}, alloc);
+    Tensor b_t(DataTypeImpl::GetType<float>(), {kTokens, kHv}, alloc);
+    Tensor s0_t(DataTypeImpl::GetType<float>(), {kBatch, kHv, kDv, kDk}, alloc);
+    Tensor cap_t(DataTypeImpl::GetType<int32_t>(), {kBatch}, alloc);
+    Tensor pcnt_t(DataTypeImpl::GetType<int32_t>(), {kBatch}, alloc);
+    Tensor out_t(DataTypeImpl::GetType<float>(), {kTokens, kHv, kDv}, alloc);
+    Tensor other_t(DataTypeImpl::GetType<float>(),
+                   overlap_final_state ? TensorShape{kBatch, update_elems} : TensorShape{kBatch, kHv, kDv, kDk},
+                   alloc);
+    auto to_ort = [](Tensor& t) {
+      OrtValue v;
+      Tensor::InitOrtValue(t.DataType(), t.Shape(), t.MutableDataRaw(), t.Location(), v);
+      return v;
+    };
+    float* backing_f = static_cast<float*>(backing);
+    OrtValue pend_v = wrap(backing_f, DataTypeImpl::GetType<float>(), {kBatch, update_elems});
+    OrtValue fs_v = overlap_final_state
+                        ? wrap(backing_f + 1, DataTypeImpl::GetType<float>(), {kBatch, kHv, kDv, kDk})
+                        : to_ort(other_t);
+    OrtValue su_v = overlap_final_state
+                        ? to_ort(other_t)
+                        : wrap(backing_f + 1, DataTypeImpl::GetType<float>(), {kBatch, update_elems});
+
+    std::unique_ptr<IOBinding> io;
+    ASSERT_STATUS_OK(session.NewIOBinding(&io));
+    ASSERT_STATUS_OK(io->BindInput("q", to_ort(q_t)));
+    ASSERT_STATUS_OK(io->BindInput("k", to_ort(k_t)));
+    ASSERT_STATUS_OK(io->BindInput("v", to_ort(v_t)));
+    ASSERT_STATUS_OK(io->BindInput("d", to_ort(d_t)));
+    ASSERT_STATUS_OK(io->BindInput("b", to_ort(b_t)));
+    ASSERT_STATUS_OK(io->BindInput("s0", to_ort(s0_t)));
+    ASSERT_STATUS_OK(io->BindInput("cap", to_ort(cap_t)));
+    ASSERT_STATUS_OK(io->BindInput("pending", pend_v));
+    ASSERT_STATUS_OK(io->BindInput("pending_count", to_ort(pcnt_t)));
+    ASSERT_STATUS_OK(io->BindOutput("out", to_ort(out_t)));
+    ASSERT_STATUS_OK(io->BindOutput("final_state", fs_v));
+    ASSERT_STATUS_OK(io->BindOutput("state_update", su_v));
+
+    RunOptions run_options;
+    const Status st = session.Run(run_options, *io);
+    alloc->Free(backing);
+    ASSERT_FALSE(st.IsOK()) << "Expected overlap error for use_cuda=" << use_cuda
+                            << " overlap_final_state=" << overlap_final_state;
+    EXPECT_NE(st.ErrorMessage().find(overlap_final_state
+                                         ? "pending_state_update must not share memory with final_state"
+                                         : "pending_state_update must not share memory with state_update"),
+              std::string::npos)
+        << st.ErrorMessage();
+  };
+
+  for (bool use_cuda : {false, true}) {
+    for (bool overlap_final_state : {false, true}) {
+      run_case(use_cuda, overlap_final_state);
     }
   }
 }

@@ -73,6 +73,7 @@ _SYNTAX_CHECK_TIMEOUT_SECS = 120
 _SYNTAX_CHECK_HARNESS = r"""#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>

@@ -48,6 +48,11 @@ class ConstantFolding : public GraphTransformer {
 
  private:
   Status ApplyImpl(Graph& graph, bool& modified, int graph_level, const logging::Logger& logger) const override;
+  Status ApplyImplInternal(Graph& graph,
+                           bool& modified,
+                           int graph_level,
+                           const logging::Logger& logger,
+                           const InlinedHashSet<const NodeArg*>& dirty_outer_args) const;
 
   bool skip_dequantize_linear_;
   const ConfigOptions& config_options_;

@@ -84,6 +84,7 @@
 #include "core/optimizer/relu_clip_fusion.h"
 #include "core/optimizer/reshape_fusion.h"
 #include "core/optimizer/rule_based_graph_transformer.h"
+#include "core/optimizer/selectors_actions/selector_action_transformer.h"
 #include "core/optimizer/slice_concat_to_space_to_depth_fusion.h"
 #include "core/optimizer/slice_elimination.h"
 #include "core/optimizer/stft_decomposition.h"
@@ -138,6 +139,33 @@ class NoOpTraceGraphTransformer : public GraphTransformer {
   }
 };
 
+class CountingGraphTransformer : public GraphTransformer {
+ public:
+  CountingGraphTransformer(
+      const std::string& name,
+      std::function<bool(Graph&, int)> apply_fn,
+      int& call_count,
+      bool only_apply_once = false)
+      : GraphTransformer(name),
+        apply_fn_(std::move(apply_fn)),
+        call_count_(call_count),
+        only_apply_once_(only_apply_once) {}
+
+  bool ShouldOnlyApplyOnce() const override { return only_apply_once_; }
+
+ private:
+  Status ApplyImpl(Graph& graph, bool& modified, int /*graph_level*/,
+                   const logging::Logger& /*logger*/) const override {
+    ++call_count_;
+    modified = apply_fn_(graph, call_count_);
+    return Status::OK();
+  }
+
+  std::function<bool(Graph&, int)> apply_fn_;
+  int& call_count_;
+  bool only_apply_once_;
+};
+
 }  // namespace
 
 TEST_F(GraphTransformationTests, GraphTransformerManagerEmitsVerboseTrace) {
@@ -165,6 +193,1059 @@ TEST_F(GraphTransformationTests, GraphTransformerManagerEmitsVerboseTrace) {
                             "Graph transformer step 1 of 5 for level 1 completed. graph_changed: 0.")));
   EXPECT_THAT(messages, testing::Contains(testing::HasSubstr(
                             "Stopping graph transformer iteration for level 1 after step 1 because the graph was not modified.")));
+}
+
+// Verify epoch-based fixed-point convergence: transformers after the last modifier in a step have
+// already observed the resulting graph and must not be re-invoked in the next step if no earlier
+// transformer modifies the graph again.
+TEST_F(GraphTransformationTests, GraphTransformerManagerSkipsUnchangedTailTransformers) {
+  constexpr const ORTCHAR_T* model_uri = MODEL_FOLDER "abs-id-max.onnx";
+  std::shared_ptr<Model> model;
+  ASSERT_STATUS_OK(Model::Load(model_uri, model, nullptr, *logger_));
+
+  int calls_a = 0;
+  int calls_b = 0;
+  int calls_c = 0;
+  int calls_d = 0;
+
+  GraphTransformerManager mgr{5};
+  // A: never modifies -> runs on step 1 (epoch 0), then on step 2 (sees epoch 1 from B).
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<CountingGraphTransformer>("T_A", [](Graph&, int) { return false; }, calls_a), TransformerLevel::Level1));
+  // B: modifies only on its first call -> runs on step 1 (modifies -> epoch 1) and step 2 (sees epoch 1, no-op).
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<CountingGraphTransformer>("T_B", [](Graph&, int n) { return n == 1; }, calls_b), TransformerLevel::Level1));
+  // C and D run AFTER B on step 1, so they already observe epoch 1 on step 1.
+  // Because neither A nor B modifies on step 2, C and D must NOT run a second time.
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<CountingGraphTransformer>("T_C", [](Graph&, int) { return false; }, calls_c), TransformerLevel::Level1));
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<CountingGraphTransformer>("T_D", [](Graph&, int) { return false; }, calls_d), TransformerLevel::Level1));
+
+  ASSERT_STATUS_OK(mgr.ApplyTransformers(model->MainGraph(), TransformerLevel::Level1, *logger_));
+  EXPECT_TRUE(mgr.IsGraphModified());
+  EXPECT_EQ(calls_a, 2);
+  EXPECT_EQ(calls_b, 2);
+  EXPECT_EQ(calls_c, 1);
+  EXPECT_EQ(calls_d, 1);
+}
+
+// Verify that when an earlier transformer modifies the graph on step 2, downstream tail transformers
+// that were otherwise caught up ARE re-invoked to observe the new modification.
+TEST_F(GraphTransformationTests, GraphTransformerManagerRerunsTailWhenUpstreamModifies) {
+  constexpr const ORTCHAR_T* model_uri = MODEL_FOLDER "abs-id-max.onnx";
+  std::shared_ptr<Model> model;
+  ASSERT_STATUS_OK(Model::Load(model_uri, model, nullptr, *logger_));
+
+  int calls_a = 0;
+  int calls_b = 0;
+  int calls_c = 0;
+
+  GraphTransformerManager mgr{5};
+  // A modifies on step 2 (triggered by B's modification on step 1).
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<CountingGraphTransformer>("T_A", [](Graph&, int n) { return n == 2; }, calls_a), TransformerLevel::Level1));
+  // B modifies on step 1.
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<CountingGraphTransformer>("T_B", [](Graph&, int n) { return n == 1; }, calls_b), TransformerLevel::Level1));
+  // C never modifies, but must observe step 1 (after B) AND step 2 (after A), then be skipped on step 3.
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<CountingGraphTransformer>("T_C", [](Graph&, int) { return false; }, calls_c), TransformerLevel::Level1));
+
+  ASSERT_STATUS_OK(mgr.ApplyTransformers(model->MainGraph(), TransformerLevel::Level1, *logger_));
+  EXPECT_TRUE(mgr.IsGraphModified());
+  // Step 1: A(no-op,e0), B(mod->e1), C(no-op,e1)
+  // Step 2: A(mod->e2), B(no-op,e2), C(no-op,e2)
+  // Step 3: A(no-op,e2), B(skip), C(skip) -> stop
+  EXPECT_EQ(calls_a, 3);
+  EXPECT_EQ(calls_b, 2);
+  EXPECT_EQ(calls_c, 2);
+}
+
+// Verify that when the only modifying transformer has ShouldOnlyApplyOnce() == true and all
+// remaining transformers have already observed its changes, no second step is executed.
+TEST_F(GraphTransformationTests, GraphTransformerManagerStopsAfterApplyOnceModifier) {
+  constexpr const ORTCHAR_T* model_uri = MODEL_FOLDER "abs-id-max.onnx";
+  std::shared_ptr<Model> model;
+  ASSERT_STATUS_OK(Model::Load(model_uri, model, nullptr, *logger_));
+
+  int calls_once = 0;
+  int calls_after = 0;
+
+  GraphTransformerManager mgr{5};
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<CountingGraphTransformer>(
+          "T_Once", [](Graph&, int) { return true; }, calls_once, /*only_apply_once=*/true),
+      TransformerLevel::Level1));
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<CountingGraphTransformer>("T_After", [](Graph&, int) { return false; }, calls_after), TransformerLevel::Level1));
+
+  ASSERT_STATUS_OK(mgr.ApplyTransformers(model->MainGraph(), TransformerLevel::Level1, *logger_));
+  EXPECT_TRUE(mgr.IsGraphModified());
+  EXPECT_EQ(calls_once, 1);
+  EXPECT_EQ(calls_after, 1);
+}
+
+// Verify that flushing a deferred Graph::Resolve() invalidates observations recorded while the
+// resolve was pending: a tail defer-capable transformer that skipped editing before shape inference
+// ran must be re-invoked on the next step once Graph::Resolve() updates the node's output shape.
+TEST_F(GraphTransformationTests, GraphTransformerManagerRerunsTailAfterDeferredResolveFlush) {
+  constexpr const ORTCHAR_T* model_uri = MODEL_FOLDER "abs-id-max.onnx";
+  std::shared_ptr<Model> model;
+  ASSERT_STATUS_OK(Model::Load(model_uri, model, nullptr, *logger_));
+
+  NodeIndex added_node_index = 0;
+  int producer_calls = 0;
+  int tail_calls = 0;
+  bool tail_saw_concrete_shape = false;
+
+  class DeferredShapeProducer final : public GraphTransformer {
+   public:
+    DeferredShapeProducer(NodeIndex& added_idx, int& calls)
+        : GraphTransformer("DeferredShapeProducer"), added_idx_(added_idx), calls_(calls) {}
+
+    bool CanDeferGraphResolve() const override { return true; }
+    bool ShouldOnlyApplyOnce() const override { return true; }
+
+   private:
+    Status ApplyImpl(Graph& graph, bool& modified, int /*graph_level*/,
+                     const logging::Logger& /*logger*/) const override {
+      ++calls_;
+      NodeArg* input_arg = const_cast<NodeArg*>(graph.GetInputs().front());
+      // Create output NodeArg without shape metadata; Graph::Resolve() will infer its shape.
+      TypeProto type_without_shape;
+      type_without_shape.mutable_tensor_type()->set_elem_type(
+          input_arg->TypeAsProto()->tensor_type().elem_type());
+      NodeArg& output_arg = graph.GetOrCreateNodeArg(graph.GenerateNodeArgName("deferred_no_shape"),
+                                                     &type_without_shape);
+      Node& added = graph.AddNode(graph.GenerateNodeName("deferred_abs"), "Abs",
+                                  "deferred node awaiting shape inference", {input_arg}, {&output_arg});
+      added_idx_ = added.Index();
+      modified = true;
+      return Status::OK();
+    }
+
+    NodeIndex& added_idx_;
+    int& calls_;
+  };
+
+  class ShapeDependentTailTransformer final : public GraphTransformer {
+   public:
+    ShapeDependentTailTransformer(NodeIndex& watched_idx, int& calls, bool& saw_concrete)
+        : GraphTransformer("ShapeDependentTail"),
+          watched_idx_(watched_idx),
+          calls_(calls),
+          saw_concrete_(saw_concrete) {}
+
+    bool CanDeferGraphResolve() const override { return true; }
+
+   private:
+    Status ApplyImpl(Graph& graph, bool& modified, int /*graph_level*/,
+                     const logging::Logger& /*logger*/) const override {
+      ++calls_;
+      const Node* watched = graph.GetNode(watched_idx_);
+      const TensorShapeProto* shape =
+          (watched != nullptr && !watched->OutputDefs().empty()) ? watched->OutputDefs()[0]->Shape() : nullptr;
+      if (shape != nullptr && shape->dim_size() > 0) {
+        saw_concrete_ = true;
+        // Edit once the resolved shape is visible.
+        modified = (calls_ == 2);
+      } else {
+        modified = false;
+      }
+      return Status::OK();
+    }
+
+    NodeIndex& watched_idx_;
+    int& calls_;
+    bool& saw_concrete_;
+  };
+
+  GraphTransformerManager mgr{5};
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<DeferredShapeProducer>(added_node_index, producer_calls), TransformerLevel::Level1));
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<ShapeDependentTailTransformer>(added_node_index, tail_calls, tail_saw_concrete_shape),
+      TransformerLevel::Level1));
+
+  ASSERT_STATUS_OK(mgr.ApplyTransformers(model->MainGraph(), TransformerLevel::Level1, *logger_));
+  EXPECT_TRUE(mgr.IsGraphModified());
+  EXPECT_EQ(producer_calls, 1);
+  // Step 1: sees unresolved output without shape (no-op); end-of-step Resolve() infers shape and bumps epoch.
+  // Step 2: re-invoked, observes concrete shape and modifies.
+  // Step 3: re-invoked (modified itself on step 2), no-op -> stops.
+  EXPECT_TRUE(tail_saw_concrete_shape);
+  EXPECT_EQ(tail_calls, 3);
+}
+
+#if !defined(__EMSCRIPTEN__)
+// Regression test: ConstantSharing must check consumer eligibility (skipping initializers
+// captured by a subgraph) before constructing Initializer, so a byte-loaded model (empty
+// model_path) with a small file-backed external constant used only inside a dynamic If does not
+// fail initialization.
+TEST_F(GraphTransformationTests, ConstantSharingSkipsSubgraphCapturedExternalConstantInByteLoadedModel) {
+  // Create a unique temporary subdirectory under CWD so relative external data resolution works
+  // for a byte-loaded model (empty ModelPath) without mutating process-global CWD or ever removing
+  // a pre-existing directory.
+  std::random_device rd;
+  std::mt19937_64 gen(rd());
+  std::filesystem::path rel_dir;
+  bool created_dir = false;
+  for (int attempt = 0; attempt < 64; ++attempt) {
+    const std::string dir_name = "cs_byte_loaded_subgraph_ext_" + std::to_string(gen());
+    std::filesystem::path candidate(ToPathString(dir_name));
+    std::error_code mkdir_ec;
+    if (std::filesystem::create_directory(candidate, mkdir_ec) && !mkdir_ec) {
+      rel_dir = std::move(candidate);
+      created_dir = true;
+      break;
+    }
+  }
+  ASSERT_TRUE(created_dir) << "Failed to create unique relative temp directory under CWD.";
+
+  struct DirCleanupGuard {
+    std::filesystem::path dir;
+    ~DirCleanupGuard() {
+      std::error_code ec;
+      std::filesystem::remove_all(dir, ec);
+    }
+  } dir_cleanup{rel_dir};
+
+  const std::filesystem::path data_filepath = rel_dir / ORT_TSTR("sub_const.bin");
+  const std::string ext_location = data_filepath.generic_string();
+
+  const std::vector<float> const_values = {1.5f, 2.5f};
+  {
+    std::ofstream ofs(data_filepath, std::ios::binary);
+    ASSERT_TRUE(ofs.good());
+    ofs.write(reinterpret_cast<const char*>(const_values.data()),
+              static_cast<std::streamsize>(const_values.size() * sizeof(float)));
+    ASSERT_TRUE(ofs.good());
+  }
+
+  ONNX_NAMESPACE::ModelProto model_proto;
+  model_proto.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
+  auto* opset = model_proto.add_opset_import();
+  opset->set_domain("");
+  opset->set_version(14);
+
+  auto* graph_proto = model_proto.mutable_graph();
+  graph_proto->set_name("byte_loaded_subgraph_ext_const");
+
+  auto* cond_vi = graph_proto->add_input();
+  cond_vi->set_name("cond");
+  auto* cond_tt = cond_vi->mutable_type()->mutable_tensor_type();
+  cond_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_BOOL);
+
+  auto* x_vi = graph_proto->add_input();
+  x_vi->set_name("X");
+  auto* x_tt = x_vi->mutable_type()->mutable_tensor_type();
+  x_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+  x_tt->mutable_shape()->add_dim()->set_dim_value(2);
+
+  // Small file-backed external initializer captured only by a dynamic If branch.
+  auto* ext_init = graph_proto->add_initializer();
+  ext_init->set_name("captured_ext_const");
+  ext_init->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+  ext_init->add_dims(2);
+  ext_init->set_data_location(ONNX_NAMESPACE::TensorProto_DataLocation_EXTERNAL);
+  auto* kv_loc = ext_init->add_external_data();
+  kv_loc->set_key("location");
+  kv_loc->set_value(ext_location);
+  auto* kv_off = ext_init->add_external_data();
+  kv_off->set_key("offset");
+  kv_off->set_value("0");
+  auto* kv_len = ext_init->add_external_data();
+  kv_len->set_key("length");
+  kv_len->set_value(std::to_string(const_values.size() * sizeof(float)));
+
+  auto build_branch = [](ONNX_NAMESPACE::GraphProto* branch, const char* name, bool use_captured_const) {
+    branch->set_name(name);
+    auto* node = branch->add_node();
+    node->set_op_type(use_captured_const ? "Add" : "Identity");
+    node->set_name(std::string(name) + "_node");
+    node->add_input("X");
+    if (use_captured_const) {
+      node->add_input("captured_ext_const");
+    }
+    node->add_output(std::string(name) + "_out");
+
+    auto* out_vi = branch->add_output();
+    out_vi->set_name(std::string(name) + "_out");
+    auto* out_tt = out_vi->mutable_type()->mutable_tensor_type();
+    out_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+    out_tt->mutable_shape()->add_dim()->set_dim_value(2);
+  };
+
+  auto* if_node = graph_proto->add_node();
+  if_node->set_op_type("If");
+  if_node->set_name("dynamic_if");
+  if_node->add_input("cond");
+  if_node->add_output("Y");
+  auto* then_attr = if_node->add_attribute();
+  then_attr->set_name("then_branch");
+  then_attr->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_GRAPH);
+  build_branch(then_attr->mutable_g(), "then_branch", /*use_captured_const=*/true);
+  auto* else_attr = if_node->add_attribute();
+  else_attr->set_name("else_branch");
+  else_attr->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_GRAPH);
+  build_branch(else_attr->mutable_g(), "else_branch", /*use_captured_const=*/false);
+
+  auto* y_vi = graph_proto->add_output();
+  y_vi->set_name("Y");
+  auto* y_tt = y_vi->mutable_type()->mutable_tensor_type();
+  y_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+  y_tt->mutable_shape()->add_dim()->set_dim_value(2);
+
+  // Load from ModelProto directly (byte-loaded model -> empty ModelPath()).
+  std::shared_ptr<Model> model;
+  ASSERT_STATUS_OK(Model::Load(std::move(model_proto), model, nullptr, *logger_));
+  Graph& graph = model->MainGraph();
+  ASSERT_TRUE(graph.ModelPath().empty());
+
+  GraphTransformerManager mgr{5};
+  ASSERT_STATUS_OK(mgr.Register(std::make_unique<ConstantSharing>(), TransformerLevel::Level1));
+  ASSERT_STATUS_OK(mgr.ApplyTransformers(graph, TransformerLevel::Level1, *logger_));
+  EXPECT_FALSE(mgr.IsGraphModified());
+}
+#endif  // !defined(__EMSCRIPTEN__)
+
+TEST_F(GraphTransformationTests, ConstantFoldingSkipsUnreachableIfBranchWithFoldedCapture) {
+  // The target folds to [4, -1], which is valid for the guarded length 8 but not for X[6].
+  const char* code = R"(
+    <ir_version: 11, opset_import: ["" : 23]>
+    guarded_reshape (float[6] X) => (float[6] Y) {
+      eight = Constant <value = int64[1] {8}> ()
+      a = Constant <value = int64[2] {2, 0}> ()
+      b = Constant <value = int64[2] {2, -1}> ()
+      shape = Shape (X)
+      cond = Equal (shape, eight)
+      target = Add (a, b)
+      Y = If (cond) <
+        then_branch = reshape_branch () => (float[M,N] reshaped) {
+          reshaped = Reshape (X, target)
+        },
+        else_branch = abs_branch () => (float[6] result) {
+          result = Abs (X)
+        }
+      >
+    }
+  )";
+  OnnxParser parser(code);
+  ModelProto model;
+  const auto status = parser.Parse(model);
+  ASSERT_TRUE(status.IsOK()) << status.ErrorMessage();
+  ASSERT_TRUE(parser.EndOfInput());
+
+  SessionOptions options;
+  options.graph_optimization_level = TransformerLevel::Level1;
+  InferenceSessionWrapper session{options, GetEnvironment()};
+  std::stringstream stream(model.SerializeAsString());
+  ASSERT_STATUS_OK(session.Load(stream));
+  ASSERT_STATUS_OK(session.Initialize());
+  ASSERT_EQ(session.GetGraph().NumberOfNodes(), 1);
+  EXPECT_EQ(session.GetGraph().Nodes().begin()->OpType(), "Abs");
+
+  OrtValue input;
+  CreateMLValue<float>(TestCPUExecutionProvider()->CreatePreferredAllocators()[0],
+                       {6}, {-3.f, 2.f, -1.f, 0.f, 4.f, -5.f}, &input);
+  std::vector<OrtValue> outputs;
+  const std::string output_names[] = {"Y"};
+  ASSERT_STATUS_OK(session.Run(RunOptions{}, NameMLValMap{{"X", input}}, output_names, &outputs));
+  ASSERT_EQ(outputs.size(), 1u);
+  const auto& result = outputs[0].Get<Tensor>();
+  EXPECT_EQ(result.Shape(), TensorShape({6}));
+  EXPECT_THAT(result.DataAsSpan<float>(), ::testing::ElementsAre(3.f, 2.f, 1.f, 0.f, 4.f, 5.f));
+}
+
+TEST_F(GraphTransformationTests, ConstantFoldingRefreshesCapturedRuntimeShapeInOneStep) {
+  // R remains a runtime tensor. Only folding the parent Add makes its dimensions concrete.
+  const char* code = R"(
+    <ir_version: 11, opset_import: ["" : 23]>
+    captured_shape (float[6] X, bool cond) => (int64[2] Y) {
+      a = Constant <value = int64[2] {2, 0}> ()
+      b = Constant <value = int64[2] {0, 3}> ()
+      target = Add (a, b)
+      R = Reshape (X, target)
+      Y = If (cond) <
+        then_branch = then_graph () => (int64[2] then_shape) {
+          then_shape = Shape (R)
+        },
+        else_branch = else_graph () => (int64[2] else_shape) {
+          else_shape = Shape (R)
+        }
+      >
+    }
+  )";
+  OnnxParser parser(code);
+  ModelProto proto;
+  const auto status = parser.Parse(proto);
+  ASSERT_TRUE(status.IsOK()) << status.ErrorMessage();
+  ASSERT_TRUE(parser.EndOfInput());
+  std::shared_ptr<Model> model;
+  ASSERT_STATUS_OK(Model::Load(std::move(proto), model, nullptr, *logger_));
+  Graph& graph = model->MainGraph();
+
+  // If initial resolution already made R concrete, Shape could fold without a capture update.
+  const Node* dynamic_if = graph.GetProducerNode("Y");
+  ASSERT_NE(dynamic_if, nullptr);
+  for (const auto& [name, branch] : dynamic_if->GetAttributeNameToSubgraphMap()) {
+    const NodeArg* capture = branch->GetNodeArg("R");
+    ASSERT_NE(capture, nullptr) << name;
+    ASSERT_FALSE(optimizer_utils::IsShapeKnownOnAllDims(*capture, 2)) << name;
+  }
+
+  const ConfigOptions config_options;
+  CPUExecutionProvider cpu_ep(CPUExecutionProviderInfo{});
+  GraphTransformerManager mgr{1};
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<ConstantFolding>(cpu_ep, /*skip_dequantize_linear=*/false, config_options),
+      TransformerLevel::Level1));
+  ASSERT_STATUS_OK(mgr.ApplyTransformers(graph, TransformerLevel::Level1, *logger_));
+
+  const Node* if_node = graph.GetProducerNode("Y");
+  ASSERT_NE(if_node, nullptr);
+  ASSERT_EQ(if_node->OpType(), "If");
+  const auto& branches = if_node->GetAttributeNameToSubgraphMap();
+  ASSERT_EQ(branches.size(), 2u);
+  for (const auto& [name, branch] : branches) {
+    SCOPED_TRACE(name);
+    EXPECT_EQ(branch->NumberOfNodes(), 0);
+    const TensorProto* folded = nullptr;
+    ASSERT_TRUE(branch->GetInitializedTensor(branch->GetOutputs().front()->Name(), folded));
+    Initializer result{*branch, *folded, branch->ModelPath()};
+    EXPECT_THAT(result.DataAsSpan<int64_t>(), ::testing::ElementsAre(2, 3));
+  }
+}
+
+TEST_F(GraphTransformationTests, ConstantFoldingRestoresSiblingShapeValuesInOneStep) {
+  Model model("sibling_shape_values", false, ModelMetaData(), PathString(),
+              IOnnxRuntimeOpSchemaRegistryList(), {{kOnnxDomain, 23}}, {}, *logger_);
+  Graph& graph = model.MainGraph();
+  ModelTestBuilder builder(graph);
+  auto* x = builder.MakeSymbolicInput<float>({std::string("batch"), int64_t{4}});
+  auto* data = builder.MakeInput<float>({{2, 2}});
+  auto* index = builder.Make1DInitializer<int32_t>({0});
+  auto* sliced_shape = builder.MakeIntermediate();
+  auto* indices = builder.MakeIntermediate();
+  auto* target = builder.MakeIntermediate();
+  auto* reshaped = builder.MakeIntermediate();
+  auto* output = builder.MakeOutput();
+
+  // Cast is visited first. The symbolic batch prevents folding Shape directly, but
+  // data propagation can recover [4] from the slice for Gather after Cast folds.
+  builder.AddNode("Shape", {x}, {sliced_shape}).AddAttribute("start", int64_t{1});
+  builder.AddNode("Cast", {index}, {indices}).AddAttribute("to", int64_t{TensorProto_DataType_INT64});
+  builder.AddNode("Gather", {sliced_shape, indices}, {target});
+  builder.AddNode("Reshape", {data, target}, {reshaped});
+  builder.AddNode("Shape", {reshaped}, {output});
+  builder.SetGraphOutputs();
+  ASSERT_STATUS_OK(graph.Resolve());
+  ASSERT_FALSE(sliced_shape->GetInferredShapeValues().has_value());
+
+  const ConfigOptions config_options;
+  CPUExecutionProvider cpu_ep(CPUExecutionProviderInfo{});
+  GraphTransformerManager mgr{1};
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<ConstantFolding>(cpu_ep, /*skip_dequantize_linear=*/false, config_options),
+      TransformerLevel::Level1));
+  ASSERT_STATUS_OK(mgr.ApplyTransformers(graph, TransformerLevel::Level1, *logger_));
+
+  const TensorProto* folded = nullptr;
+  ASSERT_TRUE(graph.GetInitializedTensor(output->Name(), folded));
+  ASSERT_EQ(folded->dims_size(), 1);
+  EXPECT_EQ(folded->dims(0), 1);
+  Initializer result{graph, *folded, graph.ModelPath()};
+  ASSERT_EQ(result.size(), 1);
+  EXPECT_EQ(result.data<int64_t>()[0], 4);
+}
+
+// Verify that ConstantFolding's targeted dirty-cone shape inference propagates dirtiness through
+// nested control-flow nodes (outer dynamic If containing an inner constant-condition If whose
+// inlining folds a constant shape) so a downstream Shape node in the parent graph still runs
+// UpdateShapeInference and gets folded.
+TEST_F(GraphTransformationTests, ConstantFoldingTargetedShapeInferenceThroughNestedControlFlow) {
+  ONNX_NAMESPACE::ModelProto model_proto;
+  model_proto.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
+  auto* opset = model_proto.add_opset_import();
+  opset->set_domain("");
+  opset->set_version(14);
+
+  auto* graph_proto = model_proto.mutable_graph();
+  graph_proto->set_name("nested_cf_dirty_cone");
+
+  auto* outer_cond_vi = graph_proto->add_input();
+  outer_cond_vi->set_name("outer_cond");
+  outer_cond_vi->mutable_type()->mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_BOOL);
+
+  auto* x_vi = graph_proto->add_input();
+  x_vi->set_name("X");
+  auto* x_tt = x_vi->mutable_type()->mutable_tensor_type();
+  x_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+  x_tt->mutable_shape()->add_dim()->set_dim_value(6);
+
+  // Outer folded constant shape: Add([2, 0], [0, 3]) -> [2, 3].
+  auto* c1 = graph_proto->add_initializer();
+  c1->set_name("c1");
+  c1->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+  c1->add_dims(2);
+  c1->add_int64_data(2);
+  c1->add_int64_data(0);
+
+  auto* c2 = graph_proto->add_initializer();
+  c2->set_name("c2");
+  c2->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+  c2->add_dims(2);
+  c2->add_int64_data(0);
+  c2->add_int64_data(3);
+
+  auto* inner_cond = graph_proto->add_initializer();
+  inner_cond->set_name("inner_cond");
+  inner_cond->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_BOOL);
+  inner_cond->add_int32_data(1);
+
+  auto* add_shape = graph_proto->add_node();
+  add_shape->set_op_type("Add");
+  add_shape->set_name("add_shape");
+  add_shape->add_input("c1");
+  add_shape->add_input("c2");
+  add_shape->add_output("computed_shape");
+
+  auto build_inner_branch = [](ONNX_NAMESPACE::GraphProto* branch, const char* name) {
+    branch->set_name(name);
+    auto* reshape = branch->add_node();
+    reshape->set_op_type("Reshape");
+    reshape->set_name(std::string(name) + "_reshape");
+    reshape->add_input("X");
+    reshape->add_input("computed_shape");
+    reshape->add_output(std::string(name) + "_out");
+
+    auto* out_vi = branch->add_output();
+    out_vi->set_name(std::string(name) + "_out");
+    out_vi->mutable_type()->mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+  };
+
+  auto build_outer_branch = [&](ONNX_NAMESPACE::GraphProto* branch, const char* name, bool nested_if) {
+    branch->set_name(name);
+    if (nested_if) {
+      auto* inner_if = branch->add_node();
+      inner_if->set_op_type("If");
+      inner_if->set_name("inner_const_if");
+      inner_if->add_input("inner_cond");
+      inner_if->add_output("outer_then_out");
+
+      auto* t_attr = inner_if->add_attribute();
+      t_attr->set_name("then_branch");
+      t_attr->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_GRAPH);
+      build_inner_branch(t_attr->mutable_g(), "inner_then");
+
+      auto* e_attr = inner_if->add_attribute();
+      e_attr->set_name("else_branch");
+      e_attr->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_GRAPH);
+      build_inner_branch(e_attr->mutable_g(), "inner_else");
+
+      auto* out_vi = branch->add_output();
+      out_vi->set_name("outer_then_out");
+      out_vi->mutable_type()->mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+    } else {
+      auto* reshape = branch->add_node();
+      reshape->set_op_type("Reshape");
+      reshape->set_name("outer_else_reshape");
+      reshape->add_input("X");
+      reshape->add_input("computed_shape");
+      reshape->add_output("outer_else_out");
+
+      auto* out_vi = branch->add_output();
+      out_vi->set_name("outer_else_out");
+      out_vi->mutable_type()->mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+    }
+  };
+
+  auto* outer_if = graph_proto->add_node();
+  outer_if->set_op_type("If");
+  outer_if->set_name("outer_dynamic_if");
+  outer_if->add_input("outer_cond");
+  outer_if->add_output("if_out");
+
+  auto* outer_then = outer_if->add_attribute();
+  outer_then->set_name("then_branch");
+  outer_then->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_GRAPH);
+  build_outer_branch(outer_then->mutable_g(), "outer_then", /*nested_if=*/true);
+
+  auto* outer_else = outer_if->add_attribute();
+  outer_else->set_name("else_branch");
+  outer_else->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_GRAPH);
+  build_outer_branch(outer_else->mutable_g(), "outer_else", /*nested_if=*/false);
+
+  // Downstream consumer of the dynamic outer If: Identity -> Shape.
+  auto* id = graph_proto->add_node();
+  id->set_op_type("Identity");
+  id->set_name("downstream_id");
+  id->add_input("if_out");
+  id->add_output("id_out");
+
+  auto* shape_node = graph_proto->add_node();
+  shape_node->set_op_type("Shape");
+  shape_node->set_name("downstream_shape");
+  shape_node->add_input("id_out");
+  shape_node->add_output("Y");
+
+  auto* y_vi = graph_proto->add_output();
+  y_vi->set_name("Y");
+  y_vi->mutable_type()->mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+
+  std::shared_ptr<Model> model;
+  ASSERT_STATUS_OK(Model::Load(std::move(model_proto), model, nullptr, *logger_));
+  Graph& graph = model->MainGraph();
+
+  const ConfigOptions empty_config_options;
+  auto cpu_ep = std::make_unique<CPUExecutionProvider>(CPUExecutionProviderInfo());
+  GraphTransformerManager mgr{5};
+  ASSERT_STATUS_OK(mgr.Register(
+      std::make_unique<ConstantFolding>(*cpu_ep, /*skip_dequantize_linear=*/false, empty_config_options),
+      TransformerLevel::Level1));
+  ASSERT_STATUS_OK(mgr.ApplyTransformers(graph, TransformerLevel::Level1, *logger_));
+
+  // Add([2,0],[0,3]) folded, inner constant If inlined, outer dynamic If's branches resolved to [2, 3],
+  // and downstream Shape folded to constant initializer [2, 3].
+  EXPECT_EQ(CountOpsInGraph(graph)["Add"], 0);
+  EXPECT_EQ(CountOpsInGraph(graph)["Shape"], 0);
+  const ONNX_NAMESPACE::TensorProto* folded_shape = nullptr;
+  ASSERT_TRUE(graph.GetInitializedTensor("Y", folded_shape));
+  ASSERT_NE(folded_shape, nullptr);
+  Initializer shape_init{graph, *folded_shape, graph.ModelPath()};
+  ASSERT_EQ(shape_init.size(), 2);
+  EXPECT_EQ(shape_init.data<int64_t>()[0], 2);
+  EXPECT_EQ(shape_init.data<int64_t>()[1], 3);
+
+  // Single-step dirty-cone propagation (steps = 1): folding Add([2,0], [0,3]) -> [2, 3] must
+  // propagate dirtiness through Reshape -> Identity -> Shape within the SAME ConstantFolding pass
+  // (without relying on a post-step Graph::Resolve() + step 2) so Shape folds in 1 step.
+  {
+    ONNX_NAMESPACE::ModelProto single_step_proto;
+    single_step_proto.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
+    auto* s_opset = single_step_proto.add_opset_import();
+    s_opset->set_domain("");
+    s_opset->set_version(14);
+    auto* s_graph = single_step_proto.mutable_graph();
+    s_graph->set_name("single_step_dirty_cone");
+
+    auto* sx = s_graph->add_input();
+    sx->set_name("X");
+    auto* sx_tt = sx->mutable_type()->mutable_tensor_type();
+    sx_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+    sx_tt->mutable_shape()->add_dim()->set_dim_value(6);
+
+    auto* sc1 = s_graph->add_initializer();
+    sc1->set_name("c1");
+    sc1->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+    sc1->add_dims(2);
+    sc1->add_int64_data(2);
+    sc1->add_int64_data(0);
+
+    auto* sc2 = s_graph->add_initializer();
+    sc2->set_name("c2");
+    sc2->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+    sc2->add_dims(2);
+    sc2->add_int64_data(0);
+    sc2->add_int64_data(3);
+
+    auto* s_add = s_graph->add_node();
+    s_add->set_op_type("Add");
+    s_add->set_name("s_add");
+    s_add->add_input("c1");
+    s_add->add_input("c2");
+    s_add->add_output("computed_shape");
+
+    auto* s_reshape = s_graph->add_node();
+    s_reshape->set_op_type("Reshape");
+    s_reshape->set_name("s_reshape");
+    s_reshape->add_input("X");
+    s_reshape->add_input("computed_shape");
+    s_reshape->add_output("reshaped");
+
+    auto* s_id = s_graph->add_node();
+    s_id->set_op_type("Identity");
+    s_id->set_name("s_id");
+    s_id->add_input("reshaped");
+    s_id->add_output("id_out");
+
+    auto* s_shape = s_graph->add_node();
+    s_shape->set_op_type("Shape");
+    s_shape->set_name("s_shape");
+    s_shape->add_input("id_out");
+    s_shape->add_output("Y");
+
+    auto* sy = s_graph->add_output();
+    sy->set_name("Y");
+    sy->mutable_type()->mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+
+    std::shared_ptr<Model> s_model;
+    ASSERT_STATUS_OK(Model::Load(std::move(single_step_proto), s_model, nullptr, *logger_));
+    Graph& g = s_model->MainGraph();
+
+    GraphTransformerManager one_step_mgr{1};
+    ASSERT_STATUS_OK(one_step_mgr.Register(
+        std::make_unique<ConstantFolding>(*cpu_ep, /*skip_dequantize_linear=*/false, empty_config_options),
+        TransformerLevel::Level1));
+    ASSERT_STATUS_OK(one_step_mgr.ApplyTransformers(g, TransformerLevel::Level1, *logger_));
+
+    EXPECT_EQ(CountOpsInGraph(g)["Add"], 0);
+    EXPECT_EQ(CountOpsInGraph(g)["Shape"], 0);
+    const ONNX_NAMESPACE::TensorProto* s_folded = nullptr;
+    ASSERT_TRUE(g.GetInitializedTensor("Y", s_folded));
+    ASSERT_NE(s_folded, nullptr);
+    Initializer s_init{g, *s_folded, g.ModelPath()};
+    ASSERT_EQ(s_init.size(), 2);
+    EXPECT_EQ(s_init.data<int64_t>()[0], 2);
+    EXPECT_EQ(s_init.data<int64_t>()[1], 3);
+  }
+
+  // Case 3 (one-step captured outer-scope value propagation into dynamic If branches):
+  // Parent folds Add([2,0], [0,3]) -> target. Each branch of a dynamic If captures X[6] and target
+  // for Reshape -> Shape -> Add(..., independent_const_add). With steps = 1, ConstantFolding must
+  // propagate dirtiness of captured `target` into both branches so Reshape's output shape updates,
+  // Shape folds to [2,3], the final Add folds as well, and RemoveNodesWithOneOutputBottomUp removes
+  // the single-consumer Reshape, leaving zero nodes in both branches in a single step.
+  {
+    ONNX_NAMESPACE::ModelProto branch_proto;
+    branch_proto.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
+    auto* b_opset = branch_proto.add_opset_import();
+    b_opset->set_domain("");
+    b_opset->set_version(14);
+    auto* b_graph = branch_proto.mutable_graph();
+    b_graph->set_name("one_step_captured_branch_folding");
+
+    auto* b_cond = b_graph->add_input();
+    b_cond->set_name("cond");
+    b_cond->mutable_type()->mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_BOOL);
+
+    auto* b_x = b_graph->add_input();
+    b_x->set_name("X");
+    auto* b_x_tt = b_x->mutable_type()->mutable_tensor_type();
+    b_x_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+    b_x_tt->mutable_shape()->add_dim()->set_dim_value(6);
+
+    auto add_i64_init = [](ONNX_NAMESPACE::GraphProto* gp, const char* name, std::initializer_list<int64_t> vals) {
+      auto* init = gp->add_initializer();
+      init->set_name(name);
+      init->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+      init->add_dims(static_cast<int64_t>(vals.size()));
+      for (int64_t v : vals) {
+        init->add_int64_data(v);
+      }
+    };
+    add_i64_init(b_graph, "p_c1", {2, 0});
+    add_i64_init(b_graph, "p_c2", {0, 3});
+
+    auto* p_add = b_graph->add_node();
+    p_add->set_op_type("Add");
+    p_add->set_name("parent_add_target");
+    p_add->add_input("p_c1");
+    p_add->add_input("p_c2");
+    p_add->add_output("target");
+
+    auto build_branch = [&](ONNX_NAMESPACE::GraphProto* br, const std::string& prefix, int64_t offset) {
+      br->set_name(prefix + "_branch");
+      add_i64_init(br, (prefix + "_o1").c_str(), {offset, 0});
+      add_i64_init(br, (prefix + "_o2").c_str(), {0, offset});
+
+      auto* br_reshape = br->add_node();
+      br_reshape->set_op_type("Reshape");
+      br_reshape->set_name(prefix + "_reshape");
+      br_reshape->add_input("X");
+      br_reshape->add_input("target");
+      br_reshape->add_output(prefix + "_reshaped");
+
+      auto* br_shape = br->add_node();
+      br_shape->set_op_type("Shape");
+      br_shape->set_name(prefix + "_shape");
+      br_shape->add_input(prefix + "_reshaped");
+      br_shape->add_output(prefix + "_shp");
+
+      // Reverse DFS visits the higher-index predecessor of the final Add first,
+      // so this independent Add folds before the captured target reaches Reshape.
+      auto* br_const_add = br->add_node();
+      br_const_add->set_op_type("Add");
+      br_const_add->set_name(prefix + "_const_add");
+      br_const_add->add_input(prefix + "_o1");
+      br_const_add->add_input(prefix + "_o2");
+      br_const_add->add_output(prefix + "_bias");
+
+      auto* br_final_add = br->add_node();
+      br_final_add->set_op_type("Add");
+      br_final_add->set_name(prefix + "_final_add");
+      br_final_add->add_input(prefix + "_shp");
+      br_final_add->add_input(prefix + "_bias");
+      br_final_add->add_output(prefix + "_out");
+
+      auto* out_vi = br->add_output();
+      out_vi->set_name(prefix + "_out");
+      out_vi->mutable_type()->mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+    };
+
+    auto* dyn_if = b_graph->add_node();
+    dyn_if->set_op_type("If");
+    dyn_if->set_name("dyn_if");
+    dyn_if->add_input("cond");
+    dyn_if->add_output("Y");
+
+    auto* t_attr = dyn_if->add_attribute();
+    t_attr->set_name("then_branch");
+    t_attr->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_GRAPH);
+    build_branch(t_attr->mutable_g(), "then", 10);
+
+    auto* e_attr = dyn_if->add_attribute();
+    e_attr->set_name("else_branch");
+    e_attr->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_GRAPH);
+    build_branch(e_attr->mutable_g(), "else", 20);
+
+    auto* b_y = b_graph->add_output();
+    b_y->set_name("Y");
+    b_y->mutable_type()->mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+
+    std::shared_ptr<Model> b_model;
+    ASSERT_STATUS_OK(Model::Load(std::move(branch_proto), b_model, nullptr, *logger_));
+    Graph& bg = b_model->MainGraph();
+
+    const Node* dynamic_if = bg.GetProducerNode("Y");
+    ASSERT_NE(dynamic_if, nullptr);
+    for (const auto& [attr_name, branch] : dynamic_if->GetAttributeNameToSubgraphMap()) {
+      const GraphViewer viewer(*branch);
+      const auto& order = viewer.GetNodesInTopologicalOrder();
+      ASSERT_FALSE(order.empty());
+      ASSERT_EQ(branch->GetNode(order.front())->OpType(), "Add") << attr_name;
+    }
+
+    GraphTransformerManager one_step_mgr{1};
+    ASSERT_STATUS_OK(one_step_mgr.Register(
+        std::make_unique<ConstantFolding>(*cpu_ep, /*skip_dequantize_linear=*/false, empty_config_options),
+        TransformerLevel::Level1));
+    ASSERT_STATUS_OK(one_step_mgr.ApplyTransformers(bg, TransformerLevel::Level1, *logger_));
+
+    EXPECT_EQ(CountOpsInGraph(bg)["Add"], 0);
+    ASSERT_EQ(CountOpsInGraph(bg)["If"], 1);
+    const Node* if_node_ptr = nullptr;
+    for (const Node& n : bg.Nodes()) {
+      if (n.OpType() == "If") {
+        if_node_ptr = &n;
+        break;
+      }
+    }
+    ASSERT_NE(if_node_ptr, nullptr);
+    const auto& subgraphs = if_node_ptr->GetAttributeNameToSubgraphMap();
+    ASSERT_EQ(subgraphs.size(), 2u);
+    for (const auto& [attr_name, subg] : subgraphs) {
+      ASSERT_NE(subg, nullptr) << attr_name;
+      EXPECT_EQ(subg->NumberOfNodes(), 0) << "Expected 0 remaining nodes in " << attr_name << " after 1 step";
+      const std::string out_name = (attr_name == "then_branch") ? "then_out" : "else_out";
+      const int64_t expected_offset = (attr_name == "then_branch") ? 10 : 20;
+      const ONNX_NAMESPACE::TensorProto* br_folded = nullptr;
+      ASSERT_TRUE(subg->GetInitializedTensor(out_name, br_folded)) << attr_name;
+      ASSERT_NE(br_folded, nullptr) << attr_name;
+      Initializer br_init{*subg, *br_folded, subg->ModelPath()};
+      ASSERT_EQ(br_init.size(), 2) << attr_name;
+      EXPECT_EQ(br_init.data<int64_t>()[0], 2 + expected_offset) << attr_name;
+      EXPECT_EQ(br_init.data<int64_t>()[1], 3 + expected_offset) << attr_name;
+    }
+  }
+
+  // Case 4 (same-pass propagation OUT of a control-flow node, steps = 1):
+  // Clear `id_out`'s inferred shape after Model::Load while keeping `if_out`'s concrete shape
+  // [2, 3]. In a single ConstantFolding pass:
+  //   - `po_dyn_if` recurses and folds Add inside its branches (`subgraph_modified = true`).
+  //   - `subgraph_node_dirty` marks `if_out` in `updated_node_args`.
+  //   - `po_downstream_id` runs UpdateShapeInference in the SAME pass (`id_out` -> [2, 3]),
+  //     allowing `po_downstream_shape` to fold to [2, 3] in 1 step.
+  // Disabling the `subgraph_node_dirty` output-marking block leaves `id_out` shapeless so
+  // `po_downstream_shape` does not fold in 1 step and this test fails.
+  {
+    ONNX_NAMESPACE::ModelProto prop_out_proto;
+    prop_out_proto.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
+    auto* po_opset = prop_out_proto.add_opset_import();
+    po_opset->set_domain("");
+    po_opset->set_version(14);
+    auto* po_graph = prop_out_proto.mutable_graph();
+    po_graph->set_name("one_step_prop_out_of_if");
+
+    auto* po_cond = po_graph->add_input();
+    po_cond->set_name("cond");
+    po_cond->mutable_type()->mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_BOOL);
+
+    auto build_const_branch = [](ONNX_NAMESPACE::GraphProto* br, const std::string& prefix, float v1, float v2) {
+      br->set_name(prefix + "_branch");
+      auto add_f32_init = [&](const std::string& name, float val) {
+        auto* init = br->add_initializer();
+        init->set_name(name);
+        init->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+        init->add_dims(2);
+        init->add_dims(3);
+        for (int k = 0; k < 6; ++k) {
+          init->add_float_data(val);
+        }
+      };
+      add_f32_init(prefix + "_a", v1);
+      add_f32_init(prefix + "_b", v2);
+      auto* add = br->add_node();
+      add->set_op_type("Add");
+      add->set_name(prefix + "_add");
+      add->add_input(prefix + "_a");
+      add->add_input(prefix + "_b");
+      add->add_output(prefix + "_out");
+      auto* out_vi = br->add_output();
+      out_vi->set_name(prefix + "_out");
+      auto* out_tt = out_vi->mutable_type()->mutable_tensor_type();
+      out_tt->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+      out_tt->mutable_shape()->add_dim()->set_dim_value(2);
+      out_tt->mutable_shape()->add_dim()->set_dim_value(3);
+    };
+
+    auto* po_if = po_graph->add_node();
+    po_if->set_op_type("If");
+    po_if->set_name("po_dyn_if");
+    po_if->add_input("cond");
+    po_if->add_output("if_out");
+    auto* po_t = po_if->add_attribute();
+    po_t->set_name("then_branch");
+    po_t->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_GRAPH);
+    build_const_branch(po_t->mutable_g(), "po_then", 1.0f, 2.0f);
+    auto* po_e = po_if->add_attribute();
+    po_e->set_name("else_branch");
+    po_e->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_GRAPH);
+    build_const_branch(po_e->mutable_g(), "po_else", 3.0f, 4.0f);
+
+    auto* po_id = po_graph->add_node();
+    po_id->set_op_type("Identity");
+    po_id->set_name("po_downstream_id");
+    po_id->add_input("if_out");
+    po_id->add_output("id_out");
+
+    auto* po_shape = po_graph->add_node();
+    po_shape->set_op_type("Shape");
+    po_shape->set_name("po_downstream_shape");
+    po_shape->add_input("id_out");
+    po_shape->add_output("Y");
+
+    auto* po_y = po_graph->add_output();
+    po_y->set_name("Y");
+    po_y->mutable_type()->mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+
+    std::shared_ptr<Model> po_model;
+    ASSERT_STATUS_OK(Model::Load(std::move(prop_out_proto), po_model, nullptr, *logger_));
+    Graph& pog = po_model->MainGraph();
+
+    // Clear id_out's inferred shape (simulating a downstream node whose shape was not yet inferred
+    // before the control-flow node's pass), while keeping if_out's concrete shape [2, 3].
+    NodeArg* id_out_arg = pog.GetNodeArg("id_out");
+    ASSERT_NE(id_out_arg, nullptr);
+    id_out_arg->ClearShape();
+    ASSERT_EQ(id_out_arg->Shape(), nullptr);
+
+    // Run a single step (steps = 1): `po_dyn_if` modifies its subgraphs -> marks `if_out` dirty ->
+    // `po_downstream_id` runs UpdateShapeInference -> `id_out` becomes [2, 3] -> `po_downstream_shape`
+    // folds in the same pass!
+    GraphTransformerManager po_mgr{1};
+    ASSERT_STATUS_OK(po_mgr.Register(
+        std::make_unique<ConstantFolding>(*cpu_ep, /*skip_dequantize_linear=*/false, empty_config_options),
+        TransformerLevel::Level1));
+    ASSERT_STATUS_OK(po_mgr.ApplyTransformers(pog, TransformerLevel::Level1, *logger_));
+
+    EXPECT_EQ(CountOpsInGraph(pog)["Shape"], 0);
+    const ONNX_NAMESPACE::TensorProto* po_folded = nullptr;
+    ASSERT_TRUE(pog.GetInitializedTensor("Y", po_folded));
+    ASSERT_NE(po_folded, nullptr);
+    Initializer po_init{pog, *po_folded, pog.ModelPath()};
+    ASSERT_EQ(po_init.size(), 2);
+    EXPECT_EQ(po_init.data<int64_t>()[0], 2);
+    EXPECT_EQ(po_init.data<int64_t>()[1], 3);
+  }
+}
+
+// Verify SelectorActionRegistry preserves deterministic registration order (selector precedence)
+// and domain/opset matching when multiple eligible selectors target the same (domain, op_type).
+TEST_F(GraphTransformationTests, SelectorActionRegistryPreservesSelectorPrecedence) {
+  class RecordingSelector final : public NodeSelector {
+   public:
+    RecordingSelector(std::string tag, bool should_select, std::vector<std::string>& log)
+        : tag_(std::move(tag)), should_select_(should_select), log_(log) {}
+
+    std::optional<NodesToOptimizeIndices> Select(const GraphViewer& /*graph_viewer*/,
+                                                 const Node& node) const override {
+      log_.push_back(tag_);
+      if (!should_select_) {
+        return std::nullopt;
+      }
+      NodesToOptimizeIndicesBuilder builder;
+      builder.target_node = node.Index();
+      return builder.Build();
+    }
+
+   private:
+    std::string tag_;
+    bool should_select_;
+    std::vector<std::string>& log_;
+  };
+
+  class RecordingAction final : public Action {
+   public:
+    RecordingAction(std::string tag, std::vector<std::string>& log) : tag_(std::move(tag)), log_(log) {}
+    Status Run(Graph& /*graph*/, const NodesToOptimize& /*selected_nodes*/) const override {
+      log_.push_back("action:" + tag_);
+      return Status::OK();
+    }
+
+   private:
+    std::string tag_;
+    std::vector<std::string>& log_;
+  };
+
+  class TestSat final : public SelectorActionTransformer {
+   public:
+    TestSat(SelectorActionRegistry&& registry)
+        : SelectorActionTransformer("TestPrecedenceSat", std::move(registry), SatDirectApplicationContext{}, {}) {}
+  };
+
+  std::vector<std::string> log;
+  SelectorActionRegistry registry;
+  SelectorActionRegistry::OpVersionsMap abs_ops = {{"Abs", {}}};
+  SelectorActionRegistry::OpVersionsMap abs_v1_only = {{"Abs", {1}}};
+  SelectorActionRegistry::OpVersionsMap ms_abs_ops = {{SelectorActionRegistry::OpVersionsMapKey("Abs", kMSDomain), {}}};
+
+  // Register 5 selectors targeting "Abs":
+  // 0) different domain com.microsoft:Abs (must NOT match ONNX-domain Abs)
+  // 1) wrong opset version (skipped before Select)
+  // 2) declines selection (called first, returns nullopt)
+  // 3) first eligible selector that matches (must win over #4)
+  // 4) second eligible selector that would also match (must NOT be called)
+  registry.RegisterSelectorAndAction("S_wrong_domain", ms_abs_ops,
+                                     std::make_unique<RecordingSelector>("S_ms", true, log),
+                                     std::make_unique<RecordingAction>("S_ms", log));
+  registry.RegisterSelectorAndAction("S0_wrong_version", abs_v1_only,
+                                     std::make_unique<RecordingSelector>("S0", true, log),
+                                     std::make_unique<RecordingAction>("S0", log));
+  registry.RegisterSelectorAndAction("S1_decline", abs_ops,
+                                     std::make_unique<RecordingSelector>("S1", false, log),
+                                     std::make_unique<RecordingAction>("S1", log));
+  registry.RegisterSelectorAndAction("S2_first_match", abs_ops,
+                                     std::make_unique<RecordingSelector>("S2", true, log),
+                                     std::make_unique<RecordingAction>("S2", log));
+  registry.RegisterSelectorAndAction("S3_second_match", abs_ops,
+                                     std::make_unique<RecordingSelector>("S3", true, log),
+                                     std::make_unique<RecordingAction>("S3", log));
+
+  constexpr const ORTCHAR_T* model_uri = MODEL_FOLDER "abs-id-max.onnx";
+  std::shared_ptr<Model> model;
+  ASSERT_STATUS_OK(Model::Load(model_uri, model, nullptr, *logger_));
+  Graph& graph = model->MainGraph();
+
+  TestSat sat(std::move(registry));
+  bool modified = false;
+  ASSERT_STATUS_OK(sat.Apply(graph, modified, *logger_));
+  EXPECT_TRUE(modified);
+  ASSERT_EQ(log.size(), 3u);
+  EXPECT_EQ(log[0], "S1");
+  EXPECT_EQ(log[1], "S2");
+  EXPECT_EQ(log[2], "action:S2");
 }
 
 TEST_F(GraphTransformationTests, GraphTransformerManagerSkipsMissingOpTypesAndDefersResolve) {

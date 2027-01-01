@@ -1940,6 +1940,24 @@ common::Status ValidateEmbeddedTensorProtoDataSizeAndShape(const ONNX_NAMESPACE:
   return ValidateEmbeddedTensorProtoDataSizeAndShape(tensor_proto, kMaxEmbeddedInitializerSizeInBytes);
 }
 
+common::Status ValidateStringTensorProtoElementCount(const ONNX_NAMESPACE::TensorProto& tensor_proto) {
+  if (!HasString(tensor_proto)) {
+    return Status::OK();
+  }
+
+  // Count elements with checked multiplication so an overflowing shape is reported rather than aborting.
+  bool valid = !HasRawData(tensor_proto);
+  int64_t num_elems = 1;
+  for (int i = 0; valid && i < tensor_proto.dims_size(); ++i) {
+    const int64_t dim = tensor_proto.dims(i);
+    valid = dim >= 0 && SafeMultiply(num_elems, dim, num_elems);
+  }
+  ORT_RETURN_IF_NOT(valid && tensor_proto.string_data_size() == num_elems, "Initializer '", tensor_proto.name(),
+                    "': string_data count (", tensor_proto.string_data_size(),
+                    ") does not match expected count from shape");
+  return Status::OK();
+}
+
 TensorShape GetTensorShapeFromTensorShapeProto(const ONNX_NAMESPACE::TensorShapeProto& tensor_shape_proto) {
   const auto& dims = tensor_shape_proto.dim();
   TensorShapeVector tensor_shape_vec(static_cast<size_t>(dims.size()));

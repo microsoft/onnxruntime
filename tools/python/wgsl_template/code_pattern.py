@@ -42,7 +42,7 @@ class CodePattern:
     replace: str | list[str | None] | None = None
 
     variable_type: str = "shader-variable"  # "shader-variable" or "shader-indices"
-    param_type: str | None = None  # "int"
+    param_type: str | None = None  # "int" | "int[]"
     arg_types: list[str] = field(default_factory=list)  # "expression"|"string"|"auto"
 
 
@@ -242,7 +242,7 @@ def lookup_pattern(name: str) -> CodePattern | None:
     return _PATTERN_MAP.get(name)
 
 
-def create_param_pattern(name: str) -> CodePattern:
+def create_param_pattern(name: str, *, is_array: bool = False) -> CodePattern:
     """Create a runtime ``#param`` pattern that matches the identifier
     as a whole word. Raises ``ValueError`` if the name is not a valid
     identifier."""
@@ -252,4 +252,6 @@ def create_param_pattern(name: str) -> CodePattern:
             f"must start with a letter or underscore and contain only "
             f"letters, digits, and underscores."
         )
-    return CodePattern(type="param", pattern=re.compile(rf"\b{re.escape(name)}\b"))
+    return CodePattern(
+        type="param", pattern=re.compile(rf"\b{re.escape(name)}\b"), param_type="int[]" if is_array else "int"
+    )

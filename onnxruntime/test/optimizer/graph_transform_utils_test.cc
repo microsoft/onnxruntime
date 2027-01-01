@@ -97,5 +97,26 @@ TEST(GraphTransformerUtilsTests, TestDQMatMulNBitsFusionConfigWithContribGating)
   EXPECT_TRUE(has_dq_matmulnbits_fusion);
 #endif
 }
+
+TEST(GraphTransformerUtilsTests, TestFreeDimensionOverrideOnlyRegisteredWhenConfigured) {
+  CPUExecutionProvider cpu_ep(CPUExecutionProviderInfo{});
+  const auto& logger = DefaultLoggingManager().DefaultLogger();
+
+  auto contains_fdo = [](const InlinedVector<std::unique_ptr<GraphTransformer>>& transformers) {
+    return std::any_of(transformers.begin(), transformers.end(), [](const auto& transformer) {
+      return transformer && transformer->Name() == "FreeDimensionOverrideTransformer";
+    });
+  };
+
+  SessionOptions default_options;
+  EXPECT_FALSE(contains_fdo(
+      optimizer_utils::GenerateTransformers(TransformerLevel::Level1, default_options, cpu_ep, logger)));
+
+  SessionOptions override_options;
+  override_options.free_dimension_overrides.push_back(
+      FreeDimensionOverride{"batch", FreeDimensionOverrideType::Name, 1});
+  EXPECT_TRUE(contains_fdo(
+      optimizer_utils::GenerateTransformers(TransformerLevel::Level1, override_options, cpu_ep, logger)));
+}
 }  // namespace test
 }  // namespace onnxruntime

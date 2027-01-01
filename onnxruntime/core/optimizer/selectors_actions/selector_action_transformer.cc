@@ -31,9 +31,18 @@ void SelectorActionRegistry::RegisterSelectorAndAction(const std::string& name,
   ORT_ENFORCE(inserted_in_name_to_entry, "Existing registration with name ", name);
 
   const Entry& entry = name_to_entry_it->second;
-  for (const auto& [op_type, versions] : entry.ops_and_versions) {
-    ORT_UNUSED_PARAMETER(versions);
-    op_type_to_entry_.emplace(op_type, &entry);
+  for (const auto& [op_key, versions] : entry.ops_and_versions) {
+    const auto sep = op_key.rfind(':');
+    std::string domain;
+    std::string op_type;
+    if (sep == std::string::npos) {
+      domain = kOnnxDomain;
+      op_type = op_key;
+    } else {
+      domain = op_key.substr(0, sep);
+      op_type = op_key.substr(sep + 1);
+    }
+    domain_op_type_to_entries_[std::move(domain)][std::move(op_type)].push_back(EntryWithVersions{&entry, &versions});
   }
 }
 
@@ -57,29 +66,45 @@ const SelectorActionRegistry::Entry* SelectorActionRegistry::LookUp(const std::s
 }
 
 #if !defined(ORT_MINIMAL_BUILD)
+gsl::span<const SelectorActionRegistry::EntryWithVersions>
+SelectorActionRegistry::LookUpEntriesByOpTypeAndDomain(const std::string& op_type, const std::string& domain) const {
+  const auto domain_it = domain_op_type_to_entries_.find(domain);
+  if (domain_it == domain_op_type_to_entries_.end()) {
+    return {};
+  }
+  const auto op_it = domain_it->second.find(op_type);
+  if (op_it == domain_it->second.end()) {
+    return {};
+  }
+  return op_it->second;
+}
+
 auto SelectorActionRegistry::LookUpByOpTypeAndDomain(const std::string& op_type, const std::string& domain) const
     -> std::vector<gsl::not_null<const Entry*>> {
-  const auto [range_begin, range_end] = op_type_to_entry_.equal_range(OpVersionsMapKey(op_type, domain));
+  const auto entries = LookUpEntriesByOpTypeAndDomain(op_type, domain);
   std::vector<gsl::not_null<const Entry*>> result{};
-  result.reserve(std::distance(range_begin, range_end));
-  std::transform(range_begin, range_end, std::back_inserter(result),
-                 [](const std::pair<std::string, const Entry*> value) { return value.second; });
+  result.reserve(entries.size());
+  for (const auto& item : entries) {
+    result.emplace_back(item.entry);
+  }
   return result;
 }
 
 std::vector<std::string_view> SelectorActionRegistry::GetRegisteredOpTypes() const {
   InlinedHashSet<std::string_view> seen;
   std::vector<std::string_view> result;
-  result.reserve(op_type_to_entry_.size());
-  for (const auto& [key, entry] : op_type_to_entry_) {
-    ORT_UNUSED_PARAMETER(entry);
-    std::string_view op_type = key;
-    const auto sep = op_type.rfind(':');
-    if (sep != std::string_view::npos) {
-      op_type = op_type.substr(sep + 1);
-    }
-    if (seen.insert(op_type).second) {
-      result.push_back(op_type);
+  for (const auto& [name, entry] : name_to_entry_) {
+    ORT_UNUSED_PARAMETER(name);
+    for (const auto& [key, versions] : entry.ops_and_versions) {
+      ORT_UNUSED_PARAMETER(versions);
+      std::string_view op_type = key;
+      const auto sep = op_type.rfind(':');
+      if (sep != std::string_view::npos) {
+        op_type = op_type.substr(sep + 1);
+      }
+      if (seen.insert(op_type).second) {
+        result.push_back(op_type);
+      }
     }
   }
   return result;
@@ -122,24 +147,23 @@ static Status MatchAndProcess(
     const SelectorActionRegistry::Entry* selector_action_entry_ptr = nullptr;
 
     const auto selector_action_entries =
-        selector_action_registry.LookUpByOpTypeAndDomain(node.OpType(), node.Domain());
-    std::string key = SelectorActionRegistry::OpVersionsMapKey(node.OpType(), node.Domain());
-    for (const auto& entry : selector_action_entries) {
+        selector_action_registry.LookUpEntriesByOpTypeAndDomain(node.OpType(), node.Domain());
+    for (const auto& item : selector_action_entries) {
       // check the supported versions if specified
-      const auto& versions = entry->ops_and_versions.find(key)->second;
+      const auto& versions = *item.versions;
       if (!versions.empty()) {
         if (std::find(versions.cbegin(), versions.cend(), node.SinceVersion()) == versions.cend()) {
           continue;
         }
       }
 
-      auto selection = entry->selector->Select(graph_viewer, node);
+      auto selection = item.entry->selector->Select(graph_viewer, node);
       if (!selection.has_value()) {
         continue;
       }
 
       node_selection_opt = std::move(selection);
-      selector_action_entry_ptr = entry.get();
+      selector_action_entry_ptr = item.entry;
       break;
     }
 
