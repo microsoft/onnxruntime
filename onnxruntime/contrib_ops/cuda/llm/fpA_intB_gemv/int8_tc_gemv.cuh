@@ -363,9 +363,7 @@ inline LaunchConfig LaunchInt8TcGemvAuto(const __nv_bfloat16* act, const uint8_t
                                          Overlap overlap, int prefetch) {
   const int64_t blocks = n / kMmaColumns;
   if (blocks <= sm_count && k > 32 * kTileK && k <= 64 * kTileK) {
-    if (!LaunchInt8TcGemv<8, 1, GroupSize, 8, 1>(act, weight, scales, out, m, n, k, programmatic, prefetch, stream))
-      return {0, 0, 0};
-    return {8, 8, 1};
+    return LaunchInt8TcGemv<8, 1, GroupSize, 8, 1>(act, weight, scales, out, m, n, k, stream, overlap, prefetch);
   }
   if (blocks <= 2 * sm_count) {
     return LaunchInt8TcGemv<8, 1, GroupSize, 4, 2>(act, weight, scales, out, m, n, k, stream, overlap, prefetch);

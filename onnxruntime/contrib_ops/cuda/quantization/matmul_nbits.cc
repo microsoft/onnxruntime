@@ -1791,6 +1791,7 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
               1.f, m, n, k, static_cast<int>(block_size_), cuda_kernel_type);
           params.device_sm = sm_;
           params.device_sm_count = GetDeviceProp().multiProcessorCount;
+          params.debug = fpA_intB_debug;
           SetOverlap(params);
           const int max_short_m = want_explicit_short ? 16 : 32;
           const bool launched = std::is_same_v<T, BFloat16>

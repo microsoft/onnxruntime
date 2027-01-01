@@ -237,7 +237,12 @@ bool LaunchBf16Int4TcGemvWide(Params& p, cudaStream_t stream) {
 }
 
 bool LaunchBf16ClusterGemv(const Params& p, cudaStream_t stream) {
-  return cluster_tc::LaunchClusterTcGemv(p, stream);
+  if (!cluster_tc::LaunchClusterTcGemv(p, stream)) return false;
+  if (p.debug) {
+    std::printf("[fpA_intB_debug] GEMV launch: cluster M=%d\n", p.m);
+    std::fflush(stdout);
+  }
+  return true;
 }
 
 bool LaunchBf16Int4ShortGemm(Params& p, cudaStream_t stream, int max_m) {

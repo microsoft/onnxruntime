@@ -1194,22 +1194,37 @@ TEST(MatMulNBits, BFloat16_Int8_SmallMBatchedTiles) {
   TestInt8SmallMBatchedTiles<BFloat16>();
 }
 
-// The shapes that split K over thread block clusters on an RTX 5090: at most one block of 16 columns per SM.
+// With at most one block of 16 columns per SM, SM 12.0 splits K = 4096 over thread block clusters, and K = 3072 runs
+// the tensor-core GEMV with depth 8.
 TEST(MatMulNBits, BFloat16_Int8_SmallMLongRows) {
   if (!HasCudaEnvironment(800)) {
     GTEST_SKIP() << "Skipping BFloat16 tests on CUDA < 8.0";
   }
 
-  for (auto n : {128, 2048}) {
+  ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{{"ORT_FPA_INTB_GEMM", "1"}, {"ORT_FPA_INTB_DEBUG", "1"}}};
+  [[maybe_unused]] const bool sm120 = GetCudaArchitecture() == 1200;
+  constexpr std::pair<int64_t, int64_t> shapes[] = {{128, 4096}, {128, 3072}, {2048, 4096}};
+  for (const auto& [n, k] : shapes) {
     for (auto block_size : {32, 128}) {
       for (auto m : {1, 5, 8}) {
-        SCOPED_TRACE("M=" + std::to_string(m) + " N=" + std::to_string(n) + " block=" + std::to_string(block_size));
+        SCOPED_TRACE("M=" + std::to_string(m) + " N=" + std::to_string(n) + " K=" + std::to_string(k) +
+                     " block=" + std::to_string(block_size));
         TestOptions8Bits opts{};
-        opts.M = m, opts.N = n, opts.K = 4096;
+        opts.M = m, opts.N = n, opts.K = k;
         opts.block_size = block_size;
         opts.output_abs_error = 0.2f;
         opts.output_rel_error = 0.02f;
-        RunTest8Bits<BFloat16>(opts);
+        std::vector<std::unique_ptr<IExecutionProvider>> eps;
+        eps.push_back(DefaultCudaExecutionProvider());
+        testing::internal::CaptureStdout();
+        RunTest8Bits<BFloat16>(opts, std::move(eps));
+        [[maybe_unused]] const std::string telemetry = testing::internal::GetCapturedStdout();
+#if USE_FPA_INTB_GEMM
+        if (sm120 && n == 128) {
+          const char* expected = k == 4096 ? "kernel=bf16 cluster GEMV" : "KWarps=8 Depth=8 BlocksPerSm=1";
+          EXPECT_NE(telemetry.find(expected), std::string::npos) << telemetry;
+        }
+#endif
       }
     }
   }
