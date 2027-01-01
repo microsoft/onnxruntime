@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -36,7 +37,8 @@ void RunWebGpuGemmScalarBiasTest() {
                                  {4, 12, 3},
                                  {12288, 1, 1},
                                  {64, 36, 512},
-                                 {64, 36, 513}}) {
+                                 {64, 36, 513},
+                                 {65, 35, 513}}) {
     const auto [rows, reduction_size, columns] = dimensions;
     const bool transpose_a = rows == 12288;
     const bool transpose_b = rows == 4 && reduction_size == 12 && columns == 3;
@@ -89,6 +91,96 @@ void RunWebGpuGemmScalarBiasTest() {
   }
 }
 
+template <typename T>
+void RunWebGpuGemmPackedVec4TransposeTest() {
+  struct Case {
+    int64_t rows;
+    int64_t reduction_size;
+    int64_t columns;
+    bool transpose_a;
+    bool transpose_b;
+  };
+  // Chosen so both inputs select the vec4 packed path (shape[1] % 4 == 0) with
+  // partial output tiles, for every transpose combination.
+  const Case cases[] = {
+      {7, 44, 12, false, false},
+      {8, 44, 12, true, false},
+      {7, 44, 12, false, true},
+      {8, 44, 12, true, true},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(::testing::Message() << c.rows << "x" << c.reduction_size << "x" << c.columns
+                                      << " transA=" << c.transpose_a << " transB=" << c.transpose_b);
+    ConfigOptions provider_options;
+    ASSERT_STATUS_OK(provider_options.AddConfigEntry(webgpu::options::kEnableMatmulFp32Accumulation, "1"));
+    auto webgpu_ep = WebGpuExecutionProviderWithOptions(provider_options);
+    if (!webgpu_ep) {
+      GTEST_SKIP() << "WebGPU execution provider is not available";
+    }
+    SessionOptions options;
+    ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+
+    std::vector<float> a_logical(static_cast<size_t>(c.rows * c.reduction_size));
+    std::vector<float> b_logical(static_cast<size_t>(c.reduction_size * c.columns));
+    std::vector<float> bias(static_cast<size_t>(c.columns));
+    for (size_t i = 0; i < a_logical.size(); ++i) {
+      a_logical[i] = static_cast<float>(static_cast<int>(i % 17) - 8) / 8.0f;
+    }
+    for (size_t i = 0; i < b_logical.size(); ++i) {
+      b_logical[i] = static_cast<float>(static_cast<int>(i % 13) - 6) / 8.0f;
+    }
+    for (size_t i = 0; i < bias.size(); ++i) {
+      bias[i] = static_cast<float>(static_cast<int>(i % 5) - 2) * 0.25f;
+    }
+    std::vector<T> a(a_logical.size());
+    std::vector<T> b(b_logical.size());
+    std::vector<T> c_data(bias.size());
+    for (int64_t m = 0; m < c.rows; ++m) {
+      for (int64_t k = 0; k < c.reduction_size; ++k) {
+        const size_t logical = static_cast<size_t>(m * c.reduction_size + k);
+        const size_t physical = c.transpose_a ? static_cast<size_t>(k * c.rows + m) : logical;
+        a[physical] = T(a_logical[logical]);
+      }
+    }
+    for (int64_t k = 0; k < c.reduction_size; ++k) {
+      for (int64_t n = 0; n < c.columns; ++n) {
+        const size_t logical = static_cast<size_t>(k * c.columns + n);
+        const size_t physical = c.transpose_b ? static_cast<size_t>(n * c.reduction_size + k) : logical;
+        b[physical] = T(b_logical[logical]);
+      }
+    }
+    std::vector<T> expected(static_cast<size_t>(c.rows * c.columns));
+    for (int64_t m = 0; m < c.rows; ++m) {
+      for (int64_t n = 0; n < c.columns; ++n) {
+        double sum = 0.0;
+        for (int64_t k = 0; k < c.reduction_size; ++k) {
+          sum += static_cast<double>(a_logical[static_cast<size_t>(m * c.reduction_size + k)]) *
+                 static_cast<double>(b_logical[static_cast<size_t>(k * c.columns + n)]);
+        }
+        expected[static_cast<size_t>(m * c.columns + n)] =
+            T(static_cast<float>(0.5 * sum + 0.25 * static_cast<double>(bias[static_cast<size_t>(n)])));
+      }
+    }
+    for (size_t i = 0; i < bias.size(); ++i) {
+      c_data[i] = T(bias[i]);
+    }
+
+    OpTester test("Gemm", 13);
+    test.AddAttribute("alpha", 0.5f);
+    test.AddAttribute("beta", 0.25f);
+    test.AddAttribute("transA", static_cast<int64_t>(c.transpose_a));
+    test.AddAttribute("transB", static_cast<int64_t>(c.transpose_b));
+    test.AddInput<T>("A", c.transpose_a ? std::vector<int64_t>{c.reduction_size, c.rows} : std::vector<int64_t>{c.rows, c.reduction_size},
+                     a);
+    test.AddInput<T>("B", c.transpose_b ? std::vector<int64_t>{c.columns, c.reduction_size} : std::vector<int64_t>{c.reduction_size, c.columns},
+                     b, true);
+    test.AddInput<T>("C", {c.columns}, c_data, true);
+    test.AddOutput<T>("Y", {c.rows, c.columns}, expected);
+    test.SetOutputAbsErr("Y", std::is_same_v<T, MLFloat16> ? 0.05f : 1e-4f);
+    test.Config(options).ConfigEp(std::move(webgpu_ep)).RunWithConfig();
+  }
+}
+
 }  // namespace
 
 #endif
@@ -100,6 +192,14 @@ TEST(GemmOpTest, WebGpuScalarBiasFloat) {
 
 TEST(GemmOpTest, WebGpuScalarBiasFloat16) {
   RunWebGpuGemmScalarBiasTest<MLFloat16>();
+}
+
+TEST(GemmOpTest, WebGpuPackedVec4TransposeFloat) {
+  RunWebGpuGemmPackedVec4TransposeTest<float>();
+}
+
+TEST(GemmOpTest, WebGpuPackedVec4TransposeFloat16) {
+  RunWebGpuGemmPackedVec4TransposeTest<MLFloat16>();
 }
 
 TEST(GemmOpTest, WebGpuPackedFp16LongReduction) {

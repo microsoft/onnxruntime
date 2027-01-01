@@ -51,8 +51,29 @@ void run(
     AttentionQkvFormat /*qkv_format*/,
     cudnnHandle_t /*handle*/,
     Stream* /*stream*/,
-    AllocatorPtr /*allocator*/) {
+    AllocatorPtr /*allocator*/,
+    const std::function<IAllocatorUniquePtr<void>(size_t)>& /*scratch_allocator*/) {
   ORT_THROW("OnnxRuntime was not compiled with cuDNN Flash Attention.");
+}
+
+bool has_cached_graph(int /*batch_size*/,
+                      int /*num_heads_q*/,
+                      int /*num_heads_kv*/,
+                      int /*head_size_qk*/,
+                      int /*head_size_v*/,
+                      int /*sequence_length_q*/,
+                      int /*sequence_length_kv*/,
+                      float /*scale*/,
+                      bool /*is_causal*/,
+                      bool /*is_bf16*/,
+                      bool /*has_attn_bias*/,
+                      bool /*broadcast_attn_bias_dim_0*/,
+                      bool /*broadcast_attn_bias_dim_1*/,
+                      bool /*has_padding_mask*/,
+                      int /*sliding_window*/,
+                      AttentionQkvFormat /*qkv_format*/,
+                      cudnnHandle_t /*handle*/) {
+  return false;
 }
 
 bool is_supported_paged(const cudaDeviceProp& /*dprops*/,
@@ -63,6 +84,25 @@ bool is_supported_paged(const cudaDeviceProp& /*dprops*/,
                         int /*sequence_length_q*/,
                         int /*block_size*/) {
   return false;
+}
+
+bool is_supported_prefill(const cudaDeviceProp& /*dprops*/, int /*num_heads_q*/, int /*num_heads_kv*/,
+                          int /*head_size*/) {
+  return false;
+}
+
+bool supports_prefill_host_lengths() {
+  return false;
+}
+
+bool try_build_prefill_graph(const PrefillParams& /*params*/, cudnnHandle_t /*handle*/, cudaStream_t /*stream*/) {
+  return false;
+}
+
+void run_prefill(const PrefillParams& /*params*/, void* /*output*/, const void* /*q*/, const void* /*k*/,
+                 const void* /*v*/, const int* /*seq_lens*/, int /*host_s_q*/, int /*host_s_kv*/,
+                 cudnnHandle_t /*handle*/, Stream* /*stream*/, AllocatorPtr /*allocator*/) {
+  ORT_THROW("OnnxRuntime was not compiled with cuDNN Flash Attention.");
 }
 
 bool try_build_paged_graph(
@@ -230,6 +270,10 @@ struct GraphParams {
   bool broadcast_bias_dim_1;
   bool has_padding_mask_q;
   bool has_padding_mask_kv;
+  // Align the causal mask to the bottom-right of the (masked) sequence lengths even when the declared lengths agree.
+  bool bottom_right;
+  // The sequence lengths are capacities; each execution supplies the actual shapes (cuDNN override shapes).
+  bool override_shapes;
   int sliding_window;
 
   bool operator==(const GraphParams& rhs) const {
@@ -250,6 +294,8 @@ struct GraphParams {
            broadcast_bias_dim_1 == rhs.broadcast_bias_dim_1 &&
            has_padding_mask_q == rhs.has_padding_mask_q &&
            has_padding_mask_kv == rhs.has_padding_mask_kv &&
+           bottom_right == rhs.bottom_right &&
+           override_shapes == rhs.override_shapes &&
            sliding_window == rhs.sliding_window;
   }
 };
@@ -262,7 +308,7 @@ struct GraphParams {
 #define SEQ_LEN_Q_UID 6
 #define SEQ_LEN_KV_UID 7
 
-std::shared_ptr<fe::graph::Graph> build_graph(GraphParams& params) {
+std::shared_ptr<fe::graph::Graph> build_graph(GraphParams& params, bool throw_on_failure = true) {
   int batch_size = params.batch_size;
   int num_heads_q = params.num_heads_q;
   int num_heads_kv = params.num_heads_kv;
@@ -284,6 +330,9 @@ std::shared_ptr<fe::graph::Graph> build_graph(GraphParams& params) {
   mha_graph->set_io_data_type(is_bf16 ? fe::DataType_t::BFLOAT16 : fe::DataType_t::HALF)
       .set_intermediate_data_type(fe::DataType_t::FLOAT)
       .set_compute_data_type(fe::DataType_t::FLOAT);
+  if (params.override_shapes) {
+    mha_graph->set_override_shape_enabled(true);
+  }
 
   bool is_q_bsnh = (qkv_format == contrib::AttentionQkvFormat::Q_K_V_BSNH ||
                     qkv_format == contrib::AttentionQkvFormat::Q_K_V_BSNH_BNSH_BNSH);
@@ -322,7 +371,7 @@ std::shared_ptr<fe::graph::Graph> build_graph(GraphParams& params) {
     // only the lower-triangular region. Standard self-attention (s_q == s_kv) is top-left aligned;
     // decode / cross attention (s_q < s_kv) is bottom-right aligned so the query rows line up with the
     // most recent keys.
-    attributes.set_diagonal_alignment(sequence_length_q != sequence_length_kv
+    attributes.set_diagonal_alignment(params.bottom_right || sequence_length_q != sequence_length_kv
                                           ? fe::DiagonalAlignment_t::BOTTOM_RIGHT
                                           : fe::DiagonalAlignment_t::TOP_LEFT)
         .set_diagonal_band_right_bound(0);
@@ -382,6 +431,9 @@ std::shared_ptr<fe::graph::Graph> build_graph(GraphParams& params) {
       .set_uid(O_UID);
 
   if (!mha_graph->build(handle, {fe::HeurMode_t::A}).is_good()) {
+    if (!throw_on_failure) {
+      return nullptr;
+    }
     ORT_THROW("Failed to build cuDNN graph for Flash Attention:", *mha_graph, "cudnn version:", cudnnGetVersion());
   }
 
@@ -411,19 +463,106 @@ struct BytesHash {
 // TODO(tianleiwu): since the key includes sequence lengths, we may want to limit the cache size.
 thread_local std::unordered_map<GraphParams, std::shared_ptr<fe::graph::Graph>, BytesHash<GraphParams> > mha_graph_cache;
 
+// Fills the run() cache key. BytesHash hashes raw bytes, so padding is zeroed first; otherwise indeterminate padding
+// makes equal keys miss. run() synthesizes a missing sequence-length side, so the padding mask covers both Q and KV
+// or neither.
+static void FillGraphParams(GraphParams& params,
+                            int batch_size,
+                            int num_heads_q,
+                            int num_heads_kv,
+                            int head_size_qk,
+                            int head_size_v,
+                            int sequence_length_q,
+                            int sequence_length_kv,
+                            float scale,
+                            bool is_causal,
+                            bool is_bf16,
+                            bool has_bias,
+                            bool broadcast_attn_bias_dim_0,
+                            bool broadcast_attn_bias_dim_1,
+                            bool has_padding_mask,
+                            int sliding_window,
+                            AttentionQkvFormat qkv_format,
+                            cudnnHandle_t handle) {
+  std::memset(&params, 0, sizeof(params));
+  params.batch_size = batch_size;
+  params.num_heads_q = num_heads_q;
+  params.num_heads_kv = num_heads_kv;
+  params.head_size_qk = head_size_qk;
+  params.head_size_v = head_size_v;
+  params.sequence_length_q = sequence_length_q;
+  params.sequence_length_kv = sequence_length_kv;
+  params.scale = scale;
+  // A single query token (s_q == 1, e.g. decode) attends to all keys up to its own position, so causal
+  // masking is a no-op and the padding / kv sequence length bounds the valid keys. Dropping the causal
+  // mask here also avoids a cuDNN limitation where decode-only graphs (s_q == 1) with a causal
+  // right-bound fail to build on cuDNN backend versions <= 9.9.0.
+  params.is_causal = is_causal && (sequence_length_q > 1);
+  params.is_bf16 = is_bf16;
+  params.qkv_format = qkv_format;
+  params.handle = handle;
+  params.has_bias = has_bias;
+  params.broadcast_bias_dim_0 = broadcast_attn_bias_dim_0;
+  params.broadcast_bias_dim_1 = broadcast_attn_bias_dim_1;
+  params.has_padding_mask_q = has_padding_mask;
+  params.has_padding_mask_kv = has_padding_mask;
+  params.sliding_window = sliding_window;
+}
+
+bool has_cached_graph(
+    int batch_size,
+    int num_heads_q,
+    int num_heads_kv,
+    int head_size_qk,
+    int head_size_v,
+    int sequence_length_q,
+    int sequence_length_kv,
+    float scale,
+    bool is_causal,
+    bool is_bf16,
+    bool has_attn_bias,
+    bool broadcast_attn_bias_dim_0,
+    bool broadcast_attn_bias_dim_1,
+    bool has_padding_mask,
+    int sliding_window,
+    AttentionQkvFormat qkv_format,
+    cudnnHandle_t handle) {
+  GraphParams params;
+  FillGraphParams(params, batch_size, num_heads_q, num_heads_kv, head_size_qk, head_size_v, sequence_length_q,
+                  sequence_length_kv, scale, is_causal, is_bf16, has_attn_bias, broadcast_attn_bias_dim_0,
+                  broadcast_attn_bias_dim_1, has_padding_mask, sliding_window, qkv_format, handle);
+  return mha_graph_cache.find(params) != mha_graph_cache.end();
+}
+
 // Allocate a device buffer of shape [batch_size] filled with a constant sequence length.
 // Used to synthesize a no-op padding mask for one side when cuDNN requires both seq_len_q and
 // seq_len_kv to be set (cudnn_frontend validates that both are present when padding mask is on).
 // The buffer is filled with a stream-ordered Fill kernel (rather than a synchronous cudaMemcpy)
 // so this path is safe to capture into a CUDA graph.
-static IAllocatorUniquePtr<int> CreateConstantSeqLenBuffer(AllocatorPtr allocator,
-                                                           Stream* stream,
-                                                           int batch_size,
-                                                           int value) {
+static IAllocatorUniquePtr<int> CreateConstantSeqLenBuffer(
+    AllocatorPtr allocator,
+    Stream* stream,
+    int batch_size,
+    int value) {
   IAllocatorUniquePtr<int> buffer =
       IAllocator::MakeUniquePtr<int>(allocator, static_cast<size_t>(batch_size), false, stream);
   cudaStream_t cuda_stream = stream ? static_cast<cudaStream_t>(stream->GetHandle()) : nullptr;
   onnxruntime::cuda::Fill<int>(cuda_stream, buffer.get(), value, static_cast<int64_t>(batch_size));
+  return buffer;
+}
+
+static IAllocatorUniquePtr<void> CreateConstantSeqLenBuffer(
+    AllocatorPtr allocator,
+    Stream* stream,
+    int batch_size,
+    int value,
+    const std::function<IAllocatorUniquePtr<void>(size_t)>& scratch_allocator) {
+  const size_t bytes = SafeInt<size_t>(batch_size) * sizeof(int);
+  IAllocatorUniquePtr<void> buffer =
+      scratch_allocator ? scratch_allocator(bytes)
+                        : IAllocator::MakeUniquePtr<void>(allocator, bytes, false, stream);
+  cudaStream_t cuda_stream = stream ? static_cast<cudaStream_t>(stream->GetHandle()) : nullptr;
+  onnxruntime::cuda::Fill<int>(cuda_stream, static_cast<int*>(buffer.get()), value, static_cast<int64_t>(batch_size));
   return buffer;
 }
 
@@ -451,49 +590,30 @@ void run(
     AttentionQkvFormat qkv_format,
     cudnnHandle_t handle,
     Stream* stream,
-    AllocatorPtr allocator) {
+    AllocatorPtr allocator,
+    const std::function<IAllocatorUniquePtr<void>(size_t)>& scratch_allocator) {
   // cuDNN requires both seq_len_q and seq_len_kv to be present when a padding mask is used. When the
   // caller provides only one side, synthesize the other as the full (unpadded) sequence length so it
   // behaves as a no-op padding mask on that side.
-  IAllocatorUniquePtr<int> synthesized_seq_len_q;
-  IAllocatorUniquePtr<int> synthesized_seq_len_kv;
+  IAllocatorUniquePtr<void> synthesized_seq_len_q;
+  IAllocatorUniquePtr<void> synthesized_seq_len_kv;
   if (mask_sequence_lengths_q != nullptr || mask_sequence_lengths_kv != nullptr) {
     if (mask_sequence_lengths_q == nullptr) {
-      synthesized_seq_len_q = CreateConstantSeqLenBuffer(allocator, stream, batch_size, sequence_length_q);
-      mask_sequence_lengths_q = synthesized_seq_len_q.get();
+      synthesized_seq_len_q =
+          CreateConstantSeqLenBuffer(allocator, stream, batch_size, sequence_length_q, scratch_allocator);
+      mask_sequence_lengths_q = static_cast<int*>(synthesized_seq_len_q.get());
     }
     if (mask_sequence_lengths_kv == nullptr) {
-      synthesized_seq_len_kv = CreateConstantSeqLenBuffer(allocator, stream, batch_size, sequence_length_kv);
-      mask_sequence_lengths_kv = synthesized_seq_len_kv.get();
+      synthesized_seq_len_kv =
+          CreateConstantSeqLenBuffer(allocator, stream, batch_size, sequence_length_kv, scratch_allocator);
+      mask_sequence_lengths_kv = static_cast<int*>(synthesized_seq_len_kv.get());
     }
   }
 
-  // BytesHash hashes every byte of the key, padding included. Zero it first so equal fields always give the same
-  // hash; otherwise the indeterminate padding bytes make the lookup miss and build the same graph again.
   GraphParams params;
-  std::memset(&params, 0, sizeof(params));
-  params.batch_size = batch_size;
-  params.num_heads_q = num_heads_q;
-  params.num_heads_kv = num_heads_kv;
-  params.head_size_qk = head_size_qk;
-  params.head_size_v = head_size_v;
-  params.sequence_length_q = sequence_length_q;
-  params.sequence_length_kv = sequence_length_kv;
-  params.scale = scale;
-  // A single query token (s_q == 1, e.g. decode) attends to all keys up to its own position, so causal
-  // masking is a no-op and the padding / kv sequence length bounds the valid keys. Dropping the causal
-  // mask here also avoids a cuDNN limitation where decode-only graphs (s_q == 1) with a causal
-  // right-bound fail to build on cuDNN backend versions <= 9.9.0.
-  params.is_causal = is_causal && (sequence_length_q > 1);
-  params.is_bf16 = is_bf16;
-  params.qkv_format = qkv_format;
-  params.handle = handle;
-  params.has_bias = attn_bias != nullptr;
-  params.broadcast_bias_dim_0 = broadcast_attn_bias_dim_0;
-  params.broadcast_bias_dim_1 = broadcast_attn_bias_dim_1;
-  params.has_padding_mask_q = (mask_sequence_lengths_q != nullptr);
-  params.has_padding_mask_kv = (mask_sequence_lengths_kv != nullptr);
-  params.sliding_window = sliding_window;
+  FillGraphParams(params, batch_size, num_heads_q, num_heads_kv, head_size_qk, head_size_v, sequence_length_q,
+                  sequence_length_kv, scale, is_causal, is_bf16, attn_bias != nullptr, broadcast_attn_bias_dim_0,
+                  broadcast_attn_bias_dim_1, mask_sequence_lengths_q != nullptr, sliding_window, qkv_format, handle);
 
   std::shared_ptr<fe::graph::Graph> mha_graph;
   auto it = mha_graph_cache.find(params);
@@ -526,9 +646,103 @@ void run(
   // Allocate workspace.
   auto bytes = mha_graph->get_workspace_size();
 
-  IAllocatorUniquePtr<void> buffer = IAllocator::MakeUniquePtr<void>(allocator, bytes, false, stream);
+  IAllocatorUniquePtr<void> buffer =
+      scratch_allocator ? scratch_allocator(bytes)
+                        : IAllocator::MakeUniquePtr<void>(allocator, bytes, false, stream);
 
   CUDNN_FE_CALL_THROW(mha_graph->execute(handle, variant_pack, buffer.get()));
+}
+
+// ---------------------------------------------------------------------------
+// Causal prefill of one sequence over padded shapes
+// ---------------------------------------------------------------------------
+
+bool is_supported_prefill(const cudaDeviceProp& dprops, int num_heads_q, int num_heads_kv, int head_size) {
+  // A bottom-right causal mask of any length needs cuDNN 9.6. The padded-shape cost model and the 128-row key tile
+  // behind the memory contract in the header were measured on Hopper.
+  return is_stable() && cudnnGetVersion() >= 90600 && dprops.major == 9 &&
+         is_supported(dprops, num_heads_q, num_heads_kv, head_size, head_size, 2, 2, /*is_causal=*/true);
+}
+
+bool supports_prefill_host_lengths() {
+  // cuDNN before 9.21 cannot execute an SDPA graph with override shapes. From 9.26 on, every length tested gives the
+  // output of a graph built for the actual shape bit for bit.
+#if CUDNN_VERSION >= 92600
+  return cudnnGetVersion() >= 92600;
+#else
+  return false;
+#endif
+}
+
+static void FillPrefillGraphParams(GraphParams& graph_params, const PrefillParams& params, cudnnHandle_t handle) {
+  // Override shapes with a sliding window give wrong results.
+  ORT_ENFORCE(!params.host_lengths || params.sliding_window == 0,
+              "cuDNN prefill: host lengths require full attention.");
+  FillGraphParams(graph_params, /*batch_size=*/1, params.num_heads_q, params.num_heads_kv, params.head_size,
+                  params.head_size, params.q_capacity, params.kv_capacity, params.scale, /*is_causal=*/true,
+                  params.is_bf16, /*has_bias=*/false, false, false, /*has_padding_mask=*/!params.host_lengths,
+                  params.sliding_window, AttentionQkvFormat::Q_K_V_BSNH, handle);
+  graph_params.bottom_right = true;
+  graph_params.override_shapes = params.host_lengths;
+}
+
+bool try_build_prefill_graph(const PrefillParams& params, cudnnHandle_t handle, cudaStream_t stream) {
+  GraphParams graph_params;
+  FillPrefillGraphParams(graph_params, params, handle);
+  auto it = mha_graph_cache.find(graph_params);
+  if (it == mha_graph_cache.end()) {
+    if (onnxruntime::llm::common::isCapturing(stream)) {
+      return false;
+    }
+    // A shape cuDNN cannot plan is remembered as such, so later steps go straight to another backend.
+    it = mha_graph_cache.emplace(graph_params, build_graph(graph_params, /*throw_on_failure=*/false)).first;
+  }
+  return it->second != nullptr;
+}
+
+void run_prefill(const PrefillParams& params, void* output, const void* q, const void* k, const void* v,
+                 const int* seq_lens, int host_s_q, int host_s_kv, cudnnHandle_t handle, Stream* stream,
+                 AllocatorPtr allocator) {
+  GraphParams graph_params;
+  FillPrefillGraphParams(graph_params, params, handle);
+  auto it = mha_graph_cache.find(graph_params);
+  ORT_ENFORCE(it != mha_graph_cache.end() && it->second != nullptr,
+              "cuDNN prefill graph was not built: call try_build_prefill_graph first.");
+  const std::shared_ptr<fe::graph::Graph>& mha_graph = it->second;
+
+  std::unordered_map<fe::graph::Tensor_attributes::uid_t, void*> variant_pack = {
+      {Q_UID, const_cast<void*>(q)},
+      {K_UID, const_cast<void*>(k)},
+      {V_UID, const_cast<void*>(v)},
+      {O_UID, output},
+  };
+  if (!params.host_lengths) {
+    variant_pack[SEQ_LEN_Q_UID] = const_cast<int*>(seq_lens);
+    variant_pack[SEQ_LEN_KV_UID] = const_cast<int*>(seq_lens + 1);
+    auto bytes = mha_graph->get_workspace_size();
+    IAllocatorUniquePtr<void> buffer = IAllocator::MakeUniquePtr<void>(allocator, bytes, false, stream);
+    CUDNN_FE_CALL_THROW(mha_graph->execute(handle, variant_pack, buffer.get()));
+    return;
+  }
+
+  ORT_ENFORCE(0 < host_s_q && host_s_q <= host_s_kv && host_s_q <= params.q_capacity &&
+                  host_s_kv <= params.kv_capacity,
+              "cuDNN prefill: lengths (", host_s_q, ", ", host_s_kv, ") do not fit the graph's (", params.q_capacity,
+              ", ", params.kv_capacity, ").");
+  std::vector<int64_t> q_stride;
+  std::vector<int64_t> kv_stride;
+  set_stride(q_stride, params.num_heads_q, host_s_q, params.head_size, /*is_bsnh=*/true);
+  set_stride(kv_stride, params.num_heads_kv, host_s_kv, params.head_size, /*is_bsnh=*/true);
+  const std::vector<int64_t> q_shape = {1, params.num_heads_q, host_s_q, params.head_size};
+  const std::vector<int64_t> kv_shape = {1, params.num_heads_kv, host_s_kv, params.head_size};
+  const std::vector<int64_t> uids = {Q_UID, K_UID, V_UID, O_UID};
+  const std::vector<std::vector<int64_t> > shapes = {q_shape, kv_shape, kv_shape, q_shape};
+  const std::vector<std::vector<int64_t> > strides = {q_stride, kv_stride, kv_stride, q_stride};
+  int64_t bytes = 0;
+  CUDNN_FE_CALL_THROW(mha_graph->get_workspace_size(handle, bytes, uids, shapes, strides));
+  IAllocatorUniquePtr<void> buffer =
+      IAllocator::MakeUniquePtr<void>(allocator, static_cast<size_t>(bytes), false, stream);
+  CUDNN_FE_CALL_THROW(mha_graph->execute(handle, variant_pack, buffer.get(), uids, shapes, strides));
 }
 
 // ---------------------------------------------------------------------------

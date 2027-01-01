@@ -26,6 +26,11 @@ namespace onnxruntime {
  */
 class DoubleQDQPairsRemover : public GraphTransformer {
  public:
+  gsl::span<const std::string_view> GetRequiredOpTypes() const override {
+    static constexpr std::array<std::string_view, 1> kOps = {"QuantizeLinear"};
+    return kOps;
+  }
+
   DoubleQDQPairsRemover() : GraphTransformer("DoubleQDQPairsRemover", {}) {}
 
  private:

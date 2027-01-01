@@ -953,21 +953,52 @@ TEST(InferenceSessionTests, WebGpuEpFactoryRejectsVirtualDeviceWithoutCompileOnl
   virtual_gpu.type = OrtHardwareDeviceType_GPU;
   virtual_gpu.vendor = "Microsoft";
   virtual_gpu.metadata.Add(kOrtHardwareDevice_MetadataKey_IsVirtual, "1");
-  const OrtHardwareDevice* devices[] = {&virtual_gpu};
 
   EpFactoryInternal factory(std::make_unique<WebGpuEpFactory>(/*allow_virtual_devices=*/true));
+
+  OrtEpDevice virtual_ep_device{};
+  virtual_ep_device.device = &virtual_gpu;
+  const OrtEpDevice* selected_ep_devices[] = {&virtual_ep_device};
 
   Ort::SessionOptions session_options;  // no session.compile_only set -> a runnable (non-compile-only) session
   const OrtSessionOptions* c_session_options = session_options;
   std::unique_ptr<IExecutionProvider> ep;
   // logger is unused on the rejection path (CreateIExecutionProvider returns before it is dereferenced).
-  OrtStatus* status = factory.CreateIExecutionProvider(devices, /*ep_metadata_pairs=*/nullptr, /*num_devices=*/1,
-                                                       c_session_options, /*logger=*/nullptr, &ep);
+  OrtStatus* status = factory.CreateIExecutionProvider(selected_ep_devices, c_session_options, /*logger=*/nullptr,
+                                                       &ep);
   ASSERT_NE(status, nullptr);
-  Ort::Status ort_status{status};  // takes ownership; releases on scope exit
+  Ort::Status ort_status{status};  // Takes ownership of the OrtStatus.
   EXPECT_EQ(ort_status.GetErrorCode(), ORT_INVALID_ARGUMENT);
   EXPECT_EQ(ep, nullptr);
 }
+
+#if !defined(ORT_NO_EXCEPTIONS)
+// Parsing an invalid WebGPU option throws an exception. Verify that the factory's noexcept
+// CreateIExecutionProvider returns an error status instead of terminating the process.
+TEST(InferenceSessionTests, WebGpuEpFactoryReturnsStatusForInvalidOption) {
+  OrtHardwareDevice gpu{};
+  gpu.type = OrtHardwareDeviceType_GPU;
+  gpu.vendor = "TestVendor";
+
+  EpFactoryInternal factory(std::make_unique<WebGpuEpFactory>(/*allow_virtual_devices=*/false));
+
+  OrtEpDevice ep_device{};
+  ep_device.device = &gpu;
+  const OrtEpDevice* selected_ep_devices[] = {&ep_device};
+
+  Ort::SessionOptions session_options;
+  session_options.AddConfigEntry("ep.webgpuexecutionprovider.preferredLayout", "invalid");
+  const OrtSessionOptions* c_session_options = session_options;
+  std::unique_ptr<IExecutionProvider> ep;
+  // The session logger is not used because option parsing fails before the EP is created.
+  OrtStatus* status = factory.CreateIExecutionProvider(selected_ep_devices, c_session_options, /*logger=*/nullptr,
+                                                       &ep);
+  ASSERT_NE(status, nullptr);
+  Ort::Status ort_status{status};
+  EXPECT_NE(ort_status.GetErrorMessage().find("Invalid preferred layout"), std::string::npos);
+  EXPECT_EQ(ep, nullptr);
+}
+#endif  // !defined(ORT_NO_EXCEPTIONS)
 
 // A device-free (compile-only) WebGPU EP must hand out the no-op "dummy" allocator instead of a real
 // GpuBufferAllocator, which can't be constructed without a Dawn device. Asserts the allocator *type*, which
@@ -2580,6 +2611,56 @@ TEST(InferenceSessionTests, TestOptionalInputs) {
   }
 }
 
+static Status LoadAndInitializeMul1(InferenceSession& session) {
+  ORT_RETURN_IF_ERROR(session.Load(MODEL_URI));
+  return session.Initialize();
+}
+
+TEST(InferenceSessionTests, RunWithWrongInputDimensionsReturnsError) {
+  SessionOptions so;
+  so.session_logid = "InferenceSessionTests.RunWithWrongInputDimensionsReturnsError";
+  InferenceSession session_object{so, GetEnvironment()};
+  ASSERT_STATUS_OK(LoadAndInitializeMul1(session_object));
+
+  // "X" expects {3, 2}; feed {2, 3} (same rank, wrong dimensions).
+  std::vector<int64_t> dims_x = {2, 3};
+  std::vector<float> values_x = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+  OrtValue ml_value;
+  CreateMLValue<float>(TestCPUExecutionProvider()->CreatePreferredAllocators()[0], dims_x, values_x, &ml_value);
+
+  NameMLValMap feeds;
+  feeds.insert(std::make_pair("X", ml_value));
+  std::vector<std::string> output_names = {"Y"};
+  std::vector<OrtValue> fetches;
+
+  RunOptions run_options;
+  ASSERT_STATUS_NOT_OK_AND_HAS_SUBSTR(
+      session_object.Run(run_options, feeds, output_names, &fetches),
+      "Got invalid dimensions for input: X");
+}
+
+TEST(InferenceSessionTests, RunWithNoRequestedOutputsReturnsError) {
+  SessionOptions so;
+  so.session_logid = "InferenceSessionTests.RunWithNoRequestedOutputsReturnsError";
+  InferenceSession session_object{so, GetEnvironment()};
+  ASSERT_STATUS_OK(LoadAndInitializeMul1(session_object));
+
+  std::vector<int64_t> dims_x = {3, 2};
+  std::vector<float> values_x = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+  OrtValue ml_value;
+  CreateMLValue<float>(TestCPUExecutionProvider()->CreatePreferredAllocators()[0], dims_x, values_x, &ml_value);
+
+  NameMLValMap feeds;
+  feeds.insert(std::make_pair("X", ml_value));
+  std::vector<std::string> output_names;  // intentionally empty
+  std::vector<OrtValue> fetches;
+
+  RunOptions run_options;
+  ASSERT_STATUS_NOT_OK_AND_HAS_SUBSTR(
+      session_object.Run(run_options, feeds, output_names, &fetches),
+      "At least one output should be requested");
+}
+
 static void CreateNestedIfModel(const PathString& model_file_name) {
   ONNX_NAMESPACE::TypeProto bool_tensor;
   bool_tensor.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_BOOL);
@@ -3632,6 +3713,43 @@ TEST(InferenceSessionTests, TestArenaShrinkageAfterRun) {
 }
 
 #endif
+
+TEST(InferenceSessionTests, ArenaShrinkageRunOptionRejectsInvalidDeviceSpec) {
+  SessionOptions so;
+  so.session_logid = "InferenceSessionTests.ArenaShrinkageRunOptionRejectsInvalidDeviceSpec";
+  InferenceSession session_object{so, GetEnvironment()};
+
+  ASSERT_STATUS_OK(session_object.Load(MODEL_URI));
+  ASSERT_STATUS_OK(session_object.Initialize());
+
+  std::vector<int64_t> dims_mul_x = {3, 2};
+  std::vector<float> values_mul_x = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+  OrtValue ml_value;
+  CreateMLValue<float>(TestCPUExecutionProvider()->CreatePreferredAllocators()[0], dims_mul_x, values_mul_x,
+                       &ml_value);
+  NameMLValMap feeds;
+  feeds.insert(std::make_pair("X", ml_value));
+  std::vector<std::string> output_names{"Y"};
+  std::vector<OrtValue> fetches;
+
+  struct TestCase {
+    const char* shrink_spec;
+    const char* expected_error;
+  };
+
+  const std::array<TestCase, 2> test_cases{{
+      {"npu:0", "Unsupported device specified in the memory arena shrink list: npu"},
+      {"cpu:not_an_int", "Unsupported device id in the memory arena shrink list: not_an_int"},
+  }};
+
+  for (const auto& test_case : test_cases) {
+    RunOptions run_options;
+    ASSERT_STATUS_OK(run_options.config_options.AddConfigEntry(kOrtRunOptionsConfigEnableMemoryArenaShrinkage,
+                                                               test_case.shrink_spec));
+    ASSERT_STATUS_NOT_OK_AND_HAS_SUBSTR(session_object.Run(run_options, feeds, output_names, &fetches),
+                                        test_case.expected_error);
+  }
+}
 
 // The model being tested here triggers a case where the allocation planner (AP) tries to reuse a tensor of type
 // double for a string tensor. The reuse logic of AP works correctly on Windows and Ubuntu 16.x

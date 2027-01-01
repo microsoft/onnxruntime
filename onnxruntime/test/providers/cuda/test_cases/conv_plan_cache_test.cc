@@ -108,7 +108,8 @@ class ConvPlanCacheTest : public testing::Test {
   }
 
   void Initialize(bool with_bias = true, bool fuse_bias = !std::is_same_v<T, BFloat16>,
-                  bool pad_to_nc1d = false, bool use_nonblocking_stream = false, int64_t groups = kChannels) {
+                  bool pad_to_nc1d = false, bool use_nonblocking_stream = false, int64_t groups = kChannels,
+                  int cache_size = 8) {
     with_bias_ = with_bias;
     groups_ = groups;
     SessionOptions options;
@@ -118,6 +119,7 @@ class ConvPlanCacheTest : public testing::Test {
     cpu_ = std::make_unique<InferenceSessionWrapper>(options, GetEnvironment());
     CUDAExecutionProviderInfo info;
     info.cudnn_conv_algo_search = OrtCudnnConvAlgoSearchHeuristic;
+    info.conv_plan_cache_size = cache_size;
     info.use_tf32 = false;
     info.fuse_conv_bias = fuse_bias;
     info.cudnn_conv1d_pad_to_nc1d = pad_to_nc1d;
@@ -394,6 +396,34 @@ TYPED_TEST(ConvPlanCacheTest, CapacityAndLeastRecentlyUsedEviction) {
   ASSERT_NO_FATAL_FAILURE(this->Run(2));
   EXPECT_NE(this->state_->conv_plan, plans[1]);
   EXPECT_EQ(this->state_->cached_plan_count, 8u);
+}
+
+TYPED_TEST(ConvPlanCacheTest, ConfiguredCapacityRetainsMoreThanEightPlans) {
+  ASSERT_NO_FATAL_FAILURE(this->Initialize(true, !std::is_same_v<TypeParam, BFloat16>, false, false, kChannels, 10));
+  std::array<std::shared_ptr<void>, 10> plans;
+  for (int64_t rows = 1; rows <= 10; ++rows) {
+    ASSERT_NO_FATAL_FAILURE(this->Run(rows));
+    plans[static_cast<size_t>(rows - 1)] = this->state_->conv_plan;
+  }
+  for (int64_t rows = 1; rows <= 10; ++rows) {
+    ASSERT_NO_FATAL_FAILURE(this->Run(rows));
+    EXPECT_EQ(this->state_->conv_plan, plans[static_cast<size_t>(rows - 1)]);
+    EXPECT_EQ(this->state_->cached_plan_count, 10u);
+  }
+  ASSERT_NO_FATAL_FAILURE(this->Run(11));
+  EXPECT_EQ(this->state_->cached_plan_count, 10u);
+  ASSERT_NO_FATAL_FAILURE(this->Run(1));
+  EXPECT_NE(this->state_->conv_plan, plans[0]);
+}
+
+TYPED_TEST(ConvPlanCacheTest, ConfiguredCapacityOfOneEvictsPreviousPlan) {
+  ASSERT_NO_FATAL_FAILURE(this->Initialize(true, !std::is_same_v<TypeParam, BFloat16>, false, false, kChannels, 1));
+  ASSERT_NO_FATAL_FAILURE(this->Run(1));
+  const auto first_plan = this->state_->conv_plan;
+  ASSERT_NO_FATAL_FAILURE(this->Run(2));
+  EXPECT_EQ(this->state_->cached_plan_count, 1u);
+  ASSERT_NO_FATAL_FAILURE(this->Run(1));
+  EXPECT_NE(this->state_->conv_plan, first_plan);
 }
 
 TYPED_TEST(ConvPlanCacheTest, DynamicWeightsSelectMatchingPlan) {

@@ -307,6 +307,12 @@ TEST(GemmTacticCacheTest, TensorCoreSettingsHaveSeparateProfiles) {
   auto tc = scalar;
   tc.tensor_core = true;
   EXPECT_FALSE(scalar == tc);
+  auto swiglu = tc;
+  swiglu.swiglu = true;
+  EXPECT_FALSE(tc == swiglu);
+  auto short_scales = tc;
+  short_scales.short_scales = true;
+  EXPECT_FALSE(tc == short_scales);
 
   const std::string file = UniqueTempPrefix("tensor_core") + ".matmulnbits_fpa_intb.tsv";
   auto scalar_key = MakeKey();
@@ -594,6 +600,10 @@ TEST(GemmTacticCacheTest, GemvOptionsArePartOfPersistentKey) {
   forced.paired_gemv_mode = 2;
   auto wave_aware = base;
   wave_aware.wave_aware_gemv = true;
+  auto swiglu = base;
+  swiglu.swiglu = true;
+  auto short_scales = base;
+  short_scales.short_scales = true;
   CutlassGemmConfig paired_config;
   paired_config.enableCudaKernel = true;
   paired_config.cudaKernelVariant = 1;
@@ -603,16 +613,19 @@ TEST(GemmTacticCacheTest, GemvOptionsArePartOfPersistentKey) {
     cache.Put(paired, 8, paired_config);
     cache.Put(forced, 8, paired_config);
     cache.Put(wave_aware, 8, MakeSm90Config());
+    EXPECT_FALSE(cache.Get(swiglu, 8).has_value());
+    cache.Put(swiglu, 8, MakeSm90Config());
+    cache.Put(short_scales, 8, MakeSm90Config());
     ASSERT_TRUE(cache.Flush().IsOK());
   }
   gc::MatMulNBitsTacticCache reloaded(file, sig);
   ASSERT_TRUE(reloaded.Load().IsOK());
-  for (const auto& key : {base, paired, forced, wave_aware}) {
+  for (const auto& key : {base, paired, forced, wave_aware, swiglu, short_scales}) {
     auto config = reloaded.Get(key, 8);
     ASSERT_TRUE(config.has_value() && config->has_value());
-    ExpectConfigEqual(key.paired_gemv_mode != 0 ? paired_config
-                      : key.wave_aware_gemv     ? MakeSm90Config()
-                                                : MakeSm80Config(),
+    ExpectConfigEqual(key.paired_gemv_mode != 0                               ? paired_config
+                      : key.wave_aware_gemv || key.swiglu || key.short_scales ? MakeSm90Config()
+                                                                              : MakeSm80Config(),
                       **config);
   }
   CleanUp(file);
@@ -639,6 +652,15 @@ TEST(GemmTacticCacheTest, CachedGemvRespectsPairedMode) {
     EXPECT_TRUE(profiler.checkTactic(4, 16, 128, sequential));
     EXPECT_FALSE(profiler.checkTactic(16, 16, 128, paired));
     EXPECT_FALSE(profiler.checkTactic(16, 16, 128, sequential));
+  }
+
+  // The paired-K kernel has no SwiGLU epilogue: such nodes keep the other tactics in every mode.
+  profiler.setSwiGlu(true);
+  for (int mode : {0, 1, 2}) {
+    profiler.setPairedGemvMode(mode);
+    EXPECT_FALSE(profiler.checkTactic(8, 16, 128, paired));
+    EXPECT_TRUE(profiler.checkTactic(8, 16, 128, sequential));
+    EXPECT_TRUE(profiler.checkTactic(8, 16, 128, MakeSm80Config()));
   }
 }
 
@@ -1279,6 +1301,48 @@ TEST(GemmTacticCacheTest, NormalRetuneNormalKeepsRetunedTacticWithoutChangingLiv
   ExpectConfigEqual(**verify.Get(MakeKey(), 64), MakeSm80Config());
 
   CleanUp(file);
+}
+
+TEST(GemmTacticCacheTest, LargeMReuseSkipsLazyProfilingAboveThreshold) {
+  int device_count = 0;
+  if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
+    GTEST_SKIP() << "CUDA events are required for the profiling-loop test.";
+  }
+  using namespace onnxruntime::llm::kernels::weight_only;
+  const auto dtype = onnxruntime::llm::nvinfer::DataType::kHALF;
+  const GemmIdCore id(3072, 4096, dtype);
+  // The initial profile range must reach M=64, otherwise GetInitialProfileMBuckets clamps the {64} override down.
+  const GemmDims dims(1, 64, id.n, id.k);
+  const auto allocator = std::make_shared<CPUAllocator>();
+
+  // Returns the number of launches spent resolving M=4096 after the initial {1, 64} profile.
+  auto launches_for_large_m = [&](int reuse_min_m) {
+    GemmPluginProfilerManager<CacheTestProfiler> manager;
+    auto profiler = manager.createGemmPluginProfiler(false);
+    profiler->setQuant(4, false, true);
+    profiler->setGroupSize(64);
+    profiler->setCudaKernelType(KernelType::FP16Int4Groupwise, 80);
+    profiler->setProfileMOverride({64});
+    profiler->setAllocator(allocator);
+    profiler->setLargeMReuseMinM(reuse_min_m);
+    profiler->profileTactics(nullptr, dtype, dims, id, true);
+    EXPECT_TRUE(profiler->getBestConfig(64, id).has_value());
+    const size_t launches_before = profiler->launches;
+    EXPECT_TRUE(profiler->getBestConfigOrProfile(4096, id).has_value());
+    const size_t launches = profiler->launches - launches_before;
+    // CUDA graph capture uses getBestConfig after a warmup resolved M=4096, so the warmup's tactic must be found.
+    const auto warmup_config = profiler->getBestConfigOrProfile(4096, id);
+    const auto capture_config = profiler->getBestConfig(4096, id);
+    EXPECT_TRUE(capture_config.has_value());
+    if (warmup_config.has_value() && capture_config.has_value()) {
+      ExpectConfigEqual(*capture_config, *warmup_config);
+    }
+    return launches;
+  };
+
+  EXPECT_GT(launches_for_large_m(0), 0u);    // Default: lazy profiling of the new bucket.
+  EXPECT_EQ(launches_for_large_m(64), 0u);   // Largest profiled bucket (64) meets the threshold.
+  EXPECT_GT(launches_for_large_m(128), 0u);  // Largest profiled bucket is below the threshold.
 }
 
 TEST(GemmTacticCacheTest, ShutdownFlushAvoidsLockedMutexesAndSavesBeforeStop) {

@@ -31,6 +31,12 @@ class BiasFusion : public NodeSelector {
       return std::nullopt;
     }
 
+    // A fused activation (e.g. activation="swiglu") is applied after the projection, so a following Add is not a bias.
+    if (const auto* activation = graph_utils::GetNodeAttribute(node, "activation");
+        activation != nullptr && !activation->s().empty()) {
+      return std::nullopt;
+    }
+
     // check if MatMulNBits node already has a bias input
     if (const auto input_defs = node.InputDefs();
         input_defs.size() > 5 && input_defs[5]->Exists()) {

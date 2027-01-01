@@ -76,5 +76,12 @@ inline float GetFloatAttr(const Node& node, const char* name, float default_valu
   return attr == nullptr ? default_value : attr->f();
 }
 
+// Whether a MatMulNBits node fuses an activation into its output (e.g. activation="swiglu" halves N), which the
+// fusions that treat it as a plain projection must leave alone.
+inline bool HasFusedActivation(const Node& node) {
+  const auto* attr = graph_utils::GetNodeAttribute(node, "activation");
+  return attr != nullptr && !attr->s().empty();
+}
+
 }  // namespace matmul_nbits_fusion_utils
 }  // namespace onnxruntime

@@ -158,6 +158,58 @@ describe('API Tests - simple API tests', () => {
     }
   });
 
+  it('recognizes the WebGPU kvCacheQuantizationBits option', async function (this: Mocha.Context) {
+    if (!binding.listSupportedBackends().some((backend) => backend.name === 'webgpu' && backend.bundled)) {
+      this.skip();
+    }
+    const model = path.join(TEST_DATA_ROOT, 'test_types_float.onnx');
+
+    let unavailableProviderError: string | undefined;
+    const baseline = new binding.InferenceSession();
+    try {
+      await baseline.loadModel(model, { executionProviders: [{ name: 'webgpu' }] });
+      baseline.dispose();
+    } catch (error) {
+      unavailableProviderError = String(error);
+    }
+
+    for (const bits of [undefined, 0, 4, 8] as const) {
+      const session = new binding.InferenceSession();
+      try {
+        await session.loadModel(model, {
+          executionProviders: [{ name: 'webgpu', kvCacheQuantizationBits: bits }],
+        });
+        session.dispose();
+      } catch (error) {
+        const message = String(error);
+        assert.doesNotMatch(
+          message,
+          /kvCacheQuantizationBits|unrecognized option|must be a number|must be 0, 4, or 8/i,
+        );
+        if (unavailableProviderError === undefined || message !== unavailableProviderError) {
+          throw error;
+        }
+      }
+    }
+  });
+
+  it('rejects malformed WebGPU kvCacheQuantizationBits values', async function (this: Mocha.Context) {
+    if (!binding.listSupportedBackends().some((backend) => backend.name === 'webgpu' && backend.bundled)) {
+      this.skip();
+    }
+    const model = path.join(TEST_DATA_ROOT, 'test_types_float.onnx');
+
+    for (const value of ['8', true, null, 2, 16, -4, 4.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const session = new binding.InferenceSession();
+      await assert.rejects(async () => {
+        await session.loadModel(model, {
+          executionProviders: [{ name: 'webgpu', kvCacheQuantizationBits: value as unknown as 0 | 4 | 8 }],
+        });
+        session.dispose();
+      }, /must be a number|must be 0, 4, or 8/);
+    }
+  });
+
   MODEL_TEST_TYPES_CASES.forEach((testCase) => {
     it(`${testCase.model}`, async () => {
       const session = await InferenceSession.create(testCase.model);

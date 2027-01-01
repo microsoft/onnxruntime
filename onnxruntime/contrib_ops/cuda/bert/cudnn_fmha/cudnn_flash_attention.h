@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 #pragma once
 
+#include <functional>
 #include "core/providers/cuda/cuda_common.h"
 #include "contrib_ops/cpu/bert/attention_common.h"
 
@@ -45,7 +46,68 @@ void run(
     AttentionQkvFormat qkv_format,   // Q_K_V_BNSH, Q_K_V_BSNH, Q_K_V_BSNH_BNSH_BNSH are supported
     cudnnHandle_t handle,
     Stream* stream,
-    AllocatorPtr allocator);
+    AllocatorPtr allocator,
+    const std::function<IAllocatorUniquePtr<void>(size_t)>& scratch_allocator = nullptr);
+
+// Returns true iff run() with matching arguments would reuse a cuDNN graph already built by the calling thread
+// (the cache is thread_local). cuDNN plan building is not capturable, so a caller capturing a CUDA graph should
+// only select run() when this returns true, as try_build_paged_graph does for the paged path.
+// has_padding_mask is true when run() receives mask_sequence_lengths_q or mask_sequence_lengths_kv.
+bool has_cached_graph(int batch_size,
+                      int num_heads_q,
+                      int num_heads_kv,
+                      int head_size_qk,
+                      int head_size_v,
+                      int sequence_length_q,
+                      int sequence_length_kv,
+                      float scale,
+                      bool is_causal,
+                      bool is_bf16,
+                      bool has_attn_bias,
+                      bool broadcast_attn_bias_dim_0,
+                      bool broadcast_attn_bias_dim_1,
+                      bool has_padding_mask,
+                      int sliding_window,
+                      AttentionQkvFormat qkv_format,
+                      cudnnHandle_t handle);
+
+// Causal prefill attention of one sequence through padded graph shapes, so that one cached graph per
+// (q_capacity, kv_capacity, sliding_window) serves every length up to the capacities. Q and O are BSNH
+// [q_capacity, num_heads_q, head_size] buffers; K and V are BSNH [*, num_heads_kv, head_size] buffers holding at least
+// round_up(s_kv, 256) rows, where the rows from s_kv on must be finite (zero): cuDNN reads whole 128-row key tiles
+// (and with a sliding window, whole tiles at the window's left edge as well). seq_lens is a device int32 pair
+// {s_q, s_kv} with s_q <= q_capacity and s_kv <= kv_capacity. The mask is causal and aligned to the bottom-right of
+// the actual lengths; sliding_window > 0 keeps each query's last sliding_window keys (FlashAttention's
+// window_size_left = sliding_window - 1). Rows of O past s_q are unspecified.
+//
+// host_lengths (full attention only, see supports_prefill_host_lengths) selects a graph without a padding mask that
+// takes the actual shapes from host_s_q and host_s_kv at execution (0 < host_s_q <= host_s_kv, within the capacities);
+// seq_lens is then unused. It is 6-9% faster on H200, and its output is bitwise identical to that of a graph built for
+// the actual shape.
+struct PrefillParams {
+  int num_heads_q;
+  int num_heads_kv;
+  int head_size;
+  int q_capacity;
+  int kv_capacity;
+  float scale;
+  int sliding_window;  // 0: full attention
+  bool is_bf16;
+  bool host_lengths;
+};
+
+bool is_supported_prefill(const cudaDeviceProp& dprops, int num_heads_q, int num_heads_kv, int head_size);
+
+bool supports_prefill_host_lengths();
+
+// Looks up, or builds, the graph run_prefill() needs for `params` in the calling thread's cache. Returns false when
+// cuDNN cannot plan it (remembered for later calls) or when it would have to be built while `stream` is capturing a
+// CUDA graph (building is not capturable); the caller then uses another backend. run_prefill() requires a prior true.
+bool try_build_prefill_graph(const PrefillParams& params, cudnnHandle_t handle, cudaStream_t stream);
+
+void run_prefill(const PrefillParams& params, void* output, const void* q, const void* k, const void* v,
+                 const int* seq_lens, int host_s_q, int host_s_kv, cudnnHandle_t handle, Stream* stream,
+                 AllocatorPtr allocator);
 
 // Paged-KV variant of the SDPA above. The K/V "cache" tensors point into a shared block pool with
 // physical layout [cache_num_blocks, block_size, num_heads_kv, head_size]; a per-batch page_table

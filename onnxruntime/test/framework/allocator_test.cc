@@ -4,12 +4,14 @@
 
 #include "core/framework/allocator.h"
 #include "core/framework/allocator_utils.h"
+#include "core/mlas/inc/mlas.h"
 #include "core/session/allocator_adapters.h"
 #include "core/session/abi_key_value_pairs.h"
 #include "core/session/ort_apis.h"
 
 #include "test/unittest_util/framework_test_utils.h"
 #include "gtest/gtest.h"
+#include <limits>
 
 namespace onnxruntime {
 namespace test {
@@ -34,6 +36,17 @@ TEST(AllocatorTest, CPUAllocatorTest) {
   cpu_arena->Free(bytes);
   // todo: test the used / max api.
 }
+
+TEST(AllocatorTest, CPUAllocatorRejectsOverrunPaddingOverflow) {
+  if (MLAS_SYMM_QGEMM_BUF_OVERRUN == 0) {
+    GTEST_SKIP() << "No allocation padding is used on this architecture";
+  }
+
+  CPUAllocator allocator;
+  const size_t size = std::numeric_limits<size_t>::max() - MLAS_SYMM_QGEMM_BUF_OVERRUN / 2;
+  EXPECT_THROW(allocator.Alloc(size), OnnxRuntimeException);
+}
+
 #if defined(_MSC_VER) && !defined(__clang__)
 #pragma warning(disable : 26400)
 #endif

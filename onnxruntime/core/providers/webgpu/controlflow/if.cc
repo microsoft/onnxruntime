@@ -3,10 +3,6 @@
 
 #include "core/providers/webgpu/controlflow/if.h"
 
-#if defined(ORT_USE_EP_API_ADAPTERS)
-#include "core/framework/error_code_helper.h"
-#endif
-
 using namespace ONNX_NAMESPACE;
 using namespace onnxruntime::common;
 
@@ -79,7 +75,7 @@ Status If::Compute(OpKernelContext* ctx) const {
 }
 #else
 Status If::CreateControlFlowKernelImpl(const OrtKernelInfo* info, OrtKernelImpl** impl) {
-  return ToStatusAndRelease(ep::Api().ep.CreateIfKernel(info, impl));
+  return ep::adapter::OrtStatusToInternalStatus(Ort::Status{ep::Api().ep.CreateIfKernel(info, impl)});
 }
 
 Status If::Compute(OpKernelContext* /*ctx*/) const {

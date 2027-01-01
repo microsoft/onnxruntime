@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "contrib_ops/cuda/llm/common/workspace.h"
+#include "contrib_ops/cuda/math/swiglu_impl.h"
 #include "core/common/safeint.h"
 #include "core/common/parse_string.h"
 #include "core/common/string_utils.h"
@@ -44,9 +45,9 @@ bool SameConfigColumns(const std::optional<onnxruntime::llm::cutlass_extensions:
 
 namespace onnxruntime::llm::kernels::weight_only {
 
-std::optional<std::array<size_t, 7>> ComputeWeightOnlyGemmProfilerBufferSizes(
+std::optional<std::array<size_t, 8>> ComputeWeightOnlyGemmProfilerBufferSizes(
     size_t max_m, size_t packed_n, size_t k, int quant_bits,
-    size_t group_size, size_t runner_workspace_bytes, size_t streaming_l2_bytes) {
+    size_t group_size, size_t runner_workspace_bytes, size_t streaming_l2_bytes, bool swiglu) {
   if (max_m == 0 || packed_n == 0 || k == 0 ||
       (quant_bits != INT2_BITS && quant_bits != INT4_BITS && quant_bits != INT8_BITS) || group_size == 0) {
     return std::nullopt;
@@ -62,14 +63,16 @@ std::optional<std::array<size_t, 7>> ComputeWeightOnlyGemmProfilerBufferSizes(
     const size_t copies = streaming_l2_bytes != 0 && matrix_bytes <= streaming_l2_bytes
                               ? static_cast<size_t>(SafeInt<size_t>(streaming_l2_bytes) * 2 / matrix_bytes + 1)
                               : 1;
-    return std::array<size_t, 7>{
+    const size_t output_bytes = static_cast<size_t>(SafeInt<size_t>(max_m) * original_n * kElementBytes);
+    return std::array<size_t, 8>{
         static_cast<size_t>(SafeInt<size_t>(max_m) * k * kElementBytes),
         static_cast<size_t>(weight_bytes * copies),
         static_cast<size_t>(scale_bytes * copies),
         static_cast<size_t>(scale_bytes),
         static_cast<size_t>(original_n * kElementBytes),
-        static_cast<size_t>(SafeInt<size_t>(max_m) * original_n * kElementBytes),
-        runner_workspace_bytes};
+        output_bytes,
+        runner_workspace_bytes,
+        swiglu ? output_bytes / 2 : 0};
   } catch (const OnnxRuntimeException&) {
     return std::nullopt;
   }
@@ -77,9 +80,9 @@ std::optional<std::array<size_t, 7>> ComputeWeightOnlyGemmProfilerBufferSizes(
 
 std::optional<size_t> ComputeWeightOnlyGemmProfilerScratchSize(
     size_t max_m, size_t packed_n, size_t k, int quant_bits,
-    size_t group_size, size_t runner_workspace_bytes, size_t streaming_l2_bytes) {
+    size_t group_size, size_t runner_workspace_bytes, size_t streaming_l2_bytes, bool swiglu) {
   const auto workspaces = ComputeWeightOnlyGemmProfilerBufferSizes(
-      max_m, packed_n, k, quant_bits, group_size, runner_workspace_bytes, streaming_l2_bytes);
+      max_m, packed_n, k, quant_bits, group_size, runner_workspace_bytes, streaming_l2_bytes, swiglu);
   if (!workspaces) {
     return std::nullopt;
   }
@@ -104,7 +107,7 @@ void WeightOnlyGroupwiseQuantGemmPluginProfiler::runTactic(
     WeightOnlyGroupwiseQuantGemmPluginProfiler::Config const& tactic, char* workspace, cudaStream_t const& stream) {
   int const originalN = n * (FP16_BITS / mQuantBits);
   const auto buffer_sizes = ComputeWeightOnlyGemmProfilerBufferSizes(
-      m, n, k, mQuantBits, mGroupSize, 0, canProfileInt4Decode(m) ? mL2CacheBytes : 0);
+      m, n, k, mQuantBits, mGroupSize, 0, canProfileInt4Decode(m) ? mL2CacheBytes : 0, mSwiGlu);
   ORT_ENFORCE(buffer_sizes.has_value(), "Failed to compute fpA_intB tactic-profiler buffer sizes.");
   const auto& sizes = *buffer_sizes;
   half* actPtr = reinterpret_cast<half*>(workspace);
@@ -115,7 +118,8 @@ void WeightOnlyGroupwiseQuantGemmPluginProfiler::runTactic(
   half* biasesPtr = reinterpret_cast<half*>(
       nextWorkspacePtr(reinterpret_cast<int8_t*>(zerosPtr), sizes[3]));
   half* outputPtr = reinterpret_cast<half*>(nextWorkspacePtr(reinterpret_cast<int8_t*>(biasesPtr), sizes[4]));
-  char* workspacePtr = reinterpret_cast<char*>(nextWorkspacePtr(reinterpret_cast<int8_t*>(outputPtr), sizes[5]));
+  half* activatedPtr = reinterpret_cast<half*>(nextWorkspacePtr(reinterpret_cast<int8_t*>(outputPtr), sizes[5]));
+  char* workspacePtr = reinterpret_cast<char*>(nextWorkspacePtr(reinterpret_cast<int8_t*>(activatedPtr), sizes[7]));
 
   if (canProfileInt4Decode(m)) {
     const size_t weight_bytes = static_cast<size_t>(k) * n * sizeof(half);
@@ -146,8 +150,10 @@ void WeightOnlyGroupwiseQuantGemmPluginProfiler::runTactic(
         alpha, m, originalN, k, mGroupSize, mCudaKernelType, apply_alpha_in_advance);
     params.decode_variant = tactic.cudaKernelVariant >= 2 ? tactic.cudaKernelVariant : 0;
     params.paired_k = tactic.cudaKernelVariant == 1;
+    params.swiglu = mSwiGlu;
     params.wave_aware = mWaveAwareGemv;
     params.tensor_core = mTensorCoreGemv;
+    params.short_scales = mShortScales;
     params.device_sm = mDeviceSm;
     params.device_sm_count = mDeviceSmCount;
     onnxruntime::llm::kernels::fpA_intB_gemv::kernel_launcher(mArch, params, stream);
@@ -164,6 +170,19 @@ void WeightOnlyGroupwiseQuantGemmPluginProfiler::runTactic(
       mRunner->gemm(actPtr, reinterpret_cast<cutlass::uint4b_t*>(weightPtr), inputScalesPtr, zerosPtr, biasesPtr,
                     outputPtr, m, originalN, k, mGroupSize, tactic, workspacePtr, wsSize, stream);
     }
+    if (mSwiGlu) {
+      const auto activate = [&](auto element) {
+        using T = decltype(element);
+        ORT_THROW_IF_ERROR(onnxruntime::contrib::cuda::LaunchSwiGLUBlock4<T>(
+            stream, m, originalN, reinterpret_cast<const T*>(outputPtr), originalN, reinterpret_cast<T*>(activatedPtr),
+            originalN / 2));
+      };
+      if (mCudaKernelType == KernelType::BF16Int4Groupwise) {
+        activate(BFloat16{});
+      } else {
+        activate(MLFloat16{});
+      }
+    }
   }
 }
 
@@ -173,7 +192,7 @@ size_t WeightOnlyGroupwiseQuantGemmPluginProfiler::computeTmpSize(size_t maxM, s
   const auto scratch_size = ComputeWeightOnlyGemmProfilerScratchSize(
       maxM, n, k, mQuantBits, mGroupSize,
       mRunner->getWorkspaceSize(static_cast<int>(maxM), original_n, static_cast<int>(k)),
-      canProfileInt4Decode(static_cast<int>(maxM)) ? mL2CacheBytes : 0);
+      canProfileInt4Decode(static_cast<int>(maxM)) ? mL2CacheBytes : 0, mSwiGlu);
   ORT_ENFORCE(scratch_size.has_value(), "Failed to compute fpA_intB tactic-profiler scratch size.");
   return *scratch_size;
 }
@@ -205,12 +224,12 @@ std::vector<WeightOnlyGroupwiseQuantGemmPluginProfiler::Config> WeightOnlyGroupw
       }
     }
   }
-  if (mPairedGemvMode != 0 && m >= 5 && m <= 8) {
+  if (pairedGemvMode() != 0 && m >= 5 && m <= 8) {
     for (auto const& tactic : tactics) {
       if (tactic.enableCudaKernel) {
         auto paired = tactic;
         paired.cudaKernelVariant = 1;
-        if (mPairedGemvMode == 2) {
+        if (pairedGemvMode() == 2) {
           return {paired};
         }
         tactics.push_back(paired);
@@ -250,11 +269,12 @@ bool WeightOnlyGroupwiseQuantGemmPluginProfiler::checkTactic(int m, int n, int k
     }
     const bool paired_bucket = m >= 5 && m <= 8;
     if (tactic.cudaKernelVariant == 1) {
-      return mPairedGemvMode != 0 && paired_bucket;
+      return pairedGemvMode() != 0 && paired_bucket;
     }
-    return tactic.cudaKernelVariant == 0 && m < 16 && !(mPairedGemvMode == 2 && paired_bucket);
+    return tactic.cudaKernelVariant == 0 && (m < 16 || canUseInt4TensorCoreGemv(m, n, k)) &&
+           !(pairedGemvMode() == 2 && paired_bucket);
   }
-  if (mPairedGemvMode == 2 && m >= 5 && m <= 8) {
+  if (pairedGemvMode() == 2 && m >= 5 && m <= 8) {
     return false;
   }
   return true;
@@ -280,7 +300,13 @@ float WeightOnlyGroupwiseQuantGemmPluginProfiler::getSelectionTime(int m, int n,
   }
   // n counts the 16-bit elements of one packed weight row (see runTactic).
   const size_t weight_bytes = SafeInt<size_t>(n) * k * sizeof(half);
-  return GetWeightOnlyGemmSelectionTime(m, weight_bytes, mL2CacheBytes, tactic.enableCudaKernel, time);
+  // On SM89+ with Int8TcGemv enabled (m <= 8), back-to-back profiling replays keep matrices slightly
+  // above 1x L2 (e.g. 24.1 MiB on a 24 MiB L2) mostly L2-resident, favoring CUTLASS over streaming GEMV.
+  const size_t effective_l2 =
+      (mTensorCoreGemv && mQuantBits == 8 && m <= 8 && mDeviceSm >= 89) ? (mL2CacheBytes * 2) : mL2CacheBytes;
+  // M = 16 competes with the tensor-core GEMV when it applies, so it gets the same decode-streaming bias as M < 16.
+  const int gemv_m = (m == 16 && canUseInt4TensorCoreGemv(m, n, k)) ? 15 : m;
+  return GetWeightOnlyGemmSelectionTime(gemv_m, weight_bytes, effective_l2, tactic.enableCudaKernel, time);
 }
 
 std::vector<int> WeightOnlyGroupwiseQuantGemmPluginProfiler::ParseProfileMList(const std::string& value) {
@@ -355,6 +381,8 @@ onnxruntime::llm::gemm_cache::MatMulNBitsKey WeightOnlyGroupwiseQuantGemmPluginP
   key.paired_gemv_mode = gemmId.tag;
   key.wave_aware_gemv = gemmId.wave_aware;
   key.tensor_core_gemv = gemmId.tensor_core;
+  key.swiglu = gemmId.swiglu;
+  key.short_scales = gemmId.short_scales;
   return key;
 }
 

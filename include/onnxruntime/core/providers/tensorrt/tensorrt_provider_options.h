@@ -35,23 +35,24 @@ struct OrtTensorRTProviderOptionsV2 {
   int trt_force_sequential_engine_build{0};              // force building TensorRT engine sequentially. Default 0 = false, nonzero = true
   int trt_context_memory_sharing_enable{0};              // enable context memory sharing between subgraphs. Default 0 = false, nonzero = true
   int trt_layer_norm_fp32_fallback{0};                   // force Pow + Reduce ops in layer norm to FP32. Default 0 = false, nonzero = true
-  int trt_timing_cache_enable{0};                        // enable TensorRT timing cache. Default 0 = false, nonzero = true
-  const char* trt_timing_cache_path{nullptr};            // specify timing cache path, if none is provided the trt_engine_cache_path is used
-  int trt_force_timing_cache{0};                         // force the TensorRT cache to be used even if device profile does not match. Default 0 = false, nonzero = true
-  int trt_detailed_build_log{0};                         // Enable detailed build step logging on TensorRT EP with timing for each engine build. Default 0 = false, nonzero = true
-  int trt_build_heuristics_enable{0};                    // Build engine using heuristics to reduce build time. Default 0 = false, nonzero = true
-  int trt_sparsity_enable{0};                            // Control if sparsity can be used by TRT. Default 0 = false, 1 = true
-  int trt_builder_optimization_level{3};                 // Set the builder optimization level. WARNING: levels below 3 do not guarantee good engine performance, but greatly improve build time.  Default 3, valid range [0-5]
-  int trt_auxiliary_streams{-1};                         // Set maximum number of auxiliary streams per inference stream. Setting this value to 0 will lead to optimal memory usage. Default -1 = heuristics
-  const char* trt_tactic_sources{nullptr};               // Specify the tactics to be used by adding (+) or removing (-) tactics from the default
-                                                         // tactic sources (default = all available tactics) e.g. "-CUDNN,+CUBLAS" available keys: "CUBLAS"|"CUBLAS_LT"|"CUDNN"|"EDGE_MASK_CONVOLUTIONS"
-  const char* trt_extra_plugin_lib_paths{nullptr};       // Specify extra TensorRT plugin library paths
-  const char* trt_profile_min_shapes{nullptr};           // Specify the range of the input shapes to build the engine with
-  const char* trt_profile_max_shapes{nullptr};           // Specify the range of the input shapes to build the engine with
-  const char* trt_profile_opt_shapes{nullptr};           // Specify the range of the input shapes to build the engine with
-  int trt_cuda_graph_enable{0};                          // Enable CUDA graph in ORT TRT
-  const char* trt_preview_features{nullptr};             // Specify the preview features to be enabled, features should be separated by comma
-                                                         // available keys: "ALIASED_PLUGIN_IO_10_03"
+  // See OrtApi::UpdateTensorRTProviderOptions for timing cache concurrency and security considerations.
+  int trt_timing_cache_enable{0};                   // enable TensorRT timing cache. Default 0 = false, nonzero = true
+  const char* trt_timing_cache_path{nullptr};       // specify timing cache path, if none is provided the trt_engine_cache_path is used
+  int trt_force_timing_cache{0};                    // force the TensorRT cache to be used even if device profile does not match. Default 0 = false, nonzero = true
+  int trt_detailed_build_log{0};                    // Enable detailed build step logging on TensorRT EP with timing for each engine build. Default 0 = false, nonzero = true
+  int trt_build_heuristics_enable{0};               // Build engine using heuristics to reduce build time. Default 0 = false, nonzero = true
+  int trt_sparsity_enable{0};                       // Control if sparsity can be used by TRT. Default 0 = false, 1 = true
+  int trt_builder_optimization_level{3};            // Set the builder optimization level. WARNING: levels below 3 do not guarantee good engine performance, but greatly improve build time.  Default 3, valid range [0-5]
+  int trt_auxiliary_streams{-1};                    // Set maximum number of auxiliary streams per inference stream. Setting this value to 0 will lead to optimal memory usage. Default -1 = heuristics
+  const char* trt_tactic_sources{nullptr};          // Specify the tactics to be used by adding (+) or removing (-) tactics from the default
+                                                    // tactic sources (default = all available tactics) e.g. "-CUDNN,+CUBLAS" available keys: "CUBLAS"|"CUBLAS_LT"|"CUDNN"|"EDGE_MASK_CONVOLUTIONS"
+  const char* trt_extra_plugin_lib_paths{nullptr};  // Specify extra TensorRT plugin library paths
+  const char* trt_profile_min_shapes{nullptr};      // Specify the range of the input shapes to build the engine with
+  const char* trt_profile_max_shapes{nullptr};      // Specify the range of the input shapes to build the engine with
+  const char* trt_profile_opt_shapes{nullptr};      // Specify the range of the input shapes to build the engine with
+  int trt_cuda_graph_enable{0};                     // Enable CUDA graph in ORT TRT
+  const char* trt_preview_features{nullptr};        // Specify the preview features to be enabled, features should be separated by comma
+                                                    // available keys: "ALIASED_PLUGIN_IO_10_03"
 
   /*
    * Please note that there are rules for using following context model related provider options:

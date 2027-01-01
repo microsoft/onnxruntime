@@ -6,6 +6,7 @@
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <string>
 #include <type_traits>
@@ -2952,6 +2953,145 @@ TEST(MoETest, QMoETest_Int2CudaPackedDecodeMultiRowExpertParity) {
   }
 }
 
+// Single-token INT8 per-channel QMoE against a host reference, on the shapes of the decode fast paths
+// (ORT_QMOE_DECODE_FAST, on by default): the fused routing for 64 < num_experts <= 256 and, for top-8
+// with intermediate size 768 and no expert biases, the INT8 FC2 decode kernel. Every weight row has two
+// nonzero codes at expert-dependent columns, so a wrong expert, routing weight or weight layout changes
+// the output; all intermediate values are exact in fp16.
+static void RunQMoEInt8DecodeFastCase(int64_t num_experts, int64_t k, int64_t hidden_size, int64_t inter_size) {
+  uint32_t rng_state = 2463534242u;
+  auto next_rand = [&rng_state]() {
+    rng_state = rng_state * 1103515245u + 12345u;
+    return (rng_state >> 8) & 0xffffu;
+  };
+
+  std::vector<float> input(static_cast<size_t>(hidden_size));
+  for (float& value : input) {
+    value = static_cast<float>(next_rand() % 9) * 0.25f - 1.0f;
+  }
+
+  // Distinct logits (37 is coprime with every expert count used), so the top k has no ties.
+  std::vector<float> router_logits(static_cast<size_t>(num_experts));
+  for (int64_t e = 0; e < num_experts; ++e) {
+    router_logits[static_cast<size_t>(e)] = static_cast<float>((e * 37) % num_experts) * 0.25f;
+  }
+
+  constexpr uint8_t zero_code = 128;
+  auto make_weights = [&](int64_t rows, int64_t columns) {
+    std::vector<uint8_t> weights(static_cast<size_t>(num_experts * rows * columns), zero_code);
+    for (int64_t row = 0; row < num_experts * rows; ++row) {
+      for (int i = 0; i < 2; ++i) {
+        const int64_t column = next_rand() % columns;
+        constexpr int values[4] = {-2, -1, 1, 2};
+        weights[static_cast<size_t>(row * columns + column)] = static_cast<uint8_t>(zero_code + values[next_rand() % 4]);
+      }
+    }
+    return weights;
+  };
+  auto make_scales = [&](int64_t rows) {
+    std::vector<float> scales(static_cast<size_t>(num_experts * rows));
+    for (float& scale : scales) {
+      scale = next_rand() % 2 == 0 ? 0.5f : 1.0f;
+    }
+    return scales;
+  };
+  const std::vector<uint8_t> fc1_weights = make_weights(inter_size, hidden_size);
+  const std::vector<float> fc1_scales = make_scales(inter_size);
+  const std::vector<uint8_t> fc2_weights = make_weights(hidden_size, inter_size);
+  const std::vector<float> fc2_scales = make_scales(hidden_size);
+
+  // Reference: softmax over the top-k logits, then sum_e w_e * FC2_e(FC1_e(input)).
+  std::vector<int64_t> order(static_cast<size_t>(num_experts));
+  std::iota(order.begin(), order.end(), int64_t{0});
+  std::sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
+    return router_logits[static_cast<size_t>(a)] > router_logits[static_cast<size_t>(b)];
+  });
+  order.resize(static_cast<size_t>(k));
+  double weight_sum = 0.0;
+  for (int64_t e : order) {
+    weight_sum += std::exp(static_cast<double>(router_logits[static_cast<size_t>(e)]));
+  }
+  auto dense = [&](const std::vector<uint8_t>& weights, const std::vector<float>& scales, int64_t e, int64_t rows,
+                   int64_t columns, const std::vector<double>& x) {
+    std::vector<double> y(static_cast<size_t>(rows));
+    for (int64_t row = 0; row < rows; ++row) {
+      double sum = 0.0;
+      const uint8_t* codes = weights.data() + (e * rows + row) * columns;
+      for (int64_t column = 0; column < columns; ++column) {
+        sum += (static_cast<int>(codes[column]) - zero_code) * x[static_cast<size_t>(column)];
+      }
+      y[static_cast<size_t>(row)] = sum * scales[static_cast<size_t>(e * rows + row)];
+    }
+    return y;
+  };
+  const std::vector<double> input_double(input.begin(), input.end());
+  std::vector<double> expected_double(static_cast<size_t>(hidden_size), 0.0);
+  for (int64_t e : order) {
+    const double routing_weight = std::exp(static_cast<double>(router_logits[static_cast<size_t>(e)])) / weight_sum;
+    const auto hidden = dense(fc1_weights, fc1_scales, e, inter_size, hidden_size, input_double);
+    const auto out = dense(fc2_weights, fc2_scales, e, hidden_size, inter_size, hidden);
+    for (size_t i = 0; i < expected_double.size(); ++i) {
+      expected_double[i] += routing_weight * out[i];
+    }
+  }
+  std::vector<float> expected(expected_double.size());
+  for (size_t i = 0; i < expected.size(); ++i) {
+    expected[i] = static_cast<float>(expected_double[i]);
+  }
+
+  OpTester tester("QMoE", 1, onnxruntime::kMSDomain);
+  tester.AddAttribute<int64_t>("k", k);
+  tester.AddAttribute<std::string>("activation_type", "identity");
+  tester.AddAttribute<int64_t>("normalize_routing_weights", 1);
+  tester.AddAttribute<int64_t>("expert_weight_bits", 8);
+  tester.AddAttribute<int64_t>("weights_prepacked", 0);
+
+  tester.AddInput<MLFloat16>("input", {1, hidden_size}, ToFloat16(input));
+  tester.AddInput<MLFloat16>("router_probs", {1, num_experts}, ToFloat16(router_logits));
+  tester.AddInput<uint8_t>("fc1_experts_weights", {num_experts, inter_size, hidden_size}, fc1_weights,
+                           /*is_initializer=*/true);
+  tester.AddInput<MLFloat16>("fc1_scales", {num_experts, inter_size}, ToFloat16(fc1_scales),
+                             /*is_initializer=*/true);
+  tester.AddOptionalInputEdge<MLFloat16>();
+  tester.AddInput<uint8_t>("fc2_experts_weights", {num_experts, hidden_size, inter_size}, fc2_weights,
+                           /*is_initializer=*/true);
+  tester.AddInput<MLFloat16>("fc2_scales", {num_experts, hidden_size}, ToFloat16(fc2_scales),
+                             /*is_initializer=*/true);
+  tester.AddOptionalInputEdge<MLFloat16>();
+  tester.AddOptionalInputEdge<uint8_t>();
+  tester.AddOptionalInputEdge<MLFloat16>();
+  tester.AddOptionalInputEdge<MLFloat16>();
+
+  tester.AddOutput<MLFloat16>("output", {1, hidden_size}, ToFloat16(expected));
+  tester.SetOutputAbsErr("output", 0.02f);
+  tester.SetOutputRelErr("output", 0.005f);
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCudaExecutionProvider());
+  SessionOptions session_options;
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  tester.Run(session_options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
+TEST(MoETest, QMoETest_Int8CudaDecodeFast) {
+  if (!HasCudaEnvironment(kMoEMinCudaArch)) {
+    GTEST_SKIP() << "CUDA device with compute capability 8.0 or newer is required.";
+  }
+  struct Case {
+    int64_t num_experts;
+    int64_t k;
+    int64_t hidden_size;
+    int64_t inter_size;
+  };
+  // The first case takes both fast paths; the others the fused routing only, with k below the
+  // per-lane capacity of the warp top-k (4 up to 128 experts, 8 above).
+  for (const Case& c : {Case{128, 8, 512, 768}, Case{65, 2, 512, 512}, Case{200, 5, 512, 512}}) {
+    SCOPED_TRACE(testing::Message() << "num_experts=" << c.num_experts << " k=" << c.k
+                                    << " hidden_size=" << c.hidden_size << " inter_size=" << c.inter_size);
+    RunQMoEInt8DecodeFastCase(c.num_experts, c.k, c.hidden_size, c.inter_size);
+  }
+}
+
 #ifdef USE_CUDA
 static std::string BuildQMoEInt2DynamicRowsModel() {
   constexpr int64_t num_experts = 1;
@@ -4323,6 +4463,145 @@ TEST(MoETest, QMoETest_Bf16Int3TensorCoreGemvParity) {
       RunQMoEBf16TensorCoreGemvParityCase(/*bits=*/3, /*block_size=*/64, shape.first, shape.second, nullptr, 0, 0,
                                           rows);
     }
+  }
+}
+
+// Exercises the enlarged 512-route prepacked INT3 decode budget and automatic sparse-expert threshold
+// (experts >= 128, block_size = 64): covers 256, 320 (repeated experts spanning route 255/256 with full and
+// partial 8-route groups), 512 (exact decode limit), and 520 routes (first batch above decode budget -> prefill).
+TEST(MoETest, QMoETest_Bf16Int3HighRouteDecodeThresholdParity) {
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "CUDA device with compute capability 8.0 or newer is required.";
+  }
+  constexpr int64_t num_experts = 128;
+  constexpr int64_t top_k = 8;
+  constexpr int64_t hidden_size = 512;
+  constexpr int64_t inter_size = 256;
+  constexpr int64_t block_size = 64;
+  constexpr int64_t fc1_rows = 2 * inter_size;
+
+  std::mt19937 rng(20261128u);
+  const auto round_bf16 = [](float v) { return BFloat16(v).ToFloat(); };
+  const auto to_bf16 = [](const std::vector<float>& src) {
+    std::vector<BFloat16> dst(src.size());
+    for (size_t i = 0; i < src.size(); ++i) dst[i] = BFloat16(src[i]);
+    return dst;
+  };
+
+  struct Projection {
+    std::vector<uint8_t> codes;
+    std::vector<float> scales;
+    std::vector<float> dequantized;
+  };
+  const float base_scale = 0.125f / 8.0f;
+  const auto make_projection = [&](int64_t rows, int64_t cols) {
+    Projection p;
+    const int64_t blocks = cols / block_size;
+    p.codes.resize(static_cast<size_t>(rows * cols));
+    for (auto& code : p.codes) code = static_cast<uint8_t>((rng() >> 8) & 0x7u);
+    p.scales.resize(static_cast<size_t>(rows * blocks));
+    for (auto& scale : p.scales) {
+      scale = round_bf16(base_scale * static_cast<float>(1 + (rng() >> 8) % 5));
+    }
+    p.dequantized.resize(p.codes.size());
+    for (int64_t r = 0; r < rows; ++r) {
+      for (int64_t c = 0; c < cols; ++c) {
+        p.dequantized[static_cast<size_t>(r * cols + c)] =
+            round_bf16(static_cast<float>(static_cast<int>(p.codes[static_cast<size_t>(r * cols + c)]) - 4) *
+                       p.scales[static_cast<size_t>(r * blocks + c / block_size)]);
+      }
+    }
+    return p;
+  };
+  const auto fc1 = make_projection(num_experts * fc1_rows, hidden_size);
+  const auto fc2 = make_projection(num_experts * hidden_size, inter_size);
+  const auto fc1_packed = PackLsbBits(fc1.codes, num_experts * fc1_rows, hidden_size, 3);
+  const auto fc2_packed = PackLsbBits(fc2.codes, num_experts * hidden_size, inter_size, 3);
+  const auto fc1_scales_bf16 = to_bf16(fc1.scales);
+  const auto fc2_scales_bf16 = to_bf16(fc2.scales);
+
+  // rows = 32 (256 routes), 40 (320 routes spanning 255/256), 64 (512 routes), 65 (520 routes -> prefill).
+  for (int64_t num_rows : {int64_t{32}, int64_t{40}, int64_t{64}, int64_t{65}}) {
+    std::vector<float> input(static_cast<size_t>(num_rows * hidden_size));
+    for (auto& v : input) {
+      v = round_bf16(static_cast<float>(static_cast<int>((rng() >> 8) % 9) - 4) * 0.25f);
+    }
+    std::vector<float> router_probs(static_cast<size_t>(num_rows * num_experts), round_bf16(-8.0f));
+    std::vector<std::array<int64_t, top_k>> chosen(static_cast<size_t>(num_rows));
+    for (int64_t r = 0; r < num_rows; ++r) {
+      // Repeat experts 0 and 1 across route 255/256 (creating full 8-route + partial groups) and spread other slots.
+      chosen[static_cast<size_t>(r)][0] = 0;
+      chosen[static_cast<size_t>(r)][1] = 1;
+      for (int64_t slot = 2; slot < top_k; ++slot) {
+        chosen[static_cast<size_t>(r)][static_cast<size_t>(slot)] = 2 + ((r * 3 + slot) % (num_experts - 2));
+      }
+      for (int64_t slot = 0; slot < top_k; ++slot) {
+        router_probs[static_cast<size_t>(r * num_experts + chosen[static_cast<size_t>(r)][static_cast<size_t>(slot)])] =
+            round_bf16(4.0f);
+      }
+    }
+
+    const bool expects_prefill = (num_rows * top_k) > 512;
+    std::vector<float> expected(static_cast<size_t>(num_rows * hidden_size));
+    std::vector<float> activation(static_cast<size_t>(inter_size));
+    std::vector<float> accumulated(static_cast<size_t>(hidden_size));
+    for (int64_t r = 0; r < num_rows; ++r) {
+      const float* x = &input[static_cast<size_t>(r * hidden_size)];
+      std::fill(accumulated.begin(), accumulated.end(), 0.0f);
+      for (int64_t slot = 0; slot < top_k; ++slot) {
+        const int64_t e = chosen[static_cast<size_t>(r)][static_cast<size_t>(slot)];
+        for (int64_t j = 0; j < inter_size; ++j) {
+          const float* gate_w = &fc1.dequantized[static_cast<size_t>((e * fc1_rows + 2 * j) * hidden_size)];
+          const float* up_w = gate_w + hidden_size;
+          float gate = 0.0f, up = 0.0f;
+          for (int64_t c = 0; c < hidden_size; ++c) {
+            gate += x[c] * gate_w[c];
+            up += x[c] * up_w[c];
+          }
+          if (expects_prefill) {
+            gate = round_bf16(gate);
+            up = round_bf16(up);
+          }
+          activation[static_cast<size_t>(j)] = round_bf16(gate / (1.0f + std::exp(-gate)) * up);
+        }
+        for (int64_t c = 0; c < hidden_size; ++c) {
+          const float* w = &fc2.dequantized[static_cast<size_t>((e * hidden_size + c) * inter_size)];
+          float value = 0.0f;
+          for (int64_t j = 0; j < inter_size; ++j) value += activation[static_cast<size_t>(j)] * w[j];
+          accumulated[static_cast<size_t>(c)] += round_bf16(value) / static_cast<float>(top_k);
+        }
+      }
+      for (int64_t c = 0; c < hidden_size; ++c) {
+        expected[static_cast<size_t>(r * hidden_size + c)] = round_bf16(accumulated[static_cast<size_t>(c)]);
+      }
+    }
+
+    OpTester tester("QMoE", 1, onnxruntime::kMSDomain);
+    tester.AddAttribute<int64_t>("k", top_k);
+    tester.AddAttribute<int64_t>("normalize_routing_weights", 1);
+    tester.AddAttribute<std::string>("activation_type", "swiglu");
+    tester.AddAttribute<int64_t>("swiglu_fusion", 1);
+    tester.AddAttribute<int64_t>("expert_weight_bits", 3);
+    tester.AddAttribute<int64_t>("weights_prepacked", 0);
+    tester.AddAttribute<int64_t>("block_size", block_size);
+    tester.AddInput<BFloat16>("input", {num_rows, hidden_size}, to_bf16(input));
+    tester.AddInput<BFloat16>("router_probs", {num_rows, num_experts}, to_bf16(router_probs));
+    tester.AddInput<uint8_t>("fc1_experts_weights", {num_experts, fc1_rows, (hidden_size * 3 + 7) / 8}, fc1_packed,
+                             true);
+    tester.AddInput<BFloat16>("fc1_scales", {num_experts, fc1_rows, hidden_size / block_size}, fc1_scales_bf16, true);
+    tester.AddOptionalInputEdge<BFloat16>();
+    tester.AddInput<uint8_t>("fc2_experts_weights", {num_experts, hidden_size, (inter_size * 3 + 7) / 8}, fc2_packed,
+                             true);
+    tester.AddInput<BFloat16>("fc2_scales", {num_experts, hidden_size, inter_size / block_size}, fc2_scales_bf16, true);
+    tester.AddOutput<BFloat16>("output", {num_rows, hidden_size}, to_bf16(expected));
+    tester.SetOutputTolerance(0.05f, 0.01f);
+
+    std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+    execution_providers.push_back(DefaultCudaExecutionProvider());
+    SessionOptions session_options;
+    ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    SCOPED_TRACE(MakeString("num_rows=", num_rows, " routes=", num_rows * top_k, " prefill=", expects_prefill));
+    tester.Run(session_options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
   }
 }
 
@@ -5821,6 +6100,49 @@ TEST(MoETest, QMoETest_MixedWidthRowWiseZeroPoints) {
 TEST(MoETest, QMoETest_MixedWidthBlockWiseZeroPoints) {
   RunQMoEMixedWidthZeroPointTest(true, false);
   RunQMoEMixedWidthZeroPointTest(true, true);
+}
+
+TEST(MoETest, QMoETest_CPU_SwiGLUFusionRequiresMatchingActivation) {
+  auto cpu_ep = DefaultCpuExecutionProvider();
+  if (!cpu_ep) {
+    GTEST_SKIP() << "CPU execution provider not available";
+  }
+
+  struct TestCase {
+    const char* activation;
+    int64_t fusion;
+    const char* error;
+  };
+  const TestCase cases[] = {
+      {"identity", 1, "CPU QMoE requires swiglu_fusion=0 when activation_type is not swiglu."},
+      {"relu", 1, "CPU QMoE requires swiglu_fusion=0 when activation_type is not swiglu."},
+      {"identity", -1, "CPU QMoE requires swiglu_fusion=0 when activation_type is not swiglu."},
+      {"identity", 2, "CPU QMoE requires swiglu_fusion=0 when activation_type is not swiglu."},
+      {"swiglu", 0, "CPU QMoE only supports interleaved SwiGLU format."},
+      {"swiglu", 2, "CPU QMoE only supports interleaved SwiGLU format."},
+  };
+
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(std::string(test_case.activation) + ", fusion=" + std::to_string(test_case.fusion));
+    const int64_t fc1_rows = std::string(test_case.activation) == "swiglu" ? 16 : 8;
+    OpTester tester("QMoE", 1, onnxruntime::kMSDomain);
+    tester.AddAttribute<int64_t>("k", 1);
+    tester.AddAttribute<std::string>("activation_type", test_case.activation);
+    tester.AddAttribute<int64_t>("swiglu_fusion", test_case.fusion);
+    tester.AddAttribute<int64_t>("expert_weight_bits", 4);
+    tester.AddInput<float>("input", {1, 8}, std::vector<float>(8, 1.0f));
+    tester.AddInput<float>("router_probs", {1, 1}, {1.0f});
+    tester.AddInput<uint8_t>("fc1_experts_weights", {1, fc1_rows, 4},
+                             std::vector<uint8_t>(static_cast<size_t>(fc1_rows * 4), 0x99));
+    tester.AddInput<float>("fc1_scales", {1, fc1_rows}, std::vector<float>(static_cast<size_t>(fc1_rows), 1.0f));
+    tester.AddOptionalInputEdge<float>();
+    tester.AddInput<uint8_t>("fc2_experts_weights", {1, 8, 4}, std::vector<uint8_t>(32, 0x99));
+    tester.AddInput<float>("fc2_scales", {1, 8}, std::vector<float>(8, 1.0f));
+    tester.AddOutput<float>("output", {1, 8}, std::vector<float>(8));
+    std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+    execution_providers.push_back(DefaultCpuExecutionProvider());
+    tester.Run(OpTester::ExpectResult::kExpectFailure, test_case.error, {}, nullptr, &execution_providers);
+  }
 }
 
 TEST(MoETest, QMoETest_MixedWidthFusedSwiGLURequiresMatchingFC1AndFC3) {
@@ -7810,6 +8132,195 @@ TEST(MoETest, QMoETest_CPU_KExceedsNumExperts) {
   GTEST_SKIP() << "Skipping CPU QMoE test";
 #endif
 }
+
+#if defined(USE_CUDA)
+// Exercises QMoE activation_type="situ" with saturating gate/up values, non-default activation_alpha,
+// and both activation_beta == 0 and activation_beta > 0 across decode (num_rows=1) and prefill (num_rows=17).
+TEST(MoETest, QMoETest_SiTUActivationParity_CUDA) {
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "CUDA device with compute capability 8.0 or newer is required.";
+  }
+  constexpr int64_t num_experts = 2;
+  constexpr int64_t hidden_size = 128;
+  constexpr int64_t inter_size = 64;
+  constexpr int64_t fc1_rows = 2 * inter_size;
+  constexpr int64_t block_size = 32;
+  constexpr int64_t bits = 4;
+  constexpr uint8_t z4 = 8;
+
+  std::vector<uint8_t> fc1_codes(static_cast<size_t>(num_experts * fc1_rows * hidden_size), z4);
+  std::vector<uint8_t> fc2_codes(static_cast<size_t>(num_experts * hidden_size * inter_size), z4);
+  for (int64_t e = 0; e < num_experts; ++e) {
+    for (int64_t j = 0; j < inter_size; ++j) {
+      // Gate row 2*j reads input[j]; up row 2*j+1 reads input[j + inter_size].
+      fc1_codes[static_cast<size_t>((e * fc1_rows + 2 * j) * hidden_size + j)] = z4 + 1;
+      fc1_codes[static_cast<size_t>((e * fc1_rows + 2 * j + 1) * hidden_size + j + inter_size)] = z4 + 1;
+      fc2_codes[static_cast<size_t>((e * hidden_size + j) * inter_size + j)] = z4 + 1;
+    }
+  }
+  const auto fc1_packed = PackLsbBits(fc1_codes, num_experts * fc1_rows, hidden_size, bits);
+  const auto fc2_packed = PackLsbBits(fc2_codes, num_experts * hidden_size, inter_size, bits);
+  const std::vector<float> fc1_scales(static_cast<size_t>(num_experts * fc1_rows * (hidden_size / block_size)), 1.0f);
+  const std::vector<float> fc2_scales(static_cast<size_t>(num_experts * hidden_size * (inter_size / block_size)), 1.0f);
+
+  const float alpha = 3.0f;
+  for (float beta : {0.0f, 2.5f}) {
+    for (int64_t num_rows : {int64_t{1}, int64_t{17}}) {
+      std::vector<float> input(static_cast<size_t>(num_rows * hidden_size), 0.0f);
+      std::vector<float> expected(static_cast<size_t>(num_rows * hidden_size), 0.0f);
+      for (int64_t r = 0; r < num_rows; ++r) {
+        for (int64_t j = 0; j < inter_size; ++j) {
+          // Include large saturating values (|g|, |u| up to 9.0) that diverge strongly from SwiGLU.
+          const float g = static_cast<float>((static_cast<int>(r + j) % 7) - 3) * 3.0f;
+          const float u = static_cast<float>((static_cast<int>(r * 3 + j) % 5) - 2) * 4.0f;
+          input[static_cast<size_t>(r * hidden_size + j)] = g;
+          input[static_cast<size_t>(r * hidden_size + j + inter_size)] = u;
+          const float gh = MLFloat16(g).ToFloat();
+          const float uh = MLFloat16(u).ToFloat();
+          const float act_g = (alpha * std::tanh(gh / alpha)) * (1.0f / (1.0f + std::exp(-gh)));
+          const float act_u = (beta > 0.0f) ? (beta * std::tanh(uh / beta)) : uh;
+          expected[static_cast<size_t>(r * hidden_size + j)] = MLFloat16(act_g * act_u).ToFloat();
+        }
+      }
+      const std::vector<float> router_probs(static_cast<size_t>(num_rows * num_experts), 1.0f);
+      OpTester tester("QMoE", 1, onnxruntime::kMSDomain);
+      tester.AddAttribute<int64_t>("k", 2);
+      tester.AddAttribute<int64_t>("normalize_routing_weights", 1);
+      tester.AddAttribute<std::string>("activation_type", "situ");
+      tester.AddAttribute<float>("activation_alpha", alpha);
+      tester.AddAttribute<float>("activation_beta", beta);
+      tester.AddAttribute<int64_t>("swiglu_fusion", 1);
+      tester.AddAttribute<int64_t>("expert_weight_bits", bits);
+      tester.AddAttribute<int64_t>("weights_prepacked", 0);
+      tester.AddAttribute<int64_t>("block_size", block_size);
+      tester.AddInput<MLFloat16>("input", {num_rows, hidden_size}, ToFloat16(input));
+      tester.AddInput<MLFloat16>("router_probs", {num_rows, num_experts}, ToFloat16(router_probs));
+      tester.AddInput<uint8_t>("fc1_experts_weights", {num_experts, fc1_rows, hidden_size / 2}, fc1_packed, true);
+      tester.AddInput<MLFloat16>("fc1_scales", {num_experts, fc1_rows, hidden_size / block_size}, ToFloat16(fc1_scales),
+                                 true);
+      tester.AddOptionalInputEdge<MLFloat16>();
+      tester.AddInput<uint8_t>("fc2_experts_weights", {num_experts, hidden_size, inter_size / 2}, fc2_packed, true);
+      tester.AddInput<MLFloat16>("fc2_scales", {num_experts, hidden_size, inter_size / block_size}, ToFloat16(fc2_scales),
+                                 true);
+      tester.AddOutput<MLFloat16>("output", {num_rows, hidden_size}, ToFloat16(expected));
+      tester.SetOutputTolerance(0.05f, 0.02f);
+
+      std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+      execution_providers.push_back(DefaultCudaExecutionProvider());
+      SessionOptions session_options;
+      ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+      SCOPED_TRACE(MakeString("situ beta=", beta, " num_rows=", num_rows));
+      tester.Run(session_options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+    }
+  }
+}
+
+// Exercises QMoE routing_type="sigmoid" where router_bias changes Top-K selection but is excluded from mixing weights,
+// covering normalize_routing_weights in {0, 1}, non-unit routed_scaling_factor, and FP32 router_probs.
+TEST(MoETest, QMoETest_SigmoidRoutingParity_CUDA) {
+  if (!HasCudaEnvironment(800)) {
+    GTEST_SKIP() << "CUDA device with compute capability 8.0 or newer is required.";
+  }
+  constexpr int64_t num_rows = 2;
+  constexpr int64_t num_experts = 4;
+  constexpr int64_t top_k = 2;
+  constexpr int64_t hidden_size = 128;
+  constexpr int64_t inter_size = 64;
+  constexpr int64_t fc1_rows = 2 * inter_size;
+  constexpr int64_t block_size = 32;
+  constexpr int64_t bits = 4;
+  constexpr uint8_t z4 = 8;
+
+  // Give each expert e a distinct output magnitude (e + 1) so selecting the wrong expert is immediately visible.
+  std::vector<uint8_t> fc1_codes(static_cast<size_t>(num_experts * fc1_rows * hidden_size), z4);
+  std::vector<uint8_t> fc2_codes(static_cast<size_t>(num_experts * hidden_size * inter_size), z4);
+  std::vector<float> fc1_scales(static_cast<size_t>(num_experts * fc1_rows * (hidden_size / block_size)), 1.0f);
+  std::vector<float> fc2_scales(static_cast<size_t>(num_experts * hidden_size * (inter_size / block_size)), 1.0f);
+  for (int64_t e = 0; e < num_experts; ++e) {
+    for (int64_t j = 0; j < inter_size; ++j) {
+      fc1_codes[static_cast<size_t>((e * fc1_rows + 2 * j) * hidden_size + j)] = z4 + 1;
+      fc1_codes[static_cast<size_t>((e * fc1_rows + 2 * j + 1) * hidden_size + j)] = z4 + 1;
+      fc2_codes[static_cast<size_t>((e * hidden_size + j) * inter_size + j)] = z4 + 1;
+    }
+    for (int64_t r = 0; r < hidden_size; ++r) {
+      for (int64_t b = 0; b < inter_size / block_size; ++b) {
+        fc2_scales[static_cast<size_t>((e * hidden_size + r) * (inter_size / block_size) + b)] =
+            static_cast<float>(e + 1);
+      }
+    }
+  }
+  const auto fc1_packed = PackLsbBits(fc1_codes, num_experts * fc1_rows, hidden_size, bits);
+  const auto fc2_packed = PackLsbBits(fc2_codes, num_experts * hidden_size, inter_size, bits);
+
+  // Raw logits favor experts {0, 1}, while router_bias boosts experts {2, 3} into Top-2.
+  const std::vector<float> router_logits = {
+      1.0f,
+      0.8f,
+      -0.4f,
+      -0.6f,
+      0.5f,
+      1.2f,
+      -0.2f,
+      -0.8f,
+  };
+  const std::vector<float> router_bias = {-2.0f, -2.0f, 3.0f, 3.5f};
+  const std::vector<float> input(static_cast<size_t>(num_rows * hidden_size), 1.0f);
+  const float silu1 = 1.0f / (1.0f + std::exp(-1.0f));  // x=1 => gate=1, up=1 => swiglu=silu(1)
+  const float scaling = 1.5f;
+
+  for (int64_t normalize : {int64_t{0}, int64_t{1}}) {
+    std::vector<float> expected(static_cast<size_t>(num_rows * hidden_size), 0.0f);
+    for (int64_t r = 0; r < num_rows; ++r) {
+      const float s2 = 1.0f / (1.0f + std::exp(-router_logits[static_cast<size_t>(r * num_experts + 2)]));
+      const float s3 = 1.0f / (1.0f + std::exp(-router_logits[static_cast<size_t>(r * num_experts + 3)]));
+      const float denom = normalize ? (s2 + s3) : 1.0f;
+      const float w2 = (s2 / denom) * scaling;
+      const float w3 = (s3 / denom) * scaling;
+      const float out_val = silu1 * (w2 * 3.0f + w3 * 4.0f);  // experts 2 & 3 have scales 3 & 4
+      for (int64_t j = 0; j < inter_size; ++j) {
+        expected[static_cast<size_t>(r * hidden_size + j)] = out_val;
+      }
+    }
+
+    OpTester tester("QMoE", 1, onnxruntime::kMSDomain);
+    tester.AddAttribute<int64_t>("k", top_k);
+    tester.AddAttribute<int64_t>("normalize_routing_weights", normalize);
+    tester.AddAttribute<std::string>("routing_type", "sigmoid");
+    tester.AddAttribute<float>("routed_scaling_factor", scaling);
+    tester.AddAttribute<std::string>("activation_type", "swiglu");
+    tester.AddAttribute<int64_t>("swiglu_fusion", 1);
+    tester.AddAttribute<int64_t>("expert_weight_bits", bits);
+    tester.AddAttribute<int64_t>("weights_prepacked", 0);
+    tester.AddAttribute<int64_t>("block_size", block_size);
+    tester.AddInput<MLFloat16>("input", {num_rows, hidden_size}, ToFloat16(input));
+    tester.AddInput<float>("router_probs", {num_rows, num_experts}, router_logits);
+    tester.AddInput<uint8_t>("fc1_experts_weights", {num_experts, fc1_rows, hidden_size / 2}, fc1_packed, true);
+    tester.AddInput<MLFloat16>("fc1_scales", {num_experts, fc1_rows, hidden_size / block_size}, ToFloat16(fc1_scales),
+                               true);
+    tester.AddOptionalInputEdge<MLFloat16>();
+    tester.AddInput<uint8_t>("fc2_experts_weights", {num_experts, hidden_size, inter_size / 2}, fc2_packed, true);
+    tester.AddInput<MLFloat16>("fc2_scales", {num_experts, hidden_size, inter_size / block_size}, ToFloat16(fc2_scales),
+                               true);
+    tester.AddOptionalInputEdge<MLFloat16>();  // 7: fc2_bias
+    tester.AddOptionalInputEdge<uint8_t>();    // 8: fc3_weights
+    tester.AddOptionalInputEdge<MLFloat16>();  // 9: fc3_scales
+    tester.AddOptionalInputEdge<MLFloat16>();  // 10: fc3_bias
+    tester.AddOptionalInputEdge<uint8_t>();    // 11: fc1_zp
+    tester.AddOptionalInputEdge<uint8_t>();    // 12: fc2_zp
+    tester.AddOptionalInputEdge<uint8_t>();    // 13: fc3_zp
+    tester.AddInput<float>("router_weights", {num_experts}, router_bias, true);
+    tester.AddOutput<MLFloat16>("output", {num_rows, hidden_size}, ToFloat16(expected));
+    tester.SetOutputTolerance(0.05f, 0.02f);
+
+    std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+    execution_providers.push_back(DefaultCudaExecutionProvider());
+    SessionOptions session_options;
+    ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    SCOPED_TRACE(MakeString("sigmoid normalize=", normalize));
+    tester.Run(session_options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+  }
+}
+#endif
 #endif
 
 }  // namespace test

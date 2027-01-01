@@ -31,6 +31,18 @@ bool HasOutput(const TKernelInfo& info, size_t output_index) {
   }
 }
 
+// Returns true if input `input_index` is present and not an omitted optional input.
+template <typename TKernelInfo>
+bool HasInput(const TKernelInfo& info, size_t input_index) {
+  const auto& node = info.node();
+  if constexpr (requires { node.InputCount(); node.InputExists(input_index); }) {
+    return node.InputCount() > input_index && node.InputExists(input_index);
+  } else {
+    const auto& input_defs = node.InputDefs();
+    return input_defs.size() > input_index && input_defs[input_index]->Exists();
+  }
+}
+
 // Reads and validates the optional `state_window` attribute.
 //
 // 0 (the default, i.e. attribute absent) selects the legacy unwindowed state layout. Every model

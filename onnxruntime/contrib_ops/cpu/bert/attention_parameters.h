@@ -124,6 +124,9 @@ struct GroupQueryAttentionParameters : AttentionParameters {
 
 // Parameters deduced from node attributes and inputs/outputs.
 struct PagedAttentionParameters : AttentionParameters {
+  // Row stride of a packed QKV query input: (num_heads + 2 * kv_num_heads) * head_size, plus num_heads * head_size
+  // when the output gate is packed after V ('output_gate_packed').
+  int packed_qkv_stride = 0;
   int kv_num_heads;            // number of heads of key or value
   int kv_hidden_size;          // hidden size of key or value
   int token_count;             // number of tokens in packed query
@@ -157,6 +160,15 @@ struct PagedAttentionParameters : AttentionParameters {
   // [rotary_offset, rotary_offset + rotary_dim); channels outside are copied through. Default 0
   // reproduces the original prefix-RoPE behavior. MLA uses rotary_offset == kv_lora_rank.
   int rotary_offset = 0;
+};
+
+// Parameters for MultiHeadLatentAttention. One latent cache row of head_size channels is the key of every query
+// head, and channels [v_offset, v_offset + v_head_size) of the same row are its value. past_sequence_length is the
+// length of the past_kv buffer (0 when it is absent).
+struct MultiHeadLatentAttentionParameters : AttentionParameters {
+  int v_offset = 0;
+  int present_sequence_length = 0;  // max(total_sequence_length, past_sequence_length)
+  bool is_first_prompt = false;     // sequence_length == total_sequence_length
 };
 
 // Parameters for sparse attention.

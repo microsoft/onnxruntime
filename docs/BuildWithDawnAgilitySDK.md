@@ -1,6 +1,6 @@
 # Build WebGPU with the D3D12 Agility SDK
 
-Use `--use_dawn_agility_sdk` to build Dawn's D3D12 backend with ONNX Runtime's pinned preview D3D12 Agility SDK.
+Use `--use_dawn_agility_sdk` to build Dawn's D3D12 backend with ONNX Runtime's pinned retail D3D12 Agility SDK.
 
 For the WebGPU Plugin EP wheel (`onnxruntime-ep-webgpu`), first build the shared plugin library and then package it:
 
@@ -56,12 +56,11 @@ Later Windows versions do not require a separate revision check. The presence of
 also confirms that the system has the Agility SDK loader update. See Microsoft's
 [Agility SDK setup guide](https://devblogs.microsoft.com/directx/gettingstarted-dx12agility/#setup) for details.
 
-Because the pinned SDK is a preview release, Windows Developer Mode must be enabled. Install a compatible GPU driver
-and consult Microsoft's
-[AgilitySDK 721 Preview announcement](https://devblogs.microsoft.com/directx/announcing-agilitysdk-721-preview-and-more-shader-model-6-10-features/)
-for the current per-vendor driver links and feature-support table. Feature availability depends on the GPU and driver.
+Shader Model 6.10 and LinAlg availability depend on the GPU and driver.
 At runtime, Dawn loads the SDK DLLs from the `D3D12` directory next to the Dawn module. In a local wheel with the
 built-in WebGPU EP this is `onnxruntime/capi/D3D12`; in the WebGPU plugin wheel it is `onnxruntime_ep_webgpu/D3D12`.
+Keep the `D3D12` directory with the module when copying binaries. If the Windows Agility SDK loader or
+`D3D12/D3D12Core.dll` is missing, Dawn can abort during D3D12 initialization.
 Look for `[AgilitySDK] active` in the Dawn log to confirm successful activation.
 
 For direct CMake configuration, enable `onnxruntime_USE_WEBGPU`, `onnxruntime_ENABLE_DAWN_BACKEND_D3D12`, and

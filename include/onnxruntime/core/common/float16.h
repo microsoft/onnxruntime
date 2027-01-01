@@ -79,9 +79,9 @@ struct MLFloat16 : onnxruntime_float16::Float16Impl<MLFloat16> {
 
   operator float() const noexcept { return ToFloat(); }
 
-  using Base::operator==;
-  using Base::operator!=;
-  using Base::operator<;
+  // Comparison operators are inherited from Float16Impl. Don't add using-declarations for them: those would make the
+  // implicit object parameter MLFloat16 while rhs stays Float16Impl, so C++20's reversed operator== candidate would be
+  // ambiguous with the normal one (clang -Wambiguous-reversed-operator).
 };
 
 // BFloat16

@@ -15,6 +15,11 @@ Rewrite graph fusing embeddings and mask processing into one node.
 */
 class EmbedLayerNormFusion : public GraphTransformer {
  public:
+  gsl::span<const std::string_view> GetRequiredOpTypes() const override {
+    static constexpr std::array<std::string_view, 1> kOps = {"LayerNormalization"};
+    return kOps;
+  }
+
   EmbedLayerNormFusion(const InlinedHashSet<std::string_view>& compatible_execution_providers = {}) noexcept
       : GraphTransformer("EmbedLayerNormFusion", compatible_execution_providers) {}
 

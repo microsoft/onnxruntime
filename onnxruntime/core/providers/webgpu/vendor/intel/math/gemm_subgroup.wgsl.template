@@ -1,0 +1,404 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+//
+// Default subgroup MatMul/Gemm kernel for Intel GPUs. Computes alpha * A x B for one batch slice per z-workgroup;
+// mm_write applies the epilogue (bias, activation, output layout).
+//
+// The caller defines mm_readA, mm_readB, mm_write and their type aliases. When has_batch_dims is set it also
+// defines `batchIndices` (the indices of the batch slice) before this template's main body.
+//
+// Workgroup: workgroup_rows x workgroup_cols invocations. An invocation computes rows_per_invocation rows x 4
+// columns of the output. The columns are workgroup_cols apart, or adjacent in one vec4 when is_vec4 is set.
+//
+// The subgroup size is not known when the shader is generated, so the math is emitted for every supported subgroup
+// size (8, 16 and 32) and selected by sg_size. Each K tile (tile_k deep) is covered by tile_k / sg_size passes over
+// a subgroup-wide slice of A, whose values are distributed with subgroupBroadcast.
+//
+// K loop: with double_buffer_b the B tile is double-buffered in workgroup memory, so the next tile is loaded while
+// the current one is used and each iteration needs one barrier. Otherwise a single buffer needs two barriers per
+// iteration (after the load and after the math) to avoid overwriting a tile that is still being read.
+//
+#use loop
+
+// Output rows per invocation.
+#param rows_per_invocation
+// Invocations along X and rows of invocations along Y of a workgroup.
+#param workgroup_cols
+#param workgroup_rows
+// K depth of a tile.
+#param tile_k
+// Width of a B tile row in workgroup memory: workgroup_cols vec4 values, or four times as many scalars.
+#param b_columns
+// B elements an invocation loads per tile row (one vec4, or four scalars).
+#param b_col_loads
+// Number of B tile buffers in workgroup memory.
+#param b_buffer_count
+#param double_buffer_b
+// Passes over a subgroup-wide slice of A that cover one K tile with scalar A loads, per subgroup size.
+#param chunks_8
+#param chunks_16
+#param chunks_32
+// Lanes that cooperatively load one row of the A tile as vec4 values: tile_k / 4, one lane per vec4 column.
+#param a_lanes_per_row
+// Rows of A each lane loads when vec4 A loads are cooperative across lane groups of a_lanes_per_row, per subgroup
+// size.
+#param rows_per_group_8
+#param rows_per_group_16
+#param rows_per_group_32
+#param a_vec4
+#param is_vec4
+#param use_f32_accumulation
+#param use_separate_accumulators
+#param has_alpha
+#param has_batch_dims
+#param need_handle_matmul
+
+#if use_f32_accumulation
+alias acc_element_t = f32;
+#else
+alias acc_element_t = output_element_t;
+#endif
+
+// With an empty A or B (Gemm), the inputs and their type aliases are absent and the product is zero.
+#if need_handle_matmul
+var<workgroup> mm_Bsub: array<array<array<b_value_t, b_columns>, tile_k>, b_buffer_count>;
+
+// Load the tile of B starting at row k_start into workgroup buffer `buffer`.
+fn load_b_tile(buffer: i32, k_start: i32, batch: i32, local_row: i32, tile_col: i32, global_col_start: i32
+#if has_batch_dims
+               , batch_indices: batch_dims_indices_t
+#endif
+               ) {
+  const load_rows_per_thread = tile_k / workgroup_rows;
+  for (var inner_row = 0; inner_row < load_rows_per_thread; inner_row++) {
+    let input_row = load_rows_per_thread * local_row + inner_row;
+    loop(b_col_i, 0, b_col_loads) {
+      mm_Bsub[buffer][input_row][tile_col + b_col_i * workgroup_cols] =
+          mm_readB(batch, k_start + input_row, global_col_start + b_col_i * workgroup_cols
+#if has_batch_dims
+                   , batch_indices
+#endif
+                   );
+    }
+  }
+}
+
+fn load_b_cache(buffer: i32, row: i32, tile_col: i32) -> vec4<b_element_t> {
+#if is_vec4
+  return mm_Bsub[buffer][row][tile_col];
+#else
+  return vec4<b_element_t>(mm_Bsub[buffer][row][tile_col],
+                           mm_Bsub[buffer][row][tile_col + workgroup_cols],
+                           mm_Bsub[buffer][row][tile_col + 2 * workgroup_cols],
+                           mm_Bsub[buffer][row][tile_col + 3 * workgroup_cols]);
+#endif
+}
+#endif
+
+$MAIN {
+  let batch = i32(logical_workgroup_id.z);
+  let workgroupIdX = logical_workgroup_id.x;
+  let workgroupIdY = logical_workgroup_id.y;
+  let tileRow = i32(local_id.x / workgroup_cols) * rows_per_invocation;
+  let tileCol = i32(local_id.x % workgroup_cols);
+  let localRow = i32(local_id.x / workgroup_cols);
+  let globalRowStart = i32(workgroupIdY) * (workgroup_rows * rows_per_invocation) + tileRow;
+  let globalColStart = i32(workgroupIdX) * b_columns + tileCol;
+#if use_separate_accumulators
+  var acc_0: vec4<acc_element_t>;
+  var acc_1: vec4<acc_element_t>;
+  var acc_2: vec4<acc_element_t>;
+  var acc_3: vec4<acc_element_t>;
+  var acc_4: vec4<acc_element_t>;
+  var acc_5: vec4<acc_element_t>;
+  var acc_6: vec4<acc_element_t>;
+  var acc_7: vec4<acc_element_t>;
+#else
+  var acc: array<vec4<acc_element_t>, rows_per_invocation>;
+#endif
+
+#if need_handle_matmul
+  let numTiles = (uniforms.dim_inner - 1) / tile_k + 1;
+  var kStart = 0;
+#if !a_vec4
+  var aCol = 0;
+#endif
+  var b_cache: vec4<b_element_t>;
+  var a_val: array<a_value_t, rows_per_invocation>;
+
+#if double_buffer_b
+  // Prologue: load tile 0 into buffer 0.
+  load_b_tile(0, 0, batch, localRow, tileCol, globalColStart
+#if has_batch_dims
+              , batchIndices
+#endif
+              );
+  workgroupBarrier();
+#endif
+
+  for (var t = 0; t < i32(numTiles); t++) {
+#if double_buffer_b
+    let curr = t % 2;
+#else
+    const curr = 0;
+    load_b_tile(0, kStart, batch, localRow, tileCol, globalColStart
+#if has_batch_dims
+                , batchIndices
+#endif
+                );
+    workgroupBarrier();
+#endif
+#if !a_vec4
+    aCol = kStart + tileCol % i32(sg_size);
+#endif
+
+#if a_vec4
+    // A is loaded as vec4 (four consecutive K elements) cooperatively across the subgroup. Lanes form groups of
+    // a_lanes_per_row: lane i of a group loads vec4 column i of the tile, and the rows of the tile are spread over the
+    // groups, so each lane loads rows_per_group rows with no redundancy. The per-lane vec4 values are then exchanged
+    // with subgroupBroadcast; for vec4 column 0 the source lanes are the first lane of each group.
+    if (sg_size == 8) {
+      let aSgLane = tileCol % 8;
+      let aGroup = aSgLane / a_lanes_per_row;
+      let aKvec = aSgLane % a_lanes_per_row;
+      let aColV = kStart / 4 + aKvec;
+      loop(a_load_i, 0, rows_per_group_8) {
+        a_val[a_load_i] = mm_readA(batch, globalRowStart + aGroup * rows_per_group_8 + a_load_i, aColV
+#if has_batch_dims
+                                   , batchIndices
+#endif
+                                   );
+      }
+      loop(kvec_i, 0, a_lanes_per_row) {
+        {
+          var a_bcast: array<a_value_t, rows_per_invocation>;
+          loop(bcast_row_i, 0, rows_per_invocation) {
+            a_bcast[bcast_row_i] = subgroupBroadcast(a_val[bcast_row_i % rows_per_group_8], (bcast_row_i / rows_per_group_8) * a_lanes_per_row + kvec_i);
+          }
+          loop(c_i, 0, 4) {
+            b_cache = load_b_cache(curr, kvec_i * 4 + c_i, tileCol);
+            loop(acc_row_i, 0, rows_per_invocation) {
+              acc[acc_row_i] += acc_element_t(a_bcast[acc_row_i][c_i]) * vec4<acc_element_t>(b_cache);
+            }
+          }
+        }
+      }
+    }
+    if (sg_size == 16) {
+      let aSgLane = tileCol % 16;
+      let aGroup = aSgLane / a_lanes_per_row;
+      let aKvec = aSgLane % a_lanes_per_row;
+      let aColV = kStart / 4 + aKvec;
+      loop(a_load_i, 0, rows_per_group_16) {
+        a_val[a_load_i] = mm_readA(batch, globalRowStart + aGroup * rows_per_group_16 + a_load_i, aColV
+#if has_batch_dims
+                                   , batchIndices
+#endif
+                                   );
+      }
+      loop(kvec_i, 0, a_lanes_per_row) {
+        {
+          var a_bcast: array<a_value_t, rows_per_invocation>;
+          loop(bcast_row_i, 0, rows_per_invocation) {
+            a_bcast[bcast_row_i] = subgroupBroadcast(a_val[bcast_row_i % rows_per_group_16], (bcast_row_i / rows_per_group_16) * a_lanes_per_row + kvec_i);
+          }
+          loop(c_i, 0, 4) {
+            b_cache = load_b_cache(curr, kvec_i * 4 + c_i, tileCol);
+            loop(acc_row_i, 0, rows_per_invocation) {
+              acc[acc_row_i] += acc_element_t(a_bcast[acc_row_i][c_i]) * vec4<acc_element_t>(b_cache);
+            }
+          }
+        }
+      }
+    }
+    if (sg_size == 32) {
+      let aSgLane = tileCol % 32;
+      let aGroup = aSgLane / a_lanes_per_row;
+      let aKvec = aSgLane % a_lanes_per_row;
+      let aColV = kStart / 4 + aKvec;
+      loop(a_load_i, 0, rows_per_group_32) {
+        a_val[a_load_i] = mm_readA(batch, globalRowStart + aGroup * rows_per_group_32 + a_load_i, aColV
+#if has_batch_dims
+                                   , batchIndices
+#endif
+                                   );
+      }
+      loop(kvec_i, 0, a_lanes_per_row) {
+        {
+          var a_bcast: array<a_value_t, rows_per_invocation>;
+          loop(bcast_row_i, 0, rows_per_invocation) {
+            a_bcast[bcast_row_i] = subgroupBroadcast(a_val[bcast_row_i % rows_per_group_32], (bcast_row_i / rows_per_group_32) * a_lanes_per_row + kvec_i);
+          }
+          loop(c_i, 0, 4) {
+            b_cache = load_b_cache(curr, kvec_i * 4 + c_i, tileCol);
+            loop(acc_row_i, 0, rows_per_invocation) {
+              acc[acc_row_i] += acc_element_t(a_bcast[acc_row_i][c_i]) * vec4<acc_element_t>(b_cache);
+            }
+          }
+        }
+      }
+    }
+#else
+    // Every lane holds K element `aCol` of each row; a subgroup-wide slice of A is loaded per pass.
+    if (sg_size == 8) {
+      loop(chunk_i, 0, chunks_8) {
+        loop(a_row_i, 0, rows_per_invocation) {
+          a_val[a_row_i] = mm_readA(batch, globalRowStart + a_row_i, aCol
+#if has_batch_dims
+                                    , batchIndices
+#endif
+                                    );
+        }
+        aCol += 8;
+        loop(lane_i, 0, 8) {
+          b_cache = load_b_cache(curr, chunk_i * 8 + lane_i, tileCol);
+#if use_separate_accumulators
+          acc_0 += acc_element_t(subgroupBroadcast(a_val[0], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_1 += acc_element_t(subgroupBroadcast(a_val[1], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_2 += acc_element_t(subgroupBroadcast(a_val[2], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_3 += acc_element_t(subgroupBroadcast(a_val[3], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_4 += acc_element_t(subgroupBroadcast(a_val[4], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_5 += acc_element_t(subgroupBroadcast(a_val[5], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_6 += acc_element_t(subgroupBroadcast(a_val[6], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_7 += acc_element_t(subgroupBroadcast(a_val[7], lane_i)) * vec4<acc_element_t>(b_cache);
+#else
+          loop(acc_row_i, 0, rows_per_invocation) {
+            acc[acc_row_i] += acc_element_t(subgroupBroadcast(a_val[acc_row_i], lane_i)) * vec4<acc_element_t>(b_cache);
+          }
+#endif
+        }
+      }
+    }
+    if (sg_size == 16) {
+      loop(chunk_i, 0, chunks_16) {
+        loop(a_row_i, 0, rows_per_invocation) {
+          a_val[a_row_i] = mm_readA(batch, globalRowStart + a_row_i, aCol
+#if has_batch_dims
+                                    , batchIndices
+#endif
+                                    );
+        }
+        aCol += 16;
+        loop(lane_i, 0, 16) {
+          b_cache = load_b_cache(curr, chunk_i * 16 + lane_i, tileCol);
+#if use_separate_accumulators
+          acc_0 += acc_element_t(subgroupBroadcast(a_val[0], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_1 += acc_element_t(subgroupBroadcast(a_val[1], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_2 += acc_element_t(subgroupBroadcast(a_val[2], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_3 += acc_element_t(subgroupBroadcast(a_val[3], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_4 += acc_element_t(subgroupBroadcast(a_val[4], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_5 += acc_element_t(subgroupBroadcast(a_val[5], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_6 += acc_element_t(subgroupBroadcast(a_val[6], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_7 += acc_element_t(subgroupBroadcast(a_val[7], lane_i)) * vec4<acc_element_t>(b_cache);
+#else
+          loop(acc_row_i, 0, rows_per_invocation) {
+            acc[acc_row_i] += acc_element_t(subgroupBroadcast(a_val[acc_row_i], lane_i)) * vec4<acc_element_t>(b_cache);
+          }
+#endif
+        }
+      }
+    }
+    if (sg_size == 32) {
+      loop(chunk_i, 0, chunks_32) {
+        loop(a_row_i, 0, rows_per_invocation) {
+          a_val[a_row_i] = mm_readA(batch, globalRowStart + a_row_i, aCol
+#if has_batch_dims
+                                    , batchIndices
+#endif
+                                    );
+        }
+        aCol += 32;
+        loop(lane_i, 0, 32) {
+          b_cache = load_b_cache(curr, chunk_i * 32 + lane_i, tileCol);
+#if use_separate_accumulators
+          acc_0 += acc_element_t(subgroupBroadcast(a_val[0], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_1 += acc_element_t(subgroupBroadcast(a_val[1], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_2 += acc_element_t(subgroupBroadcast(a_val[2], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_3 += acc_element_t(subgroupBroadcast(a_val[3], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_4 += acc_element_t(subgroupBroadcast(a_val[4], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_5 += acc_element_t(subgroupBroadcast(a_val[5], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_6 += acc_element_t(subgroupBroadcast(a_val[6], lane_i)) * vec4<acc_element_t>(b_cache);
+          acc_7 += acc_element_t(subgroupBroadcast(a_val[7], lane_i)) * vec4<acc_element_t>(b_cache);
+#else
+          loop(acc_row_i, 0, rows_per_invocation) {
+            acc[acc_row_i] += acc_element_t(subgroupBroadcast(a_val[acc_row_i], lane_i)) * vec4<acc_element_t>(b_cache);
+          }
+#endif
+        }
+      }
+    }
+#endif
+
+#if double_buffer_b
+    // Prefetch the next tile into the other buffer while this iteration's math is done.
+    if (t + 1 < i32(numTiles)) {
+      load_b_tile((t + 1) % 2, kStart + tile_k, batch, localRow, tileCol, globalColStart
+#if has_batch_dims
+                  , batchIndices
+#endif
+                  );
+    }
+    workgroupBarrier();
+    kStart = kStart + tile_k;
+#else
+    kStart = kStart + tile_k;
+    workgroupBarrier();
+#endif
+  }
+
+#if has_alpha
+#if use_separate_accumulators
+  acc_0 *= acc_element_t(uniforms.alpha);
+  acc_1 *= acc_element_t(uniforms.alpha);
+  acc_2 *= acc_element_t(uniforms.alpha);
+  acc_3 *= acc_element_t(uniforms.alpha);
+  acc_4 *= acc_element_t(uniforms.alpha);
+  acc_5 *= acc_element_t(uniforms.alpha);
+  acc_6 *= acc_element_t(uniforms.alpha);
+  acc_7 *= acc_element_t(uniforms.alpha);
+#else
+  loop(alpha_row_i, 0, rows_per_invocation) {
+    acc[alpha_row_i] *= acc_element_t(uniforms.alpha);
+  }
+#endif
+#endif
+#endif
+
+#if use_separate_accumulators
+  loop(out_col_i, 0, 4) {
+    mm_write(batch, globalRowStart, globalColStart + out_col_i * workgroup_cols, output_value_t(acc_0[out_col_i]));
+  }
+  loop(out_col_i, 0, 4) {
+    mm_write(batch, globalRowStart + 1, globalColStart + out_col_i * workgroup_cols, output_value_t(acc_1[out_col_i]));
+  }
+  loop(out_col_i, 0, 4) {
+    mm_write(batch, globalRowStart + 2, globalColStart + out_col_i * workgroup_cols, output_value_t(acc_2[out_col_i]));
+  }
+  loop(out_col_i, 0, 4) {
+    mm_write(batch, globalRowStart + 3, globalColStart + out_col_i * workgroup_cols, output_value_t(acc_3[out_col_i]));
+  }
+  loop(out_col_i, 0, 4) {
+    mm_write(batch, globalRowStart + 4, globalColStart + out_col_i * workgroup_cols, output_value_t(acc_4[out_col_i]));
+  }
+  loop(out_col_i, 0, 4) {
+    mm_write(batch, globalRowStart + 5, globalColStart + out_col_i * workgroup_cols, output_value_t(acc_5[out_col_i]));
+  }
+  loop(out_col_i, 0, 4) {
+    mm_write(batch, globalRowStart + 6, globalColStart + out_col_i * workgroup_cols, output_value_t(acc_6[out_col_i]));
+  }
+  loop(out_col_i, 0, 4) {
+    mm_write(batch, globalRowStart + 7, globalColStart + out_col_i * workgroup_cols, output_value_t(acc_7[out_col_i]));
+  }
+#else
+  loop(out_row_i, 0, rows_per_invocation) {
+#if is_vec4
+    mm_write(batch, globalRowStart + out_row_i, globalColStart, output_value_t(acc[out_row_i]));
+#else
+    loop(out_col_i, 0, 4) {
+      mm_write(batch, globalRowStart + out_row_i, globalColStart + out_col_i * workgroup_cols,
+               output_value_t(acc[out_row_i][out_col_i]));
+    }
+#endif
+  }
+#endif
+}

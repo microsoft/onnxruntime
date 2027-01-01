@@ -32,6 +32,7 @@
 #include "core/session/onnxruntime_cxx_api.h"
 #include "core/util/thread_utils.h"
 #include "test/util/include/telemetry_test_environment.h"
+#include "test/util/include/webgpu_fp16_skip_listener.h"
 
 #if !defined(ORT_MINIMAL_BUILD) && defined(ORT_UNIT_TEST_ENABLE_DYNAMIC_PLUGIN_EP_USAGE)
 #define TEST_MAIN_ENABLE_DYNAMIC_PLUGIN_EP_USAGE
@@ -221,6 +222,9 @@ static std::vector<std::unique_ptr<::testing::TestEventListener>> MakeTestEventL
     auto skipping_test_listener = std::make_unique<onnxruntime::test::SkippingTestListener>(tests_to_skip);
     result.emplace_back(std::move(skipping_test_listener));
   }
+#endif
+#if GTEST_HAS_EXCEPTIONS && !defined(ORT_NO_EXCEPTIONS)
+  result.emplace_back(std::make_unique<onnxruntime::test::WebGpuFp16SkipUnwindListener>());
 #endif
   return result;
 }
