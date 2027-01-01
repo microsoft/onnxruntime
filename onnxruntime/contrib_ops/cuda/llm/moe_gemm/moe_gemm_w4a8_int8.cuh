@@ -32,7 +32,7 @@ namespace moe_w4a8 {
 constexpr int kBM = 64;
 constexpr int kBN = 128;
 constexpr int kBK = 64;        // two K=32 weight scale groups per pipeline stage
-constexpr int kStages = 4;     // one is multiplied, two are loading, and the one before may still be read
+constexpr int kStages = 4;     // circular buffers for the prior, current, and two queued tiles
 constexpr int kThreads = 256;  // 8 warps: 2 along M (WM=32) x 4 along N (WN=32)
 
 struct TileDesc {
@@ -583,6 +583,7 @@ __global__ void __launch_bounds__(kThreads, 2) MoeGemmW4A8Int8Kernel(
     const int next_kt = kt + kPendingStages;
     if (next_kt < num_k_tiles) {
       issue_stage(next_kt, next_kt % kStages);
+      // Drain this tile and the next, leaving at most the newest load pending.
       CpAsyncWait<kPendingStages - 1>();
     } else {
       CpAsyncWait<0>();
@@ -747,11 +748,13 @@ inline void LaunchW4A8PrefillPipeline(
   const int fc2_groups = inter_size >> 5;
 
   // Carve permuted_data_ws (size >= expanded_num_rows * hidden_size * 2 bytes):
-  //   [0] FC2 activations and scales (see exp_a2_i8 below)
+  //   [0] reserved            : expanded_num_rows * hidden_size bytes
+  //   [1] reserved            : expanded_num_rows * (kFc1PerGroup ? fc1_groups : 1) * sizeof(float)
   //   [2] a1_i8               : num_rows * hidden_size bytes
   //   [3] a1_scales           : num_rows * (kFc1PerGroup ? fc1_groups : 1) * 4 bytes
   //   [4] tiles               : max_m_tiles * sizeof(TileDesc)
   //   [5] d_num_tiles         : sizeof(int)
+  // Keep the reserved prefix in sync with tiles_off and needed_fc2_prefix in moe_kernels.cu.
   uint8_t* ws1 = static_cast<uint8_t*>(permuted_data_ws);
   size_t off = 0;
   off += align256(static_cast<size_t>(expanded_num_rows) * hidden_size);

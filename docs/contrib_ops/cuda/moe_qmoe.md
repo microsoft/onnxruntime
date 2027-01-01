@@ -333,21 +333,24 @@ kernel images target SM80+.
   strips (`wm * 16 + mi * 32`) so both warps stay active down to 17 routes and
   each warp skips empty 16-row strips without skipping the CTA barrier.
 - **4-stage single-barrier pipeline**: `kStages = 4` (`kPendingStages = 2`,
-  ~36 KB static shared memory, 2 CTAs/SM) overlaps two async loads with the
-  current stage while protecting the prior stage with one `__syncthreads()` per
-  K tile.
+  ~36 KB static shared memory, 2 CTAs/SM) queues two future async loads and
+  waits until at most one remains pending before multiplication. One
+  `__syncthreads()` per K tile protects the prior stage.
 - **Batched non-finite fallback**: `FixNonFiniteW4A8RowsKernel` checks 64
   expanded rows per CTA (including partial tail blocks `< 64`) and exits
   immediately when all scales are finite; rows carrying NaN/Inf inputs are
   recomputed from BF16 inputs and dequantized weights so infinities preserve
   their signs through clipped SwiGLU.
+
 Regression tests in [test_qmoe_cuda.py](onnxruntime/test/python/transformers/test_qmoe_cuda.py)
 (`test_swiglu_qmoe_w4a8_prefill_nonfinite_row`,
 `test_swiglu_qmoe_w4a8_prefill_nonfinite_tail_and_multiblock`,
 `test_swiglu_qmoe_w4a8_prefill_tiny_rows`, and
 `test_swiglu_qmoe_w4a8_prefill_sparse_uneven_routing_parity`) cover sparse/uneven
-routing with empty 16-row groups, multi-block and tail-block non-finite checks,
-and numerical parity across activation quantization modes.
+routing with empty 16-row groups, the three-step expert map for prompts longer
+than 256 tokens, and multi-block and tail-block non-finite checks. They compare
+against BF16 across the hybrid, per-row, and per-group activation modes,
+including positive infinity through unclipped SwiGLU and FC2.
 
 ### 4.1 Per-mode dispatch matrix
 
