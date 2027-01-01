@@ -4104,5 +4104,25 @@ TEST_F(GraphTest, ExcessiveSubgraphDepthRejectedFromLvalueProto) {
   EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("exceeds the maximum supported depth"));
 }
 
+TEST_F(GraphTest, GenerateNodeNameAvoidsNamesInUse) {
+  Model model("test", false, *logger_);
+  Graph& graph = model.MainGraph();
+
+  Node& first = graph.AddNode("node", "Identity", "", {}, {});
+  Node& second = graph.AddNode("node", "Identity", "", {}, {});
+
+  EXPECT_NE(graph.GenerateNodeName("node"), "node");
+
+  // Names do not have to be unique, so the name stays taken while one node still uses it.
+  ASSERT_TRUE(graph.RemoveNode(first.Index()));
+  EXPECT_NE(graph.GenerateNodeName("node"), "node");
+
+  ASSERT_TRUE(graph.RemoveNode(second.Index()));
+  EXPECT_EQ(graph.GenerateNodeName("node"), "node");
+
+  // A generated name is never handed out twice.
+  EXPECT_NE(graph.GenerateNodeName("node"), "node");
+}
+
 }  // namespace test
 }  // namespace onnxruntime

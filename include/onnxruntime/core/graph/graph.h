@@ -2168,6 +2168,10 @@ class Graph {  // NOLINT(clang-analyzer-optin.performance.Padding): preserve exi
   // New node name should not conflict with this set.
   std::unordered_set<std::string> generated_node_names_;
 
+  // Number of live nodes using each node name, so that GenerateNodeName does not have to scan all nodes.
+  // Node names are not required to be unique.
+  InlinedHashMap<std::string, int> node_name_counts_;
+
   // Strings which have been used as node_arg names.
   // New node_arg name should not conflict this this set.
   std::unordered_set<std::string> generated_node_arg_names_;
