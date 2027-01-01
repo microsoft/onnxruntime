@@ -157,10 +157,13 @@ def make_initializer(name, io_elem, tensor):
     return helper.make_tensor(name, io_elem, list(tensor.shape), raw, raw=True)
 
 
-def build_model(io_elem, C, H, R, prologue, attrs, weights=None, dynamic=()):
+def build_model(
+    io_elem, C, H, R, prologue, attrs, weights=None, dynamic=(), include_streams_out=True, native_pre_output=False
+):
     """Graph with float32 inputs/outputs; Casts move the activations to the type under test.
 
-    With `weights`, the weights not named in `dynamic` are initializers of the type under test."""
+    With `weights`, the weights not named in `dynamic` are initializers of the type under test.
+    `native_pre_output` exposes the kernel output directly for I/O binding."""
     F = TP.FLOAT
     K = C * H
     weight_shapes = {"norm_scale": [K], "down_weight": [K, R], "up_weight": [R, K], "inject_weight": [K, C]}
@@ -171,7 +174,8 @@ def build_model(io_elem, C, H, R, prologue, attrs, weights=None, dynamic=()):
     if prologue:
         node_inputs += ["prev_block_output_t", "prev_post_gate_t"]
         graph_inputs += [("prev_block_output", ["rows", H]), ("prev_post_gate", ["rows", C])]
-    outputs = ["pre_output", "post_gate", "streams_out"]
+    outputs = ["pre_output", "post_gate", "streams_out"] if include_streams_out else ["pre_output", "post_gate"]
+    cast_outputs = outputs[1:] if native_pre_output else outputs
 
     nodes = [helper.make_node("Cast", [n], [n + "_t"], to=io_elem, name=n + "/cast") for n, _ in graph_inputs]
     node_inputs[0] = "streams_t"
@@ -179,22 +183,24 @@ def build_model(io_elem, C, H, R, prologue, attrs, weights=None, dynamic=()):
         helper.make_node(
             "HyperConnectionLowRankMix",
             node_inputs,
-            [n + "_t" for n in outputs],
+            [n + "_t" if n in cast_outputs else n for n in outputs],
             domain="com.microsoft",
             num_branches=C,
             **attrs,
         )
     )
-    nodes += [helper.make_node("Cast", [n + "_t"], [n], to=F, name=n + "/castback") for n in outputs]
+    nodes += [helper.make_node("Cast", [n + "_t"], [n], to=F, name=n + "/castback") for n in cast_outputs]
+    graph_outputs = [
+        helper.make_tensor_value_info("pre_output", io_elem if native_pre_output else F, ["rows", H]),
+        helper.make_tensor_value_info("post_gate", F, ["rows", C]),
+    ]
+    if include_streams_out:
+        graph_outputs.append(helper.make_tensor_value_info("streams_out", F, ["rows", K]))
     graph = helper.make_graph(
         nodes,
         "hc_low_rank_mix",
         [helper.make_tensor_value_info(n, F, shape) for n, shape in graph_inputs],
-        [
-            helper.make_tensor_value_info("pre_output", F, ["rows", H]),
-            helper.make_tensor_value_info("post_gate", F, ["rows", C]),
-            helper.make_tensor_value_info("streams_out", F, ["rows", K]),
-        ],
+        graph_outputs,
         initializer=initializers,
     )
     model = helper.make_model(
@@ -657,6 +663,181 @@ class TestHyperConnectionLowRankMix(unittest.TestCase):
         model = build_model(HALF_TYPES[0], C, H, R, True, ATTRS, weights=weights)
         with self.assertRaisesRegex(Exception, "ep.cuda.hyper_connection_hc8"):
             ort.InferenceSession(model.SerializeToString(), so, providers=["CUDAExecutionProvider"])
+
+    def test_hc8_decode_rank256(self):
+        """Rows = 8, C = 4, H = 2048, R = 256 decode: covers SM 8.x split hc8 kernels and FP16/BF16 fused variants.
+
+        Checks both packed hc8 (down + up fused, and single-weight dynamic fallback) and unpacked fused decode across
+        prologue modes and optional streams_out presence.
+        """
+        C, H, R = 4, 2048, 256
+        rows = 8
+        weight_names = ("norm_scale", "down_weight", "up_weight", "inject_weight")
+        for io_elem in HALF_TYPES:
+            dtype = DTYPES[io_elem]
+            rtol, atol = tolerances(io_elem)
+            weights = make_inputs(dtype, 1, C, H, R, False, seed=17)
+            weights = {k: weights[k] for k in weight_names}
+            for prologue in (False, True):
+                inputs = {**make_inputs(dtype, rows, C, H, R, prologue, seed=31 + int(prologue)), **weights}
+                for include_streams_out in (True, False):
+                    for dynamic in ((), ("down_weight",), ("up_weight",)):
+                        if dynamic and not include_streams_out:
+                            continue
+                        with self.subTest(
+                            io_elem=io_elem,
+                            prologue=prologue,
+                            include_streams_out=include_streams_out,
+                            dynamic=dynamic,
+                        ):
+                            model = build_model(
+                                io_elem,
+                                C,
+                                H,
+                                R,
+                                prologue,
+                                ATTRS,
+                                weights=weights,
+                                dynamic=dynamic,
+                                include_streams_out=include_streams_out,
+                            ).SerializeToString()
+                            so_hc8 = ort.SessionOptions()
+                            so_hc8.log_severity_level = 3
+                            so_hc8.add_session_config_entry("ep.cuda.hyper_connection_hc8", "1")
+                            hc8_sess = ort.InferenceSession(model, so_hc8, providers=["CUDAExecutionProvider"])
+                            feeds = {k: v.numpy() for k, v in inputs.items() if k not in weight_names or k in dynamic}
+                            outputs = hc8_sess.run(None, feeds)
+
+                            fused = not dynamic
+
+                            def _ref_for(
+                                round_weights,
+                                inputs=inputs,
+                                dynamic=dynamic,
+                                weights=weights,
+                                dtype=dtype,
+                                include_streams_out=include_streams_out,
+                            ):
+                                ref_in = dict(inputs)
+                                for name in ("down_weight", "up_weight"):
+                                    if name not in dynamic:
+                                        value = hc8_dequantized(weights[name])
+                                        ref_in[name] = value.to(dtype).float() if round_weights else value
+                                exp = reference(ref_in, dtype, C, H, ATTRS)
+                                return exp if include_streams_out else exp[:2]
+
+                            if fused and io_elem == TP.BFLOAT16:
+                                exp_rounded = _ref_for(True)
+                                exp_fp32 = _ref_for(False)
+                                for actual, ref_r, ref_f in zip(outputs, exp_rounded, exp_fp32, strict=True):
+                                    if not np.allclose(actual, ref_r.numpy(), rtol=rtol, atol=atol):
+                                        np.testing.assert_allclose(actual, ref_f.numpy(), rtol=rtol, atol=atol)
+                            else:
+                                for actual, expected in zip(outputs, _ref_for(not fused), strict=True):
+                                    np.testing.assert_allclose(actual, expected.numpy(), rtol=rtol, atol=atol)
+
+                            # Repeat run must be bit-identical (deterministic reduction order).
+                            for first, second in zip(outputs, hc8_sess.run(None, feeds), strict=True):
+                                np.testing.assert_array_equal(first, second)
+
+                            if not dynamic:
+                                so_plain = ort.SessionOptions()
+                                so_plain.log_severity_level = 3
+                                so_plain.add_session_config_entry("ep.cuda.hyper_connection_hc8", "0")
+                                plain_sess = ort.InferenceSession(model, so_plain, providers=["CUDAExecutionProvider"])
+                                plain_out = plain_sess.run(None, feeds)
+                                exp_plain = reference(inputs, dtype, C, H, ATTRS)
+                                exp_plain = exp_plain if include_streams_out else exp_plain[:2]
+                                for actual, expected in zip(plain_out, exp_plain, strict=True):
+                                    np.testing.assert_allclose(actual, expected.numpy(), rtol=rtol, atol=atol)
+                                self.assertFalse(np.array_equal(outputs[0], plain_out[0]))
+
+    def test_hc8_split_decode_rounding_and_alignment(self):
+        if not has_bf16_support() or torch.cuda.get_device_capability()[0] != 8:
+            self.skipTest("Split HC8 decode requires CUDA SM 8.x")
+
+        rows, C, H, R = 8, 4, 2048, 256
+        dtype = torch.bfloat16
+        inputs = make_inputs(dtype, rows, C, H, R, False, seed=17)
+        inputs["streams"][:, ::2] = 1.0
+        inputs["streams"][:, 1::2] = 1.5
+        inputs["norm_scale"].fill_(1.0)
+        inputs["inject_weight"][::2] = 3.0
+        inputs["inject_weight"][1::2] = -2.0
+        weights = {k: v for k, v in inputs.items() if k != "streams"}
+        model = build_model(
+            TP.BFLOAT16, C, H, R, False, ATTRS, weights=weights, native_pre_output=True
+        ).SerializeToString()
+        feeds = {"streams": inputs["streams"].numpy()}
+        require_split = "ORT_TEST_ONLY_HC_REQUIRE_HC8_SPLIT"
+
+        def session():
+            so = ort.SessionOptions()
+            so.add_session_config_entry("ep.cuda.hyper_connection_hc8", "1")
+            return ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
+
+        def bind_pre_output(sess, output):
+            binding = sess.io_binding()
+            binding.bind_cpu_input("streams", feeds["streams"])
+            binding.bind_output("pre_output", "cuda", output.device.index, TP.BFLOAT16, output.shape, output.data_ptr())
+            return binding
+
+        with mock.patch.dict(os.environ, {"ORT_HC8_NONCLUSTER": "0", require_split: "1"}):
+            split = session()
+            (gate,) = split.run(["post_gate"], feeds)
+            _, expected_gate, _ = reference(inputs, dtype, C, H, ATTRS)
+            np.testing.assert_allclose(gate, expected_gate.numpy(), rtol=0, atol=1e-3)
+
+            # Shift by one BF16 element so the split kernel cannot make its packed output stores.
+            storage = torch.empty(rows * H + 2, dtype=dtype, device="cuda")
+            storage[[0, -1]] = 42
+            output = storage[1:-1].view(rows, H)
+            self.assertEqual(output.data_ptr() % 4, 2)
+            binding = bind_pre_output(split, output)
+            with self.assertRaisesRegex(Exception, "takes the Tc8Hc8 fallback"):
+                split.run_with_iobinding(binding)
+
+            os.environ[require_split] = "0"
+            split.run_with_iobinding(binding)
+            binding.synchronize_outputs()
+            torch.testing.assert_close(storage[[0, -1]], torch.full_like(storage[:2], 42))
+
+        with mock.patch.dict(os.environ, {"ORT_HC8_NONCLUSTER": "1", require_split: "0"}):
+            tc8 = session()
+            aligned = torch.empty_like(output)
+            binding = bind_pre_output(tc8, aligned)
+            tc8.run_with_iobinding(binding)
+            binding.synchronize_outputs()
+            torch.testing.assert_close(output, aligned, rtol=0, atol=0)
+            os.environ[require_split] = "1"
+            with self.assertRaisesRegex(Exception, "takes the Tc8Hc8 fallback"):
+                tc8.run_with_iobinding(binding)
+
+    def test_hc8_split_decode_with_prologue_and_omitted_streams_out(self):
+        if not has_bf16_support() or torch.cuda.get_device_capability()[0] != 8:
+            self.skipTest("Split HC8 decode requires CUDA SM 8.x")
+
+        rows, C, H, R = 8, 4, 2048, 256
+        dtype = torch.bfloat16
+        inputs = make_inputs(dtype, rows, C, H, R, True, seed=71)
+        weight_names = ("norm_scale", "down_weight", "up_weight", "inject_weight")
+        weights = {name: inputs[name] for name in weight_names}
+        model = build_model(
+            TP.BFLOAT16, C, H, R, True, ATTRS, weights=weights, include_streams_out=False
+        ).SerializeToString()
+        feeds = {name: value.numpy() for name, value in inputs.items() if name not in weight_names}
+        so = ort.SessionOptions()
+        so.add_session_config_entry("ep.cuda.hyper_connection_hc8", "1")
+        ref_inputs = dict(inputs)
+        for name in ("down_weight", "up_weight"):
+            ref_inputs[name] = hc8_dequantized(weights[name]).to(dtype).float()
+        expected = reference(ref_inputs, dtype, C, H, ATTRS)
+
+        with mock.patch.dict(os.environ, {"ORT_TEST_ONLY_HC_REQUIRE_HC8_SPLIT": "1"}):
+            session = ort.InferenceSession(model, so, providers=["CUDAExecutionProvider"])
+            actual = session.run(None, feeds)
+        for output, reference_output in zip(actual, expected[:2], strict=True):
+            np.testing.assert_allclose(output, reference_output.numpy(), rtol=0, atol=1e-3)
 
     @unittest.skipUnless(has_lazy_norm_support(), "the lazy pre-norm prefill needs compute capability 9.0")
     def test_hc8_lazy_norm_prefill(self):

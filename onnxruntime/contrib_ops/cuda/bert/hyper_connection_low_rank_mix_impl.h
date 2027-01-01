@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include <cuda_bf16.h>
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 
@@ -26,6 +27,7 @@ struct HyperConnectionLowRankMixConfig {
   bool require_tc8 = false;
   // Fail unless the cluster kernels of hc8 decode run (for tests).
   bool require_hc8_cluster = false;
+  bool require_hc8_split = false;
   // ORT_HC8_NONCLUSTER: run hc8 decode on the non-cluster Tc8Hc8 kernels even where the cluster kernels can run.
   bool hc8_noncluster = false;
 };
@@ -45,7 +47,7 @@ struct HyperConnectionLowRankMixTensors {
   const T* prev_post_gate = nullptr;
   T* pre_output = nullptr;
   T* post_gate = nullptr;
-  T* streams_out = nullptr;  // optional on the unfused path; required on the fused path when the prologue is present
+  T* streams_out = nullptr;  // optional on the unfused path and split HC8 decode; otherwise required with a prologue
 };
 
 template <typename T>
@@ -69,8 +71,14 @@ bool CanUseFusedHyperConnectionLowRankMix(const cudaDeviceProp& device_prop,
 // dequantizes them.
 bool CanUseFusedHyperConnectionLowRankMixHc8(const HyperConnectionLowRankMixConfig& config);
 
+// True when the SM 8.x split HC8 decode kernel can run for the available buffers, including without streams_out.
+bool CanUseHyperConnectionLowRankMixSplitHc8(
+    const cudaDeviceProp& device_prop, const HyperConnectionLowRankMixConfig& config,
+    const HyperConnectionLowRankMixTensors<__nv_bfloat16>& tensors);
+
 // Number of float elements of scratch memory the fused path needs.
-size_t HyperConnectionLowRankMixFusedScratchElements(const HyperConnectionLowRankMixConfig& config);
+size_t HyperConnectionLowRankMixFusedScratchElements(const HyperConnectionLowRankMixConfig& config,
+                                                     bool use_split_hc8);
 
 // Programmatic dependent launch is enabled on sm_90+ only when the weight inputs are constant initializers.
 template <typename T>

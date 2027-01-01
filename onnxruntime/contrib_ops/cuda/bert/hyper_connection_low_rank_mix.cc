@@ -323,6 +323,8 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
   config.require_tc8 = ParseEnvironmentVariableWithDefault<int>("ORT_TEST_ONLY_HC_REQUIRE_TC8", 0) != 0;
   config.require_hc8_cluster =
       ParseEnvironmentVariableWithDefault<int>("ORT_TEST_ONLY_HC_REQUIRE_HC8_CLUSTER", 0) != 0;
+  config.require_hc8_split =
+      ParseEnvironmentVariableWithDefault<int>("ORT_TEST_ONLY_HC_REQUIRE_HC8_SPLIT", 0) != 0;
   config.hc8_noncluster = hc8_noncluster_;
 
   IAllocatorUniquePtr<T> streams_scratch;
@@ -365,20 +367,30 @@ Status HyperConnectionLowRankMix<T>::ComputeInternal(OpKernelContext* context) c
   const bool fused_weights_ok =
       !has_hc8 || (tensors.down_q8 != nullptr && tensors.up_q8 != nullptr &&
                    CanUseFusedHyperConnectionLowRankMixHc8(config));
+  bool use_split_hc8 = false;
+  if constexpr (std::is_same_v<T, BFloat16>) {
+    if (aligned && has_hc8 && fused_weights_ok && CanUseFusedHyperConnectionLowRankMix<CudaT>(device_prop, config)) {
+      use_split_hc8 = CanUseHyperConnectionLowRankMixSplitHc8(
+          device_prop, config, tensors);
+    }
+  }
   if (aligned && fused_weights_ok && CanUseFusedHyperConnectionLowRankMix<CudaT>(device_prop, config)) {
-    if (has_prologue && tensors.streams_out == nullptr) {
+    if (has_prologue && tensors.streams_out == nullptr && !use_split_hc8) {
       // HcUpPreKernel reads the post-mixed streams written by HcDownKernel; allocate scratch only for the fused path.
       streams_scratch = GetScratchBuffer<T>(static_cast<size_t>(params.rows * features), GetComputeStream(context));
       tensors.streams_out = reinterpret_cast<CudaT*>(streams_scratch.get());
     }
-    auto scratch = GetScratchBuffer<float>(HyperConnectionLowRankMixFusedScratchElements(config),
-                                           GetComputeStream(context));
+    auto scratch = GetScratchBuffer<float>(
+        HyperConnectionLowRankMixFusedScratchElements(config, use_split_hc8),
+        GetComputeStream(context));
     return LaunchHyperConnectionLowRankMixFused<CudaT>(device_prop, Stream(context), config, tensors,
                                                        scratch.get(), weights_are_constant_);
   }
 
   ORT_RETURN_IF(config.require_hc8_cluster,
                 "ORT_TEST_ONLY_HC_REQUIRE_HC8_CLUSTER=1 but the call takes the unfused path");
+  ORT_RETURN_IF(config.require_hc8_split,
+                "ORT_TEST_ONLY_HC_REQUIRE_HC8_SPLIT=1 but the call takes the unfused path");
 
   const size_t rows = static_cast<size_t>(params.rows);
 

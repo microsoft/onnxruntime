@@ -27,6 +27,31 @@ accumulation semantics are identical for both.
   8-byte aligned `inject_weight`, otherwise a one-row kernel tiled over groups of
   eight branches (so `num_branches > 8` is supported).
 
+## Opt-in HC8 decode
+
+With `ep.cuda.hyper_connection_hc8=1`, eligible constant down and up weights are
+packed in INT8 with one FP16 scale per 32 rows. For `rows = 8`, `num_branches = 4`,
+BF16, and `(hidden, rank)` of `(2560, 320)` or `(2048, 256)`:
+
+* **SM 9.0+ (Hopper / Blackwell)**: uses the cluster-fused `HcDownHc8Tc8Kernel` +
+  `HcUpPreHc8Tc8Kernel` pair when the device and loaded image support 8-CTA clusters
+  (otherwise falls back to the non-cluster `Tc8Hc8` pair, or when
+  `ORT_HC8_NONCLUSTER=1`).
+* **SM 8.x (Ampere / Ada), `rows = 8, num_branches = 4, hidden = 2048, rank = 256`**:
+  Uses the split HC8 path when `pre_output` is 4-byte aligned. An unaligned
+  `pre_output` or `ORT_HC8_NONCLUSTER=1` selects the `Tc8Hc8` pair instead.
+  1. `NormVec8FixedKernel` optionally post-mixes the streams and materializes
+     the BF16 branch-wise RMSNorm result before any projection.
+  2. `HcDownSplitKernel` reads one quarter of a normalized branch (512 features)
+     per block and emits FP32 down and inject projection partial sums.
+  3. `HcReduceSplitKernel` sums all slices once, writes `post_gate`, and stores
+     the BF16 ScaledSiLU-activated `[8, 256]` bottleneck.
+  4. `HcUpSplitKernel` projects that bottleneck and uses the same normalized
+     BF16 streams in the sigmoid and PreMix epilogue.
+
+  The split path uses `67,072` floats (262 KiB) of scratch for
+  `partial[8][16][260]`, `activated[8][256]` (BF16), and
+  `normalized[8][4][2048]` (BF16).
 ## Lazy pre-norm prefill (SM 9.0)
 
 RMSNorm multiplies every row of a branch by one number, so it can be applied after the matrix product instead of before
