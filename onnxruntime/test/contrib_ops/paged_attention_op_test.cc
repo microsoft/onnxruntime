@@ -981,6 +981,8 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
   if (c.enable_cuda_graph) {
     ASSERT_STATUS_OK(run_options.config_options.AddConfigEntry("gpu_graph_id", "1"));
   }
+  // K after RoPE in the last run, which is what the kernel stores in the cache.
+  std::vector<float> rotated_key;
   for (size_t run_index = 0; run_index < run_count; ++run_index) {
     if (!c.replay_past_seqlens.empty()) {
       past_seqlens_data = c.replay_past_seqlens[run_index];
@@ -1161,6 +1163,7 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
           }
         }
       }
+      rotated_key = ref_key;
     }
     for (int b = 0; b < batch_size; ++b) {
       if (malformed_tree_row[b]) {
@@ -1459,8 +1462,17 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
               CacheIndex(block_id, slot % block_size, kv_head, dim, block_size, kv_num_heads, head_size));
           const size_t input_offset =
               static_cast<size_t>((token * kv_num_heads + kv_head) * head_size + dim);
-          EXPECT_NEAR(read_cache_value(cpu_key_cache_out, cache_update_offset, k_scale_data),
-                      key_data[input_offset].ToFloat(), 1e-3f)
+          float expected_key = key_data[input_offset].ToFloat();
+          float key_tolerance = 1e-3f;
+          if (c.do_rotary) {
+            // The kernel and the reference round the rotated key independently, so allow one cache step.
+            expected_key = rotated_key[input_offset];
+            key_tolerance += c.int8_cache
+                                 ? k_scale_data[c.per_channel_scales ? kv_head * head_size + dim : 0]
+                                 : 1e-2f * std::abs(expected_key);
+          }
+          EXPECT_NEAR(read_cache_value(cpu_key_cache_out, cache_update_offset, k_scale_data), expected_key,
+                      key_tolerance)
               << "batch=" << b << ", token=" << token << ", kv_head=" << kv_head << ", dim=" << dim;
           EXPECT_NEAR(read_cache_value(cpu_value_cache_out, cache_update_offset, v_scale_data),
                       value_data[input_offset].ToFloat(), 1e-3f)
