@@ -583,7 +583,10 @@ class SymbolicShapeInference:
         # for example, with Scan/Loop, subgraph input shape would be trimmed from node input shape
         # besides, inputs in subgraph could shadow implicit inputs
         subgraph_inputs = {i.name for i in list(subgraph.initializer) + list(subgraph.input)}
-        subgraph_implicit_input = {name for name in self.known_vi_ if name not in subgraph_inputs}
+        # outputs of the node are not visible in its subgraph, which may reuse their names for its own values
+        subgraph_implicit_input = {
+            name for name in self.known_vi_ if name not in subgraph_inputs and name not in node.output
+        }
         tmp_graph = helper.make_graph(
             list(subgraph.node),
             "tmp",
