@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-// Y = A * W for 1..32 rows of a decode step and 4-bit weights, limited by the memory bandwidth of the device (SM 12.0).
+// Y = A * W for 1..32 rows of a decode step and 4-bit weights, limited by the memory bandwidth of the device (SM 12.x).
 
 #pragma once
 

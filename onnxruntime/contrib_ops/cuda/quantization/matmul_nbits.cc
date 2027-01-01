@@ -1773,7 +1773,7 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
 #if defined(ORT_ENABLE_BLOCKQUANT_SM120)
       if constexpr (std::is_same_v<T, MLFloat16> || std::is_same_v<T, BFloat16>) {
         namespace tma = onnxruntime::llm::kernels::tma_gemv;
-        if (m <= tma::kMaxRows && sm_ == 120 && nbits_ == 4 && block_size_ == 32 && programmatic_launch_ &&
+        if (m <= tma::kMaxRows && sm_ / 10 == 12 && nbits_ == 4 && block_size_ == 32 && programmatic_launch_ &&
             tensor_core_gemv_ && short_scales_ && !bias_data && !has_zero_points_ && FpAIntBPackingSmForKernel() == 80) {
           tma::Params params{};
           params.format = tma::WeightFormat::kInt4;

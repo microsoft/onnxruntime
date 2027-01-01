@@ -288,6 +288,8 @@ constexpr int kVerifyTerms = 3;
 constexpr int kVerifyCodeBytes = kTileColumns * kVerifyChunk / 2;
 constexpr int kVerifyScaleBytes = kTileColumns * kVerifyChunk / 16;
 constexpr int kVerifyStageBytes = kVerifyCodeBytes + kVerifyScaleBytes;
+constexpr int kSwizzleSpan = 1024;
+static_assert(kVerifyStageBytes % kSwizzleSpan == 0, "Every stage of the weight ring starts a swizzle span.");
 
 __host__ __device__ constexpr int VerifyActBytes(int rows) { return kVerifySteps * rows * kRowStepBytes * kVerifyTerms; }
 
@@ -358,7 +360,10 @@ __global__ void __launch_bounds__(kThreads, 1) __cluster_dims__(Splits)
     VerifyKernel(const __grid_constant__ CUtensorMap weight_map, const __grid_constant__ CUtensorMap scale_map, const VerifyArgs p) {
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   constexpr int kStages = 2, kRows = 8 * RowTiles, kActs = VerifyActBytes(kRows), kTermBytes = kActs / kVerifyTerms;
-  extern __shared__ __align__(128) uint8_t staging[];
+  extern __shared__ __align__(128) uint8_t shared_bytes[];
+  // The 128-byte swizzle of the weight copies repeats every 1024 bytes of the shared address, and the reads below assume it
+  // starts at each stage. Static shared memory comes first, so the dynamic part is only 128-byte aligned: round it up.
+  uint8_t* const staging = shared_bytes + ((kSwizzleSpan - (Shared(shared_bytes) & (kSwizzleSpan - 1))) & (kSwizzleSpan - 1));
   auto* const ring = reinterpret_cast<uint8_t (*)[kVerifyStageBytes]>(staging);
   auto* const acts = reinterpret_cast<uint8_t (*)[kActs]>(staging + kStages * kVerifyStageBytes);
   __shared__ __align__(16) float4 partial[Splits > 1 ? RowTiles : 1][kWarps][32];
@@ -529,7 +534,7 @@ Status LaunchVerify(const NvFp4PromptParams& p, const CUtensorMap& weight_map, c
       &EncodeTermsKernel<T>, dim3(p.m * parts), dim3(256), stream, true, static_cast<const T*>(p.a), p.input_scale,
       static_cast<uint8_t*>(p.rows), p.m, p.k, 8 * RowTiles));
   constexpr auto kKernel = &VerifyKernel<T, RowTiles, Splits>;
-  constexpr int kSharedBytes = 2 * kVerifyStageBytes + 2 * VerifyActBytes(8 * RowTiles);
+  constexpr int kSharedBytes = kSwizzleSpan + 2 * kVerifyStageBytes + 2 * VerifyActBytes(8 * RowTiles);
   CUDA_RETURN_IF_ERROR(cudaFuncSetAttribute(kKernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSharedBytes));
   onnxruntime::cuda::PreferSharedMemory<kKernel>();
   const int tiles = (p.n + kTileColumns - 1) / kTileColumns;
