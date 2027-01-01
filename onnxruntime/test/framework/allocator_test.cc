@@ -8,6 +8,7 @@
 #include "core/session/allocator_adapters.h"
 #include "core/session/abi_key_value_pairs.h"
 #include "core/session/ort_apis.h"
+#include "core/session/onnxruntime_cxx_api.h"
 
 #include "test/unittest_util/framework_test_utils.h"
 #include "gtest/gtest.h"
@@ -124,6 +125,40 @@ TEST(AllocatorTest, TestOverflowChecks) {
   // we need to add kAllocAlignment-1 bytes to apply the alignment mask, so num_elements * element_size must be kAllocAlignment-bytes short of the max
   EXPECT_TRUE(IAllocator::CalcMemSizeForArrayWithAlignment<kAllocAlignment>(num_elements, element_size - (kAllocAlignment / num_elements), &size));
   EXPECT_FALSE(IAllocator::CalcMemSizeForArrayWithAlignment<kAllocAlignment>(num_elements, element_size, &size));
+}
+
+// --- CreateMemoryInfo name tests ---
+
+// "QnnHtpShared" is a deprecated alias of "QnnShared". CreateMemoryInfo must normalize it so that
+// memory infos created with either name compare equal.
+TEST(AllocatorTest, CreateMemoryInfo_QnnSharedAcceptsDeprecatedQnnHtpSharedName) {
+  Ort::MemoryInfo qnn_shared(QNN_SHARED, OrtDeviceAllocator, 0, OrtMemTypeDefault);
+  Ort::MemoryInfo qnn_htp_shared(QNN_HTP_SHARED, OrtDeviceAllocator, 0, OrtMemTypeDefault);
+
+  for (const auto* info : {&qnn_shared, &qnn_htp_shared}) {
+    EXPECT_EQ(info->GetAllocatorName(), QNN_SHARED);
+    EXPECT_EQ(info->GetDeviceType(), OrtMemoryInfoDeviceType_CPU);
+    EXPECT_EQ(info->GetDeviceMemoryType(), OrtDeviceMemoryType_HOST_ACCESSIBLE);
+    EXPECT_EQ(info->GetVendorId(), static_cast<uint32_t>(OrtDevice::VendorIds::QUALCOMM));
+  }
+
+  EXPECT_TRUE(qnn_shared == qnn_htp_shared);
+}
+
+// Plugin EPs create this memory info with CreateMemoryInfo_V2 and may still pass the deprecated name. It must be
+// normalized too, so it reports the same name as CreateMemoryInfo and compares equal to a V2 memory info created
+// with the new name.
+TEST(AllocatorTest, CreateMemoryInfoV2_NormalizesDeprecatedQnnHtpSharedName) {
+  const auto qualcomm = static_cast<uint32_t>(OrtDevice::VendorIds::QUALCOMM);
+  Ort::MemoryInfo v2_qnn_htp_shared(QNN_HTP_SHARED, OrtMemoryInfoDeviceType_CPU, qualcomm, 0,
+                                    OrtDeviceMemoryType_HOST_ACCESSIBLE, 0, OrtDeviceAllocator);
+  Ort::MemoryInfo v2_qnn_shared(QNN_SHARED, OrtMemoryInfoDeviceType_CPU, qualcomm, 0,
+                                OrtDeviceMemoryType_HOST_ACCESSIBLE, 0, OrtDeviceAllocator);
+  Ort::MemoryInfo legacy_qnn_htp_shared(QNN_HTP_SHARED, OrtDeviceAllocator, 0, OrtMemTypeDefault);
+
+  EXPECT_EQ(v2_qnn_htp_shared.GetAllocatorName(), QNN_SHARED);
+  EXPECT_EQ(v2_qnn_htp_shared.GetAllocatorName(), legacy_qnn_htp_shared.GetAllocatorName());
+  EXPECT_TRUE(v2_qnn_htp_shared == v2_qnn_shared);
 }
 
 // --- AsArena / SafeArenaCast tests ---

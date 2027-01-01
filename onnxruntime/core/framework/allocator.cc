@@ -271,9 +271,12 @@ ORT_API_STATUS_IMPL(OrtApis::CreateMemoryInfo, _In_ const char* name1, enum OrtA
         onnxruntime::HIP_PINNED, type,
         OrtDevice(OrtDevice::GPU, OrtDevice::MemType::HOST_ACCESSIBLE, OrtDevice::VendorIds::AMD, device_id),
         mem_type1);
-  } else if (strcmp(name1, onnxruntime::QNN_HTP_SHARED) == 0) {
+  } else if (strcmp(name1, onnxruntime::QNN_SHARED) == 0 ||
+             // Accept the deprecated name "QnnHtpShared" for backward compatibility.
+             // Normalize to QNN_SHARED so downstream name comparisons work.
+             strcmp(name1, onnxruntime::QNN_HTP_SHARED) == 0) {
     *out = new OrtMemoryInfo(
-        onnxruntime::QNN_HTP_SHARED, type,
+        onnxruntime::QNN_SHARED, type,
         OrtDevice(OrtDevice::CPU, OrtDevice::MemType::HOST_ACCESSIBLE, OrtDevice::VendorIds::QUALCOMM, device_id),
         mem_type1);
   } else if (strcmp(name1, onnxruntime::CPU_ALIGNED_4K) == 0) {
@@ -323,6 +326,13 @@ ORT_API_STATUS_IMPL(OrtApis::CreateMemoryInfo_V2, _In_ const char* name, _In_ en
       break;
     default:
       return OrtApis::CreateStatus(ORT_INVALID_ARGUMENT, "Invalid device type specified.");
+  }
+
+  // Normalize the deprecated name "QnnHtpShared" to QNN_SHARED, as CreateMemoryInfo does. Plugin EPs built against
+  // older ORT headers still pass the old name here; this keeps the reported name consistent and lets their memory
+  // infos compare equal to ones created with QNN_SHARED.
+  if (strcmp(name, onnxruntime::QNN_HTP_SHARED) == 0) {
+    name = onnxruntime::QNN_SHARED;
   }
 
   *out = new OrtMemoryInfo(name, type, OrtDevice{dt, mt, vendor_id, narrow<int16_t>(device_id), alignment},
