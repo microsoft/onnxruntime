@@ -5,6 +5,7 @@
 
 #include "gtest/gtest.h"
 #include "core/framework/to_tensor_proto_element_type.h"
+#include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/common/tensor_op_test_utils.h"
 #include "test/util/include/asserts.h"
@@ -183,18 +184,18 @@ TEST(SplitOperatorTest, EqualSized33OutputsCuda) {
 }
 #endif
 
-// Splits a {2, axis_dim, inner} input into 40 outputs with unequal and empty sizes along the middle axis.
+// Splits a {2, axis_dim, inner} input into unequal and empty outputs along the middle axis.
 // With enough outputs, the WebGPU kernel spreads them over several programs, each of which must keep its
 // group's offset into the input.
-static void RunManyUnequalOutputsTest(int64_t inner, std::unique_ptr<IExecutionProvider> provider = nullptr) {
-  constexpr int64_t kOutputCount = 40;
+static void RunManyUnequalOutputsTest(int64_t inner, std::unique_ptr<IExecutionProvider> provider = nullptr,
+                                      int64_t output_count = 40) {
   constexpr int64_t kOuter = 2;
   const std::vector<int64_t> pattern{1, 2, 0, 3};
 
   std::vector<int64_t> split_sizes;
   std::vector<int64_t> split_starts;
   int64_t axis_dim = 0;
-  for (int64_t i = 0; i < kOutputCount; ++i) {
+  for (int64_t i = 0; i < output_count; ++i) {
     split_starts.push_back(axis_dim);
     split_sizes.push_back(pattern[i % pattern.size()]);
     axis_dim += split_sizes.back();
@@ -208,8 +209,8 @@ static void RunManyUnequalOutputsTest(int64_t inner, std::unique_ptr<IExecutionP
   OpTester test("Split", 13);
   test.AddAttribute("axis", int64_t{1});
   test.AddInput<float>("input", {kOuter, axis_dim, inner}, input);
-  test.AddInput<int64_t>("split", {kOutputCount}, split_sizes, true);
-  for (int64_t i = 0; i < kOutputCount; ++i) {
+  test.AddInput<int64_t>("split", {output_count}, split_sizes, true);
+  for (int64_t i = 0; i < output_count; ++i) {
     std::vector<float> expected;
     for (int64_t o = 0; o < kOuter; ++o) {
       const auto begin = input.begin() + (o * axis_dim + split_starts[i]) * inner;
@@ -218,7 +219,9 @@ static void RunManyUnequalOutputsTest(int64_t inner, std::unique_ptr<IExecutionP
     test.AddOutput<float>(MakeString("output", i).c_str(), {kOuter, split_sizes[i], inner}, expected);
   }
   if (provider) {
-    test.ConfigEp(std::move(provider)).RunWithConfig();
+    SessionOptions so;
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    test.Config(so).ConfigEp(std::move(provider)).RunWithConfig();
   } else {
     test.Run(OpTester::ExpectResult::kExpectSuccess, "",
              {kTensorrtExecutionProvider, kQnnExecutionProvider, kCoreMLExecutionProvider, kDmlExecutionProvider});
@@ -253,7 +256,13 @@ TEST(SplitOperatorTest, WebGpuManyOutputsSegmentedInput) {
   if (!provider) {
     GTEST_SKIP() << "Artificial storage limits require the native test factory.";
   }
-  RunManyUnequalOutputsTest(8, std::move(provider));
+  // Retain the context across sessions. With 39 logical outputs, 29 are non-empty,
+  // so the last group has one binding and segment_sizes is a scalar.
+  for (int64_t inner : {8, 7, 8, 7}) {
+    SCOPED_TRACE(inner);
+    RunManyUnequalOutputsTest(inner, WebGpuExecutionProviderWithTestOptions(config_options, test_options),
+                              inner == 8 ? 40 : 39);
+  }
 }
 #endif
 

@@ -169,19 +169,10 @@ TEST(ConcatOpTest, Concat_inner_axis_int64_webgpu) {
       .RunWithConfig();
 }
 
-TEST(ConcatOpTest, Concat3D_inner_axis_exceed_maxStorageBuffersPerShaderStage_batched_rows) {
-  // Force a limit of 8 storage buffers per stage so nine inputs always use a second dispatch
-  // batch with a nonzero group_start, while multiple outer rows exercise the full output stride.
-  ConfigOptions config_options;
-  ASSERT_STATUS_OK(config_options.AddConfigEntry(webgpu::options::kMaxStorageBuffersPerShaderStage, "8"));
-  auto provider = WebGpuExecutionProviderWithOptions(config_options);
-  if (provider == nullptr) {
-    GTEST_SKIP() << "WebGPU EP is not available";
-  }
-
+static void RunBatchedConcat(const std::vector<int64_t>& widths, std::unique_ptr<IExecutionProvider> provider) {
+  ASSERT_NE(provider, nullptr);
   OpTester test("Concat");
   test.AddAttribute("axis", int64_t{2});
-  const std::vector<int64_t> widths{4, 8, 4, 8, 4, 8, 4, 8, 4};
   constexpr int32_t kRows = 6;
   std::vector<std::vector<int32_t>> inputs;
   inputs.reserve(widths.size());
@@ -213,6 +204,35 @@ TEST(ConcatOpTest, Concat3D_inner_axis_exceed_maxStorageBuffersPerShaderStage_ba
   test.Config(so)
       .ConfigEp(std::move(provider))
       .RunWithConfig();
+}
+
+TEST(ConcatOpTest, Concat3D_inner_axis_exceed_maxStorageBuffersPerShaderStage_batched_rows) {
+  // Force two dispatches with a nonzero group_start in the second one.
+  ConfigOptions config_options;
+  ASSERT_STATUS_OK(config_options.AddConfigEntry(webgpu::options::kMaxStorageBuffersPerShaderStage, "8"));
+  auto provider = WebGpuExecutionProviderWithOptions(config_options);
+  if (!provider) {
+    GTEST_SKIP() << "WebGPU EP is not available";
+  }
+  RunBatchedConcat({4, 8, 4, 8, 4, 8, 4, 8, 4}, std::move(provider));
+}
+
+TEST(ConcatOpTest, SegmentedInputsAndOutput) {
+  ConfigOptions options;
+  ASSERT_STATUS_OK(options.AddConfigEntry(webgpu::options::kMaxStorageBuffersPerShaderStage, "8"));
+  WebGpuExecutionProviderTestOptions limits{};
+  limits.max_storage_buffer_binding_size = 256;
+  // Keep the same context and program cache alive across sessions.
+  auto context_owner = WebGpuExecutionProviderWithTestOptions(options, limits);
+  if (!context_owner) {
+    GTEST_SKIP() << "Artificial storage limits require the native test factory.";
+  }
+  // Four output segments and two segments for the first input give groups of 3, 4 and 1.
+  // Only the run boundaries change. An aligned total alone cannot justify vec4.
+  for (int64_t width : {4, 3, 4, 5}) {
+    SCOPED_TRACE(width);
+    RunBatchedConcat({12, width, 0, 8 - width, 4, 4, 4, 4, 4}, WebGpuExecutionProviderWithTestOptions(options, limits));
+  }
 }
 
 TEST(ConcatOpTest, Concat3D_axis1_vec4_outer_blocks) {

@@ -139,9 +139,21 @@ class StaticCodeGenerator:
         rendered = ", ".join(self._render_arg(a) for a in args)
         return f"{name}({rendered})"
 
-    def method(self, obj: str, method_name: str, args: list[CodeSegmentArg]) -> str:
+    def list_length(self, obj: str) -> str:
+        return f"static_cast<int>(__var_{obj}.size())"
+
+    def check_index(self, obj: str, index: str) -> str:
+        # A negative int converts to a size_t above the checked int32 length.
+        pos = f"static_cast<size_t>({index})"
+        return (
+            f'ORT_RETURN_IF_NOT({pos} < __var_{obj}.size(), "Shader helper index out of range for {obj}");\n'
+            f'ORT_RETURN_IF_NOT(__var_{obj}[{pos}] != nullptr, "Null shader helper in {obj}");\n'
+        )
+
+    def method(self, obj: str, method_name: str, args: list[CodeSegmentArg], index: str | None = None) -> str:
         rendered = ", ".join(self._render_arg(a) for a in args)
-        return f"__var_{obj}->{method_name}({rendered})"
+        subscript = f"[static_cast<size_t>({index})]" if index is not None else ""
+        return f"__var_{obj}{subscript}->{method_name}({rendered})"
 
     # ------------------------------------------------------------------
     # Read-only access to the string table (used by build() to emit
@@ -215,8 +227,11 @@ class StaticCodeGenerator:
             out.append("  using type = struct {")
             for param_name in template.generate_result.params:
                 out.append(f"    int param_{param_name};")
-            for var_name in template.generate_result.variables:
-                out.append(f"    const ShaderVariableHelper* var_{var_name};")
+            for var_name, kind in template.generate_result.variables.items():
+                if kind == "shader-variable-list":
+                    out.append(f"    std::span<const ShaderVariableHelper* const> var_{var_name};")
+                else:
+                    out.append(f"    const ShaderVariableHelper* var_{var_name};")
             out.append("  };")
             out.append("};")
             out.append("")
@@ -346,8 +361,15 @@ class StaticCodeGenerator:
 
         if gr.variables:
             out.append("  // Extract variables")
-            for var_name in gr.variables:
-                out.append(f"  auto* __var_{var_name} = params.var_{var_name};")
+            for var_name, kind in gr.variables.items():
+                if kind == "shader-variable-list":
+                    out.append(f"  const auto __var_{var_name} = params.var_{var_name};")
+                    out.append(
+                        f"  ORT_RETURN_IF_NOT(__var_{var_name}.size() <= 2147483647, "
+                        f'"Shader helper list {var_name} exceeds int32 range");'
+                    )
+                else:
+                    out.append(f"  auto* __var_{var_name} = params.var_{var_name};")
             out.append("")
 
         out.append(gr.code)

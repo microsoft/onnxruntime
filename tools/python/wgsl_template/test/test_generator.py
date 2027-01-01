@@ -28,6 +28,7 @@ _PARENT_DIR = _THIS_DIR.parent.parent
 if str(_PARENT_DIR) not in sys.path:
     sys.path.insert(0, str(_PARENT_DIR))
 
+from wgsl_template import build  # noqa: E402
 from wgsl_template.code_generator import resolve_code_generator  # noqa: E402
 from wgsl_template.errors import WgslTemplateGenerateError  # noqa: E402
 from wgsl_template.generator import generate  # noqa: E402
@@ -93,6 +94,139 @@ class GeneratorBasicTest(unittest.TestCase):
                 self.assertTrue(any(line.endswith("|") for line in references))
                 self.assertTrue(any(line.endswith("let value = 1;") for line in references))
                 self.assertTrue(all(line == line.rstrip() for line in out.splitlines()))
+
+
+class GeneratorVariableListTest(unittest.TestCase):
+    def test_literal_and_loop_scope(self) -> None:
+        for mode in ("static-cpp", "static-cpp-literal"):
+            with self.subTest(mode=mode):
+                out = _gen("#use .getByOffset\ninputs[ 0 ].getByOffset(x);\n", generator=mode)
+                self.assertIn("__var_inputs[static_cast<size_t>(0)]->GetByOffset", out)
+                with self.assertRaisesRegex(WgslTemplateGenerateError, "helper index"):
+                    _gen("#use loop .getByOffset\nloop(k, 0, 1) {\n}\ninputs[k].getByOffset(x);\n", generator=mode)
+
+    def test_invalid_receivers(self) -> None:
+        for mode in ("static-cpp", "static-cpp-literal"):
+            for index in ("-1", "2147483648", "global_idx", "uniforms.i", "ids[0]", "", "k + 1"):
+                with (
+                    self.subTest(mode=mode, index=index),
+                    self.assertRaisesRegex(WgslTemplateGenerateError, "helper index"),
+                ):
+                    _gen(f"#use .getByOffset\ninputs[{index}].getByOffset(x);\n", generator=mode)
+            for first, second in (("x", "x[0]"), ("x[0]", "x")):
+                with (
+                    self.subTest(mode=mode, first=first),
+                    self.assertRaisesRegex(WgslTemplateGenerateError, "both a single"),
+                ):
+                    _gen(f"#use .getByOffset\n{first}.getByOffset(i);\n{second}.getByOffset(i);\n", generator=mode)
+
+    def test_invalid_binding_count(self) -> None:
+        for arg in ("", "inputs[0]", "inputs, outputs", "uniforms.length", "SELECT"):
+            with self.subTest(arg=arg), self.assertRaisesRegex(WgslTemplateGenerateError, "single helper list"):
+                _gen(f"#use bindingCount\n#param SELECT\nlet count = bindingCount({arg});\n")
+
+    def test_execute_indexed_helpers(self) -> None:
+        compiler = find_cpp_compiler()
+        if compiler is None:
+            self.skipTest("C++ compiler unavailable")
+        template = """#use loop bindingCount .getByOffset .setByOffset
+#param SELECT
+$MAIN {
+loop(k, 0, bindingCount(inputs)) {
+  outputs[k].setByOffset(local[k], inputs[k].getByOffset(src, true), true)
+  single.setByOffset(dst, inputs[SELECT].getByOffset(k))
+  { let n = uniforms.length; }
+}
+}
+"""
+        source = r"""#include <cstdint>
+#include <iostream>
+#include <span>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+using namespace std::literals;
+struct Status { bool ok; static Status OK() { return {true}; } };
+#define ORT_RETURN_IF_NOT(cond, ...) if (!(cond)) return {false}
+struct ShaderHelper {
+  std::ostringstream body;
+  auto& MainFunctionBody() { return body; }
+  auto& AdditionalImplementation() { return body; }
+};
+struct ShaderVariableHelper {
+  std::string name;
+  template <class T>
+  std::string GetByOffset(T offset, bool raw = false) const {
+    std::ostringstream s;
+    s << name << (raw ? ".raw" : "") << "[" << offset << "]";
+    return s.str();
+  }
+  std::string SetByOffset(std::string offset, std::string value, bool raw = false) const {
+    return GetByOffset(offset, raw) + "=" + value + ";";
+  }
+};
+namespace absl {
+template <class... T> std::string StrCat(T... args) {
+  std::ostringstream s;
+  (s << ... << args);
+  return s.str();
+}
+}
+template <size_t N> struct Path {
+  char name[N];
+  consteval Path(const char (&s)[N]) { for (size_t i = 0; i < N; ++i) name[i] = s[i]; }
+};
+template <Path P> struct TemplateParameter;
+template <Path P, class T = typename TemplateParameter<P>::type>
+Status ApplyTemplate(ShaderHelper&, T);
+#define INCLUDED_BY_WGSL_GEN_HEADER
+#include "index.h"
+#define INCLUDED_BY_WGSL_GEN_IMPL
+#include "index_impl.h"
+int main() {
+  using List = std::span<const ShaderVariableHelper* const>;
+  using Params = TemplateParameter<"test.wgsl.template">::type;
+  static_assert(std::is_same_v<decltype(Params::var_inputs), List>);
+  static_assert(std::is_same_v<decltype(Params::var_outputs), List>);
+  static_assert(std::is_same_v<decltype(Params::var_single), const ShaderVariableHelper*>);
+  ShaderVariableHelper a{"a"}, b{"b"}, c{"c"};
+  const ShaderVariableHelper* inputs[]{&b, &a};
+  const ShaderVariableHelper* outputs[]{&a, &b};
+  const ShaderVariableHelper* invalid[]{&a, nullptr};
+  auto run = [&](int index, List in, List out) {
+    ShaderHelper shader;
+    if (!ApplyTemplate<"test.wgsl.template">(shader, {index, in, out, &c}).ok) return "invalid"s;
+    return shader.body.str();
+  };
+  if (run(0, {}, {}).find_first_not_of(" \n") != std::string::npos) return 1;
+  if (run(-1, inputs, outputs) != "invalid" || run(2, inputs, outputs) != "invalid") return 2;
+  if (run(0, inputs, {}) != "invalid" || run(0, inputs, List(outputs, 1)) != "invalid") return 3;
+  if (run(0, invalid, outputs) != "invalid" || run(0, inputs, invalid) != "invalid") return 4;
+  std::cout << run(1, inputs, outputs);
+}
+"""
+        for mode in ("static-cpp", "static-cpp-literal"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                _write(root / "src/test.wgsl.template", template)
+                build(source_dirs=[root / "src"], out_dir=root, generator=mode)
+                self.assertNotIn("var_uniforms", (root / "index.h").read_text(encoding="utf-8"))
+                _write(root / "test.cc", source)
+                command = (
+                    [compiler, "/nologo", "/EHsc", "/std:c++20", "test.cc", "/Fe:test.exe"]
+                    if Path(compiler).stem.lower() == "cl"
+                    else [compiler, "-std=c++20", "test.cc", "-o", "test.exe"]
+                )
+                compiled = subprocess.run(command, cwd=root, check=False, capture_output=True, text=True)
+                self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
+                result = subprocess.run([str(root / "test.exe")], check=True, capture_output=True, text=True)
+                self.assertEqual(
+                    re.sub(r"\s+", "", result.stdout),
+                    "a.raw[local[(0)]]=b.raw[src];c[dst]=a[0];{letn=uniforms.length;}"
+                    "b.raw[local[(1)]]=a.raw[src];c[dst]=a[1];{letn=uniforms.length;}",
+                )
 
 
 class GeneratorLoopTest(unittest.TestCase):

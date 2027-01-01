@@ -65,44 +65,10 @@ Status ConcatProgram::GenerateShaderCode(ShaderHelper& shader) const {
   }
   const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform);
 
-  // Concatenating along `axis` lays out, in every outer block, one contiguous run per input of
-  // `dims_i[axis] * inner` elements. The flat offset alone selects both the input and its position
-  // in the output, so iterate in output order and copy each run directly without indices arithmetic.
-  // A program covers a group of consecutive inputs whose runs occupy `group_elements` starting at
-  // `group_start` within every outer block.
-  shader.MainFunctionBody() << shader.GuardAgainstOutOfBoundsWorkgroupSizes("uniforms.output_size")
-                            << "  let outer_index = global_idx / uniforms.group_elements;\n"
-                            << "  let within_group = global_idx % uniforms.group_elements;\n"
-                            << "  let output_offset = outer_index * uniforms.total_segment_elements + "
-                               "uniforms.group_start + within_group;\n"
-                            << "  var segment_start = 0u;\n";
-
-  for (size_t i = 0; i < input_count; ++i) {
-    const std::string segment_size = GetElementAt("uniforms.segment_sizes", i, input_count);
-    shader.MainFunctionBody()
-        << "  {\n"
-        << "    let segment_size = " << segment_size << ";\n"
-        << "    if (within_group < segment_start + segment_size) {\n";
-    const std::string input_offset = "outer_index * segment_size + within_group - segment_start";
-    if (is_int64_) {
-      shader.MainFunctionBody()
-          << "      "
-          << output.SetByOffset("output_offset",
-                                inputs[i]->GetByOffset(input_offset, /*use_storage_type=*/true),
-                                /*use_storage_type=*/true)
-          << "\n";
-    } else {
-      shader.MainFunctionBody()
-          << "      " << output.SetByOffset("output_offset", inputs[i]->GetByOffset(input_offset)) << "\n";
-    }
-    shader.MainFunctionBody()
-        << "      return;\n"
-        << "    }\n"
-        << "    segment_start += segment_size;\n"
-        << "  }\n";
-  }
-
-  return Status::OK();
+  return WGSL_TEMPLATE_APPLY(shader, "tensor/concat.wgsl.template",
+                             WGSL_TEMPLATE_PARAMETER(is_int64, is_int64_),
+                             WGSL_TEMPLATE_VARIABLES(inputs, inputs),
+                             WGSL_TEMPLATE_VARIABLE(output, output));
 }
 
 Status Concat::ComputeInternal(ComputeContext& context) const {

@@ -13,41 +13,16 @@ Status SplitProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const auto& input = shader.AddInput("input", ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias);
 
   InlinedVector<const ShaderVariableHelper*> outputs;
-  outputs.reserve(output_count_);
-  for (size_t i = 0; i < output_count_; ++i) {
+  const size_t output_count = Outputs().size();
+  outputs.reserve(output_count);
+  for (size_t i = 0; i < output_count; ++i) {
     outputs.push_back(
         &shader.AddOutput("output_" + std::to_string(i), ShaderUsage::UseUniform | ShaderUsage::UseValueTypeAlias));
   }
 
-  // Splitting along `axis` cuts the input into `outer` identical blocks of `total_segment_elements`,
-  // and each output takes one contiguous run out of every block. So the flat offset alone decides
-  // both which output an element belongs to and where it lands, with no indices arithmetic.
-  // A program covers a group of consecutive outputs, which take the run of `group_elements` starting at
-  // `group_start` in every block.
-  shader.MainFunctionBody() << shader.GuardAgainstOutOfBoundsWorkgroupSizes("uniforms.output_size")
-                            << "  let outer_index = global_idx / uniforms.group_elements;\n"
-                            << "  let within_outer = global_idx % uniforms.group_elements;\n"
-                            << "  let input_offset = outer_index * uniforms.total_segment_elements + "
-                               "uniforms.group_start + within_outer;\n"
-                            << "  var segment_start = 0u;\n";
-
-  for (size_t i = 0; i < output_count_; ++i) {
-    const std::string segment_size = GetElementAt("uniforms.segment_sizes", i, output_count_);
-    shader.MainFunctionBody()
-        << "  {\n"
-        << "    let segment_size = " << segment_size << ";\n"
-        << "    if (within_outer < segment_start + segment_size) {\n"
-        << "      "
-        << outputs[i]->SetByOffset("outer_index * segment_size + within_outer - segment_start",
-                                   input.GetByOffset("input_offset"))
-        << "\n"
-        << "      return;\n"
-        << "    }\n"
-        << "    segment_start += segment_size;\n"
-        << "  }\n";
-  }
-
-  return Status::OK();
+  return WGSL_TEMPLATE_APPLY(shader, "tensor/split.wgsl.template",
+                             WGSL_TEMPLATE_VARIABLE(input, input),
+                             WGSL_TEMPLATE_VARIABLES(outputs, outputs));
 }
 
 Status Split::ComputeInternal(ComputeContext& context) const {
@@ -157,7 +132,7 @@ Status Split::ComputeInternal(ComputeContext& context) const {
                   " storage buffer bindings, exceeding maxStorageBuffersPerShaderStage (", max_bindings, ").");
     const uint32_t output_size = outer_count * group_elements;
 
-    SplitProgram program{count};
+    SplitProgram program;
     program.AddInput({input, ProgramTensorMetadataDependency::Type, TensorShape({element_count}), components});
     for (size_t i = first; i < first + count; ++i) {
       Tensor* output = all_outputs[non_empty_output_indices[i]];

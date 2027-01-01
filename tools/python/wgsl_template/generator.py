@@ -47,6 +47,7 @@ class _FunctionCallState:
     params: list[list[CodeSegment]] = field(default_factory=list)
     current_param: list[CodeSegment] = field(default_factory=list)
     caller: str | None = None
+    index: str | None = None
     arg_types: list[str] = field(default_factory=list)
 
 
@@ -190,6 +191,23 @@ def _generate_impl(state: _GeneratorState, preserve_code_reference: bool) -> Non
         else:
             state.result.append(seg)
 
+    def register_variable(name: str, kind: str | None) -> None:
+        kind = kind or "shader-variable"
+        if state.used_variables.setdefault(name, kind) != kind:
+            raise loop_error(f"Cannot use {name} as both a single shader variable and a helper list")
+
+    def helper_index(text: str) -> str:
+        token = text.strip()
+        if re.fullmatch(r"[0-9]{1,10}", token) and int(token) <= 2147483647:
+            return str(int(token))
+        for p in patterns:
+            if p.type in ("loop-index", "param") and p.pattern.fullmatch(token):
+                if p.type == "loop-index":
+                    return str(p.replace)
+                state.used_params[token] = p.param_type or "int"
+                return cg.param(token)
+        raise loop_error("Expected a non-negative int32 literal, parameter or active loop index as helper index")
+
     def process_pattern_match(line: str, restline: str, next_match) -> None:
         """Handle one pattern match. Mutates state in place."""
         nonlocal pre_processor_expression, square_bracket_context
@@ -211,6 +229,12 @@ def _generate_impl(state: _GeneratorState, preserve_code_reference: bool) -> Non
                 state.current_parentheses_state += 1
                 output("code", "(")
             elif matched in ("[", "]"):
+                # A valid indexed receiver is consumed in one match. Catch
+                # unsupported expressions like inputs[ids[i]].getByOffset(...).
+                if matched == "]":
+                    method = re.match(r"\s*\.\s*(\w+)\s*\(", line[state.current_column :])
+                    if method and lookup_pattern("." + method[1]) in patterns:
+                        raise loop_error("Invalid helper index on storage access")
                 if pre_processor_expression is None:
                     delta = 1 if matched == "[" else -1
                     square_bracket_context = {depth + delta for depth in square_bracket_context}
@@ -270,7 +294,7 @@ def _generate_impl(state: _GeneratorState, preserve_code_reference: bool) -> Non
                     ]
 
                     if call.caller:
-                        emitted = cg.method(call.caller, call.name, code_args)
+                        emitted = cg.method(call.caller, call.name, code_args, call.index)
                     else:
                         emitted = cg.function(call.name, code_args)
                     output("expression", emitted)
@@ -380,14 +404,22 @@ def _generate_impl(state: _GeneratorState, preserve_code_reference: bool) -> Non
             state.used_params[matched] = pattern.param_type or "int"
             output("expression", cg.param(matched))
 
+        elif ptype == "binding-count":
+            name = match.group(1)
+            if not name or any(p.type in ("param", "loop-index") and p.pattern.fullmatch(name) for p in patterns):
+                raise loop_error("bindingCount expects a single helper list name")
+            register_variable(name, "shader-variable-list")
+            output("expression", cg.list_length(name))
+
         elif ptype == "variable":
             variable_name = matched
             if isinstance(pattern.replace, list) and pattern.replace and pattern.replace[0]:
                 variable_name = pattern.replace[0]
-            state.used_variables[variable_name] = pattern.variable_type or "shader-variable"
+            register_variable(variable_name, pattern.variable_type)
             output("expression", cg.variable(variable_name))
 
         elif ptype in ("method", "function"):
+            index = None
             # Method-call patterns first extract their receiver, then
             # fall through to the same logic as a plain function call.
             if ptype == "method":
@@ -396,7 +428,16 @@ def _generate_impl(state: _GeneratorState, preserve_code_reference: bool) -> Non
                 else:
                     span = match.span(1)
                     caller = restline[span[0] : span[1]]
-                state.used_variables[caller] = pattern.variable_type or "shader-variable"
+                subscript = match.groupdict().get("index")
+                if subscript is None:
+                    register_variable(caller, pattern.variable_type)
+                else:
+                    if pre_processor_expression is not None:
+                        raise loop_error("Indexed shader helpers cannot be used in a preprocessor expression")
+                    register_variable(caller, "shader-variable-list")
+                    index = helper_index(subscript)
+                    # Emit the check before the outermost call, even for a nested read.
+                    state.result.append(CodeSegment("raw", cg.check_index(caller, index)))
 
             # Resolve function/method name.
             replace_index = 1 if caller else 0
@@ -407,15 +448,14 @@ def _generate_impl(state: _GeneratorState, preserve_code_reference: bool) -> Non
             ):
                 name = pattern.replace[replace_index]
             else:
-                group_index = 2 if caller else 1
-                span = match.span(group_index)
-                name = restline[span[0] : span[1]]
+                name = match.group(match.lastindex)
 
             fn_call.append(
                 _FunctionCallState(
                     name=name,
                     parentheses_state=state.current_parentheses_state,
                     caller=caller,
+                    index=index,
                     arg_types=list(pattern.arg_types) if pattern.arg_types else [],
                 )
             )
@@ -427,7 +467,7 @@ def _generate_impl(state: _GeneratorState, preserve_code_reference: bool) -> Non
             else:
                 span = match.span(1)
                 caller = restline[span[0] : span[1]]
-            state.used_variables[caller] = pattern.variable_type or "shader-variable"
+            register_variable(caller, pattern.variable_type)
             if isinstance(pattern.replace, list) and len(pattern.replace) > 1 and pattern.replace[1]:
                 name = pattern.replace[1]
             else:
