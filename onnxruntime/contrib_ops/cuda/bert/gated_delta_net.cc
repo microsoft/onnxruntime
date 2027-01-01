@@ -99,7 +99,8 @@ GatedDeltaNet<T>::GatedDeltaNet(const OpKernelInfo& info) : CudaKernel(info) {
 
   forced_engine_ = gdn::EngineFromName(
       ParseEnvironmentVariableWithDefault<std::string>("ORT_GDN_PLAN", ""));
-  reg16_split_enabled_ = ParseEnvironmentVariableWithDefault<int>("ORT_GDN_REG16_PREFILL", 1) != 0;
+  reg16_split_enabled_ = ReadCudaSessionSwitch(
+      info, kOrtSessionOptionsCudaGatedDeltaNetReg16Prefill, "ORT_GDN_REG16_PREFILL", GetDeviceProp().major != 9);
 
   const auto from_config =
       info.GetConfigOptions().GetConfigEntry(gdn::kGatedDeltaNetBf16PrecisionConfig);

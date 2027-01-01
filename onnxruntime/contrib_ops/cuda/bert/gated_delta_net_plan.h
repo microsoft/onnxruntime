@@ -321,7 +321,7 @@ inline Plan SelectPlan(const Descriptor& desc, size_t smem_per_block_optin) {
     // Ada (SM 8.9, 99 KB opt-in smem, 128 SMs) fits the same tiles and gains the same prepare parallelism.
     // Hopper (SM 9.x, 227 KB opt-in smem) fits the fused BT=64 tiles, which the generic split does not beat once its
     // scan puts two CTAs on an SM (batch x heads > 32). Only the BF16 Reg16 split kernels win over the whole range, so
-    // it stays on the fused engine when they cannot be launched.
+    // it stays on the fused engine unless Reg16 is opted in and can be launched.
     const bool reg16_split = desc.reg16_split_available && Reg16SplitSupports(desc);
     const int64_t longest_seq = (desc.total_tokens + batch - 1) / batch;
     const bool is_sm120_discrete =

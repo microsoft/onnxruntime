@@ -137,7 +137,8 @@ GatedDeltaNetMixer<T>::GatedDeltaNetMixer(const OpKernelInfo& info) : CudaKernel
 
   // The unfused path runs GatedDeltaNet, so it honors the same engine and precision settings.
   forced_engine_ = gdn::EngineFromName(ParseEnvironmentVariableWithDefault<std::string>("ORT_GDN_PLAN", ""));
-  reg16_split_enabled_ = ParseEnvironmentVariableWithDefault<int>("ORT_GDN_REG16_PREFILL", 1) != 0;
+  reg16_split_enabled_ = ReadCudaSessionSwitch(
+      info, kOrtSessionOptionsCudaGatedDeltaNetReg16Prefill, "ORT_GDN_REG16_PREFILL", GetDeviceProp().major != 9);
   bf16_precision_ = gdn::Bf16Precision::kFp32;
   has_session_bf16_precision_ = false;
   const auto from_config = info.GetConfigOptions().GetConfigEntry(gdn::kGatedDeltaNetBf16PrecisionConfig);

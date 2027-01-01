@@ -353,17 +353,19 @@ tokens on:
 
 - discrete SM 12.0 and SM 8.9 with `batch * num_heads_v <= 48`. Their 99 KB of shared memory excludes
   the 64-token fused chunk (the split uses 32-token chunks there);
-- SM 9.x with `batch * num_heads_v <= 64`, only when the register-resident kernels above implement the
-  call and can be launched.
+- SM 9.x with `batch * num_heads_v <= 64`, only when the register-resident kernels above are opted in
+  (`ep.cuda.gated_delta_net_reg16_prefill="1"` or `ORT_GDN_REG16_PREFILL=1`), implement the call, and
+  can be launched.
 
 Everything else takes the fused engine. `ORT_GDN_PLAN=chunked` or `chunked_split` overrides the choice.
 
-The register-resident kernels can be launched when `ORT_GDN_REG16_PREFILL` is not `0`, the kernel image
-loaded on the device has their SM 8.0 code (a build for older architectures only does not), `value` is
-16-byte aligned and `output` is 4-byte aligned. `GatedDeltaNet` and `GatedDeltaNetMixer` check this before
-they call `SelectPlan`, and the plan names the kernels that the split engine launches. Without the
-register-resident ones, SM 9.x stays on the fused engine, and SM 12.0 and SM 8.9 run the generic split
-kernels. The verbose log shows the engine of each call.
+The register-resident kernels are controlled by `ep.cuda.gated_delta_net_reg16_prefill` (overriding
+`ORT_GDN_REG16_PREFILL`), which defaults to `0` (opt-in) on SM 9.x and `1` on other architectures.
+When enabled, they can be launched if the kernel image loaded on the device has their SM 8.0 code (a
+build for older architectures only does not), `value` is 16-byte aligned and `output` is 4-byte aligned.
+`GatedDeltaNet` and `GatedDeltaNetMixer` check this before they call `SelectPlan`, and the plan names
+the kernels that the split engine launches. When disabled or unable to launch, SM 9.x stays on the fused
+engine, and SM 12.0 and SM 8.9 run the generic split kernels. The verbose log shows the engine of each call.
 
 Because the split engine keeps its state in float16 where the fused engine uses float32, the
 two are **not** numerically identical, so this choice is deliberately a deterministic
@@ -774,7 +776,8 @@ the check (within 1.3%).
 |---|---|---|
 | `ep.cuda.gated_delta_net_bf16_precision` (`kOrtSessionOptionsCudaGatedDeltaNetBf16Precision`) | `fp32` (default), `fp16`, `bf16` | Session option controlling the intermediate precision of the `bfloat16` chunked and split-chunked prefill kernels. `fp32` preserves 24-bit FP32 state and chunk-update residuals via 3-slice BF16 decomposition with an exact FP32 fallback for extreme exponents; `fp16` uses 1-slice FP16 (10 mantissa bits) for internal chunk MMA tiles when chunk values fit within the safe FP16 dynamic range and falls back to `fp32` otherwise; `bf16` uses 1-slice native BF16 for all internal chunk MMA tiles. Overrides `ORT_GDN_BF16_PRECISION`. |
 | `ORT_GDN_BF16_PRECISION` | `fp32` (default), `fp16`, `bf16` | Environment-variable fallback for `ep.cuda.gated_delta_net_bf16_precision` when the session option is not set. |
-| `ORT_GDN_REG16_PREFILL` | `1` (default), `0` | `0` switches the register-resident `bf16` split kernels off (§5). Read when the kernel is created. |
+| `ep.cuda.gated_delta_net_reg16_prefill` (`kOrtSessionOptionsCudaGatedDeltaNetReg16Prefill`) | `0` (default on SM 9.x), `1` (default on other archs) | Session option controlling the register-resident `bf16` split prefill kernels (§5). `1` enables them (and lets SM 9.x auto-select the split engine for eligible long prompts); `0` disables them (SM 9.x stays on the fused engine; SM 8.9 and SM 12.0 use generic split). Any other value fails session initialization. Read when the kernel is created. Overrides `ORT_GDN_REG16_PREFILL`. |
+| `ORT_GDN_REG16_PREFILL` | `0` (default on SM 9.x), `1` (default on other archs) | Environment-variable fallback for `ep.cuda.gated_delta_net_reg16_prefill` when the session option is not set. Any other value fails session initialization. |
 | `ep.cuda.gated_delta_net_fp16_state_guard` (`kOrtSessionOptionsCudaGatedDeltaNetFp16StateGuard`) | `1` (default), `0` | Session option for the `float16` per-key-decay (KDA) chunked prefill. `1` recomputes the chunk from the original inputs in FP32 for oversized state or potentially representable query contributions lost to zero in the prepared FP16 factors; `0` rounds state/factors to FP16 without checking, which is faster but can overflow large state or lose small query factors even with in-range state. Any other value fails session initialization. No effect on `bfloat16`. Overrides `ORT_GDN_FP16_STATE_GUARD`. |
 | `ORT_GDN_FP16_STATE_GUARD` | `1` (default), `0` | Environment-variable fallback for `ep.cuda.gated_delta_net_fp16_state_guard` when the session option is not set. Any other value fails session initialization. |
 | `ORT_GDN_PLAN` | `chunked`, `chunked_split`, `recurrent`, `cudnn` | Pins an engine, bypassing the heuristic, in either direction: `chunked` keeps the fused engine where the heuristic would split, and `chunked_split` forces the split engine where it would not, with the narrow scan block where the wide one exceeds the shared memory of the device. Either chunked override reports an error when the descriptor cannot use that engine. The analog of cuDNN's `select_plan(name)`. Intended for benchmarking and bisection. `cudnn` is reserved and returns an error. |
@@ -798,9 +801,10 @@ shared-memory chunk configuration. Three cases are worth calling out:
   call's input and requires it to reproduce a single long run.
 - **`MalformedCuSeqlensIsClamped`** drives negative, decreasing and oversized device offsets
   and requires the run to remain memory-safe.
-- **`LongBFloat16PrefillFallsBackWithoutReg16Kernels`** reads the engine from the verbose log: the split
-  engine by default on SM 9.x, and the fused one when the register-resident kernels are switched off or the
-  tensors are not aligned for them.
+- **`LongBFloat16PrefillFallsBackWithoutReg16Kernels`** reads the engine from the verbose log: on SM 9.x,
+  the fused engine by default, the split engine when opted in via `ep.cuda.gated_delta_net_reg16_prefill` or
+  `ORT_GDN_REG16_PREFILL`, and the fused engine again when switched off or when the tensors are not aligned
+  for the register-resident kernels; also verifies session-option precedence and validation.
 - **`GatedDeltaNetPlanTest.PicksNarrowChunkOnConsumerBlackwellSharedMemory`** exercises the
   plan heuristic at SM120's 101376-byte budget on the host, so the architecture-dependent
   choice is covered without SM120 hardware.
