@@ -647,6 +647,15 @@ int VerifyDeviceCopyBatching(Ort::Env& env, Ort::ConstEpDevice ep_device, bool u
     }
     ORT_ENFORCE(stream != nullptr, "Expected a Session-owned WebGPU stream.");
     copy_stream = reinterpret_cast<OrtSyncStream*>(stream);
+    const int64_t count = 4;
+    auto backing = Ort::Value::CreateTensor<uint8_t>(allocator, &count, 1);
+    const Ort::MemoryInfo other{WEBGPU_BUFFER, OrtMemoryInfoDeviceType_GPU,
+                                0, 1, OrtDeviceMemoryType_DEFAULT, 0, OrtDeviceAllocator};
+    auto foreign = Ort::Value::CreateTensor<uint8_t>(other, backing.GetTensorMutableData<uint8_t>(), 4, &count, 1);
+    auto cpu = Ort::Value::CreateTensor<uint8_t>(Ort::AllocatorWithDefaultOptions{}, &count, 1);
+    Ort::Status status{env.CopyTensor(cpu, foreign, copy_stream)};
+    ORT_ENFORCE(!status.IsOK(), "Expected the WebGPU stream to reject a different context.");
+    ORT_ENFORCE(status.GetErrorMessage().find("stream device") != std::string::npos, status.GetErrorMessage());
   }
 #endif
   const auto cpu_memory = Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);

@@ -81,9 +81,10 @@ CommandRecordingState& GetWebGpuStreamCommandState(const OrtSyncStream* stream) 
   return WebGpuSyncStream::From(stream).ep_.Recording();
 }
 
-common::Status CopyTensorOnWebGpuStream(const OrtSyncStream* stream, const void* src_data,
+common::Status CopyTensorOnWebGpuStream(const OrtSyncStream* stream, int device_id, const void* src_data,
                                         bool src_is_gpu, void* dst_data, bool dst_is_gpu, size_t bytes) {
   auto& ep = WebGpuSyncStream::From(stream).ep_;
+  ORT_ENFORCE(ep.GetDeviceId() == device_id, "WebGPU copy device does not match the stream device.");
   std::lock_guard<std::recursive_mutex> lock{ep.Recording().mutex};
   DataTransferImpl transfer(ep.BufferManager(), ep.Recording());
   return transfer.CopyTensor(src_data, src_is_gpu, dst_data, dst_is_gpu, bytes);

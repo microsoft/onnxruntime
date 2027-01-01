@@ -777,16 +777,17 @@ struct WebGpuDataTransferImpl : OrtDataTransferImpl {
       void* dst_data = dst_tensor.MutableDataRaw();
       bool dst_is_gpu = dst_tensor.Location().device.Type() == OrtDevice::GPU;
 #endif
+      const int context_id = ep_api.MemoryDevice_GetDeviceId(src_is_gpu ? src_device : dst_device);
       common::Status status;
 #if defined(ORT_USE_EP_API_ADAPTERS)
       if (streams != nullptr && streams[idx] != nullptr) {
-        status = webgpu::ep::CopyTensorOnWebGpuStream(streams[idx], src_data, src_is_gpu, dst_data, dst_is_gpu, size);
+        status = webgpu::ep::CopyTensorOnWebGpuStream(streams[idx], context_id, src_data, src_is_gpu,
+                                                      dst_data, dst_is_gpu, size);
       } else
 #else
       ORT_UNUSED_PARAMETER(streams);
 #endif
       {
-        const int context_id = ep_api.MemoryDevice_GetDeviceId(src_is_gpu ? src_device : dst_device);
         WebGpuContextFactory::RetainContext(context_id);
         auto release_context = gsl::finally([context_id]() { WebGpuContextFactory::ReleaseContext(context_id); });
         auto& context = WebGpuContextFactory::GetContext(context_id);
