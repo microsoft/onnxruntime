@@ -976,6 +976,7 @@ TEST(TopKOperator, StableHybridBFloat16LargeLastAxis) {
 }
 
 static float TopKValueAsFloat(float value) { return value; }
+static float TopKValueAsFloat(double value) { return static_cast<float>(value); }
 static float TopKValueAsFloat(MLFloat16 value) { return value.ToFloat(); }
 
 template <typename T>
@@ -1217,6 +1218,25 @@ static void RunSmallAxisUnsortedCase(int64_t largest, const std::vector<int64_t>
 TEST(TopKOperator, SmallAxisUnsortedKeepsValueIndexPairs) {
   RunSmallAxisUnsortedCase(1, {1, 3, 0});
   RunSmallAxisUnsortedCase(0, {2, 4, 0});
+}
+
+// The CUDA kernel pads the axis to a power of two. The padding has to rank behind the infinities of the input.
+template <typename T>
+static void RunSmallAxisInfinityCase() {
+  const T inf(std::numeric_limits<float>::infinity());
+  const T negative_inf(-std::numeric_limits<float>::infinity());
+  const std::vector<int64_t> expected_indices = {2, 4, 0, 1, 3};
+  RunExactCudaTopKCase<T>({T(1.0f), negative_inf, T(3.0f), negative_inf, T(2.0f)},
+                          {T(3.0f), T(2.0f), T(1.0f), negative_inf, negative_inf}, expected_indices);
+  RunExactCudaTopKCase<T>({T(3.0f), inf, T(1.0f), inf, T(2.0f)},
+                          {T(1.0f), T(2.0f), T(3.0f), inf, inf}, expected_indices,
+                          /*sorted=*/1, /*check_zero_sign=*/false, /*largest=*/0);
+}
+
+TEST(TopKOperator, SmallAxisInfinity) {
+  RunSmallAxisInfinityCase<float>();
+  RunSmallAxisInfinityCase<double>();
+  RunSmallAxisInfinityCase<MLFloat16>();
 }
 #endif
 
