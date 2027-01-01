@@ -11,12 +11,15 @@ import unittest
 
 import numpy as np
 import onnx
+import onnxruntime as ort
 from onnx import TensorProto, helper, numpy_helper
 from parity_utilities import find_transformers_source
 
 if find_transformers_source():
+    from onnx_model import OnnxModel
     from onnx_model_bert import BertOnnxModel
 else:
+    from onnxruntime.transformers.onnx_model import OnnxModel
     from onnxruntime.transformers.onnx_model_bert import BertOnnxModel
 
 
@@ -287,6 +290,53 @@ class TestCleanGraph(unittest.TestCase):
             3,
             f"Attention should have 3 inputs (mask removed), got {len(attn_nodes[0].input)}",
         )
+
+
+class TestPruneGraph(unittest.TestCase):
+    def test_scan_body_output_names(self):
+        def value(name, shape):
+            return helper.make_tensor_value_info(name, TensorProto.FLOAT, shape)
+
+        inputs = {"i": np.zeros(2, dtype=np.float32), "X": np.ones((3, 2), dtype=np.float32)}
+        expected = [np.array([3, 3], dtype=np.float32), np.array([[1, 1], [2, 2], [3, 3]], dtype=np.float32)]
+        for state, step in [("body_s", "body_o"), ("s", "o")]:
+            with self.subTest(state=state, step=step):
+                body = helper.make_graph(
+                    [
+                        helper.make_node("Add", ["prev", "v"], [state]),
+                        helper.make_node("Identity", [state], [step]),
+                    ],
+                    "body",
+                    [value("prev", [2]), value("v", [2])],
+                    [value(state, [2]), value(step, [2])],
+                )
+                graph = helper.make_graph(
+                    [
+                        helper.make_node("Identity", ["i"], ["initial"]),
+                        helper.make_node("Scan", ["initial", "X"], ["s", "o"], body=body, num_scan_inputs=1),
+                        helper.make_node("Identity", ["X"], ["unused"]),
+                    ],
+                    "main",
+                    [value("i", [2]), value("X", [3, 2])],
+                    [value("s", [2]), value("o", [3, 2])],
+                )
+                model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=8)
+                onnx.checker.check_model(model, full_check=True)
+                before = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(
+                    None, inputs
+                )
+
+                OnnxModel(model).prune_graph()
+
+                self.assertEqual([node.op_type for node in model.graph.node], ["Identity", "Scan"])
+                self.assertEqual([output.name for output in model.graph.output], ["s", "o"])
+                onnx.checker.check_model(model, full_check=True)
+                after = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(
+                    None, inputs
+                )
+                for actual, original, wanted in zip(after, before, expected, strict=True):
+                    np.testing.assert_array_equal(original, wanted)
+                    np.testing.assert_array_equal(actual, wanted)
 
 
 if __name__ == "__main__":
