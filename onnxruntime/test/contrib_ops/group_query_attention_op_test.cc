@@ -1827,7 +1827,14 @@ enum class GqaCacheBinding { Separate,
                              InPlace,
                              Omitted };
 
-static void RunBatchedGqaCacheReuse(GqaCacheBinding key, GqaCacheBinding value, bool automatic = false) {
+enum class GqaCacheCase { Explicit,
+                          Automatic,
+                          NonFlashSharedRotary };
+
+static void RunBatchedGqaCacheReuse(GqaCacheBinding key, GqaCacheBinding value,
+                                    GqaCacheCase scenario = GqaCacheCase::Explicit) {
+  const bool automatic = scenario == GqaCacheCase::Automatic;
+  const bool shared = scenario == GqaCacheCase::NonFlashSharedRotary;
   using Binding = GqaCacheBinding;
   SCOPED_TRACE(testing::Message() << "key=" << static_cast<int>(key) << " value=" << static_cast<int>(value)
                                   << " automatic=" << automatic);
@@ -1835,7 +1842,10 @@ static void RunBatchedGqaCacheReuse(GqaCacheBinding key, GqaCacheBinding value, 
   constexpr int batch = 2, seq = 2, heads = 2, dim = 16, capacity = 12;
   constexpr std::array<int32_t, batch> lengths{4, 2};
   const std::array<Binding, 2> modes{key, value};
-  const std::vector<std::string> names{"query", "key", "value", "past_key", "past_value", "seqlens_k", "total"};
+  std::vector<std::string> names{"query", "key", "value", "past_key", "past_value", "seqlens_k", "total"};
+  if (shared) {
+    names.insert(names.end(), {"cos_cache", "sin_cache"});
+  }
   std::vector<std::string> outputs{"output"};
 
   Model model("gqa_cache_reuse", true, ModelMetaData(), PathString(), IOnnxRuntimeOpSchemaRegistryList(),
@@ -1850,7 +1860,7 @@ static void RunBatchedGqaCacheReuse(GqaCacheBinding key, GqaCacheBinding value, 
   }
   std::vector<NodeArg*> inputs;
   for (const auto& name : names) {
-    inputs.push_back(&graph.GetOrCreateNodeArg(name, inputs.size() < 5 ? &fp32 : &int32));
+    inputs.push_back(&graph.GetOrCreateNodeArg(name, (name == "seqlens_k" || name == "total") ? &int32 : &fp32));
   }
   std::vector<NodeArg*> results{&graph.GetOrCreateNodeArg("output", &fp32)};
   for (size_t i = 0; i < modes.size(); ++i) {
@@ -1880,6 +1890,10 @@ static void RunBatchedGqaCacheReuse(GqaCacheBinding key, GqaCacheBinding value, 
   auto& gqa = graph.AddNode("gqa", "GroupQueryAttention", "", inputs, results, nullptr, kMSDomain);
   gqa.AddAttribute("num_heads", int64_t{heads});
   gqa.AddAttribute("kv_num_heads", int64_t{1});
+  if (shared) {
+    gqa.AddAttribute("smooth_softmax", int64_t{1});
+    gqa.AddAttribute("do_rotary", int64_t{1});
+  }
   ASSERT_STATUS_OK(graph.Resolve());
 
   ConfigOptions config;
@@ -1908,22 +1922,28 @@ static void RunBatchedGqaCacheReuse(GqaCacheBinding key, GqaCacheBinding value, 
   std::vector<OrtValue> feeds(names.size()), fetches;
   const InlinedVector<float> query(batch * seq * heads * dim, 0.25f);
   CreateMLValue<float>(cpu, {batch, seq, heads * dim}, query, &feeds[0]);
+  const int kv_length = shared ? 0 : seq;
   for (size_t i = 0; i < modes.size(); ++i) {
-    InlinedVector<float> chunk(batch * seq * dim), past(batch * capacity * dim, 32.0f);
+    InlinedVector<float> chunk(batch * kv_length * dim), past(batch * capacity * dim, 32.0f);
     for (int b = 0; b < batch; ++b) {
-      const int prefix = lengths[b] + 1 - seq;
+      const int prefix = lengths[b] + 1 - kv_length;
       for (int t = 0; t < prefix; ++t) {
         std::fill_n(past.begin() + (b * capacity + t) * dim, dim, row(i, b, t));
       }
-      for (int t = 0; t < seq; ++t) {
-        std::fill_n(chunk.begin() + (b * seq + t) * dim, dim, row(i, b, prefix + t));
+      for (int t = 0; t < kv_length; ++t) {
+        std::fill_n(chunk.begin() + (b * kv_length + t) * dim, dim, row(i, b, prefix + t));
       }
     }
-    CreateMLValue<float>(cpu, {batch, seq, dim}, chunk, &feeds[1 + i]);
+    CreateMLValue<float>(cpu, {batch, kv_length, dim}, chunk, &feeds[1 + i]);
     CreateMLValue<float>(cpu, {batch, 1, capacity, dim}, past, &feeds[3 + i]);
   }
   CreateMLValue<int32_t>(cpu, {batch}, lengths, &feeds[5]);
   CreateMLValue<int32_t>(cpu, {1}, {5}, &feeds[6]);
+
+  if (shared) {
+    CreateMLValue<float>(cpu, {5, dim / 2}, InlinedVector<float>(5 * dim / 2, 1.0f), &feeds[7]);
+    CreateMLValue<float>(cpu, {5, dim / 2}, InlinedVector<float>(5 * dim / 2, 0.0f), &feeds[8]);
+  }
 
   if (automatic) {
     const auto& state = session.GetSessionState();
@@ -1964,9 +1984,10 @@ static void RunBatchedGqaCacheReuse(GqaCacheBinding key, GqaCacheBinding value, 
       }
     }
     const Status status = session.Run(RunOptions{}, *binding);
-    if (expect_reject) {
+    if (shared || expect_reject) {
+      const char* error = shared ? "shared KV requires flash attention" : "both reuse their past buffers or neither";
       EXPECT_EQ(status.Code(), common::StatusCode::INVALID_ARGUMENT) << status.ToString();
-      EXPECT_NE(status.ErrorMessage().find("both reuse their past buffers or neither"), std::string::npos)
+      EXPECT_NE(status.ErrorMessage().find(error), std::string::npos)
           << status.ErrorMessage();
       return;
     }
@@ -2029,8 +2050,12 @@ TEST(GroupQueryAttentionTest, BatchedSubsequentPromptIOBinding_WebGPU) {
 
 TEST(GroupQueryAttentionTest, BatchedSubsequentPromptMemoryReuse_WebGPU) {
   using Binding = GqaCacheBinding;
-  RunBatchedGqaCacheReuse(Binding::InPlace, Binding::Separate, /*automatic=*/true);
-  RunBatchedGqaCacheReuse(Binding::Separate, Binding::InPlace, /*automatic=*/true);
+  RunBatchedGqaCacheReuse(Binding::InPlace, Binding::Separate, GqaCacheCase::Automatic);
+  RunBatchedGqaCacheReuse(Binding::Separate, Binding::InPlace, GqaCacheCase::Automatic);
+}
+
+TEST(GroupQueryAttentionTest, BatchedSubsequentPromptNonFlashSharedRotary_WebGPU) {
+  RunBatchedGqaCacheReuse(GqaCacheBinding::InPlace, GqaCacheBinding::InPlace, GqaCacheCase::NonFlashSharedRotary);
 }
 
 TEST(GroupQueryAttentionTest, BatchedSubsequentPromptRestrictions_WebGPU) {
