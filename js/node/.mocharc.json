@@ -1,0 +1,3 @@
+{
+  "require": "./test/mocha-guard.js"
+}

@@ -82,12 +82,12 @@ __device__ __forceinline__ void DequantizeEightElements(uint32_t values_quant, f
   output[7] = float((values_quant >> 28) & 0xF) * scale + zp_adjust;
 }
 
-template <class T>
+template <class T, typename ZeroT>
 __global__ void Dequantize4BitsKernelReOrder(
     T* output,
     const uint8_t* quant_data,
     const T* scale_data,
-    const uint8_t* zero_points,
+    const ZeroT* zero_points,
     const int32_t* reorder_idx,
     int block_size,
     int groups_per_K,
@@ -114,20 +114,26 @@ __global__ void Dequantize4BitsKernelReOrder(
     CUDA_KERNEL_ASSERT(rid >= 0 && rid < groups_per_K);
     rid = max(0, min(rid, groups_per_K - 1));  // Clamp for release safety
     T scale = *(scale_data + n_idx * scales_shape_x + rid);
-    uint8_t zp = 8;  // Default zero point is 1 << (bits - 1)
-    if (zero_points) {
-      zp = zero_points[n_idx * zero_point_shape_x + rid / element_per_byte];
-      zp = (rid & 0x01) ? (zp >> 4) : (zp & 0x0f);
+    T zp;
+    if constexpr (std::is_same_v<ZeroT, uint8_t>) {
+      uint8_t packed_zp = 8;
+      if (zero_points) {
+        packed_zp = zero_points[n_idx * zero_point_shape_x + rid / element_per_byte];
+        packed_zp = (rid & 0x01) ? (packed_zp >> 4) : (packed_zp & 0x0f);
+      }
+      zp = static_cast<T>(packed_zp);
+    } else {
+      zp = zero_points ? zero_points[n_idx * scales_shape_x + rid] : static_cast<T>(8);
     }
 
     if constexpr (std::is_same_v<T, half>) {
-      T zp_adjust = -scale * __short2half_rn(zp);
+      T zp_adjust = -scale * zp;
       output_i[i] = __uint2half_rn((quant_value >> (4 * i)) & 0xF) * scale + zp_adjust;
     } else if constexpr (std::is_same_v<T, __nv_bfloat16>) {
-      T zp_adjust = __hneg(scale) * __ushort2bfloat16_rn(zp);
+      T zp_adjust = __hneg(scale) * zp;
       output_i[i] = __uint2bfloat16_rn((quant_value >> (4 * i)) & 0xF) * scale + zp_adjust;
     } else {
-      T zp_adjust = -scale * T(zp);
+      T zp_adjust = -scale * zp;
       output_i[i] = T((quant_value >> (4 * i)) & 0xF) * scale + zp_adjust;
     }
   }
@@ -192,7 +198,7 @@ Status Dequantize4Bits(
   dim3 grid_dim(groups_per_grid);
   dim3 block_dim(GridDim::maxThreadsPerBlock);
 
-  if (!reorder_idx || std::is_same_v<ZeroT, T>) {
+  if (!reorder_idx) {
     // Launch standard kernel
     Dequantize4BitsKernel<T, ZeroT><<<grid_dim, block_dim, 0, stream>>>(
         output,
@@ -204,22 +210,16 @@ Status Dequantize4Bits(
         groups_per_threadblock,
         total_groups);
   } else {
-    // Launch reorder kernel (requires uint8_t zero points as per original structure)
-    if constexpr (std::is_same_v<ZeroT, uint8_t>) {
-      Dequantize4BitsKernelReOrder<T><<<grid_dim, block_dim, 0, stream>>>(
-          output,
-          quant_data,
-          scales_data,
-          (const uint8_t*)zero_points,
-          reorder_idx,
-          block_size,
-          groups_per_K,
-          groups_per_threadblock,
-          total_groups);
-    } else {
-      return Status(::onnxruntime::common::ONNXRUNTIME, ::onnxruntime::common::INVALID_ARGUMENT,
-                    "Reorder kernel currently expects uint8_t zero points.");
-    }
+    Dequantize4BitsKernelReOrder<T, ZeroT><<<grid_dim, block_dim, 0, stream>>>(
+        output,
+        quant_data,
+        scales_data,
+        zero_points,
+        reorder_idx,
+        block_size,
+        groups_per_K,
+        groups_per_threadblock,
+        total_groups);
   }
 
   return CUDA_CALL(cudaGetLastError());  // Check for launch errors

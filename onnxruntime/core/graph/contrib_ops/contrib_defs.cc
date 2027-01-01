@@ -994,6 +994,52 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         }));
 
 ONNX_MS_OPERATOR_SET_SCHEMA(
+    ShiftMixTransition, 1,
+    OpSchema()
+        .SetDoc(R"DOC(
+Everything between two projections of a DFlash2 sublayer. Rows form blocks of block_length; shift(x)[t] is x[t-1]
+within a block and 0 in the first row of a block. H is the hidden width, G the number of mix groups.
+
+  y        = round_T(round_T(block_output * F0) + round_T(shift(block_output) * F1))     finish_mix = [F0, F1]
+  r        = residual + y                                                                 (r = residual without y)
+  n        = SimplifiedLayerNormalization(r, norm_weight, epsilon)
+  C        = round_T(round_T(n @ mix_weight) reshaped to [rows, 4, G, 1] + base_mix)      [rows, 4, G, H / G]
+  output   = round_T(round_T(n * C0) + round_T(shift(n) * C1))
+  finish_mix_out = [C2, C3]
+
+r is rounded to T before the normalization, as in SkipSimplifiedLayerNormalization. block_output and finish_mix are
+given together (absent for the first sublayer). mix_weight and base_mix are given together (absent after the last
+sublayer; output is then n).
+)DOC")
+        .Attr("block_length", "Rows per draft block.", AttributeProto::INT, static_cast<int64_t>(8))
+        .Attr("epsilon", "Normalization epsilon.", AttributeProto::FLOAT, 1e-6f)
+        .Input(0, "block_output", "Previous projection output, shape (rows, H).", "T", OpSchema::Optional)
+        .Input(1, "finish_mix", "finish_mix_out of the previous transition, shape (rows, 2, H).", "T",
+               OpSchema::Optional)
+        .Input(2, "residual", "Residual stream, shape (rows, H).", "T")
+        .Input(3, "norm_weight", "Shape (H).", "T")
+        .Input(4, "mix_weight", "Shape (H, 4 * G).", "T", OpSchema::Optional)
+        .Input(5, "base_mix", "Shape (1, 1, 4, G, H / G).", "T", OpSchema::Optional)
+        .Output(0, "output", "Input of the next projection, shape (rows, H).", "T")
+        .Output(1, "residual_out", "Updated residual stream, shape (rows, H).", "T", OpSchema::Optional)
+        .Output(2, "finish_mix_out", "Shape (rows, 2, H). Requires mix_weight.", "T", OpSchema::Optional)
+        .TypeConstraint("T", {"tensor(bfloat16)", "tensor(float16)"}, "Constrain the data type to 16-bit floats.")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          const int outputs = static_cast<int>(ctx.getNumOutputs());
+          for (int i = 0; i < outputs; ++i) propagateElemTypeFromInputToOutput(ctx, 2, i);
+          if (!hasInputShape(ctx, 2)) return;
+          const auto& r = getInputShape(ctx, 2);
+          if (r.dim_size() != 2) fail_shape_inference("residual must have rank 2.");
+          for (int i = 0; i < outputs && i < 2; ++i) propagateShapeFromInputToOutput(ctx, 2, i);
+          if (outputs > 2) {
+            auto* f = getOutputShape(ctx, 2);
+            *f->add_dim() = r.dim(0);
+            f->add_dim()->set_dim_value(2);
+            *f->add_dim() = r.dim(1);
+          }
+        }));
+
+ONNX_MS_OPERATOR_SET_SCHEMA(
     GatherPacked, 1,
     OpSchema()
         .SetDoc("Gather rows from a 2D block-packed embedding table and dequantize on the fly.\n"
@@ -4846,6 +4892,14 @@ Empty packed weights are currently supported by the CPU and WebGPU execution pro
             "2: prepacked in the CUDA SM90 (Hopper) fpA_intB layout, consumed by the native SM90 kernel "
             "(requires a compute capability 9.0 device and block_size in {64, 128}).",
             AttributeProto::INT, static_cast<int64_t>(0))
+      .Attr("activation",
+            "Optional activation fused into the output. Empty (default): none, Y has N columns. \"swiglu\": the N "
+            "weight rows alternate blocks of 4 gate rows and 4 up rows (gate rows 4j..4j+3 are rows 8j..8j+3 and the "
+            "matching up rows are 8j+4..8j+7), and Y = SiLU(gate) * up with N / 2 columns, each product rounded to T1 "
+            "before the activation like a MatMulNBits followed by a default SwiGLU. Requires N to be a multiple of 8 "
+            "and no bias; currently implemented by the CUDA execution provider only (INT4 weights, not prepacked or "
+            "in the SM80 layout).",
+            AttributeProto::STRING, std::string())
       .Input(0, "A", "The input tensor, not quantized.", "T1")
       .Input(1, "B",
              "Packed uint8 tensor of shape (N, k_blocks, blob_size), "
@@ -4875,7 +4929,17 @@ Empty packed weights are currently supported by the CPU and WebGPU execution pro
         // Shape inference
         int64_t in_features = getAttribute(ctx, "K", -1);
         int64_t out_features = getAttribute(ctx, "N", -1);
-        MatmulWithQuantWeightShapeInference(ctx, in_features, out_features, true);
+        const std::string activation = getAttribute(ctx, "activation", std::string());
+        if (!activation.empty()) {
+          if (activation != "swiglu") {
+            fail_shape_inference("unsupported activation: ", activation);
+          }
+          if (out_features % 8 != 0 || ctx.hasInput(5)) {
+            fail_shape_inference("activation=swiglu requires N to be a multiple of 8 and no bias");
+          }
+        }
+        MatmulWithQuantWeightShapeInference(ctx, in_features, activation.empty() ? out_features : out_features / 2,
+                                            true);
 
         // validate bias shape
         if (ctx.hasInput(5)) {

@@ -21,6 +21,7 @@
 #include "allocator.h"
 #include "core/framework/compute_capability.h"
 #include "core/framework/data_transfer_manager.h"
+#include "core/framework/data_types.h"
 #include "core/framework/fallback_cpu_capability.h"
 #include "core/framework/kernel_registry.h"
 #include "core/framework/run_options.h"
@@ -39,6 +40,7 @@
 #include "core/providers/webgpu/tensor/gather.h"
 #include "core/providers/webgpu/tensor/grid_sample.h"
 #include "core/providers/webgpu/tensor/reshape.h"
+#include "core/providers/webgpu/generator/random.h"
 #include "core/providers/webgpu/generator/range.h"
 #include "core/providers/webgpu/tensor/tile.h"
 #include "core/providers/webgpu/tensor/trilu.h"
@@ -430,7 +432,10 @@ static const BuildKernelCreateInfoFn build_kernel_create_info_function_table[] =
     BuildKernelCreateInfo<class ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 18, 18, Pad)>,
     BuildKernelCreateInfo<class ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 19, 20, Pad)>,
     BuildKernelCreateInfo<class ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 21, 22, Pad)>,
-    BuildKernelCreateInfo<class ONNX_OPERATOR_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 23, Pad)>,
+    BuildKernelCreateInfo<class ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 23, 23, Pad)>,
+    BuildKernelCreateInfo<class ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 24, 24, Pad)>,
+    BuildKernelCreateInfo<class ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 25, 29, Pad)>,
+    BuildKernelCreateInfo<class ONNX_OPERATOR_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 30, Pad)>,
 
     BuildKernelCreateInfo<class ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 1, 10, If)>,
     BuildKernelCreateInfo<class ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 11, 12, If)>,
@@ -490,6 +495,16 @@ static const BuildKernelCreateInfoFn build_kernel_create_info_function_table[] =
     KERNEL_CREATE_INFO(14, GRU),
 
     BuildKernelCreateInfo<class ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 16, 19, GridSample)>,
+
+    // generator
+    KERNEL_CREATE_INFO_VERSIONED(1, 21, RandomNormal),
+    KERNEL_CREATE_INFO(22, RandomNormal),
+    KERNEL_CREATE_INFO_VERSIONED(1, 21, RandomNormalLike),
+    KERNEL_CREATE_INFO(22, RandomNormalLike),
+    KERNEL_CREATE_INFO_VERSIONED(1, 21, RandomUniform),
+    KERNEL_CREATE_INFO(22, RandomUniform),
+    KERNEL_CREATE_INFO_VERSIONED(1, 21, RandomUniformLike),
+    KERNEL_CREATE_INFO(22, RandomUniformLike),
 };
 
 std::unique_ptr<KernelRegistry> RegisterKernels(bool enable_graph_capture, bool enable_int64) {
@@ -834,10 +849,35 @@ std::vector<std::unique_ptr<ComputeCapability>> WebGpuExecutionProvider::GetCapa
       }
     }
 
+    // Check for MatMulNBits
+    if (node.OpType() == "MatMulNBits" && node.Domain() == kMSDomain) {
+      // Current implementation does not support a fused activation. Leave the node to a provider that does (CUDA).
+      const auto& activation = node.GetAttributes().find("activation");
+      if (activation != node.GetAttributes().end() && !activation->second.s().empty()) {
+        continue;
+      }
+    }
+
     if (node.OpType() == "QuantizeLinear" && node.Domain() == kOnnxDomain) {
       const auto& precision = node.GetAttributes().find("precision");
       if (precision != node.GetAttributes().end() &&
           !webgpu::IsQuantizeLinearPrecisionSupported(precision->second.i())) {
+        continue;
+      }
+    }
+
+    // The Pad registrations include FP16, but the shared Pad shader requires ShaderF16.
+    // Leave FP16 Pad nodes unassigned for every opset so InsertCastTransformer can insert
+    // CPU FP16->FP32/FP32->FP16 casts and execute Pad on CPU when the device lacks ShaderF16.
+    if (node.OpType() == "Pad" && node.Domain() == kOnnxDomain &&
+        !DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
+      const auto& inputs = node.InputDefs();
+      if (!inputs.empty() && inputs[0] != nullptr && inputs[0]->Type() != nullptr &&
+          DataTypeImpl::TypeFromProto(*inputs[0]->TypeAsProto()) ==
+              DataTypeImpl::GetTensorType<MLFloat16>()) {
+        LOGS(*GetLogger(), INFO)
+            << "Fallback Pad with FP16 input to CPU because the WebGPU device lacks ShaderF16. Node: "
+            << node.Name();
         continue;
       }
     }

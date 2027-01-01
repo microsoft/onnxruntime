@@ -189,7 +189,7 @@ void RunSegmentedPadTests(T value) {
 
 // One opset per WebGPU kernel registration from opset 11.
 TEST(PadOpTest, Pad_Constant_2D_Uint8_WebGpu) {
-  for (int opset : {11, 13, 18, 19, 21, 23}) {
+  for (int opset : {11, 13, 18, 19, 21, 23, 24, 25}) {
     RunWebGpuOnlyPadTest<uint8_t>(opset,
                                   {2, 3},
                                   {1, 2, 3,
@@ -299,7 +299,7 @@ TEST(PadOpTest, Pad_Constant_DimWithZeroInput_Int8_WebGpu) {
 
 // Without constant_value, the padded elements are 0.
 TEST(PadOpTest, Pad_Constant_OmittedValue_Int8_WebGpu) {
-  for (int opset : {11, 21}) {
+  for (int opset : {11, 21, 24, 25}) {
     RunWebGpuOnlyPadTest<int8_t>(opset,
                                  {2, 3},
                                  {-1, -2, -3,
@@ -314,7 +314,7 @@ TEST(PadOpTest, Pad_Constant_OmittedValue_Int8_WebGpu) {
 
 // The axes input (opset 18+) maps the pads to axes 2 and 1, in that order.
 TEST(PadOpTest, Pad_Constant_Axes_Uint8_WebGpu) {
-  for (int opset : {18, 19, 21, 23}) {
+  for (int opset : {18, 19, 21, 23, 24, 25}) {
     RunWebGpuOnlyPadTest<uint8_t>(opset,
                                   {2, 3, 2},
                                   {1, 2,
@@ -385,7 +385,7 @@ TEST(PadOpTest, Pad_Wrap_2D_Int8_WebGpu) {
 
 // bool is allowed from opset 13; one opset per WebGPU kernel registration from there.
 TEST(PadOpTest, Pad_Constant_2D_Bool_WebGpu) {
-  for (int opset : {13, 18, 19, 21, 23}) {
+  for (int opset : {13, 18, 19, 21, 23, 24, 25}) {
     RunWebGpuOnlyPadTest<bool>(opset,
                                {2, 3},
                                {true, false, true,
@@ -395,6 +395,21 @@ TEST(PadOpTest, Pad_Constant_2D_Bool_WebGpu) {
                                {2, 5},
                                {true, true, false, true, true,
                                 true, false, true, false, true});
+  }
+}
+
+// Opsets 24 and 25 share the same WebGPU Pad implementation. Exercise a non-packed float tensor
+// across both registrations in one test instead of adding a separate test per opset.
+TEST(PadOpTest, Pad_Constant_Float_Opset24And25_WebGpu) {
+  for (int opset : {24, 25}) {
+    // A negative lower pad on the only axis crops the first element before constant padding.
+    RunWebGpuOnlyPadTest<float>(opset,
+                                {4},
+                                {1.0f, 2.0f, 3.0f, 4.0f},
+                                {-1, 2},
+                                7.5f,
+                                {5},
+                                {2.0f, 3.0f, 4.0f, 7.5f, 7.5f});
   }
 }
 

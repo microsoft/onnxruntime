@@ -78,7 +78,7 @@ Status CompressImpl(cudaStream_t stream,
                     const void* input_data,
                     void* output_data,
                     const size_t N) {
-  int blocksPerGrid = (int)(ceil(static_cast<float>(N) / GridDim::maxThreadsPerBlock));
+  int blocksPerGrid = static_cast<int>(CeilDiv(N, GridDim::maxThreadsPerBlock));
 
   fast_divmod axis_right_stride_div(axis_right_stride);
   fast_divmod input_axis_included_stride_div(axis_right_stride * input_axis_dim_length);

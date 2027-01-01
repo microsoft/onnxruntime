@@ -22,6 +22,16 @@ class AttentionCPUBase : public AttentionBase {
       : AttentionBase(info, require_same_hidden_size) {
   }
 
+  // The combined present tensor is sized with H_v but also stores K with H. Reject unequal sizes when any K
+  // data would be written; an empty present (B = 0 or L = 0) is still accepted as before.
+  static Status CheckCombinedPresentHeadSizes(int batch_size, int kv_sequence_length,
+                                              int qk_head_size, int v_head_size) {
+    ORT_RETURN_IF(batch_size > 0 && kv_sequence_length > 0 && qk_head_size > 0 && qk_head_size != v_head_size,
+                  "Output 'present' requires Q/K head size (", qk_head_size,
+                  ") to equal V head size (", v_head_size, ")");
+    return Status::OK();
+  }
+
   template <typename T>
   Status ApplyAttention(const T* Q,                // Q data with shape BxNxSxH
                         const T* K,                // K data with shape BxNxLxH
@@ -53,6 +63,10 @@ class AttentionCPUBase : public AttentionBase {
     if (past_sequence_length == 0 && !past_present_share_buffer) {
       if (present_key == nullptr && present_value == nullptr) {
         present = GetPresent(context, past, batch_size, v_head_size, kv_sequence_length, past_sequence_length);
+        if (present != nullptr) {
+          ORT_RETURN_IF_ERROR(
+              CheckCombinedPresentHeadSizes(batch_size, kv_sequence_length, qk_head_size, v_head_size));
+        }
       } else if (past_key != nullptr && past_value != nullptr) {
         past_sequence_length = static_cast<int>(past_key->Shape().GetDims()[2]);
       }

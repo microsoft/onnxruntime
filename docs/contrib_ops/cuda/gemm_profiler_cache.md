@@ -99,7 +99,7 @@ punctuation) that make CSV quoting fragile.
 ```
 # ort_cuda_gemm_tactic_cache	v1
 # table	matmulnbits_fpa_intb
-# tactic_selection_version	5
+# tactic_selection_version	10
 # device_name	NVIDIA A100-SXM4-80GB
 # sm	80
 # multiprocessor_count	108
@@ -108,9 +108,9 @@ punctuation) that make CSV quoting fragile.
 # ort_version	1.23.0
 # ort_git_commit	<git-sha-or-unknown>
 # ort_build_config	Release
-n_16b	k	activation_dtype	weight_type	bits	block_size	has_zero_points	zero_point_dtype	gemv_enabled	has_bias	packing_sm	paired_gemv_mode	wave_aware_gemv	tensor_core_gemv	m_bucket	valid_config	sm_version	tile80	tile90	tile100	tile120	split_k_style	split_k	stages	cluster	mainloop	epilogue	tma	enable_cuda_kernel	cuda_kernel_variant
-12288	4096	half	uint4b_t	4	64	1	uint4b_t	1	0	80	0	0	1	1	1	80	23	0	0	0	1	1	3	0	0	0	0	1	0
-12288	4096	half	uint4b_t	4	64	1	uint4b_t	1	0	80	0	0	1	64	1	80	17	0	0	0	0	-1	4	0	0	0	0	0	0
+n_16b	k	activation_dtype	weight_type	bits	block_size	has_zero_points	zero_point_dtype	gemv_enabled	has_bias	packing_sm	paired_gemv_mode	wave_aware_gemv	tensor_core_gemv	swiglu	short_scales	overlapped_gemv	m_bucket	valid_config	sm_version	tile80	tile90	tile100	tile120	split_k_style	split_k	stages	cluster	mainloop	epilogue	tma	enable_cuda_kernel	cuda_kernel_variant
+12288	4096	half	uint4b_t	4	64	1	uint4b_t	1	0	80	0	0	1	0	0	0	1	1	80	23	0	0	0	1	1	3	0	0	0	0	1	0
+12288	4096	half	uint4b_t	4	64	1	uint4b_t	1	0	80	0	0	1	0	0	0	64	1	80	17	0	0	0	0	-1	4	0	0	0	0	0	0
 ...
 ```
 
@@ -172,6 +172,23 @@ signature = {
 - Rationale: RTX 4090 and RTX 4060 are both `sm_89` but perform differently, so the **device name**,
   not just SM, is the primary discriminator — matching the requirement.
 
+### 5.1 Rejected files
+
+The strict fields are in the file header, so they hold for the whole file and not for single rows. If one
+of them differs, no row is loaded, whatever its weight type, shape, or M bucket. A new
+`tactic_selection_version` therefore also discards the rows whose timing did not change: version 10 only
+changes how INT8 weights are timed for up to 8 rows, but it rejects a version 9 or older file completely,
+including its INT4 rows and its larger M buckets.
+
+The version is not part of the file name, so a new build finds the old file under the same path:
+
+| Cache mode | What happens to the old file | What to do |
+|---|---|---|
+| `load_save` (default), `save` | It is ignored, all buckets are profiled again, and the file is replaced when the session closes. The new file has only the rows that the new build tuned; old rows are not merged into it. | Nothing. The first start takes longer unless the file was tuned again before, with `fpa_intb_tune.py`. |
+| `load` | It is ignored but never replaced, so every session profiles again. | Tune again with `fpa_intb_tune.py`, or run once in `load_save` mode, and ship the new file. |
+
+Builds with different versions should not share a file: each one ignores the other's rows and replaces them.
+
 ## 6. Cache keys (problem keys)
 
 Use op-specific keys rather than a single sparse superset.
@@ -180,7 +197,8 @@ Use op-specific keys rather than a single sparse superset.
 matmulnbits_key = {
   n_16b, k, activation_dtype, weight_type, bits, block_size,
   has_zero_points, zero_point_dtype, gemv_enabled, has_bias, packing_sm,
-  paired_gemv_mode, wave_aware_gemv, tensor_core_gemv
+  paired_gemv_mode, wave_aware_gemv, tensor_core_gemv, swiglu, short_scales,
+  overlapped_gemv
 }
 
 qmoe_key = {
@@ -198,12 +216,25 @@ cache reuse remains conservative.
 MatMulNBits keys separate paired-K modes (disabled, autotuned, forced), wave-aware GEMV
 launches, and whether the SM 9.0 tensor-core INT8 GEMV is allowed
 (`ep.cuda.disable_fpa_intb_gemv_tc`), so sessions with different settings never share profiled
-selections. `cuda_kernel_variant` preserves the selected GEMV implementation (0 = default,
+selections. They also separate nodes with `activation = "swiglu"`, whose tactics are timed with the
+fused epilogue (GEMV) or the staged activation (CUTLASS) that they run; the paired-K modes do not
+apply to those nodes. `cuda_kernel_variant` preserves the selected GEMV implementation (0 = default,
 1 = paired-K, 2–7 = the six symmetric INT4 M=1 decode geometries). Selection version 4
 rejects older selections made before the streaming-L2 decode profiler and its new candidates;
-version 5 rejects selections made before the `tensor_core_gemv` key column existed.
+version 5 rejects selections made before the `tensor_core_gemv` key column existed, version 6 those
+made before the `swiglu` column, version 7 those made before the `short_scales` column, which
+separates nodes whose INT4 scales allow the tensor-core GEMV's one-FMA dequantization, version 9 those
+made before the `overlapped_gemv` column (rows without these columns are ignored), and version 10 when
+INT8 weights for up to 8 rows were first timed from DRAM instead of the L2 cache. A new key column always
+needs a new version: older readers ignore columns that they do not know, and would merge entries that
+differ only in the new one. Each of these changes rejects the whole older file (section 5.1).
 Loaded decode variants must still pass the current layout, dtype, quantization, M-bucket, and
 grid-limit checks before they are validated on the device.
+
+`overlapped_gemv` tells whether the GEMV launches overlapped each other when they were timed (programmatic
+dependent launch). Nodes on SM 9.0 and newer launch the GEMV that way, unless the driver does not support
+it or `ORT_MATMUL_NBITS_PDL` or `ORT_DENSE_PDL` is `0`, and the fastest tactic is not the same with and
+without the overlap.
 
 ## 7. Implemented architecture
 

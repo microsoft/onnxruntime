@@ -80,6 +80,7 @@ Status RotaryEmbedding<T>::ComputeInternal(OpKernelContext* context) const {
       parameters.head_size,
       parameters.rotary_embedding_dim,
       parameters.max_sequence_length,
+      parameters.cache_stride,
       parameters.position_ids_format,
       interleaved,
       device_prop.maxThreadsPerBlock,

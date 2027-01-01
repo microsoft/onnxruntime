@@ -360,7 +360,8 @@ __global__ void masked_multihead_attention_kernel(DecoderMaskedMultiHeadAttentio
 
   if (!params.kv_data_in_flight) {
     for (int ti = ko; ti < ti_end; ti += K_PER_ITER) {
-      bool is_masked = (params.mask != nullptr) && (params.mask[bi_total_seq_length + ti] == 0);
+      bool is_masked = (params.mask != nullptr) && (ti < tlength) &&
+                       (params.mask[bi_total_seq_length + ti] == 0);
 
       // The keys loaded from the key cache.
       K_vec_k k_vec[K_VECS_PER_THREAD];

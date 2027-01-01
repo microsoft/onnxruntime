@@ -20,25 +20,17 @@ if (${CMAKE_SYSTEM_NAME} STREQUAL "iOS")
   set(OUTPUT_STYLE xcode)
 endif()
 
+# The base set of public C/C++ API headers. They're listed in a file that tools outside the build also read.
+block(PROPAGATE ONNXRUNTIME_BASE_PUBLIC_HEADERS)
+  set(list_file "${CMAKE_CURRENT_LIST_DIR}/onnxruntime_base_api_headers.txt")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${list_file}")
+  file(STRINGS "${list_file}" ONNXRUNTIME_BASE_PUBLIC_HEADERS REGEX "^[^#]")
+  list(TRANSFORM ONNXRUNTIME_BASE_PUBLIC_HEADERS PREPEND "${REPO_ROOT}/")
+endblock()
+
 # Gets the public C/C++ API header files
 function(get_c_cxx_api_headers HEADERS_VAR)
-  set(_headers
-    "${REPO_ROOT}/include/onnxruntime/core/session/onnxruntime_c_api.h"
-    "${REPO_ROOT}/include/onnxruntime/core/session/onnxruntime_cxx_api.h"
-    "${REPO_ROOT}/include/onnxruntime/core/session/onnxruntime_cxx_inline.h"
-    "${REPO_ROOT}/include/onnxruntime/core/session/onnxruntime_env_config_keys.h"
-    "${REPO_ROOT}/include/onnxruntime/core/session/onnxruntime_ep_c_api.h"
-    "${REPO_ROOT}/include/onnxruntime/core/session/onnxruntime_ep_device_ep_metadata_keys.h"
-    "${REPO_ROOT}/include/onnxruntime/core/session/onnxruntime_error_code.h"
-    "${REPO_ROOT}/include/onnxruntime/core/session/onnxruntime_experimental_c_api.h"
-    "${REPO_ROOT}/include/onnxruntime/core/session/onnxruntime_experimental_c_api.inc"
-    "${REPO_ROOT}/include/onnxruntime/core/session/onnxruntime_experimental_cxx_api.h"
-    "${REPO_ROOT}/include/onnxruntime/core/session/onnxruntime_float16.h"
-    "${REPO_ROOT}/include/onnxruntime/core/session/onnxruntime_lite_custom_op.h"
-    "${REPO_ROOT}/include/onnxruntime/core/session/onnxruntime_run_options_config_keys.h"
-    "${REPO_ROOT}/include/onnxruntime/core/session/onnxruntime_session_options_config_keys.h"
-    "${REPO_ROOT}/include/onnxruntime/core/session/onnxruntime_type_conversion.h"
-  )
+  set(_headers ${ONNXRUNTIME_BASE_PUBLIC_HEADERS})
 
   if (onnxruntime_ENABLE_TRAINING_APIS)
     list(APPEND _headers "${REPO_ROOT}/orttraining/orttraining/training_api/include/onnxruntime_training_c_api.h")

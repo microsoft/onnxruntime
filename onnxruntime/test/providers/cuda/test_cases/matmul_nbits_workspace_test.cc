@@ -15,7 +15,8 @@
 //      guard against the Level-1 / constructor drift described in the issue.
 //   2. GetMatMulNBitsLastComputeWorkspaceBytes(): a small provider-world probe used by the companion
 //      end-to-end test (matmul_nbits_e2e_workspace_test.cc) to read the runtime workspace request off
-//      a constructed MatMulNBits<MLFloat16> kernel.
+//      a constructed MatMulNBits<MLFloat16> kernel. GetTacticProfilerScratchBytes() is another one, for the
+//      scratch of the tactic profiler.
 //
 // This is a plain .cc (host-compiled), NOT a .cu: it contains no device code, and including
 // matmul_nbits.h drags in gtest's re2-backed regex support, which the CUDA front-end (nvcc) cannot
@@ -51,6 +52,7 @@ using onnxruntime::contrib::cuda::ComputeMatMulNBitsLegacyWorkspacePlan;
 using onnxruntime::contrib::cuda::CheckFpAIntBEligibility;
 using onnxruntime::contrib::cuda::ComputeMatMulNBitsFpAIntBChunkMinRows;
 using onnxruntime::contrib::cuda::ComputeMatMulNBitsPrepackMemoryEstimate;
+using onnxruntime::contrib::cuda::ComputeMatMulNBitsW8A8MinM;
 using onnxruntime::contrib::cuda::EffectiveFpAIntBWorkspaceSm;
 using onnxruntime::contrib::cuda::FpAIntBProfileSafeMCap;
 using onnxruntime::contrib::cuda::kMatMulNBitsWeightNotPrepacked;
@@ -59,6 +61,8 @@ using onnxruntime::contrib::cuda::kMatMulNBitsWeightPrepackedSm90;
 using onnxruntime::contrib::cuda::MatMulNBits;
 using onnxruntime::contrib::cuda::MatMulNBitsFpAIntBMaxRowsPerLaunch;
 using onnxruntime::contrib::cuda::MatMulNBitsFpAIntBRowsPerLaunch;
+using onnxruntime::contrib::cuda::SelectW8A8Kernel;
+using onnxruntime::contrib::cuda::W8A8Kernel;
 using onnxruntime::llm::kernels::cutlass_kernels::ComputeFpAIntBGemmWorkspaceSize;
 using onnxruntime::llm::kernels::weight_only::ComputeWeightOnlyGemmProfilerScratchSize;
 using onnxruntime::llm::kernels::weight_only::GetProfileTimedRuns;
@@ -377,6 +381,13 @@ TEST(MatMulNBitsWorkspace, TacticProfilerScratchIncludesAllAlignedBuffers) {
   ASSERT_TRUE(scratch.has_value());
   EXPECT_EQ(*scratch, size_t{170496});
 
+  // A staged SwiGLU also writes activated rows of half C's width.
+  EXPECT_EQ(ComputeWeightOnlyGemmProfilerScratchSize(
+                /*max_m=*/2, /*packed_n=*/64, /*k=*/1024, /*quant_bits=*/4,
+                /*group_size=*/32, /*runner_workspace_bytes=*/1000,
+                /*streaming_l2_bytes=*/0, /*swiglu=*/true),
+            *scratch + 512);
+
   EXPECT_FALSE(ComputeWeightOnlyGemmProfilerScratchSize(
                    /*max_m=*/2, /*packed_n=*/64, /*k=*/1024, /*quant_bits=*/3,
                    /*group_size=*/32, /*runner_workspace_bytes=*/1000)
@@ -453,6 +464,49 @@ TEST(MatMulNBitsWorkspace, TacticSelectionPenalizesCutlassOnlyForSmallMAndL2Resi
   // Unknown L2 size and large M keep the measured time.
   EXPECT_FLOAT_EQ(GetWeightOnlyGemmSelectionTime(1, 1024, 0, false, 1.0f), 1.0f);
   EXPECT_FLOAT_EQ(GetWeightOnlyGemmSelectionTime(16, 1024, kL2, false, 1.0f), 1.0f);
+}
+
+TEST(MatMulNBitsWorkspace, TacticProfilerStreamsInt8DecodeWeightsNearL2FromDram) {
+  using llm::kernels::weight_only::ComputeWeightOnlyGemmProfilerBufferSizes;
+  using llm::kernels::weight_only::GetProfilerStreamingL2Bytes;
+  using llm::kernels::weight_only::WeightStreamingTraits;
+  constexpr size_t kL2 = 24 << 20;
+  const WeightStreamingTraits int8{KernelType::BF16Int8Groupwise, /*group_size=*/32, /*sm80_layout=*/true,
+                                   /*has_zero_points=*/false, /*has_bias=*/false, /*device_sm=*/89,
+                                   /*tensor_core_gemv=*/true, kL2};
+  // K = 2048, N = 12352 INT8: 24.1 MiB of weights, just above L2, must still rotate through more than 2x L2.
+  for (const int m : {1, 2, 8}) {
+    const auto sizes = ComputeWeightOnlyGemmProfilerBufferSizes(
+        m, 12352 / 2, 2048, 8, 32, 0, GetProfilerStreamingL2Bytes(int8, m));
+    ASSERT_TRUE(sizes.has_value());
+    EXPECT_GT((*sizes)[1] + (*sizes)[2], 2 * kL2) << "m=" << m;
+  }
+  EXPECT_EQ(GetProfilerStreamingL2Bytes(int8, 16), 0u);  // prefill rows
+
+  // Without the tensor-core GEMV, and in the other quantization layouts, the profiler replays one matrix.
+  const auto streams_with = [&int8](auto change) {
+    WeightStreamingTraits traits = int8;
+    change(traits);
+    return GetProfilerStreamingL2Bytes(traits, 8) != 0;
+  };
+  EXPECT_TRUE(streams_with([](auto& t) { t.device_sm = 120; }));
+  EXPECT_FALSE(streams_with([](auto& t) { t.device_sm = 86; }));
+  EXPECT_FALSE(streams_with([](auto& t) { t.kernel_type = KernelType::FP16Int8Groupwise; }));
+  EXPECT_FALSE(streams_with([](auto& t) { t.tensor_core_gemv = false; }));
+  EXPECT_FALSE(streams_with([](auto& t) { t.group_size = 64; }));
+  EXPECT_FALSE(streams_with([](auto& t) { t.sm80_layout = false; }));
+  EXPECT_FALSE(streams_with([](auto& t) { t.has_zero_points = true; }));
+  EXPECT_FALSE(streams_with([](auto& t) { t.has_bias = true; }));
+
+  // INT4 keeps its single-row rule, on every device.
+  for (const KernelType type : {KernelType::FP16Int4Groupwise, KernelType::BF16Int4Groupwise}) {
+    WeightStreamingTraits int4 = int8;
+    int4.kernel_type = type;
+    int4.device_sm = 80;
+    int4.tensor_core_gemv = false;
+    EXPECT_EQ(GetProfilerStreamingL2Bytes(int4, 1), kL2);
+    EXPECT_EQ(GetProfilerStreamingL2Bytes(int4, 8), 0u);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -564,6 +618,51 @@ TEST(MatMulNBitsWorkspace, EligibilitySm90PrepackedConstraints) {
 }
 #endif
 
+// The kernel and both workspace estimates share ComputeMatMulNBitsW8A8MinM. The W8A8 route writes all N columns, so 4-bit
+// nodes with activation="swiglu", whose output has N / 2, must not take it.
+TEST(MatMulNBitsWorkspace, W8A8RouteSkipsFusedSwiGlu) {
+  const auto min_m = [](int64_t nbits, bool swiglu) {
+    return ComputeMatMulNBitsW8A8MinM(/*min_m_env*/ -1, /*device_sm*/ 120, /*packing_sm*/ 80, /*n*/ 256, /*k*/ 1024, nbits,
+                                      /*accuracy_level*/ 0, /*w8a8_prefill*/ "2", /*fused*/ true,
+                                      /*has_zero_points*/ false, /*has_bias*/ false, swiglu);
+  };
+  EXPECT_EQ(min_m(4, /*swiglu*/ false), 512);
+  EXPECT_EQ(min_m(4, /*swiglu*/ true), 0);
+}
+
+// The route starts at 512 rows on SM 12.0 and SM 8.9 and is off on the others. ORT_FPA_INTB_W8A8_MIN_M replaces both.
+TEST(MatMulNBitsWorkspace, W8A8MinimumRowsByDevice) {
+  const auto min_m = [](int min_m_env, int device_sm) {
+    return ComputeMatMulNBitsW8A8MinM(min_m_env, device_sm, /*packing_sm*/ 80, /*n*/ 256, /*k*/ 1024, /*nbits*/ 8,
+                                      /*accuracy_level*/ 4, /*w8a8_prefill*/ "", /*fused*/ false,
+                                      /*has_zero_points*/ false, /*has_bias*/ false, /*swiglu*/ false);
+  };
+  for (const int device_sm : {80, 86, 89, 90, 100, 120, 121}) {
+    SCOPED_TRACE(device_sm);
+    EXPECT_EQ(min_m(/*min_m_env*/ -1, device_sm), device_sm == 120 || device_sm == 89 ? 512 : 0);
+    EXPECT_EQ(min_m(/*min_m_env*/ 100, device_sm), 100);
+    EXPECT_EQ(min_m(/*min_m_env*/ 0, device_sm), 0);
+  }
+}
+
+// Tensors that are not aligned enough for the fused kernel take the cuBLAS route, which is for 8-bit weights only.
+TEST(MatMulNBitsWorkspace, W8A8KernelFollowsTensorAlignment) {
+  const auto select = [](bool fused, int64_t nbits, uintptr_t a_offset, uintptr_t y_offset) {
+    constexpr uintptr_t kAligned = 4096;
+    return SelectW8A8Kernel(fused, nbits, reinterpret_cast<const void*>(kAligned + a_offset),
+                            reinterpret_cast<const void*>(kAligned + y_offset));
+  };
+  EXPECT_EQ(select(true, 8, 32, 64), W8A8Kernel::kFused);
+  EXPECT_EQ(select(true, 4, 32, 64), W8A8Kernel::kFused);
+  EXPECT_EQ(select(true, 8, 16, 0), W8A8Kernel::kCublas);
+  EXPECT_EQ(select(true, 8, 0, 8), W8A8Kernel::kCublas);
+  EXPECT_EQ(select(false, 8, 0, 0), W8A8Kernel::kCublas);
+  EXPECT_EQ(select(true, 8, 8, 0), W8A8Kernel::kNone);
+  EXPECT_EQ(select(true, 8, 0, 2), W8A8Kernel::kNone);
+  EXPECT_EQ(select(true, 4, 16, 0), W8A8Kernel::kNone);
+  EXPECT_EQ(select(false, 4, 0, 0), W8A8Kernel::kNone);
+}
+
 // ---------------------------------------------------------------------------
 // Provider-world probe (Major 1). The end-to-end test that proves Level 1 == Level 2 == runtime
 // lives in matmul_nbits_e2e_workspace_test.cc, which runs a real InferenceSession and therefore
@@ -578,6 +677,34 @@ TEST(MatMulNBitsWorkspace, EligibilitySm90PrepackedConstraints) {
 size_t GetMatMulNBitsLastComputeWorkspaceBytes(const OpKernel* kernel) {
   const auto* mm_kernel = static_cast<const MatMulNBits<MLFloat16>*>(kernel);
   return mm_kernel->LastComputeWorkspaceBytes();
+}
+
+size_t GetTacticProfilerScratchBytes(const TacticProfilerProblem& problem, int m) {
+  class TestProfiler : public WeightOnlyGroupwiseQuantGemmPluginProfiler {
+   public:
+    explicit TestProfiler(const TacticProfilerProblem& p) {
+      using onnxruntime::llm::kernels::cutlass_kernels::CutlassFpAIntBGemmRunner;
+      // The workspace of the runner does not depend on its types.
+      mRunner = std::make_shared<CutlassFpAIntBGemmRunner<half, uint8_t,
+                                                          cutlass::WeightOnlyQuantOp::FINEGRAINED_SCALE_ONLY>>();
+      mRunner->setArch(80);
+      setCudaKernelType(p.bits == 8 ? (p.bf16 ? KernelType::BF16Int8Groupwise : KernelType::FP16Int8Groupwise)
+                                    : (p.bf16 ? KernelType::BF16Int4Groupwise : KernelType::FP16Int4Groupwise),
+                        80);
+      setTensorCoreGemv(p.tensor_core_gemv);
+      setL2CacheBytes(p.l2_cache_bytes);
+      setDeviceInfo(p.device_sm, /*smCount=*/108);
+      setQuant(p.bits, /*has_bias=*/false, /*has_zeros=*/false);
+      setGroupSize(32);
+      setDecodeInterleave(4);
+    }
+    using WeightOnlyGroupwiseQuantGemmPluginProfiler::computeTmpSize;
+  };
+  return TestProfiler(problem).computeTmpSize(m, problem.n / (16 / problem.bits), problem.k);
+}
+
+bool HasFusedW8A8Kernel(int device_id, int device_sm) {
+  return contrib::cuda::HasFusedW8A8Kernel(device_id, device_sm);
 }
 
 #endif  // USE_FPA_INTB_GEMM

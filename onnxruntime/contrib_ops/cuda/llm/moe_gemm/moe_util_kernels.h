@@ -60,6 +60,22 @@ void expandInputRowsKernelLauncher(const InputActivationsType* unpermuted_input,
                                    int64_t* expert_first_token_offset, TmaWarpSpecializedGroupedGemmInput::ElementSF* fc1_act_sf_flat,
                                    const TmaWarpSpecializedGroupedGemmInput::ElementSF* input_sf, const void* prequant_scales, cudaStream_t stream);
 
+#ifdef ENABLE_FP4
+// The NVFP4 expansion of gated prompts without a global activation scale, in two steps: quantizeRowsNvfp4 quantizes every
+// token once into `scratch` (packed rows followed by their scaling factors, which it returns), and expandPackedNvfp4Rows
+// copies the packed rows to their experts. The result is bitwise that of expandInputRowsKernelLauncher.
+template <class InputActivationsType>
+const TmaWarpSpecializedGroupedGemmInput::ElementSF* quantizeRowsNvfp4(const InputActivationsType* input, void* scratch,
+                                                                       int64_t num_rows, int64_t hidden_size,
+                                                                       cudaStream_t stream);
+
+void expandPackedNvfp4Rows(const void* input, const TmaWarpSpecializedGroupedGemmInput::ElementSF* input_sf,
+                           void* output, TmaWarpSpecializedGroupedGemmInput::ElementSF* output_sf,
+                           const int* permuted_row_to_unpermuted_row, const int* permuted_row_experts,
+                           const int64_t* expert_first_token_offset, int64_t num_rows, int64_t hidden_size,
+                           int num_experts, cudaStream_t stream);
+#endif
+
 // early_routing_loads: launch with the PDL attribute and read the routing metadata (written by kernels that completed
 // before the producer of `expanded_permuted_rows` started) before waiting for that producer, which only the expanded
 // rows depend on. Only valid for the staged-routing kernel (experts_per_token <= 256).

@@ -33,7 +33,7 @@ Status TriluImpl(
     int N,
     const fast_divmod& batch_divmod_indices,
     const fast_divmod& row_col_divmod_indices) {
-  int blocksPerGrid = (int)(ceil(static_cast<float>(N) / GridDim::maxThreadsPerBlock));
+  int blocksPerGrid = static_cast<int>(CeilDiv(N, GridDim::maxThreadsPerBlock));
   switch (element_size) {
     case sizeof(int8_t):
       if (upper) {

@@ -39,25 +39,22 @@ Unified Unfused      → RunUnfusedAttention()
 | Stage | Decision symbol | Hard caps | Dispatch gate |
 |---|---|---|---|
 | Flash | `flash::is_supported<T>` (`flash_api.cc:414`) | fp16/bf16 only, SM≥8.0, `head_size%8==0`, **`head_size<=256`** | `attention.cc:1385` `flash_eligible` (fp32 excluded at :1387) |
-| MEA | `has_memory_efficient_attention` (`memory_efficient_attention.h:68`) | `(head_size&7)==0` **and `head_size<=kEfficientAttentionMaxHeadSize` (1024)**; **NO shared-memory feasibility check** (see #28388 + the head_size=512 caveat below) | `attention.cc:1415` `mea_eligible`; bias-stride `%4` at :1436 |
+| MEA | `has_memory_efficient_attention` (`memory_efficient_attention.h:68`) | `(head_size&7)==0` **and `head_size<=kEfficientAttentionMaxHeadSize` (1024)**; no shared-memory check, none is needed (see below) | `attention.cc:1415` `mea_eligible`; bias-stride `%4` at :1436 |
 | Unfused | (none — catch-all) | all dtypes/shapes | `attention.cc:1485` `RunUnfusedAttention` |
 
-**`head_size=512` IS routed to MEA, but its MEA kernel is NOT portably launchable — so it
-is not a robust test probe.**
-By the predicate, 512 > 256 fails Flash and 512 ≤ 1024 with `512 & 7 == 0` passes the MEA
-predicate, **so dispatch selects MEA** — but the MEA eligibility check
-(`memory_efficient_attention.h:68-73`) gates only on SM +
-`head&7==0` + `head<=1024`, with **no shared-memory check**. For `head_size=512` FP16 the
-CUTLASS MEA `SharedStorage` exceeds the dynamic-smem opt-in cap on capacity-limited arches
-(sm86 ~99KB, sm80 ~163KB, sm90 ~227KB — **non-monotonic**, no clean SM-version guard).
-`fmha_launch_template.h` calls `cudaFuncSetAttribute(..., cudaFuncAttributeMaxDynamicSharedMemorySize, ...)`
-but **ignores its return value and launches anyway**, so on sm86 the kernel dies at launch
-with `CUDA failure 1: invalid argument` — there is **no fallback to unfused** (live bug
-#28388; its fix PR #28383 was never merged). So `head_size=512`'s MEA kernel launches only
-on large-smem arches like sm90/H100.
+**`head_size=512` is routed to MEA, and its kernel launches on every supported GPU.**
+By the predicate, 512 > 256 fails Flash and 512 ≤ 1024 with `512 & 7 == 0` passes MEA. The CUTLASS
+kernels come in three buckets, chosen by `max(qk_head_size, v_head_size)`: 64, 128 and 1024. The
+shared memory of a bucket does not grow with the head size: the largest SM 8.0+ kernels need
+51,200 bytes (fp16/bf16) and 76,288 bytes (fp32), less than the smallest opt-in limit (99 KiB on
+sm86, sm89 and sm120). `LaunchCutlassFmha` has a `static_assert` for this. Both sizes exceed the
+48 KiB default limit, so each kernel variant (default, right padding) needs its own
+`cudaFuncSetAttribute(..., cudaFuncAttributeMaxDynamicSharedMemorySize, ...)` before its first
+launch. A variant launched without it fails with `CUDA failure 1: invalid argument` on every arch;
+that was #28388 (fixed by #29140), not a lack of device capacity.
 
-**To force the MEA path portably in a test, use `ORT_DISABLE_FLASH_ATTENTION=1` with a small
-`head_size` (e.g. 64) whose SharedStorage fits every target arch — NOT `head_size=512`.**
+**To force the MEA path in a test, set `ORT_DISABLE_FLASH_ATTENTION=1`**; every head size that the
+predicate accepts works on every arch.
 Also guard with `SKIP_IF_MEA_NOT_COMPILED` (see §7) so a MEA-OFF build SKIPs rather than
 false-greens via the (correct) unfused fallback.
 
@@ -72,8 +69,7 @@ false-greens via the (correct) unfused fallback.
 > QUICK_BUILD nearly every shape routes to **MEA**, not FlashAttention-2. If a
 > `head_size!=128` test "fails only on some SM", suspect **MEA** (CUTLASS,
 > arch-independent), NOT a Flash/FA2 hardware bug. `head_size=512` **is routed to MEA** in all
-> MEA-enabled builds (Flash caps at 256), but its MEA kernel **fails to launch** on
-> small-smem GPUs — see the `head_size=512` caveat above (#28388).
+> MEA-enabled builds (Flash caps at 256).
 
 **MEA eligibility**: SM50+/53+/80+ by dtype, `head_size <= 1024` and divisible by 8 (enforced by `has_memory_efficient_attention`), no `output_qk`. GQA additionally requires `head_size == v_head_size` (for `LaunchUngroup`); decode also requires it (for `LaunchConcatNewToPastKV`). Bias stride must satisfy `total_sequence_length % 4 == 0`. GQA with FP32 is excluded (LaunchUngroup only has fp16/bf16 instantiations). Supports `softcap + attn_mask` — CUTLASS applies softcap before bias in kernel tiles, matching ONNX spec ordering (onnx/onnx#7867, supersedes the now-closed onnx/onnx#7865 issue).
 
@@ -408,7 +404,6 @@ query rows over-attend one extra key.
   same way even though opset-24 Attention currently pins `window=-1` (a future
   sliding-window / KV-trim caller could combine `window_size>0` with a negative offset).
 - Tests that exercise this need a **negative** offset: `num_keys < num_queries`. Force the
-  MEA path **portably** with `ORT_DISABLE_FLASH_ATTENTION=1` + a small `head_size` (e.g. 64)
-  — **not** `head_size=512`, whose MEA launch is arch-fragile on small-smem GPUs (#28388,
-  see §1). The regression tests live in `test/providers/cpu/llm/attention_op_test.cc`
+  MEA path with `ORT_DISABLE_FLASH_ATTENTION=1` (see §1). The regression tests live in
+  `test/providers/cpu/llm/attention_op_test.cc`
   (`Attention_Causal_NonPadKVSeqLen_MEA_*`), guarded by `SKIP_IF_MEA_NOT_COMPILED`.

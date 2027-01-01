@@ -14,12 +14,14 @@ describe('Standalone Process Tests', () => {
   };
 
   // Helper function to run test script in a separate process
-  const runTest = async (args: string[] = []): Promise<ProcessResult> =>
+  const runTest = async (
+    args: string[] = [],
+    testFile = path.join(__dirname, 'main.js'),
+    env = process.env,
+    timeout?: number,
+  ): Promise<ProcessResult> =>
     new Promise((resolve, reject) => {
-      // Use the compiled main.js file from the lib directory
-      const testFile = path.join(__dirname, './main.js');
-
-      const child = spawn('node', [testFile, ...args], { stdio: 'pipe' });
+      const child = spawn(process.execPath, [testFile, ...args], { stdio: 'pipe', env, timeout });
 
       let stdout = '';
       let stderr = '';
@@ -52,6 +54,81 @@ describe('Standalone Process Tests', () => {
     assert.ok(!stderr.includes('mutex lock failed'));
     assert.ok(!stderr.includes('std::__1::system_error'));
   };
+
+  const runMocha = async (options: { earlyExit?: boolean; reporter?: string; args?: string[] } = {}) => {
+    // The fixture needs predictable test selection and spec output regardless of the parent run.
+    const mochaArgs = [
+      path.join(__dirname, 'mocha-failures.js'),
+      '--no-config',
+      '--no-package',
+      '--require',
+      path.join(__dirname, '../mocha-guard.js'),
+      '--reporter',
+      options.reporter ?? 'spec',
+      '--no-color',
+      ...(options.args ?? []),
+    ];
+    // Bound the child lifetime in case a watch-mode regression leaves it waiting for file changes.
+    return runTest(
+      mochaArgs,
+      require.resolve('mocha/bin/mocha.js'),
+      {
+        ...process.env,
+        MOCHA_OPTIONS: undefined,
+        ORT_TEST_EARLY_EXIT: options.earlyExit ? '1' : undefined,
+      },
+      30000,
+    );
+  };
+
+  it('reports async 64-bit mismatches and finishes the remaining tests', async () => {
+    const { code, stdout, stderr } = await runMocha();
+    const output = stdout + stderr;
+    assert.strictEqual(code, 2, output);
+    assert.match(stdout, /-9007199254740993n/, output);
+    assert.match(stdout, /-9007199254740992n/, output);
+    assert.match(stdout, /18446744073709551615n/, output);
+    assert.match(stdout, /18446744073709551614n/, output);
+    assert.match(stdout, /continues after both failures/, output);
+    assert.match(stdout, /1 passing/, output);
+    assert.match(stdout, /2 failing/, output);
+  });
+
+  const modes = {
+    serial: [],
+    '--parallel --jobs 1': ['--parallel', '--jobs', '1'],
+    '--watch': ['--watch', '--watch-files', path.join(__dirname, 'mocha-failures.js')],
+  };
+  for (const [mode, args] of Object.entries(modes)) {
+    it(`fails if Mocha exits before finishing the suite (${mode})`, async () => {
+      const { code, stdout, stderr } = await runMocha({ earlyExit: true, args });
+      assert.strictEqual(code, 1, stdout + stderr);
+      assert.match(stderr, /Mocha exited before the Node.js test suite finished/);
+    });
+
+    // A watch run stays alive after the reporter finishes.
+    if (mode !== '--watch') {
+      it(`fails if the reporter throws after printing the summary (${mode})`, async () => {
+        const { code, stdout, stderr } = await runMocha({
+          reporter: path.join(__dirname, 'throwing-reporter.js'),
+          args,
+        });
+        assert.match(stdout, /2 failing/);
+        assert.strictEqual(code, 1, stdout + stderr);
+        assert.match(stderr, /Mocha exited before the Node.js test suite finished/);
+      });
+    }
+  }
+
+  for (const failZero of [false, true]) {
+    it(`preserves Mocha's empty selection behavior ${failZero ? 'with' : 'without'} --fail-zero`, async () => {
+      const args = failZero ? ['--grep', '^$', '--fail-zero'] : ['--grep', '^$'];
+      const { code, stdout, stderr } = await runMocha({ args });
+      assert.strictEqual(code, failZero ? 1 : 0, stdout + stderr);
+      assert.match(stdout, /0 passing/);
+      assert.doesNotMatch(stderr, /Mocha exited before the Node.js test suite finished/);
+    });
+  }
 
   it('should handle normal process exit', async () => {
     const result = await runTest([]);

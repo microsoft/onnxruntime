@@ -242,6 +242,12 @@ struct ProgramInput {
                                  uint32_t offset_in_elements,
                                  int component = 1);
 
+  // Opt out when the shader requires a dedicated binding or a specific storage layout.
+  static ProgramInput NoPack(ProgramInput input) {
+    input.allow_packing = false;
+    return input;
+  }
+
   const Tensor* tensor;
   ProgramTensorMetadataDependency dependency;
   ProgramVariableDataType var_type;
@@ -249,6 +255,7 @@ struct ProgramInput {
   TensorShape override_shape;
   bool is_buffer_view{false};
   uint32_t buffer_offset_in_elements{0};
+  bool allow_packing{true};
 };
 
 struct ProgramOutput {
@@ -382,6 +389,9 @@ class ProgramBase {
 
   virtual Status GenerateShaderCode(ShaderHelper& shader) const = 0;
 
+  // Only opt in if every input can use segmented views. Matrix loads require a single segment.
+  virtual bool SupportsSegmentedInputPacking() const { return false; }
+
   //
   // Properties Getters
   //
@@ -440,12 +450,11 @@ class ProgramBase {
   std::vector<ProgramOverridableConstantValue> overridable_constants_;
 
   friend class details::ProgramWrapper;
+  friend class ComputeContextBase;
 };
 
 namespace details {
-// class ProgramWrapper is for accessing private constructor of ProgramBase.
-// only ProgramWrapper can access the constructor of ProgramBase because ProgramWrapper is the only friend class of
-// ProgramBase. This design is used to prevent direct instantiation or inheritance from ProgramBase.
+// ProgramWrapper provides derived programs access to the private ProgramBase constructor.
 class ProgramWrapper : public ProgramBase {
  protected:
   template <typename... Args>

@@ -1,4 +1,5 @@
 /.vscode/
+/.mocharc.json
 /build/
 /script/
 !/script/install.js

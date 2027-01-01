@@ -283,7 +283,7 @@ void GridSampleImpl(
   using Ch = Channels<IsNHWC>;
 
   int blocksPerGrid = static_cast<int>(
-      ceil(static_cast<T>(dims[Ch::N] * dims[Ch::C] * H_out * W_out) / GridDim::maxThreadsPerBlock));
+      CeilDiv(dims[Ch::N] * dims[Ch::C] * H_out * W_out, GridDim::maxThreadsPerBlock));
   _GridSampleKernel<T, IsNHWC><<<blocksPerGrid, GridDim::maxThreadsPerBlock, 0, stream>>>(
       input_data, grid_data, mode, padding_mode, align_corners,
       dims[Ch::N], dims[Ch::C], dims[Ch::H], dims[Ch::W],
@@ -552,7 +552,7 @@ void GridSampleImpl3D(
   }
 
   int blocksPerGrid = static_cast<int>(
-      ceil(static_cast<T>(N * C * D_out * H_out * W_out) / GridDim::maxThreadsPerBlock));
+      CeilDiv(N * C * D_out * H_out * W_out, GridDim::maxThreadsPerBlock));
   _GridSampleKernel3D<T, IsNHWC><<<blocksPerGrid, GridDim::maxThreadsPerBlock, 0, stream>>>(
       input_data, grid_data, mode, padding_mode, align_corners,
       N, C, D_in, H_in, W_in,

@@ -61,7 +61,8 @@ static const char* const kOrtModelMetadata_WeightlessMode = "weightless_mode";
 // \since Version 1.32.
 static const char* const kOrtModelMetadata_ExternalDependencies = "external_dependencies";
 
-// Key for the execution provider library path (for dynamically loaded EPs)
+// Key for the execution provider library path (for dynamically loaded EPs).
+// The value is a UTF-8 string.
 static const char* const kOrtEpDevice_EpMetadataKey_LibraryPath = "library_path";
 
 // Optional metadata key for the execution provider's preferred layout of the Value KV-cache tensors

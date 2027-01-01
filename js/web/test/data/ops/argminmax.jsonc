@@ -1,0 +1,35 @@
+[
+  {
+    "name": "ArgMax - rank 1, scalar output",
+    "operator": "ArgMax",
+    "opset": { "domain": "", "version": 13 },
+    "attributes": [
+      { "name": "axis", "data": 0, "type": "int" },
+      { "name": "keepdims", "data": 0, "type": "int" }
+    ],
+    "cases": [
+      {
+        "name": "T[3]",
+        "inputs": [{ "data": [0, 3, -2], "dims": [3], "type": "float32" }],
+        "outputs": [{ "data": [1], "dims": [], "type": "int64" }]
+      }
+    ]
+  },
+  {
+    "name": "ArgMin - rank 1, keepdims and select last index",
+    "operator": "ArgMin",
+    "opset": { "domain": "", "version": 13 },
+    "attributes": [
+      { "name": "axis", "data": 0, "type": "int" },
+      { "name": "keepdims", "data": 1, "type": "int" },
+      { "name": "select_last_index", "data": 1, "type": "int" }
+    ],
+    "cases": [
+      {
+        "name": "T[5]",
+        "inputs": [{ "data": [0, 3, -2, 3, -2], "dims": [5], "type": "float32" }],
+        "outputs": [{ "data": [4], "dims": [1], "type": "int64" }]
+      }
+    ]
+  }
+]

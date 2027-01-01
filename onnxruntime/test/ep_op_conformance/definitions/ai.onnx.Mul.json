@@ -1,0 +1,17 @@
+{
+  "cases": [
+    {
+      "id": "ai.onnx.Mul.opset7.float32_3x3",
+      "operator": "Mul",
+      "opset": 7,
+      "inputs": [
+        {"name": "A", "shape": [3, 3], "values": [1, 2, -1, 0.0, 1.5, -100, -5, 9.3, -10000]},
+        {"name": "B", "shape": [3, 3], "values": [-1, 4.4, 432.3, 0.0, 3.5, 64, -5.4, 9, 10000]}
+      ],
+      "outputs": [
+        {"name": "C", "shape": [3, 3], "values": [-1, 8.8, -432.3, 0.0, 5.25, -6400, 27, 83.7, -1e+08]}
+      ],
+      "migrated_from": {"suite": "MathOpTest", "test": "Mul_float"}
+    }
+  ]
+}

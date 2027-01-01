@@ -35,6 +35,7 @@
 #include "test/util/include/asserts.h"
 
 #if !defined(DISABLE_CONTRIB_OPS)
+#include "contrib_ops/webgpu/bert/gated_delta_net.h"
 #include "contrib_ops/webgpu/bert/linear_attention.h"
 #include "contrib_ops/webgpu/quantization/dp4a_matmul_nbits.h"
 #include "contrib_ops/webgpu/quantization/matmul_nbits.h"
@@ -204,8 +205,25 @@ TEST(WebGpuDispatchNormalizationTest, Conv2dSpatialTiledConfigAndDeviceLimits) {
   EXPECT_EQ(config.output_channels_tile, 2u);
   EXPECT_EQ(config.output_vectors_tile, 2u);
   EXPECT_EQ(config.output_components, 1u);
+  EXPECT_EQ(config.tile_width, 16u);
   EXPECT_EQ(config.pixel_threads, 32u);
   EXPECT_EQ(config.thread_count, 64u);
+  EXPECT_FALSE(config.wide_tile);
+  ASSERT_TRUE(GetConv2dSpatialTiledConfig(2, config, false, 4, /*wide_tile=*/true));
+  EXPECT_TRUE(config.wide_tile);
+  EXPECT_EQ(config.tile_width, 32u);
+  EXPECT_EQ(config.pixel_threads, 32u);
+  EXPECT_EQ(config.thread_count, 64u);
+  EXPECT_TRUE(Conv2dSpatialTiledFitsGeometry(1, 7, 9, 4, 7, 9, 2, 1, 1, false, 4, true));
+  // Only 4-wide scalar tiles with at most two output vectors use the 32-wide row.
+  for (uint32_t cout = 1; cout <= 16; ++cout) {
+    Conv2dSpatialTiledConfig scalar_config;
+    ASSERT_TRUE(GetConv2dSpatialTiledConfig(cout, scalar_config));
+    const bool expected_scalar_wide = cout <= 2;
+    EXPECT_EQ(Conv2dSpatialTiledPrefersWideScalarTile(scalar_config, 4), expected_scalar_wide)
+        << "cout=" << cout;
+    EXPECT_FALSE(Conv2dSpatialTiledPrefersWideScalarTile(scalar_config, 2)) << "cout=" << cout;
+  }
   EXPECT_FALSE(GetConv2dSpatialTiledConfig(17, config));
   EXPECT_FALSE(GetConv2dSpatialTiledConfig(24, config));
   EXPECT_FALSE(GetConv2dSpatialTiledConfig(33, config));
@@ -413,6 +431,143 @@ class WebGpuDispatchExecutionTest : public ::testing::Test {
   std::unique_ptr<IExecutionProvider> ep_;
 };
 
+// Exercise the common dispatch gate without an OpKernelContext. A shader input
+// with a backing view must read its offset from uniforms.
+class BindingBudgetProgram final : public Program<BindingBudgetProgram> {
+ public:
+  explicit BindingBudgetProgram(size_t views) : Program{"BindingBudgetProbe"}, views_{views} {}
+
+  Status GenerateShaderCode(ShaderHelper& shader) const override {
+    size_t views = 0;
+    auto& body = shader.MainFunctionBody();
+    body << "if (global_idx > 0u) { return; }\nvar sum = 0.0;\n";
+    for (size_t i = 0; i < Inputs().size(); ++i) {
+      const auto& input = shader.AddInput("arg" + std::to_string(i), ShaderUsage::None);
+      const auto read = input.GetByOffset("0u");
+      if (read.find("uniforms.") != std::string::npos) {
+        ORT_RETURN_IF_NOT(Inputs()[i].allow_packing, "Opted-out input was packed");
+        ++views;
+      }
+      if (Inputs()[i].var_type == ProgramVariableDataType::Float16) {
+        // Register the matrix load's offset constraint without emitting a matrix
+        // instruction, so the test only requires shader-f16 support.
+        (void)input.SubgroupMatrixLoad("SgMatLeft", "row_major", "0u", "16u");
+      }
+      body << "sum += f32(" << read << ");\n";
+    }
+    ORT_RETURN_IF_NOT(views == views_, "Expected ", views_, " input views, got ", views);
+    const auto& output = shader.AddOutput("result", ShaderUsage::None);
+    body << output.SetByOffset("0u", "sum") << ";\n";
+    return Status::OK();
+  }
+
+ private:
+  size_t views_;
+};
+
+TEST_F(WebGpuDispatchExecutionTest, StorageBindingBudget) {
+  const auto limit = WebGpuContextFactory::GetContext(Ep().GetDeviceId()).DeviceLimits().maxStorageBuffersPerShaderStage;
+  std::vector<float> data{3.f}, result{0.f};
+  auto source = CreateStorageBuffer(Ep(), data);
+  auto destination = CreateStorageBuffer(Ep(), result);
+  const OrtMemoryInfo info(WEBGPU_BUFFER, OrtDeviceAllocator, WebGpuDevice(0), OrtMemTypeDefault);
+  Tensor input(DataTypeImpl::GetType<float>(), TensorShape{1}, source.Get(), info);
+  Tensor output(DataTypeImpl::GetType<float>(), TensorShape{1}, destination.Get(), info);
+  for (const auto count : {limit - 1, limit, limit + 1}) {
+    SCOPED_TRACE(count);
+    BindingBudgetProgram program{count < limit ? 0u : count - limit + 2u};
+    for (uint32_t i = 0; i < count; ++i) {
+      program.AddInput({&input, ProgramTensorMetadataDependency::Type});
+    }
+    program.AddOutput({&output, ProgramTensorMetadataDependency::None}).SetDispatchGroupSize(1);
+    ASSERT_NO_FATAL_FAILURE(RunAndReadProgram(Ep(), program, destination.Get(), result));
+    EXPECT_EQ(result.front(), 3.f * count);
+    for (const auto& original : program.Inputs()) {
+      EXPECT_EQ(original.tensor, &input);
+      EXPECT_FALSE(original.is_buffer_view);
+    }
+  }
+  // Preserve the first input and pack the next two, even when all share the same source.
+  BindingBudgetProgram mixed{2};
+  mixed.AddInput(ProgramInput::NoPack({&input, ProgramTensorMetadataDependency::Type}));
+  for (uint32_t i = 1; i < limit; ++i) {
+    mixed.AddInput({&input, ProgramTensorMetadataDependency::Type});
+  }
+  mixed.AddOutput({&output, ProgramTensorMetadataDependency::None}).SetDispatchGroupSize(1);
+  ASSERT_NO_FATAL_FAILURE(RunAndReadProgram(Ep(), mixed, destination.Get(), result));
+  EXPECT_EQ(result.front(), 3.f * limit);
+
+  for (uint32_t eligible : {0u, 2u}) {
+    BindingBudgetProgram program{0};
+    for (uint32_t i = 0; i < limit + 1; ++i) {
+      if (i < eligible) {
+        program.AddInput({&input, ProgramTensorMetadataDependency::Type});
+      } else {
+        program.AddInput(ProgramInput::NoPack({&input, ProgramTensorMetadataDependency::Type}));
+      }
+    }
+    program.AddOutput({&output, ProgramTensorMetadataDependency::None}).SetDispatchGroupSize(1);
+    const auto status = RunProgramForStatus(Ep(), program);
+    ASSERT_STATUS_NOT_OK_AND_HAS_SUBSTR(status, "after eligible input packing");
+    EXPECT_EQ(status.Code(), common::StatusCode::NOT_IMPLEMENTED);
+  }
+}
+
+TEST_F(WebGpuDispatchExecutionTest, StorageBindingFp16Alignment) {
+  const auto& context = WebGpuContextFactory::GetContext(Ep().GetDeviceId());
+  if (!context.DeviceHasFeature(wgpu::FeatureName::ShaderF16)) GTEST_SKIP() << "shader-f16 is unavailable";
+  const auto limit = context.DeviceLimits().maxStorageBuffersPerShaderStage;
+  // Three halves per input require a padding element before the next view.
+  std::vector<MLFloat16> data{MLFloat16(3.f), MLFloat16(2.f), MLFloat16(1.f), MLFloat16(0.f)};
+  std::vector<float> result{0.f};
+  auto source = CreateStorageBuffer(Ep(), data);
+  auto destination = CreateStorageBuffer(Ep(), result);
+  const OrtMemoryInfo info(WEBGPU_BUFFER, OrtDeviceAllocator, WebGpuDevice(0), OrtMemTypeDefault);
+  Tensor input(DataTypeImpl::GetType<MLFloat16>(), TensorShape{3}, source.Get(), info);
+  Tensor output(DataTypeImpl::GetType<float>(), TensorShape{1}, destination.Get(), info);
+  BindingBudgetProgram program{2};
+  for (uint32_t i = 0; i < limit; ++i) {
+    program.AddInput({&input, ProgramTensorMetadataDependency::Type});
+  }
+  program.AddOutput({&output}).SetDispatchGroupSize(1);
+  ASSERT_NO_FATAL_FAILURE(RunAndReadProgram(Ep(), program, destination.Get(), result));
+  EXPECT_EQ(result.front(), 3.f * limit);
+}
+
+TEST_F(WebGpuDispatchExecutionTest, StorageBindingExclusions) {
+  const auto limit = WebGpuContextFactory::GetContext(Ep().GetDeviceId()).DeviceLimits().maxStorageBuffersPerShaderStage;
+  std::vector<float> data{3.f};
+  auto source = CreateStorageBuffer(Ep(), data);
+  auto destination = CreateStorageBuffer(Ep(), data);
+  const OrtMemoryInfo info(WEBGPU_BUFFER, OrtDeviceAllocator, WebGpuDevice(0), OrtMemTypeDefault);
+  Tensor input(DataTypeImpl::GetType<float>(), TensorShape{1}, source.Get(), info);
+  Tensor output(DataTypeImpl::GetType<float>(), TensorShape{1}, destination.Get(), info);
+  Tensor output_alias(DataTypeImpl::GetType<float>(), TensorShape{1}, destination.Get(), info);
+  // Only one ordinary input remains eligible. The planner must reject the layout
+  // before any copy or shader build, including when two tensors alias one buffer.
+  for (auto protected_input : {ProgramInput{&output_alias},
+                               ProgramInput::BufferView(&input, ProgramTensorMetadataDependency::Type, {1}, 0)}) {
+    BindingBudgetProgram program{0};
+    program.AddInput(std::move(protected_input)).AddInput({&input});
+    for (uint32_t i = 2; i < limit; ++i) {
+      program.AddInput(ProgramInput::NoPack({&input}));
+    }
+    program.AddOutput({&output}).SetDispatchGroupSize(1);
+    ASSERT_STATUS_NOT_OK_AND_HAS_SUBSTR(RunProgramForStatus(Ep(), program), "after eligible input packing");
+  }
+
+  auto args = CreateStorageBuffer(Ep(), data);
+  Tensor indirect_args(DataTypeImpl::GetType<float>(), TensorShape{1}, args.Get(), info);
+  Tensor indirect_alias(DataTypeImpl::GetType<float>(), TensorShape{1}, args.Get(), info);
+  BindingBudgetProgram indirect{0};
+  indirect.AddInput({&indirect_alias}).AddInput({&input});
+  for (uint32_t i = 3; i < limit; ++i) {
+    indirect.AddInput(ProgramInput::NoPack({&input}));
+  }
+  indirect.SetIndirectDispatchTensor(&indirect_args).AddOutput({&output});
+  ASSERT_STATUS_NOT_OK_AND_HAS_SUBSTR(RunProgramForStatus(Ep(), indirect), "after eligible input packing");
+}
+
 TEST_F(WebGpuDispatchExecutionTest, PackedMatMulSupportsNonDefaultValidTuning) {
   constexpr uint32_t M = 4;
   constexpr uint32_t N = 64;
@@ -543,7 +698,7 @@ class SubgroupLayoutTestProgram final : public Program<SubgroupLayoutTestProgram
  public:
   template <typename... Args>
   SubgroupLayoutTestProgram(bool partial, Args&&... args)
-      : Program<SubgroupLayoutTestProgram<Inner>>{"LinearAttentionSubgroupLayoutTest"},
+      : Program<SubgroupLayoutTestProgram<Inner>>{"SubgroupLayoutTest"},
         partial_{partial},
         inner_{std::forward<Args>(args)...} {}
 
@@ -588,6 +743,79 @@ bool SupportsLinearAttentionSubgroupTest(const WebGpuContext& context) {
          ((adapter.subgroupMinSize == 32 && adapter.subgroupMaxSize == 32) ||
           (adapter.subgroupMinSize <= 32 && adapter.subgroupMaxSize >= 32 &&
            context.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl)));
+}
+
+TEST_F(WebGpuDispatchExecutionTest, GatedDeltaNetUsesActualSubgroupLayout) {
+  const auto& context = WebGpuContextFactory::GetContext(0);
+  if (!SupportsLinearAttentionSubgroupTest(context)) {
+    GTEST_SKIP() << "Requires 32-lane subgroups";
+  }
+  const bool has_subgroup_id = context.Instance().HasWGSLLanguageFeature(wgpu::WGSLLanguageFeatureName::SubgroupId);
+  constexpr uint32_t tokens = 2, dim = 128;
+  std::vector<float> q_data(tokens * dim), k_data(tokens * dim), v_data(tokens * dim);
+  std::vector<float> initial_data(dim * dim), expected_state(dim * dim), actual_state(dim * dim);
+  std::vector<float> params_data{-0.3f, 0.6f, -0.5f, 0.4f}, expected_output(tokens * dim), actual_output(tokens * dim);
+  for (size_t i = 0; i < q_data.size(); ++i) {
+    q_data[i] = static_cast<float>(i % 31) / 37.0f;
+    k_data[i] = static_cast<float>(i % 17) / 23.0f;
+    v_data[i] = static_cast<float>(i % 13) / 19.0f;
+  }
+  for (size_t i = 0; i < initial_data.size(); ++i) {
+    initial_data[i] = static_cast<float>(i % 11) / 211.0f;
+  }
+  auto q_buffer = CreateStorageBuffer(Ep(), q_data);
+  auto k_buffer = CreateStorageBuffer(Ep(), k_data);
+  auto v_buffer = CreateStorageBuffer(Ep(), v_data);
+  auto initial_buffer = CreateStorageBuffer(Ep(), initial_data);
+  auto params_buffer = CreateStorageBuffer(Ep(), params_data);
+  auto output_buffer = CreateStorageBuffer(Ep(), actual_output);
+  auto state_buffer = CreateStorageBuffer(Ep(), actual_state);
+  const OrtMemoryInfo info(WEBGPU_BUFFER, OrtDeviceAllocator, webgpu::WebGpuDevice(0), OrtMemTypeDefault);
+  const auto* fp32 = DataTypeImpl::GetType<float>();
+  const TensorShape qkv_shape{tokens, 1, dim}, state_shape{1, 1, dim, dim};
+  Tensor q(fp32, qkv_shape, q_buffer.Get(), info);
+  Tensor k(fp32, qkv_shape, k_buffer.Get(), info);
+  Tensor v(fp32, qkv_shape, v_buffer.Get(), info);
+  Tensor initial(fp32, state_shape, initial_buffer.Get(), info);
+  Tensor params(fp32, {tokens, 1, 2}, params_buffer.Get(), info);
+  Tensor output(fp32, qkv_shape, output_buffer.Get(), info);
+  Tensor state(fp32, state_shape, state_buffer.Get(), info);
+  for (int variant : {0, 1, 2}) {
+    const bool tree = variant == 0;
+    const bool single = variant == 1;
+    const bool general = variant == 2;
+    if (general && !has_subgroup_id) continue;
+    SCOPED_TRACE(variant);
+    SubgroupLayoutTestProgram<contrib::webgpu::GatedDeltaNetProgram> program(
+        /*partial=*/false, contrib::webgpu::GatedDeltaNetUpdateRule::GatedDelta,
+        /*has_cu_seqlens=*/false, /*has_initial_state=*/true, /*initial_state_in_final_state=*/false,
+        /*output_final_state=*/true, /*qwen_gate=*/true, /*kda_gate=*/false, /*decay_per_key_dim=*/false,
+        /*dt_bias_per_key_dim=*/false, /*sigmoid_beta=*/true, /*qk_l2_norm=*/true, /*use_packed_params=*/true,
+        /*capture_state_updates=*/false, /*vectorized_value_io=*/true, general, single);
+    program.SetWorkgroupSize(single ? 32u : dim)
+        .SetUseSubgroupId(general)
+        .SetDispatchGroupSize(dim / 4u)
+        .CacheHint("gdn", variant)
+        .AddInputs({{&q, ProgramTensorMetadataDependency::Type},
+                    {&k, ProgramTensorMetadataDependency::Type},
+                    {&v, ProgramTensorMetadataDependency::Type, 4},
+                    {&initial, ProgramTensorMetadataDependency::None},
+                    {&params, ProgramTensorMetadataDependency::None}})
+        .AddOutputs({{&output, ProgramTensorMetadataDependency::Type, 4},
+                     {&state, ProgramTensorMetadataDependency::None}})
+        .AddUniformVariables({{tokens}, {1u}, {1u}, {1u}, {dim}, {dim}, {0u}, {1.0f}, {-5.0f}});
+    if (!tree && context.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl)) program.SetSubgroupSize(32);
+    ASSERT_NO_FATAL_FAILURE(RunAndReadProgram(Ep(), program, output_buffer.Get(), actual_output));
+    ASSERT_STATUS_OK(Ep().BufferManager().Download(Ep().Recording(), state_buffer.Get(),
+                                                   actual_state.data(), actual_state.size() * sizeof(float)));
+    if (tree) {
+      expected_output = actual_output;
+      expected_state = actual_state;
+    } else {
+      for (size_t i = 0; i < actual_output.size(); ++i) EXPECT_NEAR(actual_output[i], expected_output[i], 1e-5f);
+      for (size_t i = 0; i < actual_state.size(); ++i) EXPECT_NEAR(actual_state[i], expected_state[i], 1e-5f);
+    }
+  }
 }
 
 TEST_F(WebGpuDispatchExecutionTest, LinearAttentionPrepareIgnoresLocalLaneMapping) {
@@ -1468,6 +1696,7 @@ struct Conv2dSpatialCase {
   uint32_t dispatch_limit = 0;
   bool prefetch_weights = false;
   uint32_t pixel_block_width = 2;
+  bool wide_tile = false;
 };
 
 template <typename T>
@@ -1516,7 +1745,7 @@ void RunConv2dSpatialTiledCase(WebGpuExecutionProvider& ep, const Conv2dSpatialC
   Tensor output(dtype, {c.batch, out_h, out_w, c.cout}, output_buffer.Get(), memory_info);
 
   Conv2dSpatialTiledConfig config;
-  ASSERT_TRUE(GetConv2dSpatialTiledConfig(c.cout, config, false, c.pixel_block_width));
+  ASSERT_TRUE(GetConv2dSpatialTiledConfig(c.cout, config, false, c.pixel_block_width, c.wide_tile));
   const uint32_t output_components = config.output_components;
   const uint32_t cout_vec = output_components == 4 ? c.cout / 4 : c.cout;
   const uint32_t dispatch_x = (out_w + config.tile_width - 1) / config.tile_width;
@@ -1544,9 +1773,9 @@ void RunConv2dSpatialTiledCase(WebGpuExecutionProvider& ep, const Conv2dSpatialC
   activation.activation_params_.values_[0] = c.activation_alpha;
   activation.activation_params_.values_[1] = c.activation_beta;
   Conv2dSpatialTiledProgram program(activation, c.has_bias, output_components, false, false, c.prefetch_weights,
-                                    c.pixel_block_width);
+                                    c.pixel_block_width, c.wide_tile);
   program.CacheHint(activation.CacheKey(), std::to_string(c.has_bias), std::to_string(c.prefetch_weights),
-                    std::to_string(c.pixel_block_width))
+                    std::to_string(c.pixel_block_width), std::to_string(c.wide_tile))
       .AddInput({&input, ProgramTensorMetadataDependency::Type, ReduceShapeByComponents(input.Shape(), 4), 4})
       .AddInput({&weight, ProgramTensorMetadataDependency::Type,
                  ReduceShapeByComponents(weight.Shape(), output_components), static_cast<int>(output_components)});
@@ -1689,6 +1918,9 @@ TEST_F(WebGpuDispatchExecutionTest, Conv2dSpatialTiledMatchesReference) {
   RunConv2dSpatialTiledCase<float>(Ep(), {1, 9, 7, 16, 96, 1, {1, 1, 1, 1}, true, ActivationKind::None, 0.0f, 0.0f, 0, false, 4});
   RunConv2dSpatialTiledCase<float>(Ep(), {1, 9, 7, 16, 32, 1, {1, 1, 1, 1}, true, ActivationKind::Relu, 0.0f, 0.0f, 0, false, 4});
   RunConv2dSpatialTiledCase<float>(Ep(), {1, 9, 7, 8, 64, 1, {1, 1, 1, 1}, true, ActivationKind::Relu, 0.0f, 0.0f, 0, false, 4});
+  // Wide 32-wide scalar rows for 4-wide scalar blocks (Cout <= 2), including partial tiles.
+  RunConv2dSpatialTiledCase<float>(Ep(), {1, 11, 13, 8, 2, 1, {1, 1, 1, 1}, true, ActivationKind::None, 0.0f, 0.0f, 0, false, 4, true});
+  RunConv2dSpatialTiledCase<float>(Ep(), {1, 7, 9, 4, 1, 1, {1, 1, 1, 1}, true, ActivationKind::Relu, 0.0f, 0.0f, 0, false, 4, true});
   if (supports_f16) {
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 13, 15, 4, 32, 1, {1, 1, 1, 1}, true, ActivationKind::Relu});
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {2, 9, 11, 12, 64, 1, {1, 1, 1, 1}, true, ActivationKind::Gelu});
@@ -1699,6 +1931,8 @@ TEST_F(WebGpuDispatchExecutionTest, Conv2dSpatialTiledMatchesReference) {
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 7, 9, 4, 1, 1, {1, 1, 1, 1}, true, ActivationKind::Relu, 0.0f, 0.0f, 0, false, 4});
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 9, 7, 16, 96, 1, {1, 1, 1, 1}, true, ActivationKind::None, 0.0f, 0.0f, 0, false, 4});
     RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 9, 7, 8, 64, 1, {1, 1, 1, 1}, true, ActivationKind::Relu, 0.0f, 0.0f, 0, false, 4});
+    RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 11, 13, 8, 2, 1, {1, 1, 1, 1}, true, ActivationKind::None, 0.0f, 0.0f, 0, false, 4, true});
+    RunConv2dSpatialTiledCase<MLFloat16>(Ep(), {1, 7, 9, 4, 1, 1, {1, 1, 1, 1}, true, ActivationKind::Relu, 0.0f, 0.0f, 0, false, 4, true});
   }
 }
 

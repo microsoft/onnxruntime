@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include "core/common/safeint.h"
 #ifndef SHARED_PROVIDER
@@ -185,7 +186,7 @@ struct PoolAttributes {
           break;
         case AutoPadType::SAME_LOWER: {
           int64_t legacy_target_size = (in_size + stride - 1) / stride;
-          int64_t pad_needed = (legacy_target_size - 1) * stride + dilated_kernel - in_size;
+          int64_t pad_needed = std::max<int64_t>(0, (legacy_target_size - 1) * stride + dilated_kernel - in_size);
           *pad_head = (pad_needed + 1) / 2;
           *pad_tail = pad_needed - *pad_head;
           *out_size = ComputeOutputSize(in_size, stride, kernel, *pad_head, *pad_tail, dilation);
@@ -193,7 +194,7 @@ struct PoolAttributes {
         }
         case AutoPadType::SAME_UPPER: {
           int64_t legacy_target_size = (in_size + stride - 1) / stride;
-          int64_t pad_needed = (legacy_target_size - 1) * stride + dilated_kernel - in_size;
+          int64_t pad_needed = std::max<int64_t>(0, (legacy_target_size - 1) * stride + dilated_kernel - in_size);
           *pad_head = pad_needed / 2;
           *pad_tail = pad_needed - *pad_head;
           *out_size = ComputeOutputSize(in_size, stride, kernel, *pad_head, *pad_tail, dilation);
@@ -225,7 +226,12 @@ struct PoolAttributes {
     int64_t out_size = static_cast<int64_t>(SafeInt<int64_t>(numerator / stride) + 1);
 
     if (ceil_mode == 1) {
-      int64_t ceil_div = static_cast<int64_t>(std::ceil(static_cast<float>(numerator) / stride));
+      // Use integer ceil division; a float quotient loses precision for large sizes and can produce an output
+      // size that disagrees with the integer window counts used by the pooling kernels.
+      int64_t ceil_div = numerator / stride;
+      if (numerator > 0 && numerator % stride != 0) {
+        ++ceil_div;
+      }
       out_size = static_cast<int64_t>(SafeInt<int64_t>(ceil_div) + 1);
       // Ensure that the last pooling starts inside the image (at least 1 pixel)
       // Reference: https://github.com/onnx/onnx/pull/5741

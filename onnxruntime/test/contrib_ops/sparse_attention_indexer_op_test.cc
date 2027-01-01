@@ -37,6 +37,9 @@
 #include "test/unittest_util/graph_transform_test_builder.h"
 #include "test/util/include/asserts.h"
 #include "test/util/include/default_providers.h"
+#ifdef USE_WEBGPU
+#include "core/providers/webgpu/webgpu_provider_options.h"
+#endif
 
 namespace onnxruntime {
 namespace test {
@@ -646,6 +649,7 @@ void CsaReference(const CsaProblem& problem, std::vector<int32_t>& selected,
 enum class ProviderKind {
   Cuda,
   WebGpu,
+  WebGpuEightBindings,
 };
 
 std::unique_ptr<IExecutionProvider> CreateProvider(ProviderKind provider_kind) {
@@ -653,6 +657,11 @@ std::unique_ptr<IExecutionProvider> CreateProvider(ProviderKind provider_kind) {
     return DefaultCudaExecutionProvider();
   }
 #ifdef USE_WEBGPU
+  if (provider_kind == ProviderKind::WebGpuEightBindings) {
+    ConfigOptions options;
+    ORT_THROW_IF_ERROR(options.AddConfigEntry(webgpu::options::kMaxStorageBuffersPerShaderStage, "8"));
+    return WebGpuExecutionProviderWithOptions(options);
+  }
   return DefaultWebGpuExecutionProvider();
 #else
   return nullptr;
@@ -1583,6 +1592,10 @@ TEST(SparseAttentionIndexerWebGpuTest, QsaInt64HighWordMask) {
 
 TEST(SparseAttentionIndexerWebGpuTest, CsaFloat) {
   RunCsaTest<float>(MakeCsaProblem(), 1.0e-5f, ProviderKind::WebGpu);
+}
+
+TEST(SparseAttentionIndexerWebGpuTest, CsaWithPastAtStorageBufferLimit) {
+  RunCsaTest<float>(MakeCsaProblem(), 1.0e-5f, ProviderKind::WebGpuEightBindings);
 }
 
 TEST(SparseAttentionIndexerWebGpuTest, CsaFloat16) {

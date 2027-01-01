@@ -1649,6 +1649,26 @@ TEST(ConvTransposeTest, ConvTranspose_ZeroDilation) {
            {kTensorrtExecutionProvider, kQnnExecutionProvider, kDmlExecutionProvider});
 }
 
+// X has no declared shape, so ONNX shape inference does not reject group=0. W is an initializer so the CPU kernel
+// would prepack it.
+TEST(ConvTransposeTest, ConvTranspose_ZeroGroup) {
+  OpTester test("ConvTranspose", 11);
+  test.AddShapeToTensorData(false);
+
+  test.AddAttribute("kernel_shape", std::vector<int64_t>{3, 3});
+  test.AddAttribute("group", static_cast<int64_t>(0));
+
+  std::vector<float> X(1 * 1 * 4 * 4, 1.0f);
+  test.AddInput<float>("X", {1, 1, 4, 4}, X);
+  std::vector<float> W(1 * 2 * 3 * 3, 1.0f);
+  test.AddInput<float>("W", {1, 2, 3, 3}, W, true);
+  test.AddOutput<float>("Y", {0}, {});
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectFailure, "group must be positive", {}, nullptr, &execution_providers);
+}
+
 // DML EP validates stride/dilation in OperatorHelper.cpp (KernelHelper constructor) via
 // ML_CHECK_VALID_ARGUMENT_MSG, but the descriptive message is lost when the exception crosses
 // the COM/HRESULT boundary (CATCH_RETURN strips the message, THROW_IF_FAILED re-throws with

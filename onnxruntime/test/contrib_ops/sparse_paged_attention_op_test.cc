@@ -15,6 +15,12 @@
 #include "default_providers.h"
 #include "test/common/tensor_op_test_utils.h"
 #include "test/providers/provider_test_utils.h"
+#include "test/util/include/asserts.h"
+
+#ifdef USE_WEBGPU
+#include "core/providers/webgpu/webgpu_provider_options.h"
+#include "core/session/onnxruntime_session_options_config_keys.h"
+#endif
 
 namespace onnxruntime {
 namespace test {
@@ -716,6 +722,53 @@ TEST(SparsePagedAttention, WebGpu_SelectedMainWritesAndReadsPagedCache) {
   tester.SetOutputTolerance(0.01f);
   RunWebGpu(tester);
 }
+
+#ifdef USE_WEBGPU
+TEST(SparsePagedAttention, WebGpu_SelectedMainAtStorageBufferLimit) {
+  ConfigOptions options;
+  ASSERT_STATUS_OK(options.AddConfigEntry(webgpu::options::kMaxStorageBuffersPerShaderStage, "8"));
+  auto ep = WebGpuExecutionProviderWithOptions(options);
+  if (!ep) {
+    GTEST_SKIP() << "WebGPU EP not available.";
+  }
+
+  OpTester tester("SparsePagedAttention", 1, kMSDomain);
+  // A missing packed slot_mapping offset reads block_table[0] and selects the stale value in slot 0.
+  AddCacheProbeInputs(tester, /*current_value*/ 7.0f, /*cached_value_at_slot0*/ 5.0f,
+                      /*slot_mapping_value*/ 1);
+  tester.AddOutput<MLFloat16>("output", {1, kHeadSize}, HalfVector(7.0f));
+  std::vector<std::unique_ptr<IExecutionProvider>> providers;
+  providers.push_back(std::move(ep));
+  tester.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+}
+#endif
+
+#if defined(USE_WEBGPU) && !defined(ORT_USE_EP_API_ADAPTERS)
+TEST(SparsePagedAttention, WebGpu_SelectedAuxiliaryAtStorageBufferLimit) {
+  ConfigOptions options;
+  ASSERT_STATUS_OK(options.AddConfigEntry(webgpu::options::kMaxStorageBuffersPerShaderStage, "8"));
+  auto ep = WebGpuExecutionProviderWithTestOptions(options, {.max_storage_buffer_binding_size = 256});
+  ASSERT_NE(ep, nullptr);
+
+  // Each 272-byte cache needs two bindings. Packing the indices and count reduces nine bindings to eight.
+  constexpr int length = 17;
+  OpTester tester("SparsePagedAttention", 1, kMSDomain);
+  AddCommonInputs(tester, 0.0f, {0, length - 1}, 2);
+  tester.AddAttribute<std::string>("selected_kv_source", "auxiliary");
+  tester.AddInput<MLFloat16>("auxiliary_key", {1, length, 1, kHeadSize}, HalfVector(0.0f, length * kHeadSize));
+  auto values = HalfVector(0.0f, length * kHeadSize);
+  SetConstantCacheRow(values, 0, kHeadSize, 3.0f);
+  SetConstantCacheRow(values, length - 1, kHeadSize, 7.0f);
+  tester.AddInput<MLFloat16>("auxiliary_value", {1, length, 1, kHeadSize}, values);
+  tester.AddInput<int32_t>("auxiliary_lengths", {1}, {length});
+  tester.AddOutput<MLFloat16>("output", {1, kHeadSize}, HalfVector(5.0f));
+  std::vector<std::unique_ptr<IExecutionProvider>> providers;
+  providers.push_back(std::move(ep));
+  SessionOptions session_options;
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  tester.Run(session_options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
+}
+#endif
 
 TEST(SparsePagedAttention, WebGpu_SelectedAuxiliaryWritesDirectOutput) {
   if (DefaultWebGpuExecutionProvider() == nullptr) {
