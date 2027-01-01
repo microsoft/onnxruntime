@@ -555,11 +555,13 @@ void SplitSelector::UpdateBuilder(NodesToOptimizeIndicesBuilder& builder) const 
 }
 
 // Validates that the bias DQ's scale matches input_scale * weight_scale[i] for each output channel.
-// ONNX QLinearConv requires bias to be in int32 with scale = x_scale * w_scale[i].
+// Both QLinearConv and QGemm take an int32 bias and assume scale = x_scale * w_scale[i].
 // If this condition is violated, the fused output would be silently incorrect.
+// The scales match if |bias_scale - expected| <= atol + rtol * |expected|.
 // Returns false (conservative) if any scale initializer is not a constant or types are non-conformant.
-static bool CheckConvBiasScale(const GraphViewer& graph_viewer,
-                               const Node& input_dq, const Node& weight_dq, const Node& bias_dq) {
+static bool CheckBiasScale(const GraphViewer& graph_viewer,
+                           const Node& input_dq, const Node& weight_dq, const Node& bias_dq,
+                           float atol, float rtol) {
   const auto* x_scale_arg = input_dq.InputDefs()[QDQ::InputIndex::SCALE_ID];
   const auto* w_scale_arg = weight_dq.InputDefs()[QDQ::InputIndex::SCALE_ID];
   const auto* b_scale_arg = bias_dq.InputDefs()[QDQ::InputIndex::SCALE_ID];
@@ -582,7 +584,7 @@ static bool CheckConvBiasScale(const GraphViewer& graph_viewer,
   const Initializer w_scale_init{graph_viewer.GetGraph(), *w_scale_proto, graph_viewer.ModelPath()};
   const Initializer b_scale_init{graph_viewer.GetGraph(), *b_scale_proto, graph_viewer.ModelPath()};
 
-  // All scales must be float32 for standard QLinearConv.
+  // All scales must be float32 for QLinearConv and QGemm.
   if (x_scale_init.data_type() != ONNX_NAMESPACE::TensorProto_DataType_FLOAT ||
       w_scale_init.data_type() != ONNX_NAMESPACE::TensorProto_DataType_FLOAT ||
       b_scale_init.data_type() != ONNX_NAMESPACE::TensorProto_DataType_FLOAT) {
@@ -610,13 +612,6 @@ static bool CheckConvBiasScale(const GraphViewer& graph_viewer,
   }
   const size_t num_channels = std::max(w_num, b_num);
 
-  // Looser tolerances than optimizer_utils::IsInitializerWithExpectedValue (atol=1e-8, rtol=1e-5)
-  // are used intentionally: bias_scale is computed as input_scale * weight_scale and may
-  // accumulate fp rounding error from upstream quantization tools, so a tighter check
-  // would reject otherwise valid fusions in practice.
-  constexpr float atol = 1e-6f;
-  constexpr float rtol = 1e-2f;
-
   // x_scale is a scalar — check it once here rather than redundantly on every loop iteration.
   if (!std::isfinite(x_scale)) {
     return false;
@@ -641,12 +636,11 @@ static bool CheckConvBiasScale(const GraphViewer& graph_viewer,
 }
 
 // Validates that the bias DQ's zero point is absent or a constant int32 initializer whose every
-// element is zero. ONNX QLinearConv (int32 bias path) assumes bias_zero_point == 0; a nonzero value
-// would shift all output activations silently after fusion since QLinearConv has no bias_zero_point
-// input.
+// element is zero. QLinearConv and QGemm assume bias_zero_point == 0; a nonzero value would shift all
+// output activations silently after fusion since neither op has a bias_zero_point input.
 // Returns false (conservative) if a zero-point name is set but not a constant, or if any element is
 // nonzero or the dtype is unexpected.
-static bool CheckConvBiasZeroPoint(const GraphViewer& graph_viewer, const Node& bias_dq) {
+static bool CheckBiasZeroPoint(const GraphViewer& graph_viewer, const Node& bias_dq) {
   const auto& bias_dq_inputs = bias_dq.InputDefs();
   // Zero-point is optional input at index 2.
   if (bias_dq_inputs.size() < 3 || !bias_dq_inputs[QDQ::InputIndex::ZERO_POINT_ID] ||
@@ -660,9 +654,9 @@ static bool CheckConvBiasZeroPoint(const GraphViewer& graph_viewer, const Node& 
     return false;  // zero-point present but not constant — cannot verify
   }
 
-  // Fusion to QLinearConv assumes bias is symmetrically quantized (zero_point == 0).
+  // The fused op assumes bias is symmetrically quantized (zero_point == 0).
   // If a nonzero bias zero-point is present we skip fusion to avoid producing an
-  // arithmetically incorrect QLinearConv (which has no bias zero-point input).
+  // arithmetically incorrect QLinearConv or QGemm (neither has a bias zero-point input).
   const Initializer zp_init{graph_viewer.GetGraph(), *zp_proto, graph_viewer.ModelPath()};
   if (zp_init.data_type() != ONNX_NAMESPACE::TensorProto_DataType_INT32) {
     return false;  // unexpected dtype for bias zero-point
@@ -717,13 +711,18 @@ bool ConvNodeGroupSelector::Check(const GraphViewer& graph_viewer, const Node& n
 
     // Verify bias scale == input_scale * weight_scale[i] per ONNX QLinearConv spec.
     // If scales don't match within tolerance, skip fusion to avoid silent numerical errors.
-    if (!CheckConvBiasScale(graph_viewer, *dq_nodes[0], *dq_nodes[1], *dq_nodes[2])) {
+    // Looser tolerances than optimizer_utils::IsInitializerWithExpectedValue (atol=1e-8, rtol=1e-5)
+    // are used intentionally: bias_scale is computed as input_scale * weight_scale and may
+    // accumulate fp rounding error from upstream quantization tools, so a tighter check
+    // would reject otherwise valid fusions in practice.
+    if (!CheckBiasScale(graph_viewer, *dq_nodes[0], *dq_nodes[1], *dq_nodes[2],
+                        /*atol=*/1e-6f, /*rtol=*/1e-2f)) {
       return false;
     }
 
     // Verify bias zero-point is absent or all-zero. A nonzero bias zero-point would silently
     // shift all output activations after fusion since QLinearConv has no bias_zero_point input.
-    if (!CheckConvBiasZeroPoint(graph_viewer, *dq_nodes[2])) {
+    if (!CheckBiasZeroPoint(graph_viewer, *dq_nodes[2])) {
       return false;
     }
   }
@@ -1286,7 +1285,15 @@ bool GemmNodeGroupSelector::Check(const GraphViewer& graph_viewer, const Node& n
   }
 
   int32_t dt_bias = dq_nodes[2]->InputDefs()[0]->TypeAsProto()->tensor_type().elem_type();
-  return dt_bias == ONNX_NAMESPACE::TensorProto_DataType::TensorProto_DataType_INT32;
+  if (dt_bias != ONNX_NAMESPACE::TensorProto_DataType::TensorProto_DataType_INT32) {
+    return false;
+  }
+
+  // QGemm adds the int32 bias directly to the accumulator, so the bias must be quantized with
+  // scale = a_scale * b_scale and zero_point = 0. Otherwise the fused result is silently wrong.
+  // Only allow for float rounding: an absolute tolerance would accept any bias scale when the scales are small.
+  return CheckBiasScale(graph_viewer, *dq_nodes[0], *dq_nodes[1], *dq_nodes[2], /*atol=*/0.0f, /*rtol=*/1e-5f) &&
+         CheckBiasZeroPoint(graph_viewer, *dq_nodes[2]);
 }
 
 void GemmSelector::UpdateBuilder(NodesToOptimizeIndicesBuilder& builder) const {

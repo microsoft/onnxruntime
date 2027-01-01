@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include <cmath>
+#include <optional>
 #include <type_traits>
 #include "core/common/inlined_containers_fwd.h"
 #include "core/common/span_utils.h"
@@ -1221,6 +1222,96 @@ TEST(QDQTransformerTests, Gemm_S8U8S8) {
 TEST(QDQTransformerTests, Gemm_S8S8U8) {
   QDQTransformerGemmTests<int8_t, int8_t, uint8_t>();
   QDQTransformerGemmTests<int8_t, int8_t, uint8_t, uint8_t>();
+}
+
+// QGemm adds the int32 bias straight to the accumulator, so it is only correct when
+// bias_scale == a_scale * b_scale and bias_zero_point == 0. Any other bias must stay as QDQ.
+TEST(QDQTransformerTests, Gemm_BiasScaleAndZeroPoint) {
+  auto test_case = [](const std::vector<float>& b_scales, const std::vector<float>& bias_scales,
+                      std::optional<int32_t> bias_zero_point, bool expect_fusion, float a_scale = 0.5f) {
+    constexpr int64_t num_outputs = 2;
+
+    auto build_test_case = [&](ModelTestBuilder& builder) {
+      auto add_dq = [&](NodeArg* input, const std::vector<float>& scales, auto zero_point) {
+        using ZpType = decltype(zero_point);
+        auto* dq_output = builder.MakeIntermediate();
+        if (scales.size() == 1) {
+          builder.AddDequantizeLinearNode<ZpType>(input, scales[0], zero_point, dq_output);
+        } else {
+          Node& dq_node = builder.AddDequantizeLinearNode<ZpType>(
+              input, scales, std::vector<ZpType>(scales.size(), zero_point), dq_output);
+          dq_node.AddAttribute("axis", static_cast<int64_t>(0));
+        }
+        return dq_output;
+      };
+
+      auto* a = builder.MakeInput<int8_t>({1, 2}, {2, 3});
+      auto* b = builder.MakeInitializer<int8_t>({num_outputs, 2}, {2, 1, -1, 4});
+      auto* bias = builder.MakeInitializer<int32_t>({num_outputs}, {4, -6});
+      auto* gemm_output = builder.MakeIntermediate();
+      auto* output = builder.MakeOutput();
+
+      NodeArg* bias_dq_output = nullptr;
+      if (bias_zero_point.has_value()) {
+        bias_dq_output = add_dq(bias, bias_scales, *bias_zero_point);
+      } else {
+        bias_dq_output = builder.MakeIntermediate();
+        builder.AddDequantizeLinearNode(bias, bias_scales[0], bias_dq_output);
+      }
+
+      Node& gemm_node = builder.AddNode("Gemm",
+                                        {add_dq(a, {a_scale}, static_cast<int8_t>(0)),
+                                         add_dq(b, b_scales, static_cast<int8_t>(0)),
+                                         bias_dq_output},
+                                        {gemm_output});
+      gemm_node.AddAttribute("transB", static_cast<int64_t>(1));
+      builder.AddQuantizeLinearNode<int8_t>(gemm_output, 0.125f, static_cast<int8_t>(0), output);
+    };
+
+    auto check_graph = [&](InferenceSessionWrapper& session) {
+      auto op_to_count = CountOpsInGraph(session.GetGraph());
+      EXPECT_EQ(op_to_count["com.microsoft.QGemm"], expect_fusion ? 1 : 0);
+      EXPECT_EQ(op_to_count["Gemm"], expect_fusion ? 0 : 1);
+    };
+
+    if (bias_zero_point.value_or(0) != 0) {
+      // DequantizeLinear rejects a nonzero int32 zero point at run time, so only check the graph.
+      // The Gemm selector only looks at nodes that are assigned to the CPU EP.
+      auto assign_to_cpu = [](Graph& graph) {
+        for (auto& node : graph.Nodes()) {
+          node.SetExecutionProviderType(kCpuExecutionProvider);
+        }
+        return Status::OK();
+      };
+      auto check = [&](Graph& graph) {
+        auto op_to_count = CountOpsInGraph(graph);
+        TEST_RETURN_IF_NOT(op_to_count["com.microsoft.QGemm"] == 0);
+        TEST_RETURN_IF_NOT(op_to_count["Gemm"] == 1);
+        return Status::OK();
+      };
+      ASSERT_STATUS_OK(TestGraphTransformer(build_test_case, 19 /*opset_version*/,
+                                            DefaultLoggingManager().DefaultLogger(),
+                                            std::make_unique<QDQSelectorActionTransformer>(QDQIsInt8Allowed()),
+                                            TransformerLevel::Level2, 1 /*steps*/, assign_to_cpu, check));
+      return;
+    }
+
+    // TransformerTester also compares the outputs before and after the transformation.
+    TransformerTester(build_test_case, check_graph, TransformerLevel::Level1, TransformerLevel::Level2,
+                      19 /*opset_version*/, 0.0 /*per_sample_tolerance*/, 0.0 /*relative_per_sample_tolerance*/,
+                      std::make_unique<QDQSelectorActionTransformer>(QDQIsInt8Allowed()));
+  };
+
+  test_case({0.5f}, {0.25f}, 0, true);                 // bias_scale == a_scale * b_scale
+  test_case({0.5f}, {0.5f}, 0, false);                 // wrong bias scale
+  test_case({0.5f}, {0.25f}, 1, false);                // nonzero bias zero point
+  test_case({0.5f}, {0.25f}, std::nullopt, true);      // no bias zero point
+  test_case({0.5f}, {0.5f}, std::nullopt, false);      // no bias zero point, wrong bias scale
+  test_case({0.5f, 0.25f}, {0.25f, 0.125f}, 0, true);  // per-channel, all scales match
+  test_case({0.5f, 0.25f}, {0.25f, 0.25f}, 0, false);  // per-channel, second scale is wrong
+  test_case({0.5f}, {0.251f}, 0, false);               // bias scale is 0.4% too large
+  test_case({0.001f}, {1e-6f}, 0, true, 0.001f);       // small scales, equal up to float rounding
+  test_case({0.001f}, {1.5e-6f}, 0, false, 0.001f);    // small scales, bias scale is 50% too large
 }
 
 // Verify that DQ nodes with rank > 1 scale/zero_point are not fused into QGemm.
