@@ -4077,7 +4077,7 @@ The output columns `N` and the contraction dimension `K` are derived from the we
               "(default) or 2. The second one holds what the first leaves, for nodes not trained with 4-bit activations.",
               AttributeProto::INT, static_cast<int64_t>(1))
         .Attr("terms",
-              "NVFP4 values per activation where products of a few rows encode the activations (CUDA SM 12.0): 2, as exact "
+              "NVFP4 values per activation where products of a few rows encode the activations (CUDA SM 12.x): 2, as exact "
               "as 8-bit activations, or 3 (default), as exact as BF16.",
               AttributeProto::INT, static_cast<int64_t>(3))
         .Attr("weight_prepacked",
@@ -4146,7 +4146,7 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .SetDoc(R"DOC(MLP with SwiGLU and NVFP4 (E2M1) weights: Y = (SiLU(A * G^T) x (A * U^T)) * D^T.
 
 The same as two MatMulBlockQuantizedFp4Weight nodes, the first with activation = 'swiglu' and the rows of the gate weights G
-and the up weights U interleaved in blocks of four. As one operator, products of a few rows on CUDA SM 12.0 start the second
+and the up weights U interleaved in blocks of four. As one operator, products of a few rows on CUDA SM 12.x start the second
 projection on the parts of the activated product that are finished.)DOC")
         .Attr("block_size", "Number of consecutive K values that share one E4M3 weight scale. Default 16.",
               AttributeProto::INT, static_cast<int64_t>(16))

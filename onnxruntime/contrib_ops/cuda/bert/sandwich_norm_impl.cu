@@ -538,15 +538,14 @@ bool CanEncodeSandwichNorm(int64_t rows, int64_t hidden, int terms) {
   static onnxruntime::cuda::CudaPerDeviceFlag runs;
   int device = 0;
   int major = 0;
-  int minor = 0;
   if (nvfp4_terms::Bytes(rows, hidden, terms) == 0 || hidden > 8 * kEncodeThreads) return false;
   if (cudaGetDevice(&device) != cudaSuccess ||
-      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
-      cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
+      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess) {
     static_cast<void>(cudaGetLastError());
     return false;
   }
-  return major == 12 && minor == 0 && runs.Get([](int /*device*/) {
+  // Every SM 12.x device: the RTX Spark is SM 12.1.
+  return major == 12 && runs.Get([](int /*device*/) {
     return onnxruntime::cuda::KernelImagesAtLeast(120, SandwichNormEncodeKernel<half, 3>);
   });
 }

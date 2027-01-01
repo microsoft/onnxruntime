@@ -1470,7 +1470,7 @@ TEST(MatMulBlockQuantizedFp4WeightOpTest, LargeConstantWeights) {
 
 // GatedMlpBlockQuantizedFp4Weight is a gate/up and a down MatMulBlockQuantizedFp4Weight, and products give the same result
 // when the norm before them hands over its output in NVFP4 values. 1 and 65 rows have no such values, 2 to 64 rows take
-// tiles of 16, 32, 48 and 64 rows on SM 12.0.
+// tiles of 16, 32, 48 and 64 rows on SM 12.x.
 TEST(MatMulBlockQuantizedFp4WeightOpTest, GatedMlpAndEncodedActivations) {
   if (!HasCudaEnvironment(800)) {
     GTEST_SKIP() << "CUDA device is required for MatMulBlockQuantizedFp4Weight.";

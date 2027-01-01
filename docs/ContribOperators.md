@@ -3132,7 +3132,7 @@ This version of the operator has been available since version 1 of the 'com.micr
   MLP with SwiGLU and NVFP4 (E2M1) weights: Y = (SiLU(A * G^T) x (A * U^T)) * D^T.
   
   The same as two MatMulBlockQuantizedFp4Weight nodes, the first with activation = 'swiglu' and the rows of the gate weights G
-  and the up weights U interleaved in blocks of four. As one operator, products of a few rows on CUDA SM 12.0 start the second
+  and the up weights U interleaved in blocks of four. As one operator, products of a few rows on CUDA SM 12.x start the second
   projection on the parts of the activated product that are finished.
 
 #### Version
@@ -4663,7 +4663,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>input_terms</tt> : int</dt>
 <dd>NVFP4 values per activation where prompts round the activations to NVFP4 (an option on CUDA SM 12.x): 1 (default) or 2. The second one holds what the first leaves, for nodes not trained with 4-bit activations.</dd>
 <dt><tt>terms</tt> : int</dt>
-<dd>NVFP4 values per activation where products of a few rows encode the activations (CUDA SM 12.0): 2, as exact as 8-bit activations, or 3 (default), as exact as BF16.</dd>
+<dd>NVFP4 values per activation where products of a few rows encode the activations (CUDA SM 12.x): 2, as exact as 8-bit activations, or 3 (default), as exact as BF16.</dd>
 <dt><tt>weight_prepacked</tt> : int</dt>
 <dd>Order of the codes in B. 0 (default): row by row, low nibble first. 1: the order that the CUDA decode kernels read fastest; needs block_size 16, N a multiple of 16 and K of 128. B then is a [N / 4, K / 128, 4, 64] byte array reshaped to [N, K / 2]: for 4 rows and 128 K values the 64 bytes of each row. In each of their little-endian 32-bit words the 2-bit fields of the two halves alternate: fields 2 i and 2 i + 1 are fields i and i + 8 of the word in the default order. weight_scale keeps its order and must not have negative values.</dd>
 </dl>
@@ -7187,7 +7187,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>v_scale_out</tt> (optional) : T_V_SCALE</dt>
 <dd>Updated v_scale when it is a dynamic per-row side plane; may alias v_scale or be a separate copy.</dd>
 <dt><tt>encoded_output</tt> (optional) : tensor(uint8)</dt>
-<dd>Optional second form of output: 'terms' NVFP4 values per element, the encoded_A of MatMulBlockQuantizedFp4Weight. One-dimensional, and empty where the kernels do not write it: it is a shortcut for speculative decoding on CUDA SM 12.0.</dd>
+<dd>Optional second form of output: 'terms' NVFP4 values per element, the encoded_A of MatMulBlockQuantizedFp4Weight. One-dimensional, and empty where the kernels do not write it: it is a shortcut for speculative decoding on CUDA SM 12.x.</dd>
 </dl>
 
 #### Type Constraints
@@ -9245,7 +9245,7 @@ This version of the operator has been available since version 1 of the 'com.micr
   
   With terms = 2 or 3, encoded_Y also returns Y as that many NVFP4 values per element, the encoded_A of
   MatMulBlockQuantizedFp4Weight and GatedMlpBlockQuantizedFp4Weight, in units of encoding_scale. It is empty where
-  those would not use it: on other devices than CUDA SM 12.0 and for other than 2 to 64 rows.
+  those would not use it: on other devices than CUDA SM 12.x and for other than 2 to 64 rows.
 
 #### Version
 

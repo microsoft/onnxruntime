@@ -14,7 +14,7 @@
 #define ORT_NVFP4_HOST_DEVICE
 #endif
 
-// Activations of a few rows as sums of 2 or 3 NVFP4 values, "terms", for products on the FP4 tensor cores of SM 12.0. A
+// Activations of a few rows as sums of 2 or 3 NVFP4 values, "terms", for products on the FP4 tensor cores of SM 12.x. A
 // term is an E2M1 code with an E4M3 scale per 16 values, in units of the consumer's input_scale, and holds what the terms
 // before it leave: 2 terms are as exact as 8-bit activations, 3 as BF16. The kernel that computes the activations writes
 // them, which saves a kernel in front of every product.

@@ -108,7 +108,7 @@ Status NvFp4Product::CheckOperands(const Operands& o, int64_t& n, int64_t& k) co
   ORT_ENFORCE(o.weight_scale_2->Shape().Size() == 1, "weight_scale_2 must be a scalar.");
   if (o.input_scale != nullptr) {
     ORT_ENFORCE(o.input_scale->Shape().Size() == 1, "input_scale must be a scalar.");
-    // Used where the activations are encoded in NVFP4: prompts with the W4A4 option, and 2 to 64 rows on SM 12.0.
+    // Used where the activations are encoded in NVFP4: prompts with the W4A4 option, and 2 to 64 rows on SM 12.x.
   }
   if (o.bias != nullptr) {
     ORT_ENFORCE(o.bias->Shape().NumDimensions() == 1 && o.bias->Shape()[0] == n,
@@ -122,7 +122,7 @@ bool NvFp4Product::UsesTerms([[maybe_unused]] const Operands& o, [[maybe_unused]
                              [[maybe_unused]] int n, [[maybe_unused]] int k) const {
 #if defined(ORT_ENABLE_BLOCKQUANT_SM120)
   static const bool enabled = ParseEnvironmentVariableWithDefault<int>("ORT_TMA_GEMV", 1) != 0;
-  return enabled && !weight_prepacked_ && sm_ == 120 && o.constant_weights && o.constant_input_scale &&
+  return enabled && !weight_prepacked_ && sm_ / 10 == 12 && o.constant_weights && o.constant_input_scale &&
          o.bias == nullptr && block_size_ == 16 &&
          IsNvFp4TermsProductSupported(m, n, k, terms_, a, o.b->DataRaw(), o.weight_scale->DataRaw());
 #else

@@ -2681,7 +2681,7 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                 "encoded_output",
                 "Optional second form of output: 'terms' NVFP4 values per element, the encoded_A of "
                 "MatMulBlockQuantizedFp4Weight. One-dimensional, and empty where the kernels do not write it: it is a "
-                "shortcut for speculative decoding on CUDA SM 12.0.",
+                "shortcut for speculative decoding on CUDA SM 12.x.",
                 "tensor(uint8)",
                 OpSchema::Optional)
         .TypeConstraint("T", {"tensor(float16)", "tensor(bfloat16)"}, "Constrain input and output to float tensors.")
@@ -7399,7 +7399,7 @@ normalizes in float and stores activations in T. The scales are float, so offset
 
 With terms = 2 or 3, encoded_Y also returns Y as that many NVFP4 values per element, the encoded_A of
 MatMulBlockQuantizedFp4Weight and GatedMlpBlockQuantizedFp4Weight, in units of encoding_scale. It is empty where
-those would not use it: on other devices than CUDA SM 12.0 and for other than 2 to 64 rows.
+those would not use it: on other devices than CUDA SM 12.x and for other than 2 to 64 rows.
 )DOC";
 
 ONNX_MS_OPERATOR_SET_SCHEMA(

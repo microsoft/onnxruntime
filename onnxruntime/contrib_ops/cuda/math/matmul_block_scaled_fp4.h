@@ -77,7 +77,7 @@ class MatMulBlockQuantizedFp4Weight final : public NvFp4Product {
   bool constant_input_scale_{false};
 };
 
-// The gate and up projection with SwiGLU and the down projection of an MLP. For few rows on SM 12.0 the second one starts
+// The gate and up projection with SwiGLU and the down projection of an MLP. For few rows on SM 12.x the second one starts
 // on the parts of the product that are there.
 class GatedMlpBlockQuantizedFp4Weight final : public NvFp4Product {
  public:

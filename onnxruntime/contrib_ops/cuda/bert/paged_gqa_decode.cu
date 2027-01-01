@@ -505,7 +505,7 @@ size_t PagedGqaDecodePartialMlBytes(int tokens, int kv_heads, int splits) {
 
 bool PagedGqaDecodeCanEncode(const PagedGqaDecodePlan& plan, int tokens, int num_heads, int terms, int device_sm) {
   static onnxruntime::cuda::CudaPerDeviceFlag runs;
-  return device_sm == 120 && plan.num_splits > 1 && nvfp4_terms::Bytes(tokens, num_heads * kHead, terms) != 0 &&
+  return device_sm / 10 == 12 && plan.num_splits > 1 && nvfp4_terms::Bytes(tokens, num_heads * kHead, terms) != 0 &&
          runs.Get([](int /*device*/) {
            return onnxruntime::cuda::KernelImagesAtLeast(120, PagedGqaDecodeCombineKernel<3>);
          });

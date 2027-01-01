@@ -300,7 +300,7 @@ Verifying a draft tree of 32 rows therefore takes 1.06x the step of 16 rows.
 ### 4.2 Encoded activations and the fused MLP
 
 The encoding kernel in front of every product costs about 3 us, much of it launch
-overhead. Two changes to a graph remove it, both for 2 to 64 rows on SM 12.0; other
+overhead. Two changes to a graph remove it, both for 2 to 64 rows on SM 12.x; other
 devices and row counts take the paths they had.
 
 - `SandwichNorm` (`terms`, `encoding_scale`, `encoded_Y`) and `PagedAttention` (`terms`,
