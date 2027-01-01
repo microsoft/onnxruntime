@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include "core/common/safeint.h"
 #ifndef SHARED_PROVIDER
@@ -183,7 +184,7 @@ struct PoolAttributes {
           break;
         case AutoPadType::SAME_LOWER: {
           int64_t legacy_target_size = (in_size + stride - 1) / stride;
-          int64_t pad_needed = (legacy_target_size - 1) * stride + kernel - in_size;
+          int64_t pad_needed = std::max<int64_t>(0, (legacy_target_size - 1) * stride + kernel - in_size);
           *pad_head = (pad_needed + 1) / 2;
           *pad_tail = pad_needed - *pad_head;
           *out_size = ComputeOutputSize(in_size, stride, kernel, *pad_head, *pad_tail, dilation);
@@ -191,7 +192,7 @@ struct PoolAttributes {
         }
         case AutoPadType::SAME_UPPER: {
           int64_t legacy_target_size = (in_size + stride - 1) / stride;
-          int64_t pad_needed = (legacy_target_size - 1) * stride + kernel - in_size;
+          int64_t pad_needed = std::max<int64_t>(0, (legacy_target_size - 1) * stride + kernel - in_size);
           *pad_head = pad_needed / 2;
           *pad_tail = pad_needed - *pad_head;
           *out_size = ComputeOutputSize(in_size, stride, kernel, *pad_head, *pad_tail, dilation);
