@@ -2055,6 +2055,49 @@ TEST_F(GraphTransformationTests, SkipLayerNormFusionTest) {
   TestSkipLayerNormFusion(MODEL_FOLDER "fusion/skip_layer_norm_format3_graph_output.onnx", 1, 1, 0, 0, logger_.get());
 }
 
+TEST_F(GraphTransformationTests, SkipLayerNormFusionOptionalBias) {
+  for (bool with_add : {false, true}) {
+    for (bool empty_bias : {false, true}) {
+      SCOPED_TRACE(MakeString("with_add=", with_add, " empty_bias=", empty_bias));
+      auto build_test_case = [=](ModelTestBuilder& builder) {
+        auto* input = builder.MakeInput<float>({2, 3, 4}, -1.0f, 1.0f);
+        auto* gamma = builder.MakeInitializer<float>({4}, {1.0f, 2.0f, 3.0f, 4.0f});
+        auto* ln_input = input;
+        if (with_add) {
+          auto* skip = builder.MakeInput<float>({2, 3, 4}, -1.0f, 1.0f);
+          ln_input = builder.MakeIntermediate();
+          builder.AddNode("Add", {input, skip}, {ln_input});
+        }
+        auto* output = builder.MakeOutput();
+        if (empty_bias) {
+          builder.AddNode("LayerNormalization", {ln_input, gamma, builder.MakeEmptyInput()}, {output});
+        } else {
+          builder.AddNode("LayerNormalization", {ln_input, gamma}, {output});
+        }
+      };
+
+      auto check_graph = [=](InferenceSessionWrapper& session) {
+        const auto& graph = session.GetGraph();
+        auto counts = CountOpsInGraph(graph);
+        EXPECT_EQ(counts["LayerNormalization"], with_add ? 0 : 1);
+        EXPECT_EQ(counts["Add"], 0);
+        EXPECT_EQ(counts["com.microsoft.SkipLayerNormalization"], with_add ? 1 : 0);
+        if (with_add) {
+          for (const auto& node : graph.Nodes()) {
+            if (node.OpType() == "SkipLayerNormalization") {
+              ASSERT_GE(node.InputDefs().size(), 4u);
+              EXPECT_FALSE(node.InputDefs()[3]->Exists());
+            }
+          }
+        }
+      };
+
+      TransformerTester(build_test_case, check_graph, TransformerLevel::Level1, TransformerLevel::Level2, 17,
+                        1e-5, 1e-5, std::make_unique<SkipLayerNormFusion>());
+    }
+  }
+}
+
 // SkipLayerNorm fusion should not be applied when gamma/beta have more than 1 dimension,
 // because the SkipLayerNormalization kernel requires 1D gamma/beta.
 TEST_F(GraphTransformationTests, SkipLayerNormFusion_3DGamma_NoFusion) {
