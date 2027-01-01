@@ -2354,7 +2354,11 @@ CUBIN_EXPORT __global__
                                                                                                   reinterpret_cast<LdGrain*>(&dstRowMax),
                                                                                                   reinterpret_cast<const LdGrain*>(&rowMaxBuffers[idxBufBase + n]), nbGrainsPerRowMaxBuf);
         };
-        loadBufAsync(warpGrpIdx);
+        // With fewer sub-sequences than warp groups, the extra groups have nothing to merge; their
+        // buffers would be past the end of this sequence's scratch (past the workspace for the last one).
+        if (warpGrpIdx < nbSubSeqPerSeq) {
+          loadBufAsync(warpGrpIdx);
+        }
         ldgsts::commitGroup();
         WarpAcc sumAcc{};
         ThrdRegRowMax partialMergedRowSum{};

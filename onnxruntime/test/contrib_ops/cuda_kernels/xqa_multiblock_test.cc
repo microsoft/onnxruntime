@@ -26,7 +26,8 @@ constexpr int kNumStreams = 4;
 constexpr int kCapacity = 2503;
 constexpr int kTileTokens = 256;  // KV tokens consumed by a CTA per iteration
 constexpr float kScale = 0.125f;
-constexpr int kSplits[] = {1, 4};
+// 2 splits leaves some of the merge's warp groups (4 for head size 64) without a sub-sequence to merge.
+constexpr int kSplits[] = {1, 2, 4};
 constexpr int kLengths[] = {505, 1025, kCapacity};
 
 struct DeviceDeleter {
@@ -146,6 +147,16 @@ Config HeadSize256Config() {
   config.kv_heads = 12;
   config.group_size = 4;
   config.batch = 2;
+  config.repeats = 30;
+  return config;
+}
+
+// Eight query heads per KV head fill the merge's 8-row tile, so the workspace has no slack past the last sub-sequence.
+Config GroupSize8Config() {
+  Config config;
+  config.kv_heads = 4;
+  config.group_size = 8;
+  config.batch = 3;
   config.repeats = 30;
   return config;
 }
@@ -397,24 +408,13 @@ class XqaMultiBlockTest : public ::testing::Test {
       device_sinks = DeviceBuffer(sinks.size() * sizeof(float), sinks.data());
     }
 
-    // GetXQAScratchSize derives the number of sub-sequences from the SM count and ignores XQA_NB_SUB_SEQ, so size the
-    // workspace for a device that has exactly the SM count that yields each forced split count.
     size_t workspace_bytes = 0;
-    for (int splits : kSplits) {
-      cudaDeviceProp forced_properties = properties_;
-      forced_properties.multiProcessorCount = splits * config.batch * config.kv_heads;
-      workspace_bytes = std::max(
-          workspace_bytes, GetXQAScratchSize(forced_properties, config.batch, num_heads, config.kv_heads,
-                                             config.head_size, kCapacity, XqaQuantType::kNone,
-                                             std::is_same_v<T, __nv_bfloat16>));
-    }
     const size_t output_bytes = config.output_elements() * sizeof(T);
     std::vector<StreamResources> resources(kNumStreams);
     for (auto& stream_resources : resources) {
       stream_resources.query = DeviceBuffer(output_bytes, query.data());
       stream_resources.output = DeviceBuffer(output_bytes);
       stream_resources.lengths = DeviceBuffer(static_cast<size_t>(config.batch) * sizeof(int));
-      stream_resources.workspace = DeviceBuffer(workspace_bytes);
       stream_resources.host_output = PinnedHostBuffer(output_bytes);
     }
     CUDA_CALL_THROW(cudaDeviceSynchronize());
@@ -435,6 +435,16 @@ class XqaMultiBlockTest : public ::testing::Test {
 
     for (int splits : kSplits) {
       SCOPED_TRACE("splits " + std::to_string(splits));
+      // GetXQAScratchSize derives the number of sub-sequences from the SM count and ignores XQA_NB_SUB_SEQ, so size the
+      // workspace for a device that has exactly the SM count that yields this split count. The workspace is exactly
+      // that size so compute-sanitizer reports any read past it.
+      cudaDeviceProp forced_properties = properties_;
+      forced_properties.multiProcessorCount = splits * config.batch * config.kv_heads;
+      workspace_bytes = GetXQAScratchSize(forced_properties, config.batch, num_heads, config.kv_heads, config.head_size,
+                                          kCapacity, XqaQuantType::kNone, std::is_same_v<T, __nv_bfloat16>);
+      for (auto& stream_resources : resources) {
+        stream_resources.workspace = DeviceBuffer(workspace_bytes);
+      }
       onnxruntime::test::ScopedEnvironmentVariables scoped_env_vars{{{"XQA_NB_SUB_SEQ", std::to_string(splits)}}};
 #ifdef _WIN32
       // XQA uses getenv, whose CRT environment is separate from the Win32 environment.
@@ -519,6 +529,8 @@ TEST_F(XqaMultiBlockTest, Float16GroupedQueryHeadSize128) { Run<half>(GroupedQue
 TEST_F(XqaMultiBlockTest, BFloat16GroupedQueryHeadSize128) { Run<__nv_bfloat16>(GroupedQueryConfig(), false); }
 TEST_F(XqaMultiBlockTest, Float16RandomScores) { Run<half>(RandomScoresConfig(), false); }
 TEST_F(XqaMultiBlockTest, BFloat16RandomScores) { Run<__nv_bfloat16>(RandomScoresConfig(), false); }
+TEST_F(XqaMultiBlockTest, Float16GroupSize8) { Run<half>(GroupSize8Config(), false); }
+TEST_F(XqaMultiBlockTest, BFloat16GroupSize8) { Run<__nv_bfloat16>(GroupSize8Config(), false); }
 TEST_F(XqaMultiBlockTest, Float16HeadSize256) { Run<half>(HeadSize256Config(), false); }
 TEST_F(XqaMultiBlockTest, BFloat16HeadSize256GraphReplay) { Run<__nv_bfloat16>(HeadSize256Config(), true); }
 TEST_F(XqaMultiBlockTest, Float16SlidingWindowAttentionSinks) { Run<half>(SlidingWindowSinkConfig(), true); }
