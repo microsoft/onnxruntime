@@ -257,4 +257,11 @@ class QDQConv(QDQOperatorBase):
             self.quantizer.quantize_weight_tensor(node.input[1])
 
         if len(node.input) == 3:
-            self.quantizer.quantize_bias_tensor(node.name, node.input[2], node.input[0], node.input[1])
+            # The weight of ConvTranspose has the shape (C, M/group, ...) and the bias has the shape (M), so all groups
+            # share the M/group scales of a weight that is quantized along axis 1.
+            num_groups = 1
+            if node.op_type == "ConvTranspose":
+                num_groups = next((attr.i for attr in node.attribute if attr.name == "group"), 1)
+            self.quantizer.quantize_bias_tensor(
+                node.name, node.input[2], node.input[0], node.input[1], num_groups=num_groups
+            )
