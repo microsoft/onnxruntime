@@ -36,6 +36,10 @@
 #include "test/util/include/scoped_env_vars.h"
 #include "test/util/include/test_environment.h"
 
+#if defined(USE_CUDA) && !defined(USE_CUDA_MINIMAL)
+#include "contrib_ops/cuda/bert/paged_gqa_decode.h"
+#endif
+
 #if defined(USE_WEBGPU) && !defined(ORT_USE_EP_API_ADAPTERS)
 #include "core/providers/webgpu/math/subgroup_matrix_config.h"
 #include "core/providers/webgpu/webgpu_context.h"
@@ -107,6 +111,9 @@ struct IoBindingCase {
   // Scores that rise with the position of the key: later tiles and splits keep raising the softmax maximum.
   bool rising_scores = false;
   bool poison_first_value_cache_page = false;
+  bool identity_rotary = false;
+  // The replays may leave rows behind the last sequence. Their output is not checked.
+  bool trailing_rows = false;
   std::vector<int32_t> past_seqlens;
   std::vector<std::vector<int32_t>> replay_past_seqlens;
   std::vector<int32_t> cumulative_seqlens_q;
@@ -123,6 +130,7 @@ struct IoBindingCase {
   bool verify_malformed_output_finite = false;
   bool verify_malformed_output_zero = false;
   std::vector<MLFloat16>* captured_output = nullptr;
+  std::vector<BFloat16>* captured_bf16_output = nullptr;
   std::vector<MLFloat16>* captured_key_cache = nullptr;
   std::vector<MLFloat16>* captured_value_cache = nullptr;
 };
@@ -436,7 +444,7 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
     for (const auto& replay_cum_q : c.replay_cumulative_seqlens_q) {
       ASSERT_EQ(replay_cum_q.size(), static_cast<size_t>(batch_size + 1));
       ASSERT_EQ(replay_cum_q.front(), 0);
-      ASSERT_EQ(replay_cum_q.back(), token_count);
+      ASSERT_TRUE(c.trailing_rows ? replay_cum_q.back() <= token_count : replay_cum_q.back() == token_count);
     }
     for (int32_t block_id : c.block_table) {
       ASSERT_GE(block_id, -1);
@@ -492,6 +500,15 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
       "block_table",
       add_tensor_type(ONNX_NAMESPACE::TensorProto_DataType_INT32, {batch_size, max_num_blocks_per_seq}));
   auto& empty_optional_arg = graph.GetOrCreateNodeArg("", nullptr);
+  NodeArg* cos_cache_arg = &empty_optional_arg;
+  NodeArg* sin_cache_arg = &empty_optional_arg;
+  const TensorShape rotary_shape({max_num_blocks_per_seq * block_size, head_size / 2});
+  if (c.identity_rotary) {
+    const auto rotary_type = add_tensor_type(
+        query_elem_type, {max_num_blocks_per_seq * block_size, head_size / 2});
+    cos_cache_arg = &graph.GetOrCreateNodeArg("cos_cache", rotary_type);
+    sin_cache_arg = &graph.GetOrCreateNodeArg("sin_cache", rotary_type);
+  }
   NodeArg* attention_metadata_arg = &empty_optional_arg;
   if (!c.attention_metadata.empty()) {
     attention_metadata_arg = &graph.GetOrCreateNodeArg(
@@ -518,8 +535,8 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
   }
   std::vector<NodeArg*> input_defs = {&query_arg, &key_arg, &value_arg, &key_cache_arg, &value_cache_arg,
                                       &cumulative_sequence_length_arg, &past_seqlens_arg, &block_table_arg,
-                                      /*cos_cache=*/&empty_optional_arg,
-                                      /*sin_cache=*/&empty_optional_arg,
+                                      cos_cache_arg,
+                                      sin_cache_arg,
                                       /*slot_mapping=*/&empty_optional_arg,
                                       /*head_sink=*/&empty_optional_arg,
                                       /*q_norm_weight=*/&empty_optional_arg,
@@ -553,7 +570,7 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
       {"num_heads", utils::MakeAttribute("num_heads", int64_t{num_heads})},
       {"kv_num_heads", utils::MakeAttribute("kv_num_heads", int64_t{kv_num_heads})},
       {"scale", utils::MakeAttribute("scale", c.scale)},
-      {"do_rotary", utils::MakeAttribute("do_rotary", int64_t{0})},
+      {"do_rotary", utils::MakeAttribute("do_rotary", static_cast<int64_t>(c.identity_rotary))},
       {"is_causal", utils::MakeAttribute("is_causal", static_cast<int64_t>(c.is_causal))},
   };
   if (c.local_window_size > 0) {
@@ -648,7 +665,7 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
   for (int token = 0; token < token_count; ++token) {
     const auto upper = std::upper_bound(cumulative_sequence_length_data.begin(),
                                         cumulative_sequence_length_data.end(), token);
-    const int batch = static_cast<int>(upper - cumulative_sequence_length_data.begin()) - 1;
+    const int batch = std::min(static_cast<int>(upper - cumulative_sequence_length_data.begin()), batch_size) - 1;
     const MLFloat16 value(0.04f + 0.02f * batch);
     std::fill_n(value_data.begin() + token * kv_hidden_size, kv_hidden_size, value);
   }
@@ -699,7 +716,7 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
     for (int token = 0; token < token_count; ++token) {
       const auto upper = std::upper_bound(cumulative_sequence_length_data.begin(),
                                           cumulative_sequence_length_data.end(), token);
-      const int b = static_cast<int>(upper - cumulative_sequence_length_data.begin()) - 1;
+      const int b = std::min(static_cast<int>(upper - cumulative_sequence_length_data.begin()), batch_size) - 1;
       const int local_token = token - cumulative_sequence_length_data[b];
       const int position = initial_past_seqlens[b] + local_token;
       for (int q_head = 0; q_head < num_heads; ++q_head) {
@@ -903,6 +920,14 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
   ASSERT_STATUS_OK(io_binding->BindInput("cumulative_sequence_length", cumulative_sequence_length_value));
   ASSERT_STATUS_OK(io_binding->BindInput("past_seqlens", past_seqlens_value));
   ASSERT_STATUS_OK(io_binding->BindInput("block_table", block_table_value));
+  if (c.identity_rotary) {
+    ASSERT_TRUE(c.bf16_query);
+    const auto size = static_cast<size_t>(rotary_shape.Size());
+    ASSERT_STATUS_OK(io_binding->BindInput(
+        "cos_cache", make_gpu(std::vector<BFloat16>(size, BFloat16(1.0f)), rotary_shape)));
+    ASSERT_STATUS_OK(io_binding->BindInput(
+        "sin_cache", make_gpu(std::vector<BFloat16>(size, BFloat16(0.0f)), rotary_shape)));
+  }
   if (quantized_cache) {
     ASSERT_STATUS_OK(io_binding->BindInput("k_scale", k_scale_value));
     ASSERT_STATUS_OK(io_binding->BindInput("v_scale", v_scale_value));
@@ -1050,6 +1075,10 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
     if (c.captured_output != nullptr && !c.bf16_query && run_index + 1 == run_count) {
       const auto output_span = cpu_output.DataAsSpan<MLFloat16>();
       c.captured_output->assign(output_span.begin(), output_span.end());
+    }
+    if (c.captured_bf16_output != nullptr && c.bf16_query && run_index + 1 == run_count) {
+      const auto output_span = cpu_output.DataAsSpan<BFloat16>();
+      c.captured_bf16_output->assign(output_span.begin(), output_span.end());
     }
     for (int b = 0; b < batch_size; ++b) {
       if (malformed_tree_row[b]) {
@@ -2306,6 +2335,17 @@ TEST(PagedAttention, GqaDecodeOfSeveralRequestsKeepsMmaSyncKernel) {
   RunGqaDecodeCase(c, /*wgmma_min_kv=*/"0", /*expect_wgmma=*/false);
 }
 
+#if defined(USE_CUDA) && !defined(USE_CUDA_MINIMAL)
+TEST(PagedAttention, GqaDecodePlanBoundsPartialScratchForLargeCapacity) {
+  const auto plan = onnxruntime::contrib::cuda::PlanPagedGqaDecode(
+      16, 16, 1, 128, 1 << 20, 0, false, 90, 132, 0);
+  const size_t scratch_bytes =
+      onnxruntime::contrib::cuda::PagedGqaDecodePartialOutBytes(16, 1, plan.num_splits) +
+      onnxruntime::contrib::cuda::PagedGqaDecodePartialMlBytes(16, 1, plan.num_splits);
+  EXPECT_LE(scratch_bytes, onnxruntime::contrib::cuda::kPagedGqaDecodePartialScratchBudgetBytes);
+}
+#endif
+
 // A graph captured on one tree step replays every later step with a new tree, a chain, or a malformed tree (NaN rows,
 // no K/V stored) on the GQA kernel: the backend is chosen from the shapes, not from the parent values.
 TEST(PagedAttention, CudaGraphReplayFollowsTreeParentIdsOnGqaDecodeKernel) {
@@ -2441,6 +2481,293 @@ INSTANTIATE_TEST_SUITE_P(
     Backends,
     PagedAttentionSingleTokenTreeTest,
     ::testing::Values("GQA_TC_DECODE", "XQA", ""));
+
+// A short step of one sequence over a BF16 cache whose window or capacity is at most 8K keys
+// (paged_block_attention.cu).
+static void RunBlockAttentionCase(IoBindingCase c, const char* expected_splits = nullptr) {
+#if defined(USE_FLASH_ATTENTION)
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{
+          {onnxruntime::contrib::attention::kDisableFlashAttention, "0"},
+          {onnxruntime::contrib::attention::kEnableAttentionKernelDebugInfo, "1"},
+          {"ORT_PAGED_BLOCK_ATTENTION", "1"}}};
+
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP not available.";
+  }
+  if (GetCudaArchitecture() < 800) {
+    GTEST_SKIP() << "The block attention requires compute capability 8.0 or later.";
+  }
+
+  OrtCUDAProviderOptionsV2 provider_options{};
+  provider_options.enable_cuda_graph = true;
+  c.token_count = 16;
+  c.kv_num_heads = 2;
+  c.head_size = 128;
+  c.block_size = 128;
+  c.max_num_blocks_per_seq = c.num_blocks;
+  c.bf16_query = true;
+  c.enable_cuda_graph = true;
+  const int capacity = c.num_blocks * c.block_size;
+  if (c.attention_metadata.empty()) {
+    c.attention_metadata = {c.token_count, capacity, capacity};
+  }
+
+  testing::internal::CaptureStdout();
+  RunIoBindingCase(CudaExecutionProviderWithOptions(&provider_options), kCudaExecutionProvider, true, false, c);
+  const std::string debug_output = testing::internal::GetCapturedStdout();
+  EXPECT_NE(debug_output.find("SdpaKernel=BLOCK_ATTENTION"), std::string::npos) << debug_output;
+  if (expected_splits != nullptr) {
+    EXPECT_NE(debug_output.find(expected_splits), std::string::npos) << debug_output;
+  }
+#else
+  ORT_UNUSED_PARAMETER(c);
+  ORT_UNUSED_PARAMETER(expected_splits);
+  GTEST_SKIP() << "Flash Attention is not enabled in this build.";
+#endif
+}
+
+// The replays of one captured step move the edges of the window and the new rows across tiles and leave rows behind the
+// sequence, as a block drafter does when few drafts were accepted. Parameters: (query heads, local window).
+class PagedAttentionBlockTest : public ::testing::TestWithParam<std::tuple<int, int>> {};
+
+TEST_P(PagedAttentionBlockTest, CudaGraphReplays) {
+  IoBindingCase c;
+  std::tie(c.num_heads, c.local_window_size) = GetParam();
+  c.num_blocks = 12;
+  c.irregular_layout = true;
+  c.discriminating_attention = true;
+  c.trailing_rows = true;
+  c.skip_input_sanitizer = "1";
+  c.block_table = {7, 2, 11, 4, 9, 0, 5, 10, 1, 8, 3, 6};
+  c.replay_past_seqlens = {{1000}, {0}, {3}, {1016}, {1023}, {125}, {1400}};
+  c.replay_cumulative_seqlens_q = {{0, 16}, {0, 9}, {0, 16}, {0, 11}, {0, 16}, {0, 1}, {0, 12}};
+  RunBlockAttentionCase(std::move(c));
+}
+
+INSTANTIATE_TEST_SUITE_P(GroupsAndWindows, PagedAttentionBlockTest,
+                         ::testing::Combine(::testing::Values(8, 16, 32, 64), ::testing::Values(-1, 2, 64, 1024)));
+
+// 30 tiles whose scores keep rising: the merge loads 20 tiles at once and rescales what it has.
+TEST(PagedAttention, BlockAttentionMergesManyTiles) {
+  IoBindingCase c;
+  c.num_heads = 16;
+  c.num_blocks = 30;
+  c.rising_scores = true;
+  c.cumulative_seqlens_q = {0, 16};
+  for (int i = 0; i < c.num_blocks; ++i) c.block_table.push_back(i * 7 % c.num_blocks);
+  c.replay_past_seqlens = {{3819}, {3819}};
+  RunBlockAttentionCase(std::move(c));
+}
+
+TEST(PagedAttention, BlockAttentionGraphReplayWithRotaryAndNoSlotMapping) {
+  IoBindingCase c;
+  c.num_heads = 8;
+  c.num_blocks = 8;
+  c.identity_rotary = true;
+  c.discriminating_attention = true;
+  c.trailing_rows = true;
+  c.skip_input_sanitizer = "1";
+  c.attention_metadata = {16, 640, 0};
+  c.replay_past_seqlens = {{126}, {250}, {512}};
+  c.replay_cumulative_seqlens_q = {{0, 16}, {0, 7}, {0, 15}};
+  RunBlockAttentionCase(std::move(c), "NumSplits=5");
+}
+
+TEST(PagedAttention, BlockAttentionMasksNonfiniteValuesWithinTile) {
+  IoBindingCase c;
+  c.num_heads = 8;
+  c.num_blocks = 4;
+  c.local_window_size = 1;
+  c.poison_first_value_cache_page = true;
+  c.discriminating_attention = true;
+  c.block_table = {0, 1, 2, 3};
+  c.cumulative_seqlens_q = {0, 16};
+  c.replay_past_seqlens = {{111}, {121}};
+  RunBlockAttentionCase(std::move(c));
+}
+
+// Parity against FlashAttention (ORT_PAGED_BLOCK_ATTENTION=0 vs 1) across varying token counts (up to the 64-token
+// cap), non-multiple-of-128 KV lengths, small GQA groups (1, 2, 8, 16), block_size=256 (two 128-key tiles per page),
+// and both global and sliding-window attention.
+TEST(PagedAttention, BlockAttentionParityWithFlashAndEnvOverride) {
+#if defined(USE_FLASH_ATTENTION)
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP not available.";
+  }
+  if (GetCudaArchitecture() < 800) {
+    GTEST_SKIP() << "The block attention requires compute capability 8.0 or later.";
+  }
+
+  struct ParityCase {
+    int token_count;
+    int num_heads;
+    int kv_num_heads;
+    int block_size;
+    int num_blocks;
+    int past_seqlen;
+    int local_window_size;
+    std::vector<int32_t> block_table;
+  };
+  const std::vector<ParityCase> cases = {
+      {5, 2, 2, 128, 4, 133, -1, {2, 0, 3, 1}},
+      {12, 4, 2, 256, 3, 300, 200, {2, 0, 1}},
+      {33, 16, 2, 128, 6, 505, 256, {4, 1, 5, 0, 3, 2}},
+      {64, 32, 2, 128, 6, 600, -1, {5, 2, 0, 4, 1, 3}},
+  };
+
+  for (const auto& pc : cases) {
+    SCOPED_TRACE(MakeString("tokens=", pc.token_count, ", heads=", pc.num_heads, "/", pc.kv_num_heads,
+                            ", block_size=", pc.block_size, ", past=", pc.past_seqlen,
+                            ", window=", pc.local_window_size));
+    const auto run_with_override = [&](const char* override_val, const char* expected_kernel,
+                                       std::vector<BFloat16>& captured) {
+      ScopedEnvironmentVariables scoped_env_vars{
+          EnvVarMap{
+              {onnxruntime::contrib::attention::kDisableFlashAttention, "0"},
+              {onnxruntime::contrib::attention::kEnableAttentionKernelDebugInfo, "1"},
+              {"ORT_PAGED_BLOCK_ATTENTION", override_val}}};
+      IoBindingCase c;
+      c.batch_size = 1;
+      c.token_count = pc.token_count;
+      c.num_heads = pc.num_heads;
+      c.kv_num_heads = pc.kv_num_heads;
+      c.head_size = 128;
+      c.block_size = pc.block_size;
+      c.num_blocks = pc.num_blocks;
+      c.max_num_blocks_per_seq = pc.num_blocks;
+      c.local_window_size = pc.local_window_size;
+      c.bf16_query = true;
+      c.irregular_layout = true;
+      c.discriminating_attention = true;
+      c.block_table = pc.block_table;
+      c.past_seqlens = {pc.past_seqlen};
+      c.cumulative_seqlens_q = {0, pc.token_count};
+      const int capacity = pc.num_blocks * pc.block_size;
+      c.attention_metadata = {pc.token_count, capacity, capacity};
+      c.captured_bf16_output = &captured;
+
+      testing::internal::CaptureStdout();
+      RunIoBindingCase(DefaultCudaExecutionProvider(), kCudaExecutionProvider, true, false, c);
+      const std::string debug_output = testing::internal::GetCapturedStdout();
+      EXPECT_NE(debug_output.find(expected_kernel), std::string::npos) << debug_output;
+    };
+
+    std::vector<BFloat16> block_out;
+    std::vector<BFloat16> flash_out;
+    run_with_override("1", "SdpaKernel=BLOCK_ATTENTION", block_out);
+    run_with_override("0", "SdpaKernel=FLASH_ATTENTION", flash_out);
+    ASSERT_EQ(block_out.size(), flash_out.size());
+    ASSERT_FALSE(block_out.empty());
+    for (size_t i = 0; i < block_out.size(); ++i) {
+      EXPECT_NEAR(block_out[i].ToFloat(), flash_out[i].ToFloat(), 8e-3f) << "index=" << i;
+    }
+  }
+#else
+  GTEST_SKIP() << "Flash Attention is not enabled in this build.";
+#endif
+}
+
+// Boundary cases: local_window_size=1 crossing a 128-key tile boundary, and unmapped (-1) pages outside the active
+// sliding window.
+TEST(PagedAttention, BlockAttentionSlidingWindowBoundariesAndUnmappedPages) {
+  {
+    SCOPED_TRACE("local_window_size=1 across 128-key boundary");
+    IoBindingCase c;
+    c.num_heads = 8;
+    c.num_blocks = 4;
+    c.local_window_size = 1;
+    c.irregular_layout = true;
+    c.discriminating_attention = true;
+    c.block_table = {3, 0, 2, 1};
+    c.cumulative_seqlens_q = {0, 16};
+    c.replay_past_seqlens = {{127}, {128}, {0}};
+    RunBlockAttentionCase(std::move(c));
+    if (IsSkipped()) {
+      return;
+    }
+  }
+  {
+    SCOPED_TRACE("unmapped (-1) pages before sliding window");
+    IoBindingCase c;
+    c.num_heads = 16;
+    c.num_blocks = 6;
+    c.local_window_size = 128;
+    c.irregular_layout = true;
+    c.discriminating_attention = true;
+    c.block_table = {-1, -1, 3, 1, 2, 0};
+    c.cumulative_seqlens_q = {0, 16};
+    c.replay_past_seqlens = {{380}, {505}};
+    RunBlockAttentionCase(std::move(c));
+  }
+}
+
+// Ineligible configurations (non-causal, group size not dividing 32, or token_count > 64) fall back cleanly to
+// FlashAttention even when ORT_PAGED_BLOCK_ATTENTION=1.
+TEST(PagedAttention, BlockAttentionFallbackCases) {
+#if defined(USE_FLASH_ATTENTION)
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{
+          {onnxruntime::contrib::attention::kDisableFlashAttention, "0"},
+          {onnxruntime::contrib::attention::kEnableAttentionKernelDebugInfo, "1"},
+          {"ORT_PAGED_BLOCK_ATTENTION", "1"}}};
+
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP not available.";
+  }
+  if (GetCudaArchitecture() < 800) {
+    GTEST_SKIP() << "The block attention requires compute capability 8.0 or later.";
+  }
+
+  const auto expect_flash_fallback = [](IoBindingCase c) {
+    c.batch_size = 1;
+    c.kv_num_heads = 2;
+    c.head_size = 128;
+    c.block_size = 128;
+    c.num_blocks = 4;
+    c.max_num_blocks_per_seq = 4;
+    c.bf16_query = true;
+    c.irregular_layout = true;
+    c.discriminating_attention = true;
+    c.block_table = {2, 0, 3, 1};
+    c.past_seqlens = {133};
+    c.cumulative_seqlens_q = {0, c.token_count};
+    const int capacity = c.num_blocks * c.block_size;
+    c.attention_metadata = {c.token_count, capacity, capacity};
+
+    testing::internal::CaptureStdout();
+    RunIoBindingCase(DefaultCudaExecutionProvider(), kCudaExecutionProvider, true, false, c);
+    const std::string debug_output = testing::internal::GetCapturedStdout();
+    EXPECT_NE(debug_output.find("SdpaKernel=FLASH_ATTENTION"), std::string::npos) << debug_output;
+    EXPECT_EQ(debug_output.find("SdpaKernel=BLOCK_ATTENTION"), std::string::npos) << debug_output;
+  };
+
+  {
+    SCOPED_TRACE("non-causal");
+    IoBindingCase c;
+    c.token_count = 16;
+    c.num_heads = 16;
+    c.is_causal = false;
+    expect_flash_fallback(std::move(c));
+  }
+  {
+    SCOPED_TRACE("group size 6 does not divide 32");
+    IoBindingCase c;
+    c.token_count = 16;
+    c.num_heads = 12;
+    expect_flash_fallback(std::move(c));
+  }
+  {
+    SCOPED_TRACE("token_count 65 exceeds 64");
+    IoBindingCase c;
+    c.token_count = 65;
+    c.num_heads = 16;
+    expect_flash_fallback(std::move(c));
+  }
+#else
+  GTEST_SKIP() << "Flash Attention is not enabled in this build.";
+#endif
+}
 
 TEST(PagedAttention, Cuda_XqaSpecDecBf16Int8CacheHeadSize256Group6) {
   ScopedEnvironmentVariables scoped_env_vars{

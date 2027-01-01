@@ -72,6 +72,8 @@ struct PagedGqaDecodeParams {
 // Query tokens per block and keys per tile of the SM 9.0 verify kernel (paged_gqa_verify_sm90.cu).
 constexpr int kPagedGqaVerifyBlockTokens = 4;
 constexpr int kPagedGqaVerifyTileKeys = 128;
+// Cap graph-replay partials when no metadata narrows the page-table capacity.
+constexpr size_t kPagedGqaDecodePartialScratchBudgetBytes = size_t{8} * 1024 * 1024;
 
 struct PagedGqaDecodePlan {
   int num_splits = 1;
