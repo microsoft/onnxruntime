@@ -118,23 +118,13 @@ Status TransposeProgram::GenerateShaderCode(ShaderHelper& shader) const {
                               << "      " << output.SetByIndices("output_indices_t(output_row, output_col)", "tile[local_id.x][local_id.y + j]") << "\n"
                               << "    }\n"
                                  "  }";
-  } else {
-    shader.AdditionalImplementation() << "fn perm(i: output_indices_t)->a_indices_t {\n"
-                                         "  var a: a_indices_t;\n";
-    for (size_t i = 0; i < perm_.size(); ++i) {
-      shader.AdditionalImplementation() << "  a[" << perm_[i] << "] = i[" << i << "];\n";
-    }
-    shader.AdditionalImplementation() << "  return a;\n"
-                                         "}\n";
-
-    shader.MainFunctionBody() << shader.GuardAgainstOutOfBoundsWorkgroupSizes("uniforms.output_size")
-                              << "  let indices = " << output.OffsetToIndices("global_idx")
-                              << ";\n"
-                                 "  let x_indices = perm(indices);\n"
-                                 "  "
-                              << output.SetByOffset("global_idx", input.GetByIndices("x_indices"));
+    return Status::OK();
   }
-  return Status::OK();
+
+  return WGSL_TEMPLATE_APPLY(shader, "tensor/transpose.wgsl.template",
+                             WGSL_TEMPLATE_INT_ARRAY(axes, perm_),
+                             WGSL_TEMPLATE_VARIABLE(input, input),
+                             WGSL_TEMPLATE_VARIABLE(output, output));
 }
 
 Status Transpose::DoTranspose(onnxruntime::webgpu::ComputeContextBase& context,

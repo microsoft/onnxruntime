@@ -85,6 +85,7 @@ class _GeneratorState:
     used_variables: dict[str, str] = field(default_factory=dict)  # name -> variable-type
     loops: list[_LoopState] = field(default_factory=list)
     loop_count: int = 0
+    array_read_count: int = 0
 
 
 # ----------------------------------------------------------------------
@@ -189,6 +190,50 @@ def _generate_impl(state: _GeneratorState, preserve_code_reference: bool) -> Non
             fn_call[-1].current_param.append(seg)
         else:
             state.result.append(seg)
+
+    def emit_integer(value: str) -> None:
+        # Separate negative literals from adjacent WGSL operators. Helpers render their own arguments.
+        if fn_call or pre_processor_expression is not None:
+            output("expression", value)
+        else:
+            output("code", "(")
+            output("expression", value)
+            output("code", ")")
+
+    def read_array(name: str, line: str) -> None:
+        if pre_processor_expression is not None:
+            raise loop_error(f"Template array {name} cannot be used in a directive or loop bound")
+        if len(selector_context) > 1:
+            raise loop_error(f"Ambiguous member selector for template array {name}")
+        if selector_context == {True}:
+            output("code", name)
+            return
+
+        match = re.match(r"\s*\[\s*([+-]?[0-9]+|[a-zA-Z_][a-zA-Z0-9_]*)\s*\]", line[state.current_column :])
+        if not match:
+            raise loop_error(f"Expected {name}[integer literal or template loop index]")
+        state.current_column += match.end()
+        token = match[1]
+        if token.isidentifier():
+            loop = next((loop for loop in state.loops if loop.pattern.pattern.fullmatch(token)), None)
+            if loop is None:
+                raise loop_error(f"Template array {name} index '{token}' is not an active template loop index")
+            index = str(loop.pattern.replace)
+        else:
+            try:
+                literal = int(token)
+            except ValueError:
+                raise loop_error(f"Template array {name} index must fit in int32") from None
+            if not -(2**31) <= literal < 2**31:
+                raise loop_error(f"Template array {name} index must fit in int32")
+            index = str(literal)
+
+        state.used_params[name] = "int[]"
+        result = f"__array_{state.array_read_count}"
+        state.array_read_count += 1
+        # Check at the point of use, before emitting any enclosing helper call.
+        state.result.append(CodeSegment("raw", cg.array_read(name, index, result)))
+        emit_integer(result)
 
     def process_pattern_match(line: str, restline: str, next_match) -> None:
         """Handle one pattern match. Mutates state in place."""
@@ -368,15 +413,13 @@ def _generate_impl(state: _GeneratorState, preserve_code_reference: bool) -> Non
             if not parsing_loop_bound and pre_processor_expression is None and selector_context == {True}:
                 output("code", matched)
                 return
-            if not parsing_loop_bound and not fn_call and pre_processor_expression is None:
-                output("code", "(")
-                output("expression", str(pattern.replace))
-                output("code", ")")
-                return
-            output("expression", str(pattern.replace))
+            emit_integer(str(pattern.replace))
         elif ptype == "loop":
             raise loop_error("loop(...) must have a standalone header followed by an opening brace")
         elif ptype == "param":
+            if pattern.param_type == "int[]":
+                read_array(matched, line)
+                return
             state.used_params[matched] = pattern.param_type or "int"
             output("expression", cg.param(matched))
 
@@ -673,10 +716,11 @@ def _generate_impl(state: _GeneratorState, preserve_code_reference: bool) -> Non
                         file_path=state.file_path,
                         line_number=state.current_line + 1,
                     )
-                for param in params:
+                for declaration in params:
+                    param = declaration.removesuffix("[]")
                     if any(loop.pattern.pattern.fullmatch(param) for loop in state.loops):
                         raise loop_error("Parameter conflicts with an active loop index")
-                    pat = create_param_pattern(param)
+                    pat = create_param_pattern(param, is_array=declaration.endswith("[]"))
                     # Allow duplicates if same; error on type mismatch.
                     pat_str = pat.pattern.pattern if hasattr(pat.pattern, "pattern") else str(pat.pattern)
                     existing = next(
