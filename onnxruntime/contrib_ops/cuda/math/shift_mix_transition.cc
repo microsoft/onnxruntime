@@ -42,6 +42,7 @@ ShiftMixTransition<T>::ShiftMixTransition(const OpKernelInfo& info) : CudaKernel
   epsilon_ = info.GetAttrOrDefault<float>("epsilon", 1e-6f);
   // The kernels read their weights before the producer of the rows has finished, which is only valid for constants.
   const Tensor* value = nullptr;
+  rows_per_block_is_constant_ = info.GetInputCount() > 6 && info.TryGetConstantInput(6, &value) && value != nullptr;
   norm_is_constant_ = info.TryGetConstantInput(3, &value);
   mix_is_constant_ = info.GetInputCount() > 5 && info.TryGetConstantInput(4, &value) && info.TryGetConstantInput(5, &value);
 }
@@ -49,6 +50,28 @@ ShiftMixTransition<T>::ShiftMixTransition(const OpKernelInfo& info) : CudaKernel
 namespace {
 
 constexpr int kMixWeightInput = 4;
+
+class CudaDeviceGuard {
+ public:
+  Status SetDevice(int device_id) {
+    CUDA_RETURN_IF_ERROR(cudaGetDevice(&previous_device_));
+    if (previous_device_ != device_id) {
+      CUDA_RETURN_IF_ERROR(cudaSetDevice(device_id));
+      restore_device_ = true;
+    }
+    return Status::OK();
+  }
+
+  ~CudaDeviceGuard() {
+    if (restore_device_) {
+      ORT_IGNORE_RETURN_VALUE(CUDA_CALL(cudaSetDevice(previous_device_)));
+    }
+  }
+
+ private:
+  int previous_device_{-1};
+  bool restore_device_{false};
+};
 
 template <typename T>
 using CudaTypeOf = std::conditional_t<std::is_same_v<T, MLFloat16>, half, __nv_bfloat16>;
@@ -62,6 +85,8 @@ Status ShiftMixTransition<T>::PrePack(const Tensor& tensor, int input_idx, Alloc
   // ORT_SHIFT_MIX_FUSED=0 keeps the three separate kernels, to compare the two on another GPU.
   const bool fused = ParseEnvironmentVariableWithDefault<int>("ORT_SHIFT_MIX_FUSED", 1) != 0;
   if (input_idx != kMixWeightInput || !norm_is_constant_ || !mix_is_constant_ || !fused) return Status::OK();
+  CudaDeviceGuard device_guard;
+  ORT_RETURN_IF_ERROR(device_guard.SetDevice(GetDeviceId()));
   const TensorShape& shape = tensor.Shape();
   if (shape.NumDimensions() != 2 || shape[1] <= 0 || shape[1] % 4 != 0 ||
       !shift_mix::SupportsFused(shape[0], shape[1] / 4)) {
@@ -100,9 +125,17 @@ Status ShiftMixTransition<T>::ComputeInternal(OpKernelContext* context) const {
   const bool has_mix = mix_weight != nullptr;
   const Tensor* base_mix = context->InputCount() > 5 ? context->Input<Tensor>(5) : nullptr;
   const Tensor* rows_per_block = context->InputCount() > 6 ? context->Input<Tensor>(6) : nullptr;
+  const cudaStream_t stream = Stream(context);
   const bool constant_weights = norm_is_constant_ && (!has_mix || mix_is_constant_);
   int64_t block_length = block_length_;
   if (rows_per_block != nullptr) {
+    if (!rows_per_block_is_constant_) {
+      cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+      CUDA_RETURN_IF_ERROR(cudaStreamIsCapturing(stream, &capture_status));
+      ORT_RETURN_IF(capture_status != cudaStreamCaptureStatusNone,
+                    "ShiftMixTransition cannot capture a nonconstant rows_per_block input because its value is "
+                    "embedded in the kernel launch. Use a constant initializer or disable CUDA Graph capture.");
+    }
     ORT_RETURN_IF_NOT(rows_per_block->Shape().Size() == 1, "rows_per_block must have one value");
     block_length = *rows_per_block->Data<int64_t>();
     ORT_RETURN_IF_NOT(block_length > 0, "rows_per_block must be positive");
@@ -142,7 +175,6 @@ Status ShiftMixTransition<T>::ComputeInternal(OpKernelContext* context) const {
 
   const auto data = [](const Tensor* t) { return t ? reinterpret_cast<const CudaT*>(t->Data<T>()) : nullptr; };
   const auto mutable_data = [](Tensor* t) { return t ? reinterpret_cast<CudaT*>(t->MutableData<T>()) : nullptr; };
-  const cudaStream_t stream = Stream(context);
   const int m = narrow<int>(rows);
   const int h = narrow<int>(hidden);
   const int block = narrow<int>(block_length);

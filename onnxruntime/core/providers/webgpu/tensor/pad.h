@@ -25,7 +25,9 @@ class PadProgram final : public Program<PadProgram> {
 
   WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES({"lower_pads", ProgramUniformVariableDataType::Int32},
                                           {"output_size", ProgramUniformVariableDataType::Uint32},
-                                          {"constant_value", ProgramUniformVariableDataType::Uint32});
+                                          {"constant_value", ProgramUniformVariableDataType::Uint32},
+                                          {"effective_extents", ProgramUniformVariableDataType::Int32},
+                                          {"input_offsets", ProgramUniformVariableDataType::Int32});
 
  private:
   Status GeneratePackedByteShaderCode(ShaderHelper& sh) const;

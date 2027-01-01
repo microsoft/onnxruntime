@@ -17,6 +17,7 @@
 
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <string>
 
 #include "contrib_ops/webgpu/webgpu_contrib_kernels.h"
@@ -49,40 +50,11 @@ namespace {
 
 constexpr uint32_t kWorkgroupSize = 64;
 
-uint32_t StorageBindingSegments(const Tensor* tensor, uint64_t max_binding_size) {
-  if (tensor == nullptr) {
-    return 0;
-  }
-  const uint64_t bytes = tensor->SizeInBytes();
-  if (max_binding_size == 0 || bytes <= max_binding_size) {
-    return 1;
-  }
-  return static_cast<uint32_t>((bytes + max_binding_size - 1) / max_binding_size);
-}
-
 Status CheckShape(const Tensor* tensor, const char* name, std::initializer_list<int64_t> expected) {
   ORT_RETURN_IF(tensor == nullptr, "PackedSparseAttentionIndexer: ", name, " is required");
   const TensorShape expected_shape(expected);
   ORT_RETURN_IF_NOT(tensor->Shape() == expected_shape, "PackedSparseAttentionIndexer: ", name, " must have shape ",
                     expected_shape.ToString(), ", got ", tensor->Shape().ToString());
-  return Status::OK();
-}
-
-Status CheckStorageBindingLimit(const onnxruntime::webgpu::ComputeContext& context,
-                                const char* program_name,
-                                std::initializer_list<const Tensor*> tensors) {
-  const auto& limits = context.DeviceLimits();
-  uint32_t binding_count = 0;
-  for (const Tensor* tensor : tensors) {
-    ORT_RETURN_IF(tensor == nullptr, "PackedSparseAttentionIndexer: missing tensor for ", program_name);
-    binding_count += StorageBindingSegments(tensor, limits.maxStorageBufferBindingSize);
-  }
-  if (binding_count > limits.maxStorageBuffersPerShaderStage) {
-    return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
-                           "PackedSparseAttentionIndexer (WebGPU): ", program_name, " requires ", binding_count,
-                           " storage-buffer bindings after segmentation, but this adapter supports only ",
-                           limits.maxStorageBuffersPerShaderStage, " per shader stage.");
-  }
   return Status::OK();
 }
 
@@ -1085,70 +1057,6 @@ Status PackedSparseAttentionIndexer::ComputeQsa(onnxruntime::webgpu::ComputeCont
       query->DataType(), TensorShape({query->Shape().Size() + query_norm->Shape().Size()}));
   ORT_RETURN_IF_ERROR(PackTwoTensors(context, *query, *query_norm, query_metadata));
 
-  if (batch_size > 0) {
-    const Tensor* key_source = has_separate_key ? key : query;
-    ORT_RETURN_IF_ERROR(CheckStorageBindingLimit(
-        context, "QSA update",
-        {key_source, norm, &rotary_cache, &sequence_metadata, present_key_state, present_kv_buffer,
-         present_state_lengths, &overflow_flags}));
-    PackedSparseAttentionIndexerQsaUpdateProgram update{rotary.batched, false, false};
-    update.CacheHint(rotary.batched, false, false)
-        .SetWorkgroupSize(kWorkgroupSize)
-        .AddInputs({{key_source, ProgramTensorMetadataDependency::Type},
-                    {norm, ProgramTensorMetadataDependency::Type},
-                    {&rotary_cache, ProgramTensorMetadataDependency::Type},
-                    {&sequence_metadata, ProgramTensorMetadataDependency::Type}});
-    update.AddOutputs({{present_key_state, ProgramTensorMetadataDependency::Type},
-                       {present_kv_buffer, ProgramTensorMetadataDependency::Type}})
-        .AddOutput({present_state_lengths, ProgramTensorMetadataDependency::Type})
-        .AddOutput({&overflow_flags, ProgramTensorMetadataDependency::Type});
-    update
-        .SetDispatchGroupSize(ToUint32(batch_size))
-        .AddUniformVariables({{ToUint32(batch_size)},
-                              {ToUint32(total_tokens)},
-                              {ToUint32(has_separate_key ? head_size : query_shape[1])},
-                              {ToUint32(has_separate_key ? 0 : query_width)},
-                              {ToUint32(compress_ratio_)},
-                              {ToUint32(state_capacity)},
-                              {ToUint32(buffer_capacity)},
-                              {ToUint32(head_size)},
-                              {ToUint32(rotary.rotary_width)},
-                              {ToUint32(rotary.max_rotary_length)},
-                              {ToUint32(state_update_capacity_)},
-                              {epsilon_}});
-    ORT_RETURN_IF_ERROR(context.RunProgram(update));
-
-    if (state_update != nullptr && state_update_capacity_ > 0) {
-      PackedSparseAttentionIndexerQsaCaptureProgram capture{state_update_active != nullptr};
-      capture.CacheHint(state_update_active != nullptr)
-          .SetWorkgroupSize(kWorkgroupSize)
-          .AddInputs({{key_source, ProgramTensorMetadataDependency::Type},
-                      {cu_seqlens, ProgramTensorMetadataDependency::Type},
-                      {past_seqlens, ProgramTensorMetadataDependency::Type},
-                      {state_update_capture_count, ProgramTensorMetadataDependency::Type},
-                      {present_key_state, ProgramTensorMetadataDependency::Type},
-                      {&overflow_flags, ProgramTensorMetadataDependency::Type}});
-      if (state_update_active != nullptr) {
-        capture.AddInput({state_update_active, ProgramTensorMetadataDependency::Type});
-      }
-      capture.AddOutput({state_update, ProgramTensorMetadataDependency::Type})
-          .SetDispatchGroupSize(ToUint32(batch_size))
-          .AddUniformVariables({{ToUint32(batch_size)},
-                                {ToUint32(total_tokens)},
-                                {ToUint32(has_separate_key ? head_size : query_shape[1])},
-                                {ToUint32(has_separate_key ? 0 : query_width)},
-                                {ToUint32(compress_ratio_)},
-                                {ToUint32(state_capacity)},
-                                {ToUint32(state_update_capacity_)},
-                                {ToUint32(head_size)}});
-      ORT_RETURN_IF_ERROR(context.RunProgram(capture));
-    }
-  }
-
-  ORT_RETURN_IF_ERROR(CheckStorageBindingLimit(
-      context, "QSA selection",
-      {&query_metadata, present_key_state, &rotary_cache, &sequence_metadata, present_state_lengths, &overflow_flags,
-       selected_indices, selected_counts}));
   PackedSparseAttentionIndexerQsaSelectProgram select{rotary.batched};
   select.CacheHint(rotary.batched)
       .SetWorkgroupSize(kWorkgroupSize)
@@ -1175,6 +1083,70 @@ Status PackedSparseAttentionIndexer::ComputeQsa(onnxruntime::webgpu::ComputeCont
                             {ToUint32(token_budget_ / compress_ratio_)},
                             {epsilon_},
                             {has_scale_ ? scale_ : 1.0f / std::sqrt(static_cast<float>(head_size))}});
+  // The update can write directly into past state. Check later stages before submitting it.
+  ORT_RETURN_IF_ERROR(context.ValidateStorageBindings(select));
+
+  if (batch_size > 0) {
+    const Tensor* key_source = has_separate_key ? key : query;
+    PackedSparseAttentionIndexerQsaUpdateProgram update{rotary.batched, false, false};
+    update.CacheHint(rotary.batched, false, false)
+        .SetWorkgroupSize(kWorkgroupSize)
+        .AddInputs({{key_source, ProgramTensorMetadataDependency::Type},
+                    {norm, ProgramTensorMetadataDependency::Type},
+                    {&rotary_cache, ProgramTensorMetadataDependency::Type},
+                    {&sequence_metadata, ProgramTensorMetadataDependency::Type}});
+    update.AddOutputs({{present_key_state, ProgramTensorMetadataDependency::Type},
+                       {present_kv_buffer, ProgramTensorMetadataDependency::Type}})
+        .AddOutput({present_state_lengths, ProgramTensorMetadataDependency::Type})
+        .AddOutput({&overflow_flags, ProgramTensorMetadataDependency::Type});
+    update
+        .SetDispatchGroupSize(ToUint32(batch_size))
+        .AddUniformVariables({{ToUint32(batch_size)},
+                              {ToUint32(total_tokens)},
+                              {ToUint32(has_separate_key ? head_size : query_shape[1])},
+                              {ToUint32(has_separate_key ? 0 : query_width)},
+                              {ToUint32(compress_ratio_)},
+                              {ToUint32(state_capacity)},
+                              {ToUint32(buffer_capacity)},
+                              {ToUint32(head_size)},
+                              {ToUint32(rotary.rotary_width)},
+                              {ToUint32(rotary.max_rotary_length)},
+                              {ToUint32(state_update_capacity_)},
+                              {epsilon_}});
+
+    std::optional<PackedSparseAttentionIndexerQsaCaptureProgram> capture_program;
+    if (state_update != nullptr && state_update_capacity_ > 0) {
+      auto& capture = capture_program.emplace(state_update_active != nullptr);
+      capture.CacheHint(state_update_active != nullptr)
+          .SetWorkgroupSize(kWorkgroupSize)
+          .AddInputs({{key_source, ProgramTensorMetadataDependency::Type},
+                      {cu_seqlens, ProgramTensorMetadataDependency::Type},
+                      {past_seqlens, ProgramTensorMetadataDependency::Type},
+                      {state_update_capture_count, ProgramTensorMetadataDependency::Type},
+                      {present_key_state, ProgramTensorMetadataDependency::Type},
+                      {&overflow_flags, ProgramTensorMetadataDependency::Type}});
+      if (state_update_active != nullptr) {
+        capture.AddInput({state_update_active, ProgramTensorMetadataDependency::Type});
+      }
+      capture.AddOutput({state_update, ProgramTensorMetadataDependency::Type})
+          .SetDispatchGroupSize(ToUint32(batch_size))
+          .AddUniformVariables({{ToUint32(batch_size)},
+                                {ToUint32(total_tokens)},
+                                {ToUint32(has_separate_key ? head_size : query_shape[1])},
+                                {ToUint32(has_separate_key ? 0 : query_width)},
+                                {ToUint32(compress_ratio_)},
+                                {ToUint32(state_capacity)},
+                                {ToUint32(state_update_capacity_)},
+                                {ToUint32(head_size)}});
+      ORT_RETURN_IF_ERROR(context.ValidateStorageBindings(capture));
+    }
+
+    ORT_RETURN_IF_ERROR(context.RunProgram(update));
+    if (capture_program) {
+      ORT_RETURN_IF_ERROR(context.RunProgram(*capture_program));
+    }
+  }
+
   return context.RunProgram(select);
 }
 
@@ -1300,39 +1272,6 @@ Status PackedSparseAttentionIndexer::ComputeCsa(onnxruntime::webgpu::ComputeCont
       TensorShape({query->Shape().Size() + query_norm->Shape().Size() + head_weights->Shape().Size()}));
   ORT_RETURN_IF_ERROR(PackTensors(context, {query, query_norm, head_weights}, query_metadata));
 
-  if (batch_size > 0) {
-    ORT_RETURN_IF_ERROR(CheckStorageBindingLimit(
-        context, "CSA update",
-        {&key_gate, &norm_bias, &rotary_cache, &sequence_metadata, present_key_state, present_kv_buffer,
-         present_gate_buffer, present_state_lengths}));
-    PackedSparseAttentionIndexerCsaUpdateProgram update{rotary.batched};
-    update.CacheHint(rotary.batched)
-        .SetWorkgroupSize(kWorkgroupSize)
-        .AddInputs({{&key_gate, ProgramTensorMetadataDependency::Type},
-                    {&norm_bias, ProgramTensorMetadataDependency::Type},
-                    {&rotary_cache, ProgramTensorMetadataDependency::Type},
-                    {&sequence_metadata, ProgramTensorMetadataDependency::Type}});
-    update.AddOutputs({{present_key_state, ProgramTensorMetadataDependency::Type},
-                       {present_kv_buffer, ProgramTensorMetadataDependency::Type},
-                       {present_gate_buffer, ProgramTensorMetadataDependency::Type}})
-        .AddOutput({present_state_lengths, ProgramTensorMetadataDependency::Type})
-        .SetDispatchGroupSize(ToUint32(batch_size))
-        .AddUniformVariables({{ToUint32(batch_size)},
-                              {ToUint32(total_tokens)},
-                              {ToUint32(compress_ratio_)},
-                              {ToUint32(state_capacity)},
-                              {ToUint32(buffer_capacity)},
-                              {ToUint32(head_size)},
-                              {ToUint32(rotary.rotary_width)},
-                              {ToUint32(rotary.max_rotary_length)},
-                              {epsilon_}});
-    ORT_RETURN_IF_ERROR(context.RunProgram(update));
-  }
-
-  ORT_RETURN_IF_ERROR(CheckStorageBindingLimit(
-      context, "CSA selection",
-      {&query_metadata, present_key_state, position_ids, &rotary_cache, &sequence_metadata, present_state_lengths,
-       selected_indices, selected_counts}));
   PackedSparseAttentionIndexerCsaSelectProgram select{rotary.batched};
   select.CacheHint(rotary.batched)
       .SetWorkgroupSize(kWorkgroupSize)
@@ -1360,6 +1299,34 @@ Status PackedSparseAttentionIndexer::ComputeCsa(onnxruntime::webgpu::ComputeCont
                             {has_scale_ ? scale_ : 1.0f / std::sqrt(static_cast<float>(head_size))},
                             {has_head_weight_scale_ ? head_weight_scale_
                                                     : 1.0f / std::sqrt(static_cast<float>(num_heads))}});
+  // The update can write directly into past state. Check later stages before submitting it.
+  ORT_RETURN_IF_ERROR(context.ValidateStorageBindings(select));
+
+  if (batch_size > 0) {
+    PackedSparseAttentionIndexerCsaUpdateProgram update{rotary.batched};
+    update.CacheHint(rotary.batched)
+        .SetWorkgroupSize(kWorkgroupSize)
+        .AddInputs({{&key_gate, ProgramTensorMetadataDependency::Type},
+                    {&norm_bias, ProgramTensorMetadataDependency::Type},
+                    {&rotary_cache, ProgramTensorMetadataDependency::Type},
+                    {&sequence_metadata, ProgramTensorMetadataDependency::Type}});
+    update.AddOutputs({{present_key_state, ProgramTensorMetadataDependency::Type},
+                       {present_kv_buffer, ProgramTensorMetadataDependency::Type},
+                       {present_gate_buffer, ProgramTensorMetadataDependency::Type}})
+        .AddOutput({present_state_lengths, ProgramTensorMetadataDependency::Type})
+        .SetDispatchGroupSize(ToUint32(batch_size))
+        .AddUniformVariables({{ToUint32(batch_size)},
+                              {ToUint32(total_tokens)},
+                              {ToUint32(compress_ratio_)},
+                              {ToUint32(state_capacity)},
+                              {ToUint32(buffer_capacity)},
+                              {ToUint32(head_size)},
+                              {ToUint32(rotary.rotary_width)},
+                              {ToUint32(rotary.max_rotary_length)},
+                              {epsilon_}});
+    ORT_RETURN_IF_ERROR(context.RunProgram(update));
+  }
+
   return context.RunProgram(select);
 }
 

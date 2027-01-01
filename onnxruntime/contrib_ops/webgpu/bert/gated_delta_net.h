@@ -8,6 +8,7 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
 
 #include "core/providers/webgpu/program.h"
 #include "core/providers/webgpu/webgpu_kernel.h"
@@ -17,6 +18,17 @@ namespace contrib {
 namespace webgpu {
 
 using namespace onnxruntime::webgpu;
+
+namespace detail {
+
+// The FP32 recurrent specialization is qualified on native Metal, not browser WebGPU.
+inline bool SupportsAppleGdnSubgroups(std::string_view vendor, wgpu::BackendType backend,
+                                      uint32_t subgroup_min, uint32_t subgroup_max) {
+  return vendor == "apple" && backend == wgpu::BackendType::Metal &&
+         subgroup_min == 32 && subgroup_max == 32;
+}
+
+}  // namespace detail
 
 enum class GatedDeltaNetUpdateRule {
   Linear,
@@ -74,8 +86,8 @@ class GatedDeltaNetProgram final : public Program<GatedDeltaNetProgram> {
                        bool initial_state_in_final_state, bool output_final_state, bool qwen_gate,
                        bool kda_gate, bool decay_per_key_dim, bool dt_bias_per_key_dim,
                        bool sigmoid_beta, bool qk_l2_norm, bool use_packed_params, bool capture_state_updates,
-                       bool vectorized_value_io)
-      : Program{"GatedDeltaNet"},
+                       bool vectorized_value_io, bool subgroup_reductions, bool single_subgroup)
+      : Program{single_subgroup ? "GatedDeltaNetSingleSubgroup" : "GatedDeltaNet"},
         update_rule_(update_rule),
         has_cu_seqlens_(has_cu_seqlens),
         has_initial_state_(has_initial_state),
@@ -89,7 +101,9 @@ class GatedDeltaNetProgram final : public Program<GatedDeltaNetProgram> {
         qk_l2_norm_(qk_l2_norm),
         use_packed_params_(use_packed_params),
         capture_state_updates_(capture_state_updates),
-        vectorized_value_io_(vectorized_value_io) {}
+        vectorized_value_io_(vectorized_value_io),
+        subgroup_reductions_(subgroup_reductions),
+        single_subgroup_(single_subgroup) {}
 
   Status GenerateShaderCode(ShaderHelper& shader) const override;
 
@@ -119,6 +133,8 @@ class GatedDeltaNetProgram final : public Program<GatedDeltaNetProgram> {
   bool use_packed_params_;
   bool capture_state_updates_;
   bool vectorized_value_io_;
+  bool subgroup_reductions_;
+  bool single_subgroup_;
 };
 
 class GatedDeltaNetClearProgram final : public Program<GatedDeltaNetClearProgram> {

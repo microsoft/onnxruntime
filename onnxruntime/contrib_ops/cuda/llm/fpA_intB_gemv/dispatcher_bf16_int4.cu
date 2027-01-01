@@ -15,7 +15,11 @@
  */
 #if USE_FPA_INTB_GEMM
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/dispatcher.h"
+#include "contrib_ops/cuda/llm/fpA_intB_gemv/int4_tc_gemv.cuh"
+#include "contrib_ops/cuda/llm/fpA_intB_gemv/overlap_launch.cuh"
 #include "contrib_ops/cuda/llm/moe_gemm/moe_gemv_tc.cuh"
+#include "core/providers/cuda/cu_inc/pdl.cuh"
+#include "core/providers/cuda/cu_inc/programmatic_launch.cuh"
 #include "core/providers/cuda/cuda_per_device_flag.h"
 
 namespace onnxruntime::llm {
@@ -24,37 +28,31 @@ namespace fpA_intB_gemv {
 
 INSTANTIATE_WEIGHT_ONLY_CUDA_DISPATCHERS(
     KernelType::BF16Int4Groupwise, BF16DetailsA, Int4DetailsW, ColumnMajorInterleaved, true, 64);
+INSTANTIATE_DEQUANTIZE_INTERLEAVED(BF16DetailsA, Int4DetailsW, ColumnMajorInterleaved, true, 64)
 
 namespace {
 
-template <int Word, int RowTiles>
-__device__ __forceinline__ void ShortGemmMma(
-    float (&acc)[RowTiles][4], uint4 lo, uint4 hi, uint32_t scale_lo, uint32_t scale_hi,
-    const uint4 (&x)[RowTiles][4]) {
-  const uint32_t w0 = moe_tc::Comp<Word>(lo);
-  const uint32_t w1 = moe_tc::Comp<Word>(hi);
-  const uint32_t a0 = moe_tc::DequantPair<0>(w0, scale_lo);
-  const uint32_t a1 = moe_tc::DequantPair<0>(w1, scale_hi);
-  const uint32_t a2 = moe_tc::DequantPair<4>(w0, scale_lo);
-  const uint32_t a3 = moe_tc::DequantPair<4>(w1, scale_hi);
-  const uint32_t a4 = moe_tc::DequantPair<8>(w0, scale_lo);
-  const uint32_t a5 = moe_tc::DequantPair<8>(w1, scale_hi);
-  const uint32_t a6 = moe_tc::DequantPair<12>(w0, scale_lo);
-  const uint32_t a7 = moe_tc::DequantPair<12>(w1, scale_hi);
-#pragma unroll
-  for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
-    moe_tc::MmaBf16(acc[row_tile], a0, a1, a2, a3,
-                    moe_tc::Comp<Word>(x[row_tile][0]), moe_tc::Comp<Word>(x[row_tile][1]));
-    moe_tc::MmaBf16(acc[row_tile], a4, a5, a6, a7,
-                    moe_tc::Comp<Word>(x[row_tile][2]), moe_tc::Comp<Word>(x[row_tile][3]));
-  }
-}
+// The weights of columns g (lo) and g + 8 (hi) in one K step.
+struct StepWeights {
+  uint4 lo, hi;
+  uint32_t scale_lo, scale_hi;
+};
 
-template <int KWarps, int RowTiles>
-__global__ __launch_bounds__(KWarps * 32) void Bf16Int4ShortGemmKernel(
+// One 128-wide K step per warp. All eight-row tiles reuse the same loaded and
+// dequantized values; the normal group-32 BF16 weight rounding is unchanged.
+//
+// Depth 1 loads the weights and the activations of a step together. It is for plain launches. Depth 2 has the weights of
+// two more steps in flight and loads the first ones before PdlWait(), so they must be constant when it overlaps the
+// previous kernel. It can also release its successor at the start. The outputs have the same bits.
+//
+// The registers leave room for MinBlocks blocks per SM; 0 is the choice of the compiler.
+template <int KWarps, int RowTiles, int Depth, int MinBlocks>
+__global__ __launch_bounds__(KWarps * 32, MinBlocks) void Bf16Int4ShortGemmKernel(
     const __nv_bfloat16* __restrict__ a, const uint8_t* __restrict__ w,
-    const __nv_bfloat16* __restrict__ scales, __nv_bfloat16* __restrict__ out, int m, int n, int k) {
+    const __nv_bfloat16* __restrict__ scales, __nv_bfloat16* __restrict__ out, int m, int n, int k,
+    int prefetch, bool release_successor) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  if (Depth > 1 && release_successor) onnxruntime::cuda::PdlLaunchDependents();
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
   const int g = lane >> 2;
@@ -63,27 +61,68 @@ __global__ __launch_bounds__(KWarps * 32) void Bf16Int4ShortGemmKernel(
   const int64_t row_bytes = 2LL * k;
   const uint8_t* w_base = w + (column / 4) * row_bytes + (column % 4) * 32 + (t >> 1) * 128 + (t & 1) * 16;
   float acc[RowTiles][4]{};
-  // One 128-wide K step per warp. Both eight-row tiles reuse the same loaded and
-  // dequantized values; the normal group-32 BF16 weight rounding is unchanged.
-  for (int step = warp; step < k / 128; step += KWarps) {
+  const int steps = k / 128;
+  const auto load_weights = [&](StepWeights& s, int step) {
     const uint8_t* ptr = w_base + 256LL * step;
-    const uint4 lo = moe_tc::LoadWeightsStreaming(ptr);
-    const uint4 hi = moe_tc::LoadWeightsStreaming(ptr + 2 * row_bytes);
-    const __nv_bfloat16* s = scales + (4LL * step + t) * n + column;
-    const uint32_t sl = __byte_perm(dense_tc::LoadScale(s), 0, 0x1010);
-    const uint32_t sh = __byte_perm(dense_tc::LoadScale(s + 8), 0, 0x1010);
-    uint4 x[RowTiles][4];
+    s.lo = moe_tc::LoadWeightsStreaming(ptr);
+    s.hi = moe_tc::LoadWeightsStreaming(ptr + 2 * row_bytes);
+    const __nv_bfloat16* scale = scales + (4LL * step + t) * n + column;
+    s.scale_lo = dense_tc::LoadScale(scale);
+    s.scale_hi = dense_tc::LoadScale(scale + 8);
+  };
+  const auto load_activations = [&](uint4(&x)[RowTiles][4], int step) {
 #pragma unroll
     for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
       const int row = min(m - 1, 8 * row_tile + g);
       const auto* input = reinterpret_cast<const uint4*>(a + static_cast<int64_t>(row) * k + 128 * step + 32 * t);
 #pragma unroll
-      for (int j = 0; j < 4; ++j) x[row_tile][j] = __ldg(input + j);
+      for (int j = 0; j < 4; ++j) {
+        // ptxas may hoist read-only loads (__ldg) above PdlWait(), where the producer of the activations may still run.
+        x[row_tile][j] = Depth == 1 ? __ldg(input + j) : dense_tc::LoadActivations(input + j);
+      }
     }
-    ShortGemmMma<0>(acc, lo, hi, sl, sh, x);
-    ShortGemmMma<1>(acc, lo, hi, sl, sh, x);
-    ShortGemmMma<2>(acc, lo, hi, sl, sh, x);
-    ShortGemmMma<3>(acc, lo, hi, sl, sh, x);
+  };
+  const auto multiply = [&](const StepWeights& s, const uint4(&x)[RowTiles][4]) {
+    int4_tc::StepMma<__nv_bfloat16>(acc, s.lo, s.hi, __byte_perm(s.scale_lo, 0, 0x1010),
+                                    __byte_perm(s.scale_hi, 0, 0x1010), x);
+  };
+  if constexpr (Depth == 1) {
+    for (int step = warp; step < steps; step += KWarps) {
+      StepWeights s;
+      uint4 x[RowTiles][4];
+      load_weights(s, step);
+      load_activations(x, step);
+      multiply(s, x);
+    }
+  } else {
+    StepWeights stage[Depth];
+#pragma unroll
+    for (int slot = 0; slot < Depth; ++slot) {
+      if (warp + slot * KWarps < steps) load_weights(stage[slot], warp + slot * KWarps);
+    }
+    // Requests the weights of the first steps after those for the L2 cache. A line holds one half of a K step for four
+    // columns.
+    if ((t & 1) == 0 && (g & 3) == 0) {
+      const int distance = min(prefetch, steps);
+      for (int step = warp + Depth * KWarps; step < min(steps, warp + (Depth + distance) * KWarps); step += KWarps) {
+        onnxruntime::cuda::PrefetchL2(w_base + 256LL * step);
+        onnxruntime::cuda::PrefetchL2(w_base + 256LL * step + 2 * row_bytes);
+      }
+    }
+    onnxruntime::cuda::PdlWait();
+    for (int base = warp; base < steps; base += Depth * KWarps) {
+#pragma unroll
+      for (int slot = 0; slot < Depth; ++slot) {
+        const int step = base + slot * KWarps;
+        if (step < steps) {
+          uint4 x[RowTiles][4];
+          load_activations(x, step);
+          const StepWeights current = stage[slot];
+          if (step + Depth * KWarps < steps) load_weights(stage[slot], step + Depth * KWarps);
+          multiply(current, x);
+        }
+      }
+    }
   }
   __shared__ float4 partial[RowTiles][KWarps][32];
 #pragma unroll
@@ -115,29 +154,97 @@ __global__ __launch_bounds__(KWarps * 32) void Bf16Int4ShortGemmKernel(
 #endif
 }
 
+// A plain launch of depth 1.
 template <int KWarps, int RowTiles>
-bool LaunchShortGemm(const Params& p, cudaStream_t stream) {
+bool LaunchShortGemm(Params& p, cudaStream_t stream) {
   static onnxruntime::cuda::CudaPerDeviceFlag sm80_image;
   if (!sm80_image.Get([](int /*device*/) {
-        return onnxruntime::cuda::KernelImagesAtLeast(80, Bf16Int4ShortGemmKernel<KWarps, RowTiles>);
+        return onnxruntime::cuda::KernelImagesAtLeast(80, Bf16Int4ShortGemmKernel<KWarps, RowTiles, 1, 0>);
       })) {
     return false;
   }
-  Bf16Int4ShortGemmKernel<KWarps, RowTiles><<<p.n / 16, KWarps * 32, 0, stream>>>(
+  p.overlapped = false;
+  Bf16Int4ShortGemmKernel<KWarps, RowTiles, 1, 0><<<p.n / 16, KWarps * 32, 0, stream>>>(
       static_cast<const __nv_bfloat16*>(p.act), static_cast<const uint8_t*>(p.weight),
-      static_cast<const __nv_bfloat16*>(p.scales), static_cast<__nv_bfloat16*>(p.out), p.m, p.n, p.k);
+      static_cast<const __nv_bfloat16*>(p.scales), static_cast<__nv_bfloat16*>(p.out), p.m, p.n, p.k, /*prefetch=*/0,
+      /*release_successor=*/false);
   return true;
+}
+
+// Launches depth 2 so that it overlaps the previous kernel. False without launching if it cannot overlap that one, or if
+// its blocks do not fit on the device at once, because a second wave takes longer than the overlap saves.
+template <int RowTiles>
+bool LaunchOverlappingShortGemm(Params& p, cudaStream_t stream) {
+  constexpr int kWarps = 8;
+  constexpr int kBlocksPerSm = RowTiles == 1 ? 3 : 2;  // without spills on every architecture
+  const int blocks = p.n / 16;
+  if (blocks > kBlocksPerSm * p.device_sm_count || !p.CanLoadWeightsEarly() ||
+      !CanOverlap<Bf16Int4ShortGemmKernel<kWarps, RowTiles, 2, kBlocksPerSm>>()) {
+    return false;
+  }
+  // A successor that starts early fills the room that this grid leaves on the SMs, which spreads its blocks unevenly. If
+  // it is a short GEMM too, that costs more than the early start saves, unless this grid needs all blocks of an SM anyway.
+  const bool release_successor = blocks > (kBlocksPerSm - 1) * p.device_sm_count;
+  p.overlapped = TryLaunchOverlapping(
+      Bf16Int4ShortGemmKernel<kWarps, RowTiles, 2, kBlocksPerSm>, dim3(blocks), dim3(kWarps * 32), stream,
+      static_cast<const __nv_bfloat16*>(p.act), static_cast<const uint8_t*>(p.weight),
+      static_cast<const __nv_bfloat16*>(p.scales), static_cast<__nv_bfloat16*>(p.out), p.m, p.n, p.k, p.prefetch_steps,
+      release_successor);
+  return p.overlapped;
+}
+
+// Sets *found when the one-FMA dequantization is not exact for a scale.
+template <typename T>
+__global__ void LongScaleKernel(const T* __restrict__ scales, int64_t count, int* found) {
+  bool is_long = false;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+       i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    is_long = is_long || !int4_tc::OneFmaOffsetIsExact(scales[i]);
+  }
+  if (is_long) atomicOr(found, 1);
 }
 
 }  // namespace
 
-bool LaunchBf16Int4ShortGemm(const Params& p, cudaStream_t stream, int max_m) {
+cudaError_t Int4ScalesAreShort(const void* scales, KernelType type, int64_t count, int* scratch, cudaStream_t stream,
+                               bool& result) {
+  result = false;
+  if (type != KernelType::BF16Int4Groupwise && type != KernelType::FP16Int4Groupwise) return cudaErrorInvalidValue;
+  int host = 1;
+  cudaError_t err = cudaMemsetAsync(scratch, 0, sizeof(int), stream);
+  if (err == cudaSuccess) {
+    if (type == KernelType::BF16Int4Groupwise) {
+      LongScaleKernel<__nv_bfloat16><<<1024, 256, 0, stream>>>(static_cast<const __nv_bfloat16*>(scales), count, scratch);
+    } else {
+      LongScaleKernel<half><<<1024, 256, 0, stream>>>(static_cast<const half*>(scales), count, scratch);
+    }
+    err = cudaGetLastError();
+  }
+  if (err == cudaSuccess) err = cudaMemcpyAsync(&host, scratch, sizeof(int), cudaMemcpyDeviceToHost, stream);
+  const cudaError_t sync = cudaStreamSynchronize(stream);
+  if (err == cudaSuccess) err = sync;
+  result = err == cudaSuccess && host == 0;
+  return err;
+}
+
+bool LaunchBf16Int4TcGemv(Params& p, cudaStream_t stream) {
+  return int4_tc::LaunchInt4TcGemv<__nv_bfloat16>(p, KernelType::BF16Int4Groupwise, stream);
+}
+
+bool LaunchBf16Int4TcGemvWide(Params& p, cudaStream_t stream) {
+  return int4_tc::LaunchInt4TcGemvWide<__nv_bfloat16>(p, KernelType::BF16Int4Groupwise, stream);
+}
+
+bool LaunchBf16Int4ShortGemm(Params& p, cudaStream_t stream, int max_m) {
   if (p.type != KernelType::BF16Int4Groupwise || p.device_sm < 80 || p.m < 1 || p.m > max_m || p.m > 32 ||
       p.n < 16 || p.n % 16 || p.k < 128 || p.k % 128 || p.groupsize != 32 || p.zeros || p.bias ||
       p.act_scale || p.apply_alpha_in_advance || p.alpha != 1.f ||
       (reinterpret_cast<uintptr_t>(p.act) | reinterpret_cast<uintptr_t>(p.weight)) % 16 != 0) {
     return false;
   }
+  // Depth 2 is faster only while it overlaps the previous kernel, and not in all cases above 16 rows.
+  if (p.m <= 8 && LaunchOverlappingShortGemm<1>(p, stream)) return true;
+  if (p.m > 8 && p.m <= 16 && LaunchOverlappingShortGemm<2>(p, stream)) return true;
   if (p.n / 16 <= 3 * p.device_sm_count) {
     if (p.m <= 8) return LaunchShortGemm<8, 1>(p, stream);
     if (p.m <= 16) return LaunchShortGemm<8, 2>(p, stream);

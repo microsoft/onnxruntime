@@ -330,6 +330,42 @@ TEST(PackedAttentionTest, PackedRouteObservedUnfusedWithPadding) {
   RunPackedAttentionRouteTest(PackedAttentionRoute::Unfused);
 }
 
+TEST(PackedAttentionTest, MemoryEfficientQKHeadSize192VHeadSize128) {
+  if (!IsMemoryEfficientAttentionRouteObservable(192)) {
+    GTEST_SKIP() << "PackedAttention MEA route is unavailable in this build or CUDA environment.";
+  }
+
+  PackedAttentionTestData data;
+  GetPackedMultiHeadAttentionData_Batch3_QKHeadSize192_VHeadSize128(data);
+
+  // Each input token holds its Q, K and V, which the identity projection passes on unchanged.
+  const int input_hidden_size = 2 * data.hidden_size + data.v_hidden_size;
+  std::vector<float> input_data;
+  input_data.reserve(static_cast<size_t>(data.token_count) * input_hidden_size);
+  for (int token = 0; token < data.token_count; ++token) {
+    const auto append = [&](const std::vector<float>& values, int size) {
+      input_data.insert(input_data.end(), values.begin() + token * size, values.begin() + (token + 1) * size);
+    };
+    append(data.query_data, data.hidden_size);
+    append(data.key_data, data.hidden_size);
+    append(data.value_data, data.v_hidden_size);
+  }
+  std::vector<float> weight_data(static_cast<size_t>(input_hidden_size) * input_hidden_size, 0.0f);
+  for (int i = 0; i < input_hidden_size; ++i) {
+    weight_data[static_cast<size_t>(i) * input_hidden_size + i] = 1.0f;
+  }
+  const std::vector<float> bias_data(input_hidden_size, 0.0f);
+
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{onnxruntime::contrib::attention::kEnableAttentionKernelDebugInfo, "1"}}};
+  RunAndVerifyAttentionRoute("SdpaKernel=EFFICIENT_ATTENTION", [&]() {
+    RunPackedAttentionTest(
+        input_data, weight_data, bias_data, data.token_offset, data.cumulative_sequence_length,
+        data.fp16_output_data, data.batch_size, data.sequence_length, input_hidden_size, data.num_heads,
+        data.token_count, true, false, {data.hidden_size, data.hidden_size, data.v_hidden_size}, {});
+  });
+}
+
 TEST(PackedAttentionTest, EmptyTokensAndSequence_CUDA) {
   if (!HasCudaEnvironment(0)) {
     GTEST_SKIP() << "PackedAttention empty-output test requires a CUDA device.";
@@ -442,6 +478,50 @@ TEST(PackedAttentionTest, NoPackWithAttentionBias) {
       hidden_size,
       number_of_heads,
       batch_size * sequence_length,
+      {},
+      attention_bias);
+}
+
+TEST(PackedAttentionTest, PackedWithAttentionBiasSequenceLength20) {
+  if (!HasCudaEnvironment(0)) {
+    GTEST_SKIP() << "PackedAttention attention-bias test requires a CUDA device.";
+  }
+
+  constexpr int kBatchSize = 1;
+  constexpr int kSequenceLength = 20;
+  constexpr int kHiddenSize = 4;
+  constexpr int kNumHeads = 1;
+  constexpr int kTokenCount = kBatchSize * kSequenceLength;
+
+  std::vector<float> input_data(kTokenCount * kHiddenSize, 0.0f);
+  std::vector<float> weight_data(kHiddenSize * 3 * kHiddenSize, 0.0f);
+  std::vector<float> bias_data(3 * kHiddenSize, 0.0f);
+  std::vector<int32_t> token_offset(kTokenCount);
+  std::vector<float> output_data(kTokenCount * kHiddenSize, 0.0f);
+  std::vector<float> attention_bias(kBatchSize * kNumHeads * kSequenceLength * kSequenceLength, 0.0f);
+  constexpr float kExpectedValue = (kSequenceLength + 1) / 2.0f;
+
+  for (int token = 0; token < kTokenCount; ++token) {
+    input_data[token * kHiddenSize] = static_cast<float>(token + 1);
+    token_offset[token] = token;
+    output_data[token * kHiddenSize] = kExpectedValue;
+  }
+  weight_data[2 * kHiddenSize] = 1.0f;
+
+  RunPackedAttentionTest(
+      input_data,
+      weight_data,
+      bias_data,
+      token_offset,
+      {0, kSequenceLength},
+      output_data,
+      kBatchSize,
+      kSequenceLength,
+      kHiddenSize,
+      kNumHeads,
+      kTokenCount,
+      false,
+      false,
       {},
       attention_bias);
 }

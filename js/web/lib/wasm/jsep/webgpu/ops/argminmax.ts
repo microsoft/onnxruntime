@@ -33,7 +33,7 @@ export const argMin = (context: ComputeContext, attributes: ArgMinMaxAttributes)
     const idxZero = [];
     for (let k = 0; k < input.rank; k++) {
       if (axes.indexOf(k) >= 0 || axes.length === 0) {
-        idxZero.push(`input_indices[${k}] = 0;`); // first element
+        idxZero.push(input.indicesSet('input_indices', k, 0)); // first element
       }
     }
     return [
@@ -68,7 +68,7 @@ export const argMax = (context: ComputeContext, attributes: ArgMinMaxAttributes)
     const idxZero = [];
     for (let k = 0; k < input.rank; k++) {
       if (axes.indexOf(k) >= 0 || axes.length === 0) {
-        idxZero.push(`input_indices[${k}] = 0;`); // first element
+        idxZero.push(input.indicesSet('input_indices', k, 0)); // first element
       }
     }
     return [

@@ -106,6 +106,97 @@ class WebGpuFp16CapabilityTest : public testing::Test {
   std::unique_ptr<IExecutionProvider> ep_;
 };
 
+class WebGpuFp16ModelBuilder final : public OpTester {
+ public:
+  using OpTester::OpTester;
+  ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(WebGpuFp16ModelBuilder);
+
+  void MarkExecuted() { SetTestFunctionCalled(); }
+};
+
+// Runs a real InferenceSession (bypassing BaseTester's ShaderF16-to-skip handling) and checks
+// the output type, shape, and values. Capable-device runs disable CPU fallback.
+void RunFp16PadAndVerify(int opset,
+                         std::unique_ptr<IExecutionProvider> ep,
+                         bool disable_cpu_fallback) {
+  WebGpuFp16ModelBuilder test("Pad", opset);
+  test.MarkExecuted();
+  test.AddInput<MLFloat16>("X", {2}, {MLFloat16(1.0f), MLFloat16(2.0f)});
+  test.AddInput<int64_t>("pads", {2}, {1, 1}, true);
+  test.AddOutput<MLFloat16>("Y", {4},
+                            {MLFloat16(0.0f), MLFloat16(1.0f), MLFloat16(2.0f), MLFloat16(0.0f)});
+
+  auto& model = test.BuildModel();
+  const auto resolve_status = model.MainGraph().Resolve();
+  ASSERT_TRUE(resolve_status.IsOK()) << resolve_status.ErrorMessage();
+  const std::string serialized = model.ToProto().SerializeAsString();
+
+  SessionOptions options;
+  options.graph_optimization_level = TransformerLevel::Default;
+  if (disable_cpu_fallback) {
+    const auto config_status =
+        options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
+    ASSERT_TRUE(config_status.IsOK()) << config_status.ErrorMessage();
+  }
+
+  InferenceSession session(options, GetEnvironment());
+  const auto register_status = session.RegisterExecutionProvider(std::move(ep));
+  ASSERT_TRUE(register_status.IsOK()) << register_status.ErrorMessage();
+  const auto load_status = session.Load(serialized.data(), static_cast<int>(serialized.size()));
+  ASSERT_TRUE(load_status.IsOK()) << load_status.ErrorMessage();
+  const auto init_status = session.Initialize();
+  // Do not use ASSERT_STATUS_OK here: the FP16 test helper converts a ShaderF16
+  // error into a skip, which would hide a regression in this fallback test.
+  ASSERT_TRUE(init_status.IsOK()) << init_status.ErrorMessage();
+
+  OrtValue input;
+  Tensor::InitOrtValue(DataTypeImpl::GetType<MLFloat16>(), TensorShape{2},
+                       std::make_shared<CPUAllocator>(), input);
+  auto* input_values = input.GetMutable<Tensor>()->MutableData<MLFloat16>();
+  input_values[0] = MLFloat16(1.0f);
+  input_values[1] = MLFloat16(2.0f);
+
+  std::vector<OrtValue> outputs;
+  const auto run_status = session.Run(RunOptions{}, std::vector<std::string>{"X"},
+                                      std::vector<OrtValue>{input}, std::vector<std::string>{"Y"}, &outputs);
+  ASSERT_TRUE(run_status.IsOK()) << run_status.ErrorMessage();
+  ASSERT_EQ(outputs.size(), 1u);
+  const auto& output = outputs[0].Get<Tensor>();
+  ASSERT_EQ(output.DataType(), DataTypeImpl::GetType<MLFloat16>());
+  ASSERT_EQ(output.Shape().NumDimensions(), 1);
+  ASSERT_EQ(output.Shape()[0], 4);
+  constexpr float expected[] = {0.0f, 1.0f, 2.0f, 0.0f};
+  const auto* actual = output.Data<MLFloat16>();
+  for (size_t i = 0; i < std::size(expected); ++i) {
+    EXPECT_FLOAT_EQ(actual[i].ToFloat(), expected[i]) << "element " << i;
+  }
+}
+
+TEST_F(WebGpuFp16CapabilityTest, PadFallsBackToCpuForFp16PadWithoutShaderF16) {
+  for (int opset : {23, 24, 25}) {
+    SCOPED_TRACE(::testing::Message() << "opset=" << opset);
+    RunFp16PadAndVerify(opset, CreateEp(), /*disable_cpu_fallback=*/false);
+  }
+}
+
+TEST(WebGpuFp16PadCapabilityTest, UsesWebGpuForFp16PadWhenShaderF16Supported) {
+  auto bootstrap = DefaultWebGpuExecutionProvider();
+  if (!bootstrap) {
+    GTEST_SKIP() << "WebGPU execution provider is not available.";
+  }
+  const int device_id = bootstrap->GetDeviceId();
+  const bool has_shader_f16 = webgpu::WebGpuContextFactory::GetContext(device_id)
+                                  .DeviceHasFeature(wgpu::FeatureName::ShaderF16);
+  bootstrap.reset();
+  if (!has_shader_f16) {
+    GTEST_SKIP() << "WebGPU adapter does not support ShaderF16.";
+  }
+  for (int opset : {24, 25}) {
+    SCOPED_TRACE(::testing::Message() << "opset=" << opset);
+    RunFp16PadAndVerify(opset, DefaultWebGpuExecutionProvider(), /*disable_cpu_fallback=*/true);
+  }
+}
+
 TEST_F(WebGpuFp16CapabilityTest, SkipsUnsupportedExecution) {
   OpTester test("Relu", 14);
   AddReluData(test);

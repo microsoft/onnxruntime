@@ -6,6 +6,8 @@
 #include <cstring>
 #include <memory>
 
+#include <gsl/gsl>
+
 #include "ep/api.h"
 
 #include "core/platform/env_var.h"
@@ -113,6 +115,15 @@ EXPORT_SYMBOL OrtStatus* ORT_PLUGIN_EP_ENTRY_POINT(CreateEpFactories)(
   // Initialize the global default logger
   ::onnxruntime::ep::adapter::LoggingManager::CreateDefaultLogger(default_logger);
 
+  // ReleaseEpFactory destroys the logger, but ORT only calls it for a factory returned by this function. If anything
+  // fails before the factory is returned, destroy the logger here instead so that it is not leaked.
+  bool factory_returned = false;
+  auto destroy_logger_on_failure = gsl::finally([&factory_returned]() {
+    if (!factory_returned) {
+      ::onnxruntime::ep::adapter::LoggingManager::DestroyDefaultLogger();
+    }
+  });
+
   if (onnxruntime::webgpu::ep::UseSerializedExecutionMode()) {
     LOGS_DEFAULT(INFO) << "WebGPU EP uses serialized compatibility mode. Serialize all WebGPU operations on the same device. "
                           "Upgrade to the latest ONNX Runtime for concurrent Session execution.";
@@ -130,6 +141,7 @@ EXPORT_SYMBOL OrtStatus* ORT_PLUGIN_EP_ENTRY_POINT(CreateEpFactories)(
 
   factories[0] = factory.release();
   *num_factories = 1;
+  factory_returned = true;
 
   return nullptr;
 

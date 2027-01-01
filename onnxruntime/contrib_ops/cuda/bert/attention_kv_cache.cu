@@ -914,7 +914,7 @@ Status LaunchConcatKVInPlace(int batch_size,
                                                         is_past_kv_bnsh_format,
                                                         is_new_kv_bnsh_format);
   } else {
-    int steps = int(ceil(float(H * kv_num_heads) / 256.0));
+    int steps = CeilDiv(H * kv_num_heads, 256);
     const dim3 grid(steps, new_seq_len, batch_size);
     const dim3 block(256, 1, 1);
     ConcatKVInPlaceLarge<float2><<<grid, block, 0, stream>>>(max_sequence_length,
@@ -1135,7 +1135,7 @@ Status LaunchConcatKVInPlaceFused(int batch_size,
         is_past_kv_bnsh_format,
         is_new_kv_bnsh_format);
   } else {
-    int steps = int(ceil(float(H * kv_num_heads) / 256.0));
+    int steps = CeilDiv(H * kv_num_heads, 256);
     const dim3 grid(steps, new_seq_len, batch_size);
     const dim3 block(256, 1, 1);
 

@@ -40,7 +40,7 @@ Status GenerateQLoRAUp(onnxruntime::webgpu::ShaderHelper& shader,
                        bool acc_f32, bool vector_output = false, bool shared_b_up = false,
                        bool per_vec4_output = false, bool shared_a_up = false);
 
-// Dispatch the decode output shader to compute Y = base + T * B_up.
+// Compute Y = base + T * B_up. The tiled prefill path passes Y as base.
 Status ApplyQLoRAOutput(onnxruntime::webgpu::ComputeContext& context, const Tensor* base, const Tensor* t,
                         const Tensor* b, const Tensor* scales, Tensor* y);
 

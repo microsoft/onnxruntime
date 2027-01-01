@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <string>
 #include <type_traits>
@@ -375,10 +376,11 @@ Status GatedDeltaNet<T>::ComputeInternal(OpKernelContext* context) const {
   if (pending_state_update != nullptr && state_update != nullptr) {
     // The kernels write captured transitions while other rows still read pending ones, and an inactive capture is
     // cleared first, so the two must not share memory.
-    const auto* pending_begin = static_cast<const char*>(pending_state_update->DataRaw());
-    const auto* update_begin = static_cast<const char*>(state_update->DataRaw());
-    ORT_RETURN_IF(pending_begin < update_begin + state_update->SizeInBytes() &&
-                      update_begin < pending_begin + pending_state_update->SizeInBytes(),
+    const auto pending_begin = reinterpret_cast<uintptr_t>(pending_state_update->DataRaw());
+    const auto pending_end = pending_begin + pending_state_update->SizeInBytes();
+    const auto update_begin = reinterpret_cast<uintptr_t>(state_update->DataRaw());
+    const auto update_end = update_begin + state_update->SizeInBytes();
+    ORT_RETURN_IF(std::max(pending_begin, update_begin) < std::min(pending_end, update_end),
                   "GatedDeltaNet: pending_state_update must not share memory with state_update");
   }
   if (pending_state_update != nullptr) {
@@ -387,6 +389,13 @@ Status GatedDeltaNet<T>::ComputeInternal(OpKernelContext* context) const {
                           pending_state_update->Shape()[1] == state_update_width,
                       "pending_state_update must be [batch, ", state_update_width, "]");
     ORT_RETURN_IF_NOT(final_state != nullptr, "pending_state_update requires the present_state output");
+    // Blocks write final_state while other blocks still read pending transitions.
+    const auto pending_begin = reinterpret_cast<uintptr_t>(pending_state_update->DataRaw());
+    const auto pending_end = pending_begin + pending_state_update->SizeInBytes();
+    const auto state_begin = reinterpret_cast<uintptr_t>(final_state->DataRaw());
+    const auto state_end = state_begin + final_state->SizeInBytes();
+    ORT_RETURN_IF(std::max(pending_begin, state_begin) < std::min(pending_end, state_end),
+                  "GatedDeltaNet: pending_state_update must not share memory with final_state");
   }
 
   gdn::Descriptor desc{};

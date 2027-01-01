@@ -22,16 +22,23 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include <gsl/gsl>
+
 #include "gtest/gtest.h"
 
 #include "contrib_ops/cpu/sparse/packed_sparse_attention_indexer_common.h"
+#include "core/common/logging/logging.h"
 #include "core/graph/constants.h"
 #include "core/graph/model.h"
+#include "core/platform/env_var_utils.h"
+#include "test/common/cuda_op_test_utils.h"
 #include "test/common/tensor_op_test_utils.h"
+#include "test/contrib_ops/packed_sparse_attention_indexer_test_data.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/test_environment.h"
 #include "test/unittest_util/graph_transform_test_builder.h"
@@ -761,6 +768,7 @@ struct QsaPackedProblem {
   std::optional<int32_t> state_update_active;
   bool report_state_status = false;
   bool report_mid_state = false;
+  bool verify = true;  // compare the outputs with the reference, which does not score the blocks otherwise
 
   std::vector<float> query;
   std::vector<float> key;
@@ -899,7 +907,7 @@ void QsaPackedReference(const QsaPackedProblem& p, QsaPackedResult& out) {
   out.selected_indices.assign(static_cast<size_t>(total_tokens) * capacity, -1);
   out.selected_counts.assign(static_cast<size_t>(total_tokens), 0);
   for (int b = 0; b < p.batch_size; ++b) {
-    if (overflowed[static_cast<size_t>(b)]) {
+    if (overflowed[static_cast<size_t>(b)] || !p.verify) {
       continue;
     }
     const int req_start = p.cumulative_sequence_lengths[static_cast<size_t>(b)];
@@ -932,7 +940,7 @@ void QsaPackedReference(const QsaPackedProblem& p, QsaPackedResult& out) {
             dot += rotated_query[static_cast<size_t>(h)][static_cast<size_t>(d)] *
                    out.present_key_state[(static_cast<size_t>(b) * p.state_capacity + j) * head_size + d];
           }
-          score += std::max(dot, 0.0f);
+          score += std::max(0.0f, dot);  // 0 if the product is NaN, like fmaxf in the kernels
         }
         scores[static_cast<size_t>(j)] = score * scale;
       }
@@ -1023,7 +1031,7 @@ void RunQsaPackedTest(float tolerance, QsaPackedProblem problem = MakeQsaPackedP
   const int64_t head_size = problem.head_size;
   const int64_t buffer_capacity = problem.BufferCapacity();
 
-  OpTester test("PackedSparseAttentionIndexer", 1, onnxruntime::kMSDomain);
+  OpTester test("PackedSparseAttentionIndexer", 1, onnxruntime::kMSDomain, problem.verify);
   test.AddAttribute("policy_mode", std::string(psai::kPolicyModeQsa));
   test.AddAttribute("compress_ratio", static_cast<int64_t>(problem.compress_ratio));
   test.AddAttribute("state_capacity", static_cast<int64_t>(problem.state_capacity));
@@ -1422,6 +1430,240 @@ TEST(PackedSparseAttentionIndexerTest, QsaRaggedPrefill) {
   RunQsaPackedTest<float>(1.0e-4f, std::move(problem));
 }
 
+// A prompt chunk of `tokens` tokens after past_blocks * 4 + 2 cached ones that selects 128 blocks: more than 32, so it
+// takes the two-pass selection. The norm weights are 1 and the rotation is the identity.
+QsaPackedProblem MakeQsaTwoPassPrefillProblem(int tokens, int past_blocks, int state_capacity) {
+  QsaPackedProblem problem;
+  problem.batch_size = 1;
+  problem.cumulative_sequence_lengths = {0, tokens};
+  problem.past_sequence_lengths = {past_blocks * 4 + 2};
+  problem.head_size = 128;
+  problem.num_heads = 4;
+  problem.rotary_width = 64;
+  problem.compress_ratio = 4;
+  problem.token_budget = 4 * 128;
+  problem.state_capacity = state_capacity;
+  problem.max_position = 64;
+  problem = MakeQsaPackedProblem(std::move(problem));
+  std::fill(problem.query_norm_weight.begin(), problem.query_norm_weight.end(), 1.0f);
+  std::fill(problem.key_norm_weight.begin(), problem.key_norm_weight.end(), 1.0f);
+  std::fill(problem.cos_cache.begin(), problem.cos_cache.end(), 1.0f);
+  std::fill(problem.sin_cache.begin(), problem.sin_cache.end(), 0.0f);
+  return problem;
+}
+
+// Whether this build and device have the two-pass selection, the default for a long prompt chunk, and the opt-in BF16
+// scorer.
+bool HasQsaTwoPassPrefill() {
+#ifdef HAS_SM80_OR_LATER
+  return HasCudaEnvironment(800);
+#else
+  return false;
+#endif
+}
+
+constexpr const char* kQsaTwoPassScorer = "two-pass prompt selection";
+
+std::string QsaFp32Scorer() {
+  return ParseEnvironmentVariableWithDefault<bool>("ORT_PACKED_SPARSE_INDEXER_WARP_HEADS", true)
+             ? "warp-heads FP32 prompt scorer"
+             : "FP32 prompt scorer";
+}
+
+// The scorer that this device must use for a prompt chunk of one request under the switches of this process, as the
+// operator names it in its log. `two_pass`: the chunk is one for the two-pass selection.
+template <typename T, typename TState>
+std::string ExpectedQsaScorer(bool two_pass) {
+  constexpr bool bf16_inputs = std::is_same_v<T, BFloat16> && std::is_same_v<TState, BFloat16>;
+  if (HasQsaTwoPassPrefill()) {
+    if (bf16_inputs && ParseEnvironmentVariableWithDefault<bool>("ORT_PACKED_SPARSE_INDEXER_TC_SCORE", false)) {
+      return "BF16 prompt scorer";
+    }
+    if (two_pass && ParseEnvironmentVariableWithDefault<bool>("ORT_PACKED_SPARSE_INDEXER_TWO_PASS", true)) {
+      return kQsaTwoPassScorer;
+    }
+  }
+  return QsaFp32Scorer();
+}
+
+// Runs a prompt chunk and checks that the operator scores its blocks with `scorer`.
+template <typename T, typename TState>
+void RunQsaPrefillTest(QsaPackedProblem problem, const std::string& scorer = kQsaTwoPassScorer,
+                       QsaPackedResult* actual = nullptr) {
+  const logging::Severity severity = logging::LoggingManager::DefaultLogger().GetSeverity();
+  std::string log;
+  {
+    testing::internal::CaptureStderr();
+    logging::LoggingManager::SetDefaultLoggerSeverity(logging::Severity::kVERBOSE);
+    const auto restore = gsl::finally([&]() {
+      logging::LoggingManager::SetDefaultLoggerSeverity(severity);
+      log = testing::internal::GetCapturedStderr();
+    });
+    RunQsaPackedTest<T, TState>(2.0e-2f, std::move(problem), ProviderKind::Cuda, actual);
+  }
+#ifdef ORT_UNIT_TEST_HAS_CUDA_PLUGIN_EP
+  // The logger of a plugin EP keeps the severity that the process started with.
+  if (severity != logging::Severity::kVERBOSE) return;
+#endif
+  EXPECT_NE(log.find("PackedSparseAttentionIndexer: using the " + scorer), std::string::npos)
+      << "The operator did not use the " << scorer << ".";
+}
+
+// The selection of a prompt chunk must be the one of the exact kernels, element by element. An empty second request makes
+// the operator take them.
+template <typename T, typename TState>
+void CheckQsaTwoPassPrefillAgainstExactKernels(QsaPackedProblem problem) {
+  problem.verify = false;  // the reference adds the products in another order, which can swap blocks of similar scores
+  QsaPackedResult two_pass;
+  RunQsaPrefillTest<T, TState>(problem, kQsaTwoPassScorer, &two_pass);
+  problem.batch_size = 2;
+  problem.cumulative_sequence_lengths.push_back(problem.TotalTokens());
+  problem.past_sequence_lengths.push_back(0);
+  problem.past_state_lengths.resize(4, 0);
+  problem.past_key_state.resize(2 * problem.past_key_state.size(), 0.0f);
+  problem.past_kv_buffer.resize(2 * problem.past_kv_buffer.size(), 0.0f);
+  QsaPackedResult exact;
+  RunQsaPrefillTest<T, TState>(problem, QsaFp32Scorer(), &exact);
+  EXPECT_EQ(two_pass.selected_counts, exact.selected_counts);
+  const std::vector<int32_t>& expected = exact.selected_indices;
+  ASSERT_EQ(expected.size(), static_cast<size_t>(problem.TotalTokens()) * problem.Capacity());
+  ASSERT_EQ(two_pass.selected_indices.size(), expected.size());
+  const auto position =
+      std::mismatch(expected.begin(), expected.end(), two_pass.selected_indices.begin()).first - expected.begin();
+  EXPECT_EQ(position, static_cast<std::ptrdiff_t>(expected.size()))
+      << "The rows of token " << position / problem.Capacity() << " differ.";
+}
+
+// The two-pass selection scores the blocks in FP16 and those that can be selected again in FP32. It must select what the
+// FP32 scores of all blocks select, in the order of these scores, with ties going to the lower block.
+TEST(PackedSparseAttentionIndexerTest, QsaTwoPassPrefillSelectsLikeExactScores) {
+  if (!HasQsaTwoPassPrefill()) GTEST_SKIP() << "This build or device has no two-pass selection.";
+  struct Case {
+    int tokens;
+    int past_blocks;
+    std::optional<float> scale;
+    int state_capacity = 6603;  // rows of scores that are not 8-byte aligned
+  };
+  for (const Case& c : {Case{70, 100, {}},        // fewer blocks than selected for the first rows
+                        Case{130, 1000, {}},      // every block is a candidate
+                        Case{97, 6001, {}},       // the candidates come from a sampled threshold
+                        Case{65, 6001, 1000.0f},  // the scores exceed FP16, so the exact kernels select every row
+                        // The scores of 1200 rows do not fit in the scratch: the rows are selected in two groups.
+                        Case{1200, 300, {}, 65536},
+                        Case{1200, 300, 1000.0f, 65536}}) {
+    SCOPED_TRACE("tokens=" + std::to_string(c.tokens) + " past_blocks=" + std::to_string(c.past_blocks));
+    QsaPackedProblem problem = MakeQsaTwoPassPrefillProblem(c.tokens, c.past_blocks, c.state_capacity);
+    problem.scale = c.scale;
+    std::mt19937 rng(static_cast<uint32_t>(c.tokens));
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    for (auto* values : {&problem.query, &problem.key, &problem.past_key_state}) {
+      for (float& v : *values) v = normal(rng);
+    }
+    // Groups of equal keys: exact ties around the threshold.
+    const size_t width = static_cast<size_t>(problem.head_size);
+    for (int block = 0; block + 5 < c.past_blocks; block += 6) {
+      for (int copy : {1, 3, 5}) {
+        std::copy_n(problem.past_key_state.begin() + block * width, width,
+                    problem.past_key_state.begin() + (block + copy) * width);
+      }
+    }
+    CheckQsaTwoPassPrefillAgainstExactKernels<float, float>(problem);
+    CheckQsaTwoPassPrefillAgainstExactKernels<MLFloat16, MLFloat16>(problem);
+    CheckQsaTwoPassPrefillAgainstExactKernels<BFloat16, BFloat16>(problem);
+    CheckQsaTwoPassPrefillAgainstExactKernels<BFloat16, float>(std::move(problem));
+  }
+}
+
+// The estimate of the threshold must hold when neighboring blocks have similar scores, and it must be corrected when the
+// sampled blocks do not represent the others. PackedSparseAttentionIndexerKernelTest checks that no row is left to the
+// exact kernels.
+TEST(PackedSparseAttentionIndexerTest, QsaTwoPassPrefillEstimatesThreshold) {
+  if (!HasQsaTwoPassPrefill()) GTEST_SKIP() << "This build or device has no two-pass selection.";
+  constexpr int kPastBlocks = 20001;
+  for (QsaHighScores high_scores :
+       {QsaHighScores::kLongRuns, QsaHighScores::kNotSampled, QsaHighScores::kFewSampledRuns}) {
+    SCOPED_TRACE("high_scores=" + std::to_string(static_cast<int>(high_scores)));
+    QsaPackedProblem problem = MakeQsaTwoPassPrefillProblem(65, kPastBlocks, 20480);
+    for (auto* values : {&problem.query, &problem.key, &problem.past_kv_buffer}) {
+      std::fill(values->begin(), values->end(), 1.0f);
+    }
+    // The score of a block is proportional to its constant key.
+    const std::vector<float> scores = MakeQsaBlockScores(high_scores, kPastBlocks);
+    for (int block = 0; block < kPastBlocks; ++block) {
+      std::fill_n(problem.past_key_state.begin() + static_cast<size_t>(block) * problem.head_size, problem.head_size,
+                  scores[block]);
+    }
+    RunQsaPrefillTest<BFloat16, float>(std::move(problem));
+  }
+}
+
+// With an FP16-subnormal query, rounding moves the score of every head by up to 2^-25 per key value. The best blocks are
+// slightly better than the others in FP32 and far worse in FP16. The others tie, so the lowest of them fill the row.
+TEST(PackedSparseAttentionIndexerTest, QsaTwoPassPrefillAllowsForSubnormalQueries) {
+  if (!HasQsaTwoPassPrefill()) GTEST_SKIP() << "This build or device has no two-pass selection.";
+  constexpr int kPastBlocks = 900;
+  QsaPackedProblem problem = MakeQsaTwoPassPrefillProblem(65, kPastBlocks, 1024);
+  problem.scale = 1000.0f;
+  std::fill(problem.query.begin(), problem.query.end(), 1.0f);
+  const float multiples[] = {1.5078125f, 0.5f, 1.5078125f, 2.5f};  // of 2^-24, which FP16 rounds to 2, 0, 2 and 2
+  for (int d = 0; d < problem.head_size; ++d) problem.query_norm_weight[d] = std::ldexp(multiples[d % 4], -24);
+  for (int block = 0; block < kPastBlocks; ++block) {
+    const bool best = block % 20 == 7;
+    for (int d = 0; d < problem.head_size; ++d) {
+      const float rounded_up = d % 2 == 0 ? 1.0f : -1.0f;
+      problem.past_key_state[static_cast<size_t>(block) * problem.head_size + d] =
+          best ? 0.390625f - rounded_up : 0.375f + rounded_up;
+    }
+  }
+  // The new blocks have a score of 0.
+  std::fill(problem.key.begin(), problem.key.end(), -1.0f);
+  std::fill(problem.past_kv_buffer.begin(), problem.past_kv_buffer.end(), -1.0f);
+  RunQsaPrefillTest<BFloat16, float>(std::move(problem));
+}
+
+// The same for ordinary queries and small keys. In the subnormal range of FP16 the error of a key does not shrink with the
+// key. It takes up to a third from the scores right above the cutoff and adds a third to those right below it, which are
+// only 1% apart, so the first pass ranks most of them the wrong way round. PackedSparseAttentionIndexerKernelTest checks
+// that no row is left to the exact kernels.
+TEST(PackedSparseAttentionIndexerTest, QsaTwoPassPrefillAllowsForSubnormalKeys) {
+  if (!HasQsaTwoPassPrefill()) GTEST_SKIP() << "This build or device has no two-pass selection.";
+  const auto make_problem = [](QsaSmallKeys small_keys) {
+    QsaPackedProblem problem = MakeQsaTwoPassPrefillProblem(65, 6001, 6603);
+    for (auto* values : {&problem.query, &problem.key, &problem.past_kv_buffer}) {
+      std::fill(values->begin(), values->end(), 1.0f);
+    }
+    // The bound depends on the largest key, so the new ones must be small as well.
+    std::fill(problem.key_norm_weight.begin(), problem.key_norm_weight.end(), std::ldexp(1.0f, -25));
+    const std::vector<float> keys = MakeQsaSmallKeys(small_keys, 6001);
+    std::copy(keys.begin(), keys.end(), problem.past_key_state.begin());
+    return problem;
+  };
+  const QsaPackedProblem rounded = make_problem(QsaSmallKeys::kRounded);
+  CheckQsaTwoPassPrefillAgainstExactKernels<float, float>(rounded);
+  CheckQsaTwoPassPrefillAgainstExactKernels<BFloat16, BFloat16>(rounded);
+  CheckQsaTwoPassPrefillAgainstExactKernels<BFloat16, float>(rounded);
+  // Keys in FP16 do not round, but the products must not take their subnormals as 0.
+  CheckQsaTwoPassPrefillAgainstExactKernels<MLFloat16, MLFloat16>(make_problem(QsaSmallKeys::kSubnormal));
+}
+
+// A key that overflows FP16 leaves the selection to the exact kernels, also when NaN and finite keys follow it.
+TEST(PackedSparseAttentionIndexerTest, QsaTwoPassPrefillFallsBackForOverflowingKeys) {
+  if (!HasQsaTwoPassPrefill()) GTEST_SKIP() << "This build or device has no two-pass selection.";
+  constexpr int kPastBlocks = 3001;
+  QsaPackedProblem problem = MakeQsaTwoPassPrefillProblem(65, kPastBlocks, 3072);
+  std::fill(problem.query.begin(), problem.query.end(), 1.0f);
+  for (int block = 0; block < kPastBlocks; ++block) {
+    const bool is_nan = block >= 1000 && block < 2000;
+    std::fill_n(problem.past_key_state.begin() + static_cast<size_t>(block) * problem.head_size, problem.head_size,
+                is_nan ? std::numeric_limits<float>::quiet_NaN() : static_cast<float>(block * 7919 % 4096) / 4096.0f);
+  }
+  // Block 5 has the highest score in FP32 and inf - inf in FP16.
+  for (int d = 0; d < problem.head_size; ++d) {
+    problem.past_key_state[static_cast<size_t>(5) * problem.head_size + d] = d % 2 == 0 ? 2.0e5f : -1.0e5f;
+  }
+  RunQsaPrefillTest<BFloat16, float>(std::move(problem));
+}
+
 // BF16 ragged prefill (batch 1, more than 64 tokens), the configuration of the opt-in BF16 tensor-core scorer
 // (ORT_PACKED_SPARSE_INDEXER_TC_SCORE=1, exercised by QsaBFloat16TensorCoreScorerInFreshProcess). Token counts leave
 // partial 16-token query tiles, the 255 past blocks plus the new ones leave a partial key tile, and later tokens see
@@ -1460,20 +1702,39 @@ void RunQsaBFloat16RaggedPrefillScorerCase(int tokens, bool float_state) {
                 value);
   }
   if (float_state) {
-    RunQsaPackedTest<BFloat16, float>(2.0e-2f, std::move(problem), ProviderKind::Cuda);
+    RunQsaPrefillTest<BFloat16, float>(std::move(problem), ExpectedQsaScorer<BFloat16, float>(false));
   } else {
-    RunQsaPackedTest<BFloat16>(2.0e-2f, std::move(problem), ProviderKind::Cuda);
+    RunQsaPrefillTest<BFloat16, BFloat16>(std::move(problem), ExpectedQsaScorer<BFloat16, BFloat16>(false));
   }
 }
 
 TEST(PackedSparseAttentionIndexerTest, QsaBFloat16RaggedPrefillScorer) {
+  if (DefaultCudaExecutionProvider() == nullptr) GTEST_SKIP() << "CUDA EP not available.";
   for (int tokens : {65, 80, 97, 130}) {
     for (bool float_state : {false, true}) {
       SCOPED_TRACE("tokens=" + std::to_string(tokens) + " float_state=" + std::to_string(float_state));
       RunQsaBFloat16RaggedPrefillScorerCase(tokens, float_state);
-      if (::testing::Test::HasFatalFailure() || ::testing::Test::IsSkipped()) return;
+      if (::testing::Test::HasFatalFailure()) return;
     }
   }
+}
+
+// The scores of 1200 rows with a large state. The tensor-core scorers handle them in two groups that share the scratch,
+// and the FP32 scorers all at once. The switches of the process decide which scorer runs, see the fresh-process tests
+// below. Every scorer computes these scores exactly, and many of them tie.
+TEST(PackedSparseAttentionIndexerTest, QsaPrefillInGroups) {
+  if (DefaultCudaExecutionProvider() == nullptr) GTEST_SKIP() << "CUDA EP not available.";
+  constexpr int kPastBlocks = 300;
+  QsaPackedProblem problem = MakeQsaTwoPassPrefillProblem(1200, kPastBlocks, 65536);
+  for (auto* values : {&problem.query, &problem.key, &problem.past_kv_buffer}) {
+    std::fill(values->begin(), values->end(), 1.0f);
+  }
+  for (int block = 0; block < kPastBlocks; ++block) {
+    std::fill_n(problem.past_key_state.begin() + static_cast<size_t>(block) * problem.head_size, problem.head_size,
+                static_cast<float>(block * 37 % 23 - 11) / 8.0f + 1.0f / 16.0f);
+  }
+  RunQsaPrefillTest<MLFloat16, MLFloat16>(problem, ExpectedQsaScorer<MLFloat16, MLFloat16>(true));
+  RunQsaPrefillTest<BFloat16, BFloat16>(std::move(problem), ExpectedQsaScorer<BFloat16, BFloat16>(true));
 }
 
 TEST(PackedSparseAttentionIndexerTest, QsaMalformedStateLengthsAreClamped) {
@@ -1633,21 +1894,38 @@ TEST(PackedSparseAttentionIndexerTest, QsaAlternateTopKModesInFreshProcess) {
         {"ORT_PACKED_SPARSE_INDEXER_COMPACT_TOPK", mode.compact},
         {"ORT_PACKED_SPARSE_INDEXER_WARP_HEADS", mode.warp_heads},
     }};
-    ASSERT_EQ(RunGTestFilterInFreshProcess(filter), 0);
+    ASSERT_TRUE(RunGTestFilterInFreshProcess(filter));
   }
 }
 
 // ORT_PACKED_SPARSE_INDEXER_TC_SCORE is also cached in a function-local static and defaults to off, so the opt-in BF16
 // tensor-core ragged-prefill scorer is exercised by re-running the BF16 ragged-prefill cases in a fresh process with it
-// set. The FP32-state cases of that test check that FP32 key state keeps the exact scorer even when opted in.
+// set. The FP32-state cases of that test check that FP32 key state keeps the exact scorer even when opted in. The process
+// logs verbosely from its start, so that the tests see the scorer in the log of a plugin EP, too.
 TEST(PackedSparseAttentionIndexerTest, QsaBFloat16TensorCoreScorerInFreshProcess) {
   if (DefaultCudaExecutionProvider() == nullptr) {
     GTEST_SKIP() << "CUDA EP not available.";
   }
-  ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{{"ORT_PACKED_SPARSE_INDEXER_TC_SCORE", "1"}}};
-  ASSERT_EQ(RunGTestFilterInFreshProcess("PackedSparseAttentionIndexerTest.QsaBFloat16RaggedPrefillScorer:"
-                                         "PackedSparseAttentionIndexerTest.QsaRaggedPrefill"),
-            0);
+  ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{{"ORT_PACKED_SPARSE_INDEXER_TC_SCORE", "1"},
+                                                       {"ORT_UNIT_TEST_MAIN_LOG_LEVEL", "0"}}};
+  ASSERT_TRUE(RunGTestFilterInFreshProcess(
+      "PackedSparseAttentionIndexerTest.QsaBFloat16RaggedPrefillScorer:"
+      "PackedSparseAttentionIndexerTest.QsaPrefillInGroups:"
+      "PackedSparseAttentionIndexerTest.QsaRaggedPrefill"));
+}
+
+// Without the two-pass selection the FP32 scorers need the scores of the whole chunk.
+TEST(PackedSparseAttentionIndexerTest, QsaFp32ScorersInFreshProcess) {
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA EP not available.";
+  }
+  for (const char* warp_heads : {"1", "0"}) {
+    SCOPED_TRACE(std::string("WARP_HEADS=") + warp_heads);
+    ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{{"ORT_PACKED_SPARSE_INDEXER_TWO_PASS", "0"},
+                                                         {"ORT_PACKED_SPARSE_INDEXER_WARP_HEADS", warp_heads},
+                                                         {"ORT_UNIT_TEST_MAIN_LOG_LEVEL", "0"}}};
+    ASSERT_TRUE(RunGTestFilterInFreshProcess("PackedSparseAttentionIndexerTest.QsaPrefillInGroups"));
+  }
 }
 #endif  // USE_CUDA
 
@@ -1827,9 +2105,13 @@ TEST(PackedSparseAttentionIndexerWebGpuTest, QsaStateUpdateActiveZeroClearsAllSl
 }
 
 TEST(PackedSparseAttentionIndexerWebGpuTest, QsaPortableStorageBindingLimit) {
-  ConfigOptions config_options;
-  ASSERT_STATUS_OK(config_options.AddConfigEntry(webgpu::options::kMaxStorageBuffersPerShaderStage, "8"));
-  RunQsaPackedTest<float>(1.0e-5f, MakeQsaPackedProblem(), ProviderKind::WebGpu, nullptr, false, &config_options);
+  // Both update and selection bind eight buffers directly. A cap of seven forces packing in both.
+  for (const char* limit : {"8", "7"}) {
+    SCOPED_TRACE(limit);
+    ConfigOptions config_options;
+    ASSERT_STATUS_OK(config_options.AddConfigEntry(webgpu::options::kMaxStorageBuffersPerShaderStage, limit));
+    RunQsaPackedTest<float>(1.0e-5f, MakeQsaPackedProblem(), ProviderKind::WebGpu, nullptr, false, &config_options);
+  }
 }
 
 TEST(PackedSparseAttentionIndexerWebGpuTest, QsaAllEmptyBatchPreservesState) {
@@ -2384,9 +2666,12 @@ TEST(PackedSparseAttentionIndexerWebGpuTest, CsaFloat16) {
 }
 
 TEST(PackedSparseAttentionIndexerWebGpuTest, CsaPortableStorageBindingLimit) {
-  ConfigOptions config_options;
-  ASSERT_STATUS_OK(config_options.AddConfigEntry(webgpu::options::kMaxStorageBuffersPerShaderStage, "8"));
-  RunCsaPackedTest<float>(MakeCsaPackedProblem(), 1.0e-5f, ProviderKind::WebGpu, nullptr, &config_options);
+  for (const char* limit : {"8", "7"}) {
+    SCOPED_TRACE(limit);
+    ConfigOptions config_options;
+    ASSERT_STATUS_OK(config_options.AddConfigEntry(webgpu::options::kMaxStorageBuffersPerShaderStage, limit));
+    RunCsaPackedTest<float>(MakeCsaPackedProblem(), 1.0e-5f, ProviderKind::WebGpu, nullptr, &config_options);
+  }
 }
 
 TEST(PackedSparseAttentionIndexerWebGpuTest, CsaAllEmptyBatchPreservesState) {

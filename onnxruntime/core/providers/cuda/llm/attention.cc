@@ -1144,7 +1144,7 @@ Status Attention<T>::RunMemoryEfficientAttention(
 
     IAllocatorUniquePtr<void> workspace_buffer;
     if (onnxruntime::contrib::cuda::MemoryEfficientAttentionParams::need_workspace(
-            parameters.v_head_size, sizeof(T) == sizeof(float))) {
+            std::max(parameters.head_size, parameters.v_head_size), sizeof(T) == sizeof(float))) {
       size_t workspace_bytes = sizeof(float) * parameters.batch_size * parameters.q_sequence_length *
                                parameters.q_num_heads * parameters.v_head_size;
       workspace_buffer = GetScratchBuffer<void>(workspace_bytes, GetComputeStream(context));
@@ -1233,7 +1233,7 @@ Status Attention<T>::RunMemoryEfficientAttention(
 
     IAllocatorUniquePtr<void> workspace_buffer;
     if (onnxruntime::contrib::cuda::MemoryEfficientAttentionParams::need_workspace(
-            parameters.v_head_size, sizeof(T) == sizeof(float))) {
+            std::max(parameters.head_size, parameters.v_head_size), sizeof(T) == sizeof(float))) {
       size_t workspace_bytes = sizeof(float) * parameters.batch_size * parameters.q_sequence_length *
                                parameters.q_num_heads * parameters.v_head_size;
       workspace_buffer = GetScratchBuffer<void>(workspace_bytes, GetComputeStream(context));

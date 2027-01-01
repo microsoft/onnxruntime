@@ -325,6 +325,8 @@ class MatMulNBits final : public OpKernel {
                           ? SQNBIT_CompFp32
                           : GetComputeType<T1>(nbits_, block_size_, info.GetAttr<int64_t>("accuracy_level"))} {
     SetupMlasBackendKernelSelectorFromConfigOptions(mlas_backend_kernel_selector_config_, info.GetConfigOptions());
+    ORT_ENFORCE(info.GetAttrOrDefault<std::string>("activation", "").empty(),
+                "MatMulNBits: the activation attribute is only supported by the CUDA execution provider.");
 
     const auto& node = info.node();
     auto input_defs = node.InputDefs();

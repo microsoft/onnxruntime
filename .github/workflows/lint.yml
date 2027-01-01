@@ -61,7 +61,7 @@ jobs:
           filter_mode: added
           fail_level: any
       - name: shellcheck # Static check shell scripts
-        uses: reviewdog/action-shellcheck@d0b8d5fd7fad6afdb6e1b6ce1778892be4d1f427 # v1.34.1
+        uses: reviewdog/action-shellcheck@39385a63cdff3dd57980aa2de7b02d88b9c5a2c8 # v1.36.0
         with:
           github_token: ${{ secrets.github_token }}
           reporter: github-pr-check
@@ -109,7 +109,7 @@ jobs:
       - name: Upload SARIF file
         if: always()
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           # Path to SARIF file relative to the root of the repository
           sarif_file: lintrunner.sarif
@@ -134,7 +134,7 @@ jobs:
             --cmake_generator "Ninja" \
             --build_dir build \
             --update \
-            --cmake_extra_defines CMAKE_EXPORT_COMPILE_COMMANDS=ON
+            --cmake_extra_defines CMAKE_EXPORT_COMPILE_COMMANDS=ON onnxruntime_GENERATE_EP_OP_CONFORMANCE_TEST_CASES=OFF
       - name: Generate ONNX protobuf files
         run: cmake --build build/Debug --config Debug --target onnx_proto
       - uses: reviewdog/action-cpplint@85949cd74d65e9f24a0410483991e50b7aefeb61 # v1.13.0

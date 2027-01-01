@@ -59,32 +59,40 @@ endfunction()
 #
 # Usage:
 #   onnxruntime_extract_sm_specific_cuda_sources(<cu_src_list_var>
-#       SM90_SOURCES <output_var> SM120_SOURCES <output_var>)
+#       SM90_SOURCES <output_var> SM120_SOURCES <output_var> SM120_KERNEL_SOURCES <output_var>)
+#
+# SM120_SOURCES are the SM120 TMA sources. SM120_KERNEL_SOURCES are the other native SM120 sources (*_sm120.cu, e.g.
+# the W8A8 MatMulNBits kernel): they pass no CUtensorMap to a kernel, so unlike the TMA sources they build with MSVC
+# and CUDA 13 without onnxruntime_USE_FP4_QMOE.
 #
 # Removes matched files from <cu_src_list_var> and stores them in the output variables.
 function(onnxruntime_extract_sm_specific_cuda_sources CU_SRC_LIST)
-  cmake_parse_arguments(PARSE_ARGV 1 _EXTRACT "" "SM90_SOURCES;SM120_SOURCES" "")
+  cmake_parse_arguments(PARSE_ARGV 1 _EXTRACT "" "SM90_SOURCES;SM120_SOURCES;SM120_KERNEL_SOURCES" "")
 
   set(_list "${${CU_SRC_LIST}}")
 
-  # MatMulBlockQuantizedFp4Weight and MoEPacked native SM120a paths must never be compiled in
-  # the default CUDA source list (e.g., SM86-only builds). Keep them only in SM120-specific
-  # object libraries when SM120 is requested.
+  # Native SM120 sources (*_sm120.cu) must never be compiled in the default CUDA source list (e.g., SM86-only
+  # builds). Keep them only in SM120-specific object libraries when SM120 is requested. Those of
+  # MatMulBlockQuantizedFp4Weight and MoEPacked go with the SM120 TMA sources.
   set(_matmul_block_scaled_fp4_sm120_srcs)
+  set(_sm120_kernel_candidate_srcs)
   foreach(_src IN LISTS _list)
     if(_src MATCHES "(matmul_block_scaled_fp4_sm120|moe_packed_sm120)\\.cu$")
       list(APPEND _matmul_block_scaled_fp4_sm120_srcs "${_src}")
+    elseif(_src MATCHES "_sm120\\.cu$")
+      list(APPEND _sm120_kernel_candidate_srcs "${_src}")
     endif()
   endforeach()
-  if(_matmul_block_scaled_fp4_sm120_srcs)
-    list(REMOVE_ITEM _list ${_matmul_block_scaled_fp4_sm120_srcs})
+  if(_matmul_block_scaled_fp4_sm120_srcs OR _sm120_kernel_candidate_srcs)
+    list(REMOVE_ITEM _list ${_matmul_block_scaled_fp4_sm120_srcs} ${_sm120_kernel_candidate_srcs})
   endif()
 
-  # Native SM90a WGMMA kernels for MoEPacked and MatMulPacked must be compiled at 90a-real
-  # (never in the default CUDA source list, where 90-real lacks wgmma.mma_async).
+  # Native SM90a WGMMA kernels for MoEPacked, MatMulPacked, PagedAttention and HyperConnectionLowRankMix must be compiled
+  # at 90a-real (never in the default CUDA source list, where 90-real lacks wgmma.mma_async).
   set(_gguf_packed_sm90_srcs)
   foreach(_src IN LISTS _list)
-    if(_src MATCHES "/(moe_packed_sm90|matmul_packed_sm90)\\.cu$")
+    if(_src MATCHES
+       "/(moe_packed_sm90|matmul_packed_sm90|paged_gqa_verify_sm90|hyper_connection_lazy_norm_sm90)\\.cu$")
       list(APPEND _gguf_packed_sm90_srcs "${_src}")
     endif()
   endforeach()
@@ -110,7 +118,9 @@ function(onnxruntime_extract_sm_specific_cuda_sources CU_SRC_LIST)
 
   # Extract SM120 TMA WS generated files
   set(_sm120_srcs)
+  set(_sm120_kernel_srcs)
   if(ORT_HAS_SM12X)
+    set(_sm120_kernel_srcs ${_sm120_kernel_candidate_srcs})
     if(_matmul_block_scaled_fp4_sm120_srcs)
       list(APPEND _sm120_srcs ${_matmul_block_scaled_fp4_sm120_srcs})
     endif()
@@ -127,6 +137,7 @@ function(onnxruntime_extract_sm_specific_cuda_sources CU_SRC_LIST)
   set("${CU_SRC_LIST}" "${_list}" PARENT_SCOPE)
   set("${_EXTRACT_SM90_SOURCES}" "${_sm90_srcs}" PARENT_SCOPE)
   set("${_EXTRACT_SM120_SOURCES}" "${_sm120_srcs}" PARENT_SCOPE)
+  set("${_EXTRACT_SM120_KERNEL_SOURCES}" "${_sm120_kernel_srcs}" PARENT_SCOPE)
 endfunction()
 
 # Extract Flash Attention CUDA source files into a separate list for compilation

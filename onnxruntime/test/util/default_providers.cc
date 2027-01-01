@@ -339,7 +339,14 @@ std::unique_ptr<IExecutionProvider> DefaultWebGpuExecutionProvider(bool is_nhwc)
                                                      webgpu::options::kPreferredLayout_NCHW));
   }
 
+#if defined(_WIN32) && !defined(ORT_USE_EP_API_ADAPTERS)
+  // Reuse the D3D12 device and command queue only across tests using these defaults.
+  WebGpuExecutionProviderTestOptions test_options{};
+  test_options.reuse_default_device = true;
+  return WebGpuExecutionProviderWithTestOptions(config_options, test_options);
+#else
   return WebGpuExecutionProviderWithOptions(config_options);
+#endif
 #else
   ORT_UNUSED_PARAMETER(is_nhwc);
   return nullptr;

@@ -10,9 +10,12 @@ and an invalid option value fails the session.
 """
 
 import os
+import re
 import subprocess
 import sys
+import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import numpy as np
@@ -315,8 +318,235 @@ class TestMatMulNBitsShortGemm(unittest.TestCase):
         self._run_int8_subprocess(disabled=True)
 
 
+def _create_chain_session(target, width, layers, provider_options, deterministic=False, results_prefix=None):
+    """`layers` are the (bits, weights, scale bits) of square MatMulNBits nodes that follow each other directly."""
+    nodes = [helper.make_node("Cast", ["A"], ["x0"], to=TensorProto.BFLOAT16)]
+    initializers = []
+    for i, (bits, weights, scale_bits) in enumerate(layers):
+        nodes.append(
+            helper.make_node(
+                "MatMulNBits",
+                [f"x{i}", f"B{i}", f"scales{i}"],
+                [f"x{i + 1}"],
+                domain="com.microsoft",
+                N=width,
+                K=width,
+                bits=bits,
+                block_size=BLOCK_SIZE,
+            )
+        )
+        initializers += [
+            helper.make_tensor(f"B{i}", TensorProto.UINT8, list(weights.shape), weights.tobytes(), raw=True),
+            helper.make_tensor(
+                f"scales{i}", TensorProto.BFLOAT16, list(scale_bits.shape), scale_bits.tobytes(), raw=True
+            ),
+        ]
+    nodes.append(helper.make_node("Cast", [f"x{len(layers)}"], ["Y"], to=TensorProto.FLOAT))
+    graph = helper.make_graph(
+        nodes,
+        "chain",
+        [helper.make_tensor_value_info("A", TensorProto.FLOAT, ["M", width])],
+        [helper.make_tensor_value_info("Y", TensorProto.FLOAT, ["M", width])],
+        initializers,
+    )
+    model = helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.microsoft", 1)]
+    )
+    model.ir_version = 10
+    so = ort.SessionOptions()
+    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    so.add_session_config_entry("ep.cuda.fpa_intb_gemm", "1")
+    so.add_session_config_entry("ep.cuda.fpa_intb_profile_m", "1")
+    so.add_session_config_entry(SHORT_GEMM, "1")
+    so.use_deterministic_compute = deterministic
+    if results_prefix is not None:
+        so.add_session_config_entry("ep.cuda.gemm_tactic_cache_tuning_results_prefix", results_prefix)
+    if isinstance(target, str):
+        return ort.InferenceSession(model.SerializeToString(), so, providers=[(target, provider_options)])
+    so.add_provider_for_devices([target], provider_options)
+    return ort.InferenceSession(model.SerializeToString(), so)
+
+
+# INT8 projections of this width and these row counts do not use a tuned tactic if they overlap the previous kernel.
+OVERLAP_WIDTH = 2048
+OVERLAP_ROWS = (1, 8)
+# K steps. The kernels limit the last value to the 32 steps of the projections.
+OVERLAP_PREFETCH = ("0", "4", "1000000000")
+INT8_OVERLAP_RECEIPT = "kernel=int8 tc GEMV"
+
+
+def _overlap_layers(rng, bits_of_layers):
+    layers = []
+    for bits in bits_of_layers:
+        scale = 3e-4 if bits == 8 else 5e-3
+        weights = rng.integers(
+            0, 256, (OVERLAP_WIDTH, OVERLAP_WIDTH // BLOCK_SIZE, BLOCK_SIZE * bits // 8), dtype=np.uint8
+        )
+        _, scale_bits = _bf16_values(
+            rng.uniform(0.5 * scale, 1.5 * scale, (OVERLAP_WIDTH, OVERLAP_WIDTH // BLOCK_SIZE))
+        )
+        layers.append((bits, weights, scale_bits))
+    return layers
+
+
+def _overlap_worker():
+    """Compares chains of projections with and without the overlap, and prints which launches a case is about.
+
+    Every projection lets its successor start early. Until the producer has finished, the successor may only read its
+    constant weights: activations read too soon would be those of the previous run. Deterministic compute picks the GEMV
+    of each projection without the tactic profiler, so that the launch mode is the only difference between the chains.
+    """
+    target = _cuda_target()
+    if target is None or not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9:
+        print("SKIP", flush=True)
+        return
+    if not isinstance(target, str):
+        print("DETERMINISTIC UNSUPPORTED", flush=True)
+        return
+    rng = np.random.default_rng(7)
+
+    def create(layers, overlap, prefetch="0", graph=False, deterministic=True):
+        env = {"ORT_MATMUL_NBITS_PDL": overlap, "ORT_MATMUL_NBITS_L2_PREFETCH": prefetch}
+        provider_options = {"enable_cuda_graph": "1"} if graph else {}
+        with unittest.mock.patch.dict(os.environ, env):
+            return _create_chain_session(target, OVERLAP_WIDTH, layers, provider_options, deterministic)
+
+    layers = _overlap_layers(rng, (8, 4, 4, 8, 8, 4))
+    int8_layers = [layer for layer in layers if layer[0] == 8]
+    plain = create(layers, "0")
+    plain_int8 = create(int8_layers, "0")
+    default_int8 = create(int8_layers, "1", deterministic=False)
+    chains = {prefetch: create(layers, "1", prefetch) for prefetch in OVERLAP_PREFETCH}
+    for m in OVERLAP_ROWS:
+        graphs = {}
+        for prefetch in OVERLAP_PREFETCH:
+            graph = create(layers, "1", prefetch, graph=True)
+            zeros = np.zeros((m, OVERLAP_WIDTH), dtype=np.float32)
+            device_a, device_y = (ort.OrtValue.ortvalue_from_numpy(zeros, "cuda", 0) for _ in range(2))
+            binding = graph.io_binding()
+            binding.bind_ortvalue_input("A", device_a)
+            binding.bind_ortvalue_output("Y", device_y)
+            graphs[prefetch] = (graph, binding, device_a, device_y)
+        # The first run of a session with CUDA graphs captures the graph. The later ones replay it with new activations.
+        for run in range(6):
+            a, _ = _bf16_values(rng.standard_normal((m, OVERLAP_WIDTH)))
+            print(f"CASE plain M={m} run={run}", flush=True)
+            expected = plain.run(None, {"A": a})[0]
+            assert np.abs(expected).max() > 0.1
+            for prefetch in OVERLAP_PREFETCH:
+                print(f"CASE overlap prefetch={prefetch} M={m} run={run}", flush=True)
+                actual = chains[prefetch].run(None, {"A": a})[0]
+                np.testing.assert_array_equal(actual, expected, f"prefetch={prefetch} M={m} run={run}")
+                graph, binding, device_a, device_y = graphs[prefetch]
+                device_a.update_inplace(a)
+                print(f"CASE graph prefetch={prefetch} M={m} run={run}", flush=True)
+                graph.run_with_iobinding(binding)
+                np.testing.assert_array_equal(
+                    device_y.numpy(), expected, f"CUDA graph, prefetch={prefetch} M={m} run={run}"
+                )
+            print(f"CASE int8 plain M={m} run={run}", flush=True)
+            expected = plain_int8.run(None, {"A": a})[0]
+            print(f"CASE int8 default M={m} run={run}", flush=True)
+            np.testing.assert_array_equal(default_int8.run(None, {"A": a})[0], expected, f"INT8 M={m} run={run}")
+    print("DONE", flush=True)
+
+
+def _int8_tactic_worker(results_prefix):
+    """Runs an INT8 projection with default options, and saves the tactics that its session timed."""
+    target = _cuda_target()
+    if target is None or not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9):
+        print("SKIP", flush=True)
+        return
+    rng = np.random.default_rng(8)
+    session = _create_chain_session(
+        target, OVERLAP_WIDTH, _overlap_layers(rng, (8,)), {}, results_prefix=results_prefix
+    )
+    for m in OVERLAP_ROWS:
+        print(f"CASE M={m}", flush=True)
+        session.run(None, {"A": np.ones((m, OVERLAP_WIDTH), dtype=np.float32)})
+    del session
+    print("DONE", flush=True)
+
+
+class TestMatMulNBitsOverlap(unittest.TestCase):
+    def _receipts(self, args, **env_changes):
+        """The debug lines (ORT_FPA_INTB_DEBUG) that each case of a worker printed."""
+        env = os.environ.copy()
+        env["ORT_FPA_INTB_DEBUG"] = "1"
+        for name in ("ORT_DENSE_PDL", "ORT_MATMUL_NBITS_PDL", "ORT_MATMUL_NBITS_L2_PREFETCH"):
+            env.pop(name, None)
+        env.update(env_changes)
+        package_root = str(Path(ort.__file__).resolve().parent.parent)
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, [package_root, env.get("PYTHONPATH")]))
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), *args],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout[-4000:] + result.stderr[-6000:])
+        lines = result.stdout.splitlines()
+        if "SKIP" in lines:
+            self.skipTest("the CUDA device has no tensor-core GEMV that can overlap the previous kernel")
+        if "DETERMINISTIC UNSUPPORTED" in lines:
+            self.skipTest("the plugin EP does not pass deterministic compute to kernels")
+        self.assertIn("DONE", lines)
+        receipts = {}
+        case = None
+        for line in lines:
+            if line.startswith("CASE "):
+                case = line[len("CASE ") :]
+                receipts[case] = []
+            elif case is not None and "[fpA_intB_debug]" in line:
+                receipts[case].append(line)
+        return receipts
+
+    @staticmethod
+    def _overlaps(lines):
+        """How each GEMV launch was made: 1 if it may overlap the previous kernel."""
+        return [int(match[1]) for line in lines if (match := re.search(r"GEMV launch: .* overlap=(\d)", line))]
+
+    def test_overlapping_projections_read_finished_activations(self):
+        for case, lines in self._receipts(["--overlap-worker"]).items():
+            with self.subTest(case=case):
+                overlaps = self._overlaps(lines)
+                if case.startswith("graph ") and not case.endswith("run=0"):
+                    self.assertEqual(overlaps, [])  # replays the captured launches
+                    continue
+                plain = case.startswith(("plain ", "int8 plain "))
+                self.assertEqual(set(overlaps), {0 if plain else 1})
+                if not case.startswith("graph "):  # that session launches the chain several times in its first run
+                    self.assertEqual(len(overlaps), 3 if case.startswith("int8 ") else 6)
+                # The INT8 GEMV reports its prefetch distance, which is limited to the K steps.
+                distances = {match[1] for line in lines if (match := re.search(r"prefetch_steps=(\d+)", line))}
+                if "prefetch=" in case:
+                    self.assertEqual(distances, {{"0": "0", "4": "4"}.get(case.split("=")[1].split()[0], "32")})
+                untuned = sum(INT8_OVERLAP_RECEIPT in line for line in lines)
+                self.assertEqual(untuned, 3 if case.startswith("int8 default ") else 0)
+
+    def test_projections_that_cannot_overlap_use_tuned_tactics(self):
+        # ORT_MATMUL_NBITS_PDL allows the overlap in both runs, but ORT_DENSE_PDL=0 turns it off for the whole process.
+        overlap = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 9
+        for dense_pdl, expected in (("0", 0), ("1", int(overlap))):
+            with self.subTest(dense_pdl=dense_pdl), tempfile.TemporaryDirectory() as directory:
+                prefix = os.path.join(directory, "selected")
+                receipts = self._receipts(["--int8-tactic-worker", prefix], ORT_DENSE_PDL=dense_pdl)
+                self.assertEqual(len(receipts), len(OVERLAP_ROWS))
+                for lines in receipts.values():
+                    self.assertEqual(sum("tactic=" in line for line in lines), 1 - expected)
+                    self.assertEqual(sum(INT8_OVERLAP_RECEIPT in line for line in lines), expected)
+                    self.assertNotIn(1 - expected, self._overlaps(lines))
+                # The tactics are saved for the launch mode that they were timed in.
+                with open(prefix + ".matmulnbits_fpa_intb.tsv", encoding="utf-8") as file:
+                    rows = [line.rstrip("\n").split("\t") for line in file if not line.startswith("#")]
+                column = rows[0].index("overlapped_gemv")
+                self.assertEqual({row[column] for row in rows[1:]}, {str(expected)})
+
+
 W8A8_OPTION = "ep.cuda.matmul_nbits_w8a8_prefill"
 W8A8_ENV = "ORT_MATMUL_NBITS_W8A8_PREFILL"
+W8A8_MIN_M_ENV = "ORT_FPA_INTB_W8A8_MIN_M"  # turns the route on for every device
 W8A8_RECEIPT = "kernel=w8a8_int8_tc"
 W8A8_MIN_M = 64
 
@@ -327,6 +557,7 @@ W8A8_CASES = (
     ("default", 0, None, None, 128, False),
     ("option_off", 0, "0", None, 128, False),
     ("option_on", 0, "1", None, 128, True),
+    ("option_on_at_min_m", 0, "1", None, W8A8_MIN_M, True),
     ("option_on_below_min_m", 0, "1", None, W8A8_MIN_M - 1, False),
     ("accuracy_level4", 4, None, None, 128, True),
     ("accuracy_level4_option_off", 4, "0", None, 128, True),
@@ -335,7 +566,7 @@ W8A8_CASES = (
     ("option_off_overrides_env_on", 0, "0", "1", 128, False),
     ("option_on_overrides_env_off", 0, "1", "0", 128, True),
 )
-# Without ORT_FPA_INTB_W8A8_MIN_M, SM 12.0 and SM 8.9 take W8A8 from 512 rows.
+# Without ORT_FPA_INTB_W8A8_MIN_M, SM 12.0 and SM 8.9 take W8A8 from 512 rows and the other devices never do.
 W8A8_DEFAULT_MIN_M = 512
 W8A8_DEFAULT_MIN_M_CASES = (
     ("default_min_m_below", 4, None, None, W8A8_DEFAULT_MIN_M - 1, False),
@@ -343,40 +574,41 @@ W8A8_DEFAULT_MIN_M_CASES = (
 )
 
 
-def _has_w8a8_device(default_min_m=False):
-    if not torch.cuda.is_available():
-        return False
-    capability = torch.cuda.get_device_capability()
-    # Other SM 12.x devices run W8A8 only with an explicit ORT_FPA_INTB_W8A8_MIN_M.
-    if default_min_m:
-        return capability in ((12, 0), (8, 9))
-    return capability[0] == 12 or capability == (8, 9)
+W8A8_NO_DEFAULT_MIN_M = "NO DEFAULT MIN M"
 
 
-def _create_w8a8_session(target, n, k, weights, scale_bits, accuracy_level, option):
+def _has_w8a8_device():
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 0)
+
+
+def _create_w8a8_session(
+    target, n, k, weights, scale_bits, accuracy_level, option, bits=8, activation_type=TensorProto.BFLOAT16, casts=True
+):
+    """A session with FP32 input and output around the node, or without casts to bind the tensors of the node."""
+    a_name, y_name, io_type = ("A_16", "Y_16", TensorProto.FLOAT) if casts else ("A", "Y", activation_type)
     node = helper.make_node(
         "MatMulNBits",
-        ["A_bf16", "B", "scales"],
-        ["Y_bf16"],
+        [a_name, "B", "scales"],
+        [y_name],
         domain="com.microsoft",
         N=n,
         K=k,
-        bits=8,
+        bits=bits,
         block_size=BLOCK_SIZE,
         accuracy_level=accuracy_level,
     )
+    nodes = [node]
+    if casts:
+        nodes.insert(0, helper.make_node("Cast", ["A"], [a_name], to=activation_type))
+        nodes.append(helper.make_node("Cast", [y_name], ["Y"], to=TensorProto.FLOAT))
     graph = helper.make_graph(
-        [
-            helper.make_node("Cast", ["A"], ["A_bf16"], to=TensorProto.BFLOAT16),
-            node,
-            helper.make_node("Cast", ["Y_bf16"], ["Y"], to=TensorProto.FLOAT),
-        ],
+        nodes,
         "w8a8_prefill",
-        [helper.make_tensor_value_info("A", TensorProto.FLOAT, ["M", k])],
-        [helper.make_tensor_value_info("Y", TensorProto.FLOAT, ["M", n])],
+        [helper.make_tensor_value_info("A", io_type, ["M", k])],
+        [helper.make_tensor_value_info("Y", io_type, ["M", n])],
         [
             helper.make_tensor("B", TensorProto.UINT8, list(weights.shape), weights.tobytes(), raw=True),
-            helper.make_tensor("scales", TensorProto.BFLOAT16, list(scale_bits.shape), scale_bits.tobytes(), raw=True),
+            helper.make_tensor("scales", activation_type, list(scale_bits.shape), scale_bits.tobytes(), raw=True),
         ],
     )
     model = helper.make_model(
@@ -397,9 +629,12 @@ def _create_w8a8_session(target, n, k, weights, scale_bits, accuracy_level, opti
 
 def _w8a8_worker(cases, default_min_m=False):
     target = _cuda_target()
-    if target is None or not _has_w8a8_device(default_min_m):
+    if target is None or not _has_w8a8_device():
         print("SKIP", flush=True)
         return
+    route_off = default_min_m and torch.cuda.get_device_capability() not in ((12, 0), (8, 9))
+    if route_off:
+        print(W8A8_NO_DEFAULT_MIN_M, flush=True)
     rng = np.random.default_rng(20260707)
     n, k = 256, 512
     weights = rng.integers(0, 256, (n, k // BLOCK_SIZE, BLOCK_SIZE), dtype=np.uint8)
@@ -418,7 +653,7 @@ def _w8a8_worker(cases, default_min_m=False):
         actual = session.run(None, {"A": a})[0]
         expected = a.astype(np.float64) @ dequantized.T
         # Per-row INT8 activations add about 1% of the output range; the BF16 paths round the output only.
-        tolerance = (3e-2 if expects_w8a8 else 1e-2) * np.abs(expected).max()
+        tolerance = (3e-2 if expects_w8a8 and not route_off else 1e-2) * np.abs(expected).max()
         np.testing.assert_allclose(actual, expected, rtol=0, atol=tolerance, err_msg=label)
         del session
     os.environ.pop(W8A8_ENV, None)
@@ -430,28 +665,198 @@ def _w8a8_worker(cases, default_min_m=False):
         print(f"REJECTED {e}", flush=True)
 
 
+W8A8_FUSED_ENV = "ORT_FPA_INTB_W8A8_FUSED"
+W8A8_FUSED_RECEIPT = f"{W8A8_RECEIPT} fused"
+W8A8_NOT_FUSED_RECEIPT = "no fused kernel in this build"
+W8A8_SM12_DEVICE = "SM 12.x"
+# (N, K, rows). Partial tiles of 256 rows x 128 columns, tiles that two or many thread blocks share, and more rows than
+# one launch takes for K = 4096.
+W8A8_FUSED_SHAPES = (
+    (128, 8192, (64, 256, 600)),
+    (320, 512, (64, 700, 4099)),
+    (2048, 4096, (512, 8200)),
+    (12352, 2048, (1500,)),
+)
+
+
+def _w8a8_fused_worker():
+    """The fused kernel of SM 12.x has the result bits of the cuBLAS route, for 8-bit and for 4-bit weights."""
+    target = _cuda_target()
+    if target is None or not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
+        print("SKIP", flush=True)
+        return
+    rng = np.random.default_rng(20261223)
+
+    def create(fused, *args, **kwargs):
+        os.environ[W8A8_FUSED_ENV] = fused
+        return _create_w8a8_session(target, *args, **kwargs)
+
+    for n, k, all_rows in W8A8_FUSED_SHAPES:
+        blocks = k // BLOCK_SIZE
+        magnitudes = rng.uniform(0.002, 0.02, (n, blocks)) * rng.choice((-1.0, 1.0), (n, blocks))
+        bytes8 = rng.integers(0, 256, (n, blocks, BLOCK_SIZE), dtype=np.uint8)
+        nibbles = rng.integers(0, 16, (n, blocks, BLOCK_SIZE), dtype=np.uint8)
+        bytes4 = nibbles[..., ::2] | (nibbles[..., 1::2] << 4)
+        for activation_type in (TensorProto.BFLOAT16, TensorProto.FLOAT16):
+            if activation_type == TensorProto.BFLOAT16:
+                scale_bits = _bf16_values(magnitudes)[1]
+            else:
+                scale_bits = magnitudes.astype(np.float16)
+            common = (n, k), (scale_bits, 0), {"activation_type": activation_type}
+            for label, weights, reference_weights, bits, option in (
+                ("int8", bytes8, bytes8, 8, "1"),
+                ("int4", bytes4, nibbles + 120, 4, "2"),  # the reference has the same values as 8-bit weights
+            ):
+                shape, scale_args, kwargs = common
+                print(f"CASE {label} {n}x{k} {activation_type}", flush=True)
+                fused = create("1", *shape, weights, *scale_args, option, bits=bits, **kwargs)
+                reference = create("0", *shape, reference_weights, *scale_args, "1", **kwargs)
+                for m in all_rows:
+                    a = _bf16_values(rng.standard_normal((m, k)))[0]
+                    a[m // 2] = 0
+                    np.testing.assert_array_equal(fused.run(None, {"A": a})[0], reference.run(None, {"A": a})[0])
+
+    # BF16 rows and columns with maxima from subnormal to nearly infinite, next to zero, infinite and NaN ones.
+    n, k, m = 320, 512, 700
+    blocks = k // BLOCK_SIZE
+    nibbles = rng.integers(0, 16, (n, blocks, BLOCK_SIZE), dtype=np.uint8)
+    bytes4 = nibbles[..., ::2] | (nibbles[..., 1::2] << 4)
+    scales = np.ldexp(rng.uniform(0.5, 1.0, (n, blocks)), rng.integers(-130, 123, (n, 1)))
+    scales[0], scales[1, 1], scales[2, 2] = 0, np.inf, np.nan
+    scales, scale_bits = _bf16_values(scales)
+    a = _bf16_values(np.ldexp(rng.standard_normal((m, k)), rng.integers(-133, 124, (m, 1))))[0]
+    a[0], a[1, 1], a[2, 2] = 0, -np.inf, np.nan
+    for label, weights, bits, option in (("int8", nibbles + 120, 8, "1"), ("int4", bytes4, 4, "2")):
+        print(f"CASE wide {label}", flush=True)
+        reference = create("0", n, k, nibbles + 120, scale_bits, 0, "1").run(None, {"A": a})[0]
+        fused = create("1", n, k, weights, scale_bits, 0, option, bits=bits).run(None, {"A": a})[0]
+        np.testing.assert_array_equal(fused, reference)
+    # An output whose terms cannot add up to more than FP32 holds is finite.
+    with np.errstate(invalid="ignore"):
+        dequantized = (nibbles.astype(np.float64).reshape(n, k) - 8) * np.repeat(scales, BLOCK_SIZE, axis=1)
+        largest = np.abs(a.astype(np.float64)) @ np.abs(dequantized).T
+        assert np.isfinite(reference[largest < 2.0**126]).all()
+
+    # 4-bit weights do not take the route without the option value "2".
+    print("CASE int4 option 1", flush=True)
+    create("1", n, k, bytes4, scale_bits, 0, "1", bits=4).run(None, {"A": a})
+    print("DONE", flush=True)
+
+
+# (byte offset of A, byte offset of Y) in 512-byte aligned buffers. The fused kernel needs 32-byte alignment of both,
+# the cuBLAS INT8 GEMM and its kernels 16 bytes for A and 8 for Y.
+W8A8_OFFSETS = ((0, 0), (32, 32), (16, 0), (0, 16), (16, 8), (8, 0), (0, 2), (2, 2))
+
+
+def _w8a8_offset_kernel(bits, a_offset, y_offset, has_fused):
+    if has_fused and a_offset % 32 == 0 and y_offset % 32 == 0:
+        return "fused"
+    # 4-bit weights take the route with the fused kernel only.
+    return "cublas" if bits == 8 and a_offset % 16 == 0 and y_offset % 8 == 0 else "other"
+
+
+def _w8a8_offset_worker():
+    """Tensors that are not aligned enough for the fused kernel keep the cuBLAS INT8 GEMM, with the same result."""
+    target = _cuda_target()
+    if target is None or not _has_w8a8_device():
+        print("SKIP", flush=True)
+        return
+    if torch.cuda.get_device_capability()[0] == 12:
+        print(W8A8_SM12_DEVICE, flush=True)
+    rng = np.random.default_rng(20261230)
+    n, k, m = 320, 512, 300
+    blocks = k // BLOCK_SIZE
+    scales, scale_bits = _bf16_values(rng.uniform(0.002, 0.02, (n, blocks)) * rng.choice((-1.0, 1.0), (n, blocks)))
+    a = torch.from_numpy(_bf16_values(rng.standard_normal((m, k)))[0]).to("cuda", torch.bfloat16)
+
+    def view(offset, columns):
+        buffer = torch.zeros(m * columns + 256, dtype=torch.bfloat16, device="cuda")
+        assert buffer.data_ptr() % 512 == 0
+        return buffer[offset // 2 : offset // 2 + m * columns].view(m, columns)
+
+    for bits, option in ((8, "1"), (4, "2")):
+        codes = rng.integers(0, 1 << bits, (n, blocks, BLOCK_SIZE), dtype=np.uint8)
+        weights = codes if bits == 8 else codes[..., ::2] | (codes[..., 1::2] << 4)
+        dequantized = (codes.astype(np.float64).reshape(n, k) - (1 << (bits - 1))) * np.repeat(
+            scales, BLOCK_SIZE, axis=1
+        )
+        expected = a.double().cpu().numpy() @ dequantized.T
+        session = _create_w8a8_session(target, n, k, weights, scale_bits, 0, option, bits=bits, casts=False)
+        w8a8 = None
+        for a_offset, y_offset in W8A8_OFFSETS:
+            a_view, y_view = view(a_offset, k), view(y_offset, n)
+            a_view.copy_(a)
+            torch.cuda.synchronize()
+            binding = session.io_binding()
+            binding.bind_input("A", "cuda", 0, TensorProto.BFLOAT16, a_view.shape, a_view.data_ptr())
+            binding.bind_output("Y", "cuda", 0, TensorProto.BFLOAT16, y_view.shape, y_view.data_ptr())
+            print(f"CASE {bits} {a_offset} {y_offset}", flush=True)
+            binding.synchronize_inputs()
+            session.run_with_iobinding(binding)
+            binding.synchronize_outputs()
+            y = y_view.float().cpu().numpy()
+            if _w8a8_offset_kernel(bits, a_offset, y_offset, has_fused=False) == "cublas":
+                w8a8 = y if w8a8 is None else w8a8
+                np.testing.assert_array_equal(y, w8a8)
+            np.testing.assert_allclose(y, expected, rtol=0, atol=3e-2 * np.abs(expected).max())
+        del session
+    print("DONE", flush=True)
+
+
 class TestMatMulNBitsW8A8Prefill(unittest.TestCase):
-    def _run_w8a8_subprocess(self, worker_arg, min_m, cases):
+    def _run_worker(self, arg, min_m):
         # Run in a subprocess so the dispatch receipts (ORT_FPA_INTB_DEBUG) written to stdout can be inspected.
         env = os.environ.copy()
+        for name in (W8A8_ENV, W8A8_FUSED_ENV, W8A8_MIN_M_ENV):
+            env.pop(name, None)
         env["ORT_FPA_INTB_DEBUG"] = "1"
-        if min_m is None:
-            env.pop("ORT_FPA_INTB_W8A8_MIN_M", None)
-        else:
-            env["ORT_FPA_INTB_W8A8_MIN_M"] = str(min_m)
-        env.pop(W8A8_ENV, None)
+        if min_m is not None:
+            env[W8A8_MIN_M_ENV] = str(min_m)
         package_root = str(Path(ort.__file__).resolve().parent.parent)
         env["PYTHONPATH"] = os.pathsep.join(filter(None, [package_root, env.get("PYTHONPATH")]))
-        result = subprocess.run(
-            [sys.executable, str(Path(__file__).resolve()), worker_arg],
-            capture_output=True,
-            text=True,
-            check=False,
-            env=env,
+        return subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), arg], capture_output=True, text=True, check=False, env=env
         )
+
+    def test_w8a8_offset_bindings(self):
+        result = self._run_worker("--w8a8-offset-worker", W8A8_MIN_M)
         self.assertEqual(result.returncode, 0, result.stdout[-4000:] + result.stderr[-6000:])
         if "SKIP" in result.stdout.splitlines():
-            self.skipTest("requires a CUDA device that runs W8A8 prefill for this configuration")
+            self.skipTest("requires a CUDA sm_80+ device")
+        self.assertIn("DONE", result.stdout)
+        has_fused = W8A8_SM12_DEVICE in result.stdout and W8A8_NOT_FUSED_RECEIPT not in result.stdout
+        kernels = {}
+        for case in result.stdout.split("CASE ")[1:]:
+            bits, a_offset, y_offset = (int(v) for v in case.splitlines()[0].split())
+            kernels[bits, a_offset, y_offset] = (
+                "fused" if W8A8_FUSED_RECEIPT in case else "cublas" if W8A8_RECEIPT in case else "other"
+            )
+        expected = {(b, *o): _w8a8_offset_kernel(b, *o, has_fused) for b in (8, 4) for o in W8A8_OFFSETS}
+        self.assertEqual(kernels, expected)
+
+    def test_w8a8_fused_kernel_matches_cublas(self):
+        result = self._run_worker("--w8a8-fused-worker", W8A8_MIN_M)
+        # Without the fused kernel, 4-bit weights keep CUTLASS and differ from the cuBLAS reference, so the worker fails
+        # after the first 8-bit case has printed this.
+        if W8A8_NOT_FUSED_RECEIPT in result.stdout:
+            self.skipTest("the build has no fused W8A8 kernel for this device")
+        self.assertEqual(result.returncode, 0, result.stdout[-4000:] + result.stderr[-6000:])
+        if "SKIP" in result.stdout.splitlines():
+            self.skipTest("requires an SM 12.x CUDA device")
+        self.assertIn("DONE", result.stdout)
+        cases = result.stdout.split("CASE ")[1:]
+        row_counts = [len(rows) for _, _, rows in W8A8_FUSED_SHAPES for _ in range(4)] + [1, 1]
+        for case, runs in zip(cases[:-1], row_counts, strict=True):
+            # One receipt of each route per row count.
+            self.assertEqual(case.count(W8A8_FUSED_RECEIPT), runs, case)
+            self.assertEqual(case.count(W8A8_RECEIPT), 2 * runs, case)
+        self.assertNotIn(W8A8_RECEIPT, cases[-1])
+
+    def _run_w8a8_cases(self, worker_arg, min_m, cases):
+        result = self._run_worker(worker_arg, min_m)
+        self.assertEqual(result.returncode, 0, result.stdout[-4000:] + result.stderr[-6000:])
+        if "SKIP" in result.stdout.splitlines():
+            self.skipTest("requires a CUDA sm_80+ device")
         self.assertIn("DONE", result.stdout)
         self.assertIn("Invalid MatMulNBits W8A8 prefill option 'on'", result.stdout)
 
@@ -463,13 +868,14 @@ class TestMatMulNBitsW8A8Prefill(unittest.TestCase):
                 receipts[case] = False
             elif case is not None and W8A8_RECEIPT in line:
                 receipts[case] = True
-        self.assertEqual(receipts, {label: expects for label, *_, expects in cases})
+        route_off = W8A8_NO_DEFAULT_MIN_M in result.stdout.splitlines()
+        self.assertEqual(receipts, {label: expects and not route_off for label, *_, expects in cases})
 
     def test_w8a8_prefill_option(self):
-        self._run_w8a8_subprocess("--w8a8-worker", W8A8_MIN_M, W8A8_CASES)
+        self._run_w8a8_cases("--w8a8-worker", W8A8_MIN_M, W8A8_CASES)
 
     def test_w8a8_prefill_default_min_m(self):
-        self._run_w8a8_subprocess("--w8a8-worker-default-min-m", None, W8A8_DEFAULT_MIN_M_CASES)
+        self._run_w8a8_cases("--w8a8-worker-default-min-m", None, W8A8_DEFAULT_MIN_M_CASES)
 
 
 if __name__ == "__main__":
@@ -483,5 +889,13 @@ if __name__ == "__main__":
         _w8a8_worker(W8A8_CASES)
     elif sys.argv[1:] == ["--w8a8-worker-default-min-m"]:
         _w8a8_worker(W8A8_DEFAULT_MIN_M_CASES, default_min_m=True)
+    elif sys.argv[1:] == ["--overlap-worker"]:
+        _overlap_worker()
+    elif sys.argv[1:2] == ["--int8-tactic-worker"]:
+        _int8_tactic_worker(sys.argv[2])
+    elif sys.argv[1:] == ["--w8a8-fused-worker"]:
+        _w8a8_fused_worker()
+    elif sys.argv[1:] == ["--w8a8-offset-worker"]:
+        _w8a8_offset_worker()
     else:
         unittest.main()

@@ -147,6 +147,7 @@ endif()
 onnxruntime_extract_sm_specific_cuda_sources(CUDA_PLUGIN_EP_CU_SRCS
   SM90_SOURCES _cuda_plugin_sm90_tma_srcs
   SM120_SOURCES _cuda_plugin_sm120_tma_srcs
+  SM120_KERNEL_SOURCES _cuda_plugin_sm120_kernel_srcs
 )
 onnxruntime_extract_flash_attention_sources(CUDA_PLUGIN_EP_CU_SRCS
   FLASH_SOURCES _cuda_plugin_flash_attention_srcs
@@ -460,6 +461,21 @@ if(NOT onnxruntime_DISABLE_CONTRIB_OPS)
           "$<$<COMPILE_LANGUAGE:CUDA>:SHELL:-Xcompiler /Zc:__cplusplus->")
       endif()
       target_compile_definitions(onnxruntime_providers_cuda_plugin PRIVATE ORT_ENABLE_BLOCKQUANT_SM120)
+    endif()
+  endif()
+
+  # The other native SM120 kernels (W8A8 MatMulNBits) take no CUtensorMap, so they do not need the gate above.
+  if(_cuda_plugin_sm120_kernel_srcs)
+    onnxruntime_filter_cuda_archs(_plugin_sm120_kernel_cuda_architectures MIN_SM 120)
+    if(_plugin_sm120_kernel_cuda_architectures)
+      onnxruntime_add_cuda_plugin_object_library(
+        NAME onnxruntime_providers_cuda_plugin_sm120
+        PARENT onnxruntime_providers_cuda_plugin
+        CUDA_ARCHITECTURES "${_plugin_sm120_kernel_cuda_architectures}"
+        NVCC_THREADS "${onnxruntime_plugin_nvcc_threads}"
+        COMPILE_OPTIONS ${_cuda_plugin_shared_compile_options}
+        SOURCES ${_cuda_plugin_sm120_kernel_srcs})
+      target_compile_definitions(onnxruntime_providers_cuda_plugin PRIVATE ORT_ENABLE_SM120_KERNELS)
     endif()
   endif()
 

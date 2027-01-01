@@ -26,6 +26,7 @@ class ShiftMixTransition final : public CudaKernel {
  private:
   int64_t block_length_;
   float epsilon_;
+  bool rows_per_block_is_constant_{false};
   bool norm_is_constant_{false};
   bool mix_is_constant_{false};
   IAllocatorUniquePtr<T> packed_mix_;  // mix_weight as shift_mix::LaunchFused reads it

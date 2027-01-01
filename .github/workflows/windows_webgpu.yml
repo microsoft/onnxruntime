@@ -21,8 +21,53 @@ env:
   OnnxRuntimeBuildDirectory: ${{ github.workspace }}
   DocUpdateNeeded: false
   ONNXRUNTIME_TEST_GPU_DEVICE_ID: "0"
+  ORT_DISABLE_TEST_RESUME: ${{ vars.ORT_DISABLE_TEST_RESUME }}
 
 jobs:
+  # These source and packaging checks need neither a GPU nor a native build.
+  webgpu_packaging_tests:
+    runs-on: [ort-github-win-16-amd-scus-ss]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          submodules: none
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          architecture: x64
+
+      - name: Install python modules
+        run: python -m pip install -r tools\ci_build\github\windows\python\requirements.txt
+        shell: cmd
+        working-directory: ${{ github.workspace }}
+
+      - name: Setup .NET
+        uses: ./.github/actions/setup-dotnet
+
+      - name: Test WebGPU NuGet packaging
+        run: python -m unittest plugin-ep-webgpu\csharp\test\test_pack_nuget.py -v
+        shell: cmd
+        working-directory: ${{ github.workspace }}
+        env:
+          ORT_WEBGPU_TEST_REQUIRE_DOTNET_SDK: "1"
+
+      - name: Test WebGPU plugin packaging tasks
+        run: python -m pytest plugin-ep-webgpu\tools\packaging -v
+        shell: cmd
+        working-directory: ${{ github.workspace }}
+
+      - name: Test Dawn package exporter
+        run: python tools/ci_build/github/windows/package_external_dawn_test.py
+
+      - name: Validate C# native delegates
+        run: python tools\ValidateNativeDelegateAttributes.py
+        shell: cmd
+        working-directory: ${{ github.workspace }}\csharp
+
   webgpu_compile_x64_RelWithDebInfo:
     name: webgpu_compile_x64_RelWithDebInfo (${{ matrix.vcpkg_option }})
     runs-on: [ort-github-win-16-amd-scus-ss]
@@ -30,6 +75,10 @@ jobs:
     strategy:
       matrix: &webgpu_matrix
         vcpkg_option: [novcpkg, vcpkg]
+    # Matrix outputs are merged by key. Each leg publishes only its own nonempty ID.
+    outputs:
+      vcpkg: ${{ matrix.vcpkg_option == 'vcpkg' && steps.upload.outputs.artifact-id || '' }}
+      novcpkg: ${{ matrix.vcpkg_option == 'novcpkg' && steps.upload.outputs.artifact-id || '' }}
     env:
       OrtPackageId: Microsoft.ML.OnnxRuntime
       DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
@@ -91,20 +140,8 @@ jobs:
       - name: Setup .NET
         uses: ./.github/actions/setup-dotnet
 
-      - name: Test WebGPU NuGet packaging
-        run: python -m unittest plugin-ep-webgpu\csharp\test\test_pack_nuget.py -v
-        shell: cmd
-        working-directory: ${{ github.workspace }}
-        env:
-          ORT_WEBGPU_TEST_REQUIRE_DOTNET_SDK: "1"
-
-      - name: Test WebGPU plugin packaging tasks
-        run: python -m pytest plugin-ep-webgpu\tools\packaging -v
-        shell: cmd
-        working-directory: ${{ github.workspace }}
-
       - name: Use Nuget 6.x
-        uses: nuget/setup-nuget@d105a947828025cd7a980103c35ba2bfae586d0f # v2.0.2
+        uses: nuget/setup-nuget@fd55a6f3b34392fa83fde1454582407d8c714123 # v4.0
         with:
           nuget-version: "6.x"
 
@@ -153,19 +190,27 @@ jobs:
           Remove-Item -Path $outputDir -Include "*.pch" -Recurse
           Remove-Item -Path $outputDir -Include "*.lib" -Recurse
 
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: onnx-node-tests-cache
+        with:
+          path: ${{ github.workspace }}/js/test/
+          key: onnxnodetests-${{ hashFiles('js/scripts/prepare-onnx-node-tests.ts') }}
+
+      - name: Archive compiled Node.js bindings, tests and fixtures
+        shell: cmd
+        run: |
+          node js/scripts/prepare-onnx-node-tests.js || exit /b 1
+          tar -cf js/node-tests.tar js/node/bin js/node/dist js/node/lib js/node/test js/common/dist js/test/data/node
+
       - name: Upload build artifacts
+        id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: webgpu-build-${{ matrix.vcpkg_option }}
           path: |
             ${{ github.workspace }}/RelWithDebInfo
-            ${{ github.workspace }}/js/node/bin
+            ${{ github.workspace }}/js/node-tests.tar
           if-no-files-found: error
-
-      - name: Validate C# native delegates
-        run: python tools\ValidateNativeDelegateAttributes.py
-        shell: cmd
-        working-directory: ${{ github.workspace }}\csharp
 
   webgpu_test_x64_RelWithDebInfo:
     name: webgpu_test_x64_RelWithDebInfo (${{ matrix.vcpkg_option }})
@@ -175,6 +220,7 @@ jobs:
     strategy:
       matrix: *webgpu_matrix
     env:
+      ORT_TEST_BUILD_ARTIFACT_ID: ${{ needs.webgpu_compile_x64_RelWithDebInfo.outputs[matrix.vcpkg_option] }}
       OrtPackageId: Microsoft.ML.OnnxRuntime
       DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
       setVcvars: true
@@ -218,27 +264,30 @@ jobs:
       - name: Install Node.js dependencies
         shell: cmd
         run: |
-          cd js && call npm ci
-          cd common && call npm ci
-          cd ..\node && call npm ci
-
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: onnx-node-tests-cache
-        with:
-          path: ${{ github.workspace }}/js/test/
-          key: onnxnodetests-${{ hashFiles('js/scripts/prepare-onnx-node-tests.ts') }}
+          rem npm can run prepare for linked packages even with --ignore-scripts.
+          call npm pkg delete scripts.prepare --prefix js/common || exit /b 1
+          cd js && call npm ci --ignore-scripts || exit /b 1
+          cd node && call npm ci --ignore-scripts || exit /b 1
 
       - name: Download build artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: webgpu-build-${{ matrix.vcpkg_option }}
+          artifact-ids: ${{ env.ORT_TEST_BUILD_ARTIFACT_ID }}
+          name: ${{ env.ORT_TEST_BUILD_ARTIFACT_ID == '' && format('webgpu-build-{0}', matrix.vcpkg_option) || '' }}
           path: ${{ github.workspace }}
+
+      - name: Extract and verify Node.js test inputs
+        shell: cmd
+        run: |
+          tar -xf js/node-tests.tar || exit /b 1
+          node -e "require('./js/node'); require('./js/node/lib/backend'); require.resolve('./js/node/test/test-main'); require('fs').accessSync('js/test/data/node/__generated_onnx_node_tests')"
 
       - name: Verify GPU access
         shell: pwsh
         run: nvidia-smi
 
-      - name: Run tests
+      - &verify_native
+        name: Verify downloaded native test inputs
         shell: pwsh
         run: |
           python.exe ${{ github.workspace }}\tools\python\update_ctest_path.py `
@@ -248,15 +297,54 @@ jobs:
             exit $lastExitCode
           }
 
-          python.exe ${{ github.workspace }}\tools\ci_build\build.py `
+          $runtime = "RelWithDebInfo/RelWithDebInfo"
+          foreach ($file in @("onnxruntime_test_all.exe", "onnxruntime_provider_test.exe", "dxcompiler.dll", "testdata/mul_1.onnx")) {
+            if (!(Test-Path -LiteralPath "$runtime/$file" -PathType Leaf)) { throw "Missing $runtime/$file" }
+          }
+          $tests = ctest --test-dir RelWithDebInfo -C RelWithDebInfo --show-only=json-v1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw "Cannot enumerate downloaded CTest tests" }
+          foreach ($name in @("onnxruntime_test_all", "onnxruntime_provider_test")) {
+            $test = $tests.tests | Where-Object name -eq $name
+            if (!$test.command -or !(Test-Path -LiteralPath $test.command[0] -PathType Leaf)) {
+              throw "CTest cannot find $name after relocation"
+            }
+          }
+
+      - name: Restore test resume state
+        uses: ./.github/actions/restore-test-resume-state
+        with:
+          job_key: webgpu_test_x64_RelWithDebInfo_${{ matrix.vcpkg_option }}
+          state_file: ${{ runner.temp }}/test-resume/test-resume-state.json
+
+      - name: Run tests
+        shell: pwsh
+        env:
+          # Check shader cache hits and builds in one lane, keeping the other on the default reuse path.
+          ORT_WEBGPU_EP_VALIDATE_SHADER_CACHE: ${{ matrix.vcpkg_option == 'vcpkg' && '1' || '0' }}
+        run: |
+          python.exe "${{ github.workspace }}\tools\ci_build\test_resume.py" run-ctest-sharded `
+            --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" `
+            --job-key "webgpu_test_x64_RelWithDebInfo_${{ matrix.vcpkg_option }}" `
             --config RelWithDebInfo `
-            --build_dir ${{ github.workspace }} `
-            --test `
-            --enable_onnx_tests `
-            --build_nodejs
+            --cwd "${{ github.workspace }}\RelWithDebInfo" `
+            --parallel 1 `
+            --sharded-target onnxruntime_provider_test `
+            --shard-count 4 `
+            --setup-onnx-models
           if ($lastExitCode -ne 0) {
             exit $lastExitCode
           }
+
+      - name: Run Node.js tests
+        working-directory: ${{ github.workspace }}\js\node
+        run: node ../node_modules/mocha/bin/mocha ./test/test-main --timeout=90000
+
+      - name: Save test resume state on failure
+        if: failure()
+        uses: ./.github/actions/save-test-resume-state
+        with:
+          job_key: webgpu_test_x64_RelWithDebInfo_${{ matrix.vcpkg_option }}
+          state_file: ${{ runner.temp }}/test-resume/test-resume-state.json
 
   webgpu_build_x64_RelWithDebInfo:
     # Preserve the legacy required-check name on an always-running gate so branch
@@ -265,6 +353,7 @@ jobs:
     needs:
       - webgpu_compile_x64_RelWithDebInfo
       - webgpu_test_x64_RelWithDebInfo
+      - webgpu_packaging_tests
     if: always()
     runs-on: ubuntu-latest
     strategy:
@@ -272,10 +361,16 @@ jobs:
     steps:
       - name: Check compile and test results
         env:
+          PACKAGING_RESULT: ${{ needs.webgpu_packaging_tests.result }}
           COMPILE_RESULT: ${{ needs.webgpu_compile_x64_RelWithDebInfo.result }}
           TEST_RESULT: ${{ needs.webgpu_test_x64_RelWithDebInfo.result }}
         shell: bash
         run: |
+          if [[ "$PACKAGING_RESULT" != "success" ]]; then
+            echo "::error::WebGPU packaging result: $PACKAGING_RESULT"
+            exit 1
+          fi
+
           if [[ "$COMPILE_RESULT" != "success" ]]; then
             echo "::error::WebGPU compile result: $COMPILE_RESULT"
             exit 1
@@ -290,6 +385,8 @@ jobs:
     name: webgpu_plugin_compile_x64_RelWithDebInfo
     runs-on: [ort-github-win-16-amd-scus-ss]
     timeout-minutes: 300
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
     env:
       setVcvars: true
       ALLOW_RELEASED_ONNX_OPSET_ONLY: "0"
@@ -323,6 +420,7 @@ jobs:
         shell: cmd
         working-directory: ${{ github.workspace }}
 
+      # --build_shared_lib provides onnxruntime.dll, which the EP op conformance runner loads.
       - name: Build
         shell: pwsh
         run: |
@@ -337,9 +435,12 @@ jobs:
             --use_binskim_compliant_compile_flags `
             --cmake_generator "Visual Studio 17 2022" `
             --enable_onnx_tests `
+            --build_shared_lib `
             --use_webgpu shared_lib `
             --use_vcpkg --use_vcpkg_ms_internal_asset_cache `
-            --cmake_extra_defines onnxruntime_BUILD_UNIT_TESTS=ON onnxruntime_ENABLE_DAWN_BACKEND_D3D12=1 onnxruntime_ENABLE_DAWN_BACKEND_VULKAN=1 `
+            --cmake_extra_defines onnxruntime_BUILD_UNIT_TESTS=ON onnxruntime_ENABLE_DAWN_BACKEND_D3D12=1 `
+                                  onnxruntime_ENABLE_DAWN_BACKEND_VULKAN=1 `
+                                  onnxruntime_BUILD_EP_OP_CONFORMANCE_TEST_RUNNER=ON `
             --disable_rtti `
             --enable_lto
 
@@ -357,6 +458,7 @@ jobs:
           Remove-Item -Path $outputDir -Include "*.lib" -Recurse
 
       - name: Upload test artifacts
+        id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: webgpu-plugin-test-artifacts
@@ -379,6 +481,7 @@ jobs:
     runs-on: [ort-github-win-6-a10-scus-ss]
     timeout-minutes: 300
     env:
+      ORT_TEST_BUILD_ARTIFACT_ID: ${{ needs.webgpu_plugin_compile_x64_RelWithDebInfo.outputs.artifact_id }}
       setVcvars: true
       ALLOW_RELEASED_ONNX_OPSET_ONLY: "0"
       NVIDIA_TF32_OVERRIDE: "0"
@@ -408,37 +511,79 @@ jobs:
       - name: Download test artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: webgpu-plugin-test-artifacts
+          artifact-ids: ${{ env.ORT_TEST_BUILD_ARTIFACT_ID }}
+          name: ${{ env.ORT_TEST_BUILD_ARTIFACT_ID == '' && 'webgpu-plugin-test-artifacts' || '' }}
           path: ${{ github.workspace }}/RelWithDebInfo
 
       - name: Verify GPU access
         shell: pwsh
         run: nvidia-smi
 
+      - *verify_native
+
+      - name: Verify dynamic plugin
+        run: Get-Item -LiteralPath RelWithDebInfo/RelWithDebInfo/onnxruntime_providers_webgpu.dll -ErrorAction Stop
+
+      - name: Restore test resume state
+        uses: ./.github/actions/restore-test-resume-state
+        with:
+          job_key: webgpu_plugin_test_x64_RelWithDebInfo
+          state_file: ${{ runner.temp }}/test-resume/test-resume-state.json
+
       - name: Run tests
         shell: pwsh
         run: |
-          python.exe ${{ github.workspace }}\tools\python\update_ctest_path.py `
-            "${{ github.workspace }}\RelWithDebInfo\CTestTestfile.cmake" `
-            "${{ github.workspace }}\RelWithDebInfo"
+          python.exe "${{ github.workspace }}\tools\ci_build\test_resume.py" run-ctest-sharded `
+            --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" `
+            --job-key "webgpu_plugin_test_x64_RelWithDebInfo" `
+            --config RelWithDebInfo `
+            --cwd "${{ github.workspace }}\RelWithDebInfo" `
+            --parallel 1 `
+            --sharded-target onnxruntime_provider_test `
+            --shard-count 4 `
+            --setup-onnx-models
           if ($lastExitCode -ne 0) {
             exit $lastExitCode
           }
 
-          python.exe ${{ github.workspace }}\tools\ci_build\build.py `
-            --config RelWithDebInfo `
-            --build_dir ${{ github.workspace }} `
-            --test `
-            --enable_onnx_tests
-          if ($lastExitCode -ne 0) {
-            exit $lastExitCode
-          }
+      - name: Save test resume state on failure
+        if: failure()
+        uses: ./.github/actions/save-test-resume-state
+        with:
+          job_key: webgpu_plugin_test_x64_RelWithDebInfo
+          state_file: ${{ runner.temp }}/test-resume/test-resume-state.json
+
+      - name: Run EP op conformance tests
+        shell: pwsh
+        # The profile's options match those ORT's WebGPU op tests use (DefaultWebGpuExecutionProvider()), so that the
+        # cases cover the plugin as the migrated tests did. The WebGPU EP runs on one device, so select the first.
+        run: |
+          $buildDir = "${{ github.workspace }}\RelWithDebInfo"
+          $binDir = "$buildDir\RelWithDebInfo"
+          & "$buildDir\ep_op_conformance\runner\RelWithDebInfo\ep_op_conformance_test_runner.exe" `
+            --runtime "$binDir\onnxruntime.dll" `
+            --ep-library "$binDir\onnxruntime_providers_webgpu.dll" `
+            --profile "${{ github.workspace }}\plugin-ep-webgpu\test\ep_op_conformance_profile.json" `
+            --cases "$binDir\testdata\ep_op_conformance\cases" `
+            --ep-device-indices 0 `
+            --report "${{ runner.temp }}\webgpu_plugin_ep_op_conformance_report.json"
+          exit $lastExitCode
+
+      - name: Upload EP op conformance report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: webgpu-plugin-ep-op-conformance-report
+          path: ${{ runner.temp }}/webgpu_plugin_ep_op_conformance_report.json
+          if-no-files-found: ignore
 
   # Same plugin EP sources as webgpu_plugin_build_x64_RelWithDebInfo, but linked into the ORT binary
   # instead of built as a separate shared library.
   webgpu_static_plugin_compile_x64_RelWithDebInfo:
     runs-on: [ort-github-win-16-amd-scus-ss]
     timeout-minutes: 300
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
     env:
       OnnxRuntimeBuildDirectory: ${{ github.workspace }}
       setVcvars: true
@@ -506,6 +651,7 @@ jobs:
           }
 
       - name: Upload test artifacts
+        id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: webgpu-static-plugin-test-artifacts
@@ -529,6 +675,7 @@ jobs:
     runs-on: [ort-github-win-6-a10-scus-ss]
     timeout-minutes: 300
     env:
+      ORT_TEST_BUILD_ARTIFACT_ID: ${{ needs.webgpu_static_plugin_compile_x64_RelWithDebInfo.outputs.artifact_id }}
       OnnxRuntimeBuildDirectory: ${{ github.workspace }}
       setVcvars: true
       ALLOW_RELEASED_ONNX_OPSET_ONLY: "0"
@@ -561,31 +708,44 @@ jobs:
       - name: Download test artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: webgpu-static-plugin-test-artifacts
+          artifact-ids: ${{ env.ORT_TEST_BUILD_ARTIFACT_ID }}
+          name: ${{ env.ORT_TEST_BUILD_ARTIFACT_ID == '' && 'webgpu-static-plugin-test-artifacts' || '' }}
           path: ${{ github.workspace }}/RelWithDebInfo
 
       - name: Verify GPU access
         shell: pwsh
         run: nvidia-smi
 
+      - *verify_native
+
+      - name: Restore test resume state
+        uses: ./.github/actions/restore-test-resume-state
+        with:
+          job_key: webgpu_static_plugin_test_x64_RelWithDebInfo
+          state_file: ${{ runner.temp }}/test-resume/test-resume-state.json
+
       - name: Run tests
         shell: pwsh
         run: |
-          python.exe ${{ github.workspace }}\tools\python\update_ctest_path.py `
-            "${{ github.workspace }}\RelWithDebInfo\CTestTestfile.cmake" `
-            "${{ github.workspace }}\RelWithDebInfo"
+          python.exe "${{ github.workspace }}\tools\ci_build\test_resume.py" run-ctest-sharded `
+            --state-file "${{ runner.temp }}\test-resume\test-resume-state.json" `
+            --job-key "webgpu_static_plugin_test_x64_RelWithDebInfo" `
+            --config RelWithDebInfo `
+            --cwd "${{ github.workspace }}\RelWithDebInfo" `
+            --parallel 1 `
+            --sharded-target onnxruntime_provider_test `
+            --shard-count 4 `
+            --setup-onnx-models
           if ($lastExitCode -ne 0) {
             exit $lastExitCode
           }
 
-          python.exe ${{ github.workspace }}\tools\ci_build\build.py `
-            "@${{ github.workspace }}\RelWithDebInfo\static-plugin-options.txt" `
-            --build_dir ${{ github.workspace }} `
-            --test `
-            --test_parallel 0
-          if ($lastExitCode -ne 0) {
-            exit $lastExitCode
-          }
+      - name: Save test resume state on failure
+        if: failure()
+        uses: ./.github/actions/save-test-resume-state
+        with:
+          job_key: webgpu_static_plugin_test_x64_RelWithDebInfo
+          state_file: ${{ runner.temp }}/test-resume/test-resume-state.json
 
   webgpu_static_plugin_build_x64_RelWithDebInfo:
     # Keep the required check failing if either prerequisite fails or is skipped.
@@ -675,8 +835,6 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $inputs = "${{ github.workspace }}\external-dawn-inputs"
-          python.exe tools\ci_build\github\windows\package_external_dawn_test.py
-          if ($LASTEXITCODE -ne 0) { throw "Dawn exporter tests failed" }
           python.exe tools\ci_build\github\windows\package_external_dawn.py --dawn-source RelWithDebInfo\_deps\dawn-src --dawn-build RelWithDebInfo\_deps\dawn-build --output "$inputs\dawn-api"
           if ($LASTEXITCODE -ne 0) { throw "Dawn package export failed" }
           $null = New-Item -ItemType Directory -Path "$inputs\host" -Force
@@ -764,27 +922,32 @@ jobs:
     runs-on: [ort-github-win-16-amd-scus-ss]
     timeout-minutes: 300
     steps:
-      - name: Checkout
+      - &dawn_checkout
+        name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: none
 
-      - name: Setup Python 3.12
+      - &dawn_python
+        name: Setup Python 3.12
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           architecture: x64
 
-      - name: Locate vcvarsall and Setup Env
+      - &dawn_vcvars
+        name: Locate vcvarsall and Setup Env
         uses: ./.github/actions/locate-vcvarsall-and-setup-env
         with:
           architecture: x64
 
-      - name: Install python modules
+      - &dawn_modules
+        name: Install python modules
         run: python -m pip install -r tools\ci_build\github\windows\python\requirements.txt
         shell: cmd
 
-      - name: Download Dawn package and host
+      - &dawn_inputs
+        name: Download Dawn package and host
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: external-dawn-inputs
@@ -819,48 +982,6 @@ jobs:
             $null = New-Item -ItemType Directory -Path (Split-Path $destination) -Force
             Copy-Item -LiteralPath $_.FullName -Destination $destination
           }
-
-      - name: Reject invalid Dawn packages
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          # Keep expected configure failures out of both valid build trees.
-          python.exe tools\ci_build\build.py `
-            --config RelWithDebInfo `
-            --build_dir dawn-package-validation `
-            --skip_submodule_sync `
-            --update `
-            --parallel `
-            --cmake_generator "Visual Studio 17 2022" `
-            --use_webgpu `
-            --use_external_dawn `
-            --build_shared_lib `
-            --skip_tests `
-            --cmake_extra_defines "onnxruntime_DAWN_PREBUILT_DIR=${{ github.workspace }}\external-dawn-inputs\dawn-api"
-          if ($LASTEXITCODE -ne 0) { throw "Dawn package validation configure failed" }
-          $package = "${{ github.workspace }}\external-dawn-inputs\dawn-api"
-          $incomplete = "${{ runner.temp }}\incomplete-dawn-api"
-          $null = New-Item -ItemType Directory -Path $incomplete -Force
-          Copy-Item "$package\include" $incomplete -Recurse
-          $cases = @(
-            @{ Path = "$package\missing"; External = "ON"; Expected = "missing include/" },
-            @{ Path = $package; External = "OFF"; Expected = "requires onnxruntime_USE_WEBGPU" },
-            @{ Path = $incomplete; External = "ON"; Expected = "Dawn API package file not found" }
-          )
-          foreach ($header in @("dawn_version.h", "dawn_thread_dispatch_proc.h")) {
-            $missingHeaderPackage = "${{ runner.temp }}\dawn-api-without-$header"
-            Copy-Item $package $missingHeaderPackage -Recurse
-            Remove-Item "$missingHeaderPackage\include\dawn\$header"
-            $cases += @{ Path = $missingHeaderPackage; External = "ON"; Expected = "include/dawn/$header" }
-          }
-          foreach ($case in $cases) {
-            $output = & cmake -S cmake -B dawn-package-validation\RelWithDebInfo "-Donnxruntime_DAWN_PREBUILT_DIR=$($case.Path)" "-Donnxruntime_USE_EXTERNAL_DAWN=$($case.External)" 2>&1
-            $diagnostic = ($output -join " ") -replace '\s+', ' '
-            if ($LASTEXITCODE -eq 0 -or !$diagnostic.Contains($case.Expected)) {
-              throw "Expected rejection '$($case.Expected)', received: $diagnostic"
-            }
-          }
-          $global:LASTEXITCODE = 0
 
       - name: Build package-backed WebGPU plugin
         shell: pwsh
@@ -956,19 +1077,77 @@ jobs:
           .\onnxruntime_webgpu_external_dawn_test.exe --cache_callback_failure --plugin $plugin
           if ($LASTEXITCODE -ne 0) { throw "Plugin-backed cache exception containment failed" }
 
+  webgpu_dawn_package_validation:
+    needs: webgpu_external_dawn_build_x64_RelWithDebInfo
+    runs-on: [ort-github-win-16-amd-scus-ss]
+    steps:
+      - *dawn_checkout
+      - *dawn_python
+      - *dawn_vcvars
+      - *dawn_modules
+      - *dawn_inputs
+
+      - name: Reject invalid Dawn packages
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # Keep expected configure failures out of both valid build trees.
+          python.exe tools\ci_build\build.py `
+            --config RelWithDebInfo `
+            --build_dir dawn-package-validation `
+            --skip_submodule_sync `
+            --update `
+            --parallel `
+            --cmake_generator "Visual Studio 17 2022" `
+            --use_webgpu `
+            --use_external_dawn `
+            --build_shared_lib `
+            --skip_tests `
+            --cmake_extra_defines "onnxruntime_DAWN_PREBUILT_DIR=${{ github.workspace }}\external-dawn-inputs\dawn-api"
+          if ($LASTEXITCODE -ne 0) { throw "Dawn package validation configure failed" }
+          $package = "${{ github.workspace }}\external-dawn-inputs\dawn-api"
+          $incomplete = "${{ runner.temp }}\incomplete-dawn-api"
+          $null = New-Item -ItemType Directory -Path $incomplete -Force
+          Copy-Item "$package\include" $incomplete -Recurse
+          $cases = @(
+            @{ Path = "$package\missing"; External = "ON"; Expected = "missing include/" },
+            @{ Path = $package; External = "OFF"; Expected = "requires onnxruntime_USE_WEBGPU" },
+            @{ Path = $incomplete; External = "ON"; Expected = "Dawn API package file not found" }
+          )
+          foreach ($header in @("dawn_version.h", "dawn_thread_dispatch_proc.h")) {
+            $missingHeaderPackage = "${{ runner.temp }}\dawn-api-without-$header"
+            Copy-Item $package $missingHeaderPackage -Recurse
+            Remove-Item "$missingHeaderPackage\include\dawn\$header"
+            $cases += @{ Path = $missingHeaderPackage; External = "ON"; Expected = "include/dawn/$header" }
+          }
+          foreach ($case in $cases) {
+            $output = & cmake -S cmake -B dawn-package-validation\RelWithDebInfo "-Donnxruntime_DAWN_PREBUILT_DIR=$($case.Path)" "-Donnxruntime_USE_EXTERNAL_DAWN=$($case.External)" 2>&1
+            $diagnostic = ($output -join " ") -replace '\s+', ' '
+            if ($LASTEXITCODE -eq 0 -or !$diagnostic.Contains($case.Expected)) {
+              throw "Expected rejection '$($case.Expected)', received: $diagnostic"
+            }
+          }
+          $global:LASTEXITCODE = 0
+
   webgpu_dawn_package_build_x64_RelWithDebInfo:
     needs:
       - webgpu_dawn_package_compile_x64_RelWithDebInfo
       - webgpu_dawn_package_test_x64_RelWithDebInfo
+      - webgpu_dawn_package_validation
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Check compile and test results
         env:
+          VALIDATION_RESULT: ${{ needs.webgpu_dawn_package_validation.result }}
           COMPILE_RESULT: ${{ needs.webgpu_dawn_package_compile_x64_RelWithDebInfo.result }}
           TEST_RESULT: ${{ needs.webgpu_dawn_package_test_x64_RelWithDebInfo.result }}
         shell: bash
         run: |
+          if [[ "$VALIDATION_RESULT" != "success" ]]; then
+            echo "::error::Dawn package validation result: $VALIDATION_RESULT"
+            exit 1
+          fi
           if [[ "$COMPILE_RESULT" != "success" ]]; then
             echo "::error::Dawn package compile result: $COMPILE_RESULT"
             exit 1
@@ -1034,7 +1213,7 @@ jobs:
         uses: ./.github/actions/setup-dotnet
 
       - name: Use Nuget 6.x
-        uses: nuget/setup-nuget@d105a947828025cd7a980103c35ba2bfae586d0f # v2.0.2
+        uses: nuget/setup-nuget@fd55a6f3b34392fa83fde1454582407d8c714123 # v4.0
         with:
           nuget-version: "6.x"
 

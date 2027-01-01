@@ -356,6 +356,12 @@ __global__ void __launch_bounds__(kThreads)
   const Vec<T> previous = LoadNow<kAligned>(residual + static_cast<int64_t>(previous_row) * hidden + own_column);
   const float scale = LoadNow(inverse_rms + row);
   const float previous_scale = LoadNow(inverse_rms + previous_row) * (has_previous ? 1.0f : 0.0f);
+  float row_scale[kWarpRows];
+#pragma unroll
+  for (int r = 0; r < kWarpRows; ++r) {
+    const int projection_row = min((warp >> 1) * kWarpRows + r, rows - 1);
+    row_scale[r] = LoadNow(inverse_rms + projection_row);
+  }
 
   float sum[kWarpRows][4]{};
 #pragma unroll
@@ -364,14 +370,13 @@ __global__ void __launch_bounds__(kThreads)
 #pragma unroll
     for (int e = 0; e < kVector; ++e) {
       const float n = F(norm[i].Get(e)) * valid;
-      float value[kWarpRows];
-#pragma unroll
-      for (int r = 0; r < kWarpRows; ++r) value[r] = F(x[r][i].Get(e));
 #pragma unroll
       for (int tap = 0; tap < 4; ++tap) {
-        const float w = n * F(weight[i][tap].Get(e));
 #pragma unroll
-        for (int r = 0; r < kWarpRows; ++r) sum[r][tap] += value[r] * w;
+        for (int r = 0; r < kWarpRows; ++r) {
+          const T normalized = static_cast<T>(n * (F(x[r][i].Get(e)) * row_scale[r]));
+          sum[r][tap] += F(normalized) * F(weight[i][tap].Get(e));
+        }
       }
     }
   }
@@ -408,7 +413,7 @@ __global__ void __launch_bounds__(kThreads)
 
 #pragma unroll
   for (int tap = 0; tap < 4; ++tap) {
-    const float c = F(static_cast<T>((projection[0][own_row][tap] + projection[1][own_row][tap]) * scale));
+    const float c = F(static_cast<T>(projection[0][own_row][tap] + projection[1][own_row][tap]));
 #pragma unroll
     for (int e = 0; e < kVector; ++e) mix[tap].Set(e, static_cast<T>(F(mix[tap].Get(e)) + c));
   }

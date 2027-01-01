@@ -64,16 +64,36 @@ constexpr int kDefaultProfileMaxM = 2048;
 float GetWeightOnlyGemmSelectionTime(int m, size_t weight_bytes, size_t l2_cache_bytes,
                                      bool is_cuda_kernel, float time);
 
+// What decides whether the profiler streams the weights of a node from DRAM.
+struct WeightStreamingTraits {
+  KernelType kernel_type = KernelType::FP16Int4Groupwise;  // activation type and weight bits
+  int group_size = 0;
+  bool sm80_layout = false;  // false for the SM90 weight layout
+  bool has_zero_points = false;
+  bool has_bias = false;
+  int device_sm = 0;
+  bool tensor_core_gemv = false;  // not disabled by ep.cuda.disable_fpa_intb_gemv_tc
+  size_t l2_cache_bytes = 0;
+};
+
+// L2 capacity that the profiled weights must overflow, or 0 to replay one weight matrix. Decode streams every weight
+// matrix from DRAM once per step, so small-M candidates are timed on rotating weight copies instead of an L2-resident
+// matrix. INT8 weights up to twice the L2 size rotate as well: a matrix slightly above L2 replays mostly from L2.
+// The profiler and the partition-time memory estimate both call this, so that a node is charged for the copies exactly
+// when the profiler allocates them.
+size_t GetProfilerStreamingL2Bytes(const WeightStreamingTraits& traits, int m);
+
 // Computes the single temporary CUDA allocation used while profiling tactics.
 // `packed_n` is the number of 16-bit elements that hold one packed weight row.
+// The last buffer receives the activated rows of a staged SwiGLU and is empty without `swiglu`.
 // Shared with partition-time memory estimation so the allocation formulas cannot drift.
-std::optional<std::array<size_t, 7>> ComputeWeightOnlyGemmProfilerBufferSizes(
+std::optional<std::array<size_t, 8>> ComputeWeightOnlyGemmProfilerBufferSizes(
     size_t max_m, size_t packed_n, size_t k, int quant_bits,
-    size_t group_size, size_t runner_workspace_bytes, size_t streaming_l2_bytes = 0);
+    size_t group_size, size_t runner_workspace_bytes, size_t streaming_l2_bytes = 0, bool swiglu = false);
 
 std::optional<size_t> ComputeWeightOnlyGemmProfilerScratchSize(
     size_t max_m, size_t packed_n, size_t k, int quant_bits,
-    size_t group_size, size_t runner_workspace_bytes, size_t streaming_l2_bytes = 0);
+    size_t group_size, size_t runner_workspace_bytes, size_t streaming_l2_bytes = 0, bool swiglu = false);
 
 class WeightOnlyGroupwiseQuantGemmPluginProfiler
     : public GemmPluginProfiler<onnxruntime::llm::cutlass_extensions::CutlassGemmConfig, WeightOnlyGemmRunnerPtr,
@@ -155,16 +175,44 @@ class WeightOnlyGroupwiseQuantGemmPluginProfiler
 
   void setTensorCoreGemv(bool enabled) { mTensorCoreGemv = enabled; }
 
+  // MatMulNBits activation="swiglu". Tactics are timed as they run then: the GEMV with its fused epilogue, a CUTLASS
+  // kernel followed by the staged activation. The paired-K GEMV has no such epilogue, so no paired-K mode applies.
+  void setSwiGlu(bool enabled) { mSwiGlu = enabled; }
+  // Times the tensor-core GEMV with the one-FMA dequantization that a node with short scales runs.
+  void setShortScales(bool short_scales) { mShortScales = short_scales; }
+  // Times the GEMV like the node launches it: overlapping the previous launch or not. The fastest GEMV tactic depends on
+  // that, so the ID of the problem must tell the two apart (GemmIdCore::overlapped).
+  void setProgrammaticLaunch(bool enabled) { mProgrammaticLaunch = enabled; }
+
   void setWaveAwareGemv(bool enabled) {
     mWaveAwareGemv = enabled;
   }
 
  protected:
+  int pairedGemvMode() const { return mSwiGlu ? 0 : mPairedGemvMode; }
+
   bool canProfileInt4Decode(int m) const {
     return m == 1 && mDecodeInterleave == 4 && mQuantBits == INT4_BITS && mGroupSize == 32 &&
            !mHasBiases && !mHasZeros &&
            (mCudaKernelType == KernelType::FP16Int4Groupwise ||
             mCudaKernelType == KernelType::BF16Int4Groupwise);
+  }
+
+  size_t streamingL2Bytes(int m) const {
+    return GetProfilerStreamingL2Bytes({mCudaKernelType, mGroupSize, /*sm80_layout=*/mDecodeInterleave == 4, mHasZeros,
+                                        mHasBiases, mDeviceSm, mTensorCoreGemv, mL2CacheBytes},
+                                       m);
+  }
+
+  // The BF16 / FP16 INT4 tensor-core GEMV (fpA_intB_gemv/int4_tc_gemv.cuh) also serves M = 16, the row count of a
+  // 16-token speculative verify step, which the scalar GEMV does not support. n is the profiler's packed width (16-bit
+  // elements of one packed weight row), so the output width is n * 16 / bits.
+  bool canUseInt4TensorCoreGemv(int m, int n, int k) const {
+    const int64_t out_n = static_cast<int64_t>(n) * (FP16_BITS / INT4_BITS);
+    return m >= 2 && m <= 16 && mTensorCoreGemv && mQuantBits == INT4_BITS && mGroupSize == 32 && !mHasBiases &&
+           !mHasZeros &&
+           (mCudaKernelType == KernelType::BF16Int4Groupwise || mCudaKernelType == KernelType::FP16Int4Groupwise) &&
+           mArch == 80 && mDeviceSm >= 90 && mDeviceSm < 100 && out_n % 16 == 0 && k >= 128 && k % 128 == 0;
   }
 
   void runTactic(int m, int n, int k, Config const& tactic,
@@ -215,6 +263,9 @@ class WeightOnlyGroupwiseQuantGemmPluginProfiler
   std::shared_ptr<onnxruntime::llm::gemm_cache::MatMulNBitsTacticCache> mTuningResultsCache;
   bool mWaveAwareGemv = false;
   bool mTensorCoreGemv = true;
+  bool mSwiGlu = false;
+  bool mShortScales = false;
+  bool mProgrammaticLaunch = true;
   std::vector<int> mProfileMOverride;
 };
 

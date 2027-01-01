@@ -122,6 +122,7 @@
   onnxruntime_extract_sm_specific_cuda_sources(onnxruntime_cuda_contrib_ops_cu_srcs
     SM90_SOURCES onnxruntime_cuda_sm90_tma_srcs
     SM120_SOURCES onnxruntime_cuda_sm120_tma_srcs
+    SM120_KERNEL_SOURCES onnxruntime_cuda_sm120_kernel_srcs
   )
   # Flash Attention sources are dropped entirely (not just excluded from this OBJECT library)
   # when onnxruntime_USE_FLASH_ATTENTION is OFF; see onnxruntime_extract_flash_attention_sources.
@@ -652,6 +653,23 @@
           target_compile_definitions(onnxruntime_providers_cuda PRIVATE ORT_ENABLE_BLOCKQUANT_SM120)
           if(TARGET onnxruntime_providers_cuda_obj)
             target_compile_definitions(onnxruntime_providers_cuda_obj PRIVATE ORT_ENABLE_BLOCKQUANT_SM120)
+          endif()
+        endif()
+      endif()
+
+      # The other native SM120 kernels (W8A8 MatMulNBits) take no CUtensorMap, so they do not need the gate above.
+      if(onnxruntime_cuda_sm120_kernel_srcs)
+        onnxruntime_filter_cuda_archs(_ort_sm120_kernel_cuda_architectures MIN_SM 120)
+        if(_ort_sm120_kernel_cuda_architectures)
+          onnxruntime_add_cuda_object_library(
+            NAME onnxruntime_providers_cuda_sm120
+            PARENT onnxruntime_providers_cuda
+            CUDA_ARCHITECTURES "${_ort_sm120_kernel_cuda_architectures}"
+            NVCC_THREADS "${onnxruntime_NVCC_THREADS}"
+            SOURCES ${onnxruntime_cuda_sm120_kernel_srcs})
+          target_compile_definitions(onnxruntime_providers_cuda PRIVATE ORT_ENABLE_SM120_KERNELS)
+          if(TARGET onnxruntime_providers_cuda_obj)
+            target_compile_definitions(onnxruntime_providers_cuda_obj PRIVATE ORT_ENABLE_SM120_KERNELS)
           endif()
         endif()
       endif()

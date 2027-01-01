@@ -2143,8 +2143,9 @@ element-wise by sigmoid(output_gate).
 
 Conditional requirements:
   - 'rel_query' and 'rel_pos_table' must be provided together.
-  - 'output_gate', 'q_clip_scale', 'r_clip_scale', 'position_ids', 'qk_clip', 'rel_clip', 'v_rms_norm' and
-    'log_scale_alpha' currently require 'rel_query'. Without it, they must be omitted or keep their defaults.
+  - 'q_clip_scale', 'r_clip_scale', 'position_ids', 'qk_clip', 'rel_clip', 'v_rms_norm' and 'log_scale_alpha'
+    currently require 'rel_query'. Without it, they must be omitted or keep their defaults. 'output_gate' is
+    supported with and without 'rel_query'; without it the gate is applied as T(output * T(sigmoid(output_gate))).
   - 'log_scale_alpha' > 0 requires 'position_ids' and 'log_scale_floor' > 0.
 
 The CUDA implementation of relative-position attention is specialized. It requires bfloat16 activations on
@@ -2247,12 +2248,15 @@ void PagedAttentionTypeAndShapeInference(ONNX_NAMESPACE::InferenceContext& ctx) 
       int64_t num_heads = getAttribute(ctx, "num_heads", 0);
       int64_t kv_num_heads = getAttribute(ctx, "kv_num_heads", 0);
       int64_t hidden_size = query_dims[1].dim_value();
+      // A packed output gate adds num_heads heads after V.
+      const int64_t packed_heads =
+          num_heads + 2 * kv_num_heads + (getAttribute(ctx, "output_gate_packed", 0) != 0 ? num_heads : 0);
       if (hidden_size <= 0 || num_heads <= 0 || kv_num_heads < 0) {
         fail_shape_inference("Invalid hidden size or number of heads. Hidden size, num_heads and kv_num_heads must be positive integers.");
-      } else if (hidden_size % (num_heads + 2 * kv_num_heads) != 0) {
-        fail_shape_inference("Hidden size must be divisible by (num_heads + 2 * kv_num_heads).");
+      } else if (hidden_size % packed_heads != 0) {
+        fail_shape_inference("Hidden size must be divisible by (num_heads + 2 * kv_num_heads), plus num_heads with a packed output gate.");
       }
-      int64_t head_size = hidden_size / (num_heads + 2 * kv_num_heads);
+      int64_t head_size = hidden_size / packed_heads;
       output_shape.add_dim()->set_dim_value(head_size * num_heads);
       updateOutputShape(ctx, 0, output_shape);
     }
@@ -2412,6 +2416,13 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
               "positional suffix of the latent row. Default value is 0.",
               AttributeProto::INT,
               OPTIONAL_VALUE)
+        .Attr("output_gate_packed",
+              "When 1, the packed QKV 'query' carries the output gate after V: its rows are "
+              "(num_heads + 2 * kv_num_heads + num_heads) * head_size wide, and the trailing num_heads * head_size "
+              "channels act as 'output_gate' (which must then be absent), so a single projection can produce Q, K, "
+              "V and the gate. Requires packed QKV and kv_cache_layout 'SEPARATE'. Default value is 0.",
+              AttributeProto::INT,
+              OPTIONAL_VALUE)
         .Attr("qk_clip",
               "L2 norm clipping threshold applied independently per head to Q before attention and to K before "
               "the KV-cache write; see the relative-position attention section for the order of operations. Must "
@@ -2496,7 +2507,8 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "2D tensor with shape (batch_size, max_blocks_per_sequence) that maps each sequence in the batch to its"
                "corresponding blocks in the KV cache. -1 denotes an unmapped page. CUDA converts values below -1 or "
                "greater than or equal to num_blocks to the unmapped sentinel before resolving cache addresses; mapped "
-               "pages remain attendable.",
+               "pages remain attendable. A page must be mapped if a query token can attend to it: backends that gather "
+               "the cache into a dense buffer read an unmapped page as zeros instead of masking it.",
                "S")
         .Input(8,
                "cos_cache",
@@ -2587,7 +2599,7 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Input(19,
                "output_gate",
                "Output gate with shape (num_tokens, num_heads * head_size). The attention output is multiplied "
-               "element-wise by sigmoid(output_gate). Currently requires 'rel_query'.",
+               "element-wise by sigmoid(output_gate).",
                "T",
                OpSchema::Optional)
         .Input(20,
@@ -5732,7 +5744,7 @@ state_update_capacity) pending input values (slots [0, n) of pending_state_updat
 initial_state window. When state_update is produced and clamp(capture_count[b], 0,
 state_update_capacity) equals the request's sequence length, final_state for that request holds
 this post-pending window, before the request's own tokens; the caller is expected to supply the
-captured values as the next call's pending updates. pending_state_update must not share memory with state_update. Empty requests still shift in their pending values. Otherwise final_state is the state after the
+captured values as the next call's pending updates. pending_state_update must not share memory with final_state or state_update. Empty requests still shift in their pending values. Otherwise final_state is the state after the
 request's final token. Pending updates require the basic (non-dynamic, unpacked) mode; the WebGPU
 implementation rejects them.
 )DOC";
@@ -6015,14 +6027,18 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                   "have rank 1");
             }
             auto& cu_dim = cu_seqlen_shape.dim(0);
-            if (cu_dim.has_dim_value() && cu_dim.dim_value() < 2) {
+            if (cu_dim.has_dim_value() && cu_dim.dim_value() < 1) {
               fail_shape_inference(
-                  "VarlenCausalConvWithState: cumulative_sequence_length must have at least 2 elements");
+                  "VarlenCausalConvWithState: cumulative_sequence_length must have at least 1 element");
             }
             if (input_shape.dim(0).has_dim_value() && cu_dim.has_dim_value() &&
                 input_shape.dim(0).dim_value() < cu_dim.dim_value() - 1) {
               fail_shape_inference(
                   "VarlenCausalConvWithState: total_tokens must be at least batch_size");
+            }
+            if (input_shape.dim(0).has_dim_value() && cu_dim.has_dim_value() && cu_dim.dim_value() == 1 &&
+                input_shape.dim(0).dim_value() != 0) {
+              fail_shape_inference("VarlenCausalConvWithState: an empty batch must have no tokens");
             }
             if (hasInputShape(ctx, 5)) {
               auto& capture_count_shape = getInputShape(ctx, 5);
@@ -6451,7 +6467,7 @@ Deferred state updates. The optional inputs `pending_state_update` (same layout 
 runs its tokens from that state. When `state_update` is produced and capture is active and covers every token of
 request b (`min(capture_count[b], C) == sequence_length > 0`), `final_state` holds the state after the pending
 transitions but before the request's tokens; the caller commits a prefix of the tokens by passing
-the captured `state_update` as the next call's `pending_state_update`, which must not share memory with `state_update`. Without the `state_update` output no request is
+the captured `state_update` as the next call's `pending_state_update`, which must not share memory with `final_state` or `state_update`. Without the `state_update` output no request is
 deferred. For a CUDA graph replay with an active row count (`ep.cuda.decode_active_rows_ptr`), sequence_length is
 the number of active tokens. Other requests write the state
 after their last token as usual. This lets a speculative-decoding verifier keep any accepted prefix
@@ -6967,6 +6983,18 @@ recurrent_state_update is (batch_size, state_update_capacity * (num_heads_v + nu
 num_heads_v * head_size_v)). An implementation may sum the recurrence in another order than GatedDeltaNet, so its
 float results, and through them the rounded outputs, can differ from the composition by rounding errors.
 
+Deferred state updates. pending_conv_state_update, pending_recurrent_state_update and pending_count are given together
+and hold the state updates an earlier call captured. Request b with pending_count[b] >= 0 first applies its first
+min(pending_count[b], state_update_capacity) pending rows to its past states, then runs its tokens from there. When
+capture_count[b] also covers all of its tokens and the node has both state update outputs, the present states of the
+request are the ones before its tokens: the caller commits any prefix of them by passing this call's state updates as
+the pending ones of the next call, without a separate replay of the states. Other requests, and all requests with a
+negative pending_count, get the states after their last token, and a negative pending_count applies nothing. With an
+active row count (ep.cuda.decode_active_rows_ptr) the tokens of a request are its active ones.
+
+past_conv_state and present_conv_state may be the same buffer, and so may past_recurrent_state and
+present_recurrent_state. No other input may share memory with an output.
+
 The CUDA implementation computes a sequence of at most 8 tokens with head sizes 128, a 4-tap convolution and 16-bit T
 in one kernel on sm_90 and newer, with the arithmetic of the staged decode kernel of GatedDeltaNet (which GatedDeltaNet
 runs for 16 query/key heads and 48 value heads at batch size 1); other shapes run the composition's kernels.
@@ -7032,6 +7060,17 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "device to [0, min(state_update_capacity, sequence_length)]. Required exactly when "
                "state_update_capacity is positive.",
                "TI", OpSchema::Optional)
+        .Input(12, "pending_conv_state_update",
+               "Deferred convolution rows of an earlier call, shaped as conv_state_update. Provided together with "
+               "pending_recurrent_state_update and pending_count.",
+               "T", OpSchema::Optional)
+        .Input(13, "pending_recurrent_state_update",
+               "Deferred transitions of an earlier call, shaped as recurrent_state_update.",
+               "TS", OpSchema::Optional)
+        .Input(14, "pending_count",
+               "Number of leading pending rows to apply to the past states of each request, shape (batch_size). At "
+               "most state_update_capacity are applied. A negative count turns deferral off for the request.",
+               "TI", OpSchema::Optional)
         .Output(0, "output",
                 "Normalized and gated recurrence output, shape (batch_size, sequence_length, num_heads_v * head_size_v).",
                 "T")
@@ -7052,7 +7091,7 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .TypeConstraint("TS", {"tensor(float)"}, "The recurrent state, its updates and the gate parameters are float.")
         .TypeConstraint("TG", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
                         "Decay and beta are float or the element type of projected. Gate arithmetic is float.")
-        .TypeConstraint("TI", {"tensor(int32)"}, "Constrain capture_count to int32.")
+        .TypeConstraint("TI", {"tensor(int32)"}, "Constrain capture_count and pending_count to int32.")
         .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
           propagateElemTypeFromInputToOutput(ctx, 0, 0);
           propagateElemTypeFromInputToOutput(ctx, 0, 1);
@@ -7322,6 +7361,45 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
           propagateShapeFromInputToOutput(ctx, 0, 0);
         }));
 
+constexpr const char* SandwichNorm_ver1_doc = R"DOC(
+Sandwich RMS normalization: the post-sublayer norm of a block output, the residual add and the pre-sublayer norm
+of the next block, as in models that normalize both sides of each sublayer (Gemma 2/3 and Muse Glimmer). Along
+the last axis of size H:
+
+  r = residual                                                             (update absent)
+  r = T(residual + T(update / sqrt(mean(update^2) + post_epsilon) * post_scale))   (update present)
+  Y = T(r / sqrt(mean(r^2) + epsilon) * scale)
+
+All arithmetic is in float and T(.) marks a rounding to the activation type, which matches a reference that
+normalizes in float and stores activations in T. The scales are float, so offset-parameterized norm weights
+(1 + w) keep full precision. residual_out returns r.
+)DOC";
+
+ONNX_MS_OPERATOR_SET_SCHEMA(
+    SandwichNorm, 1,
+    OpSchema()
+        .SetDoc(SandwichNorm_ver1_doc)
+        .Attr("epsilon", "Epsilon of the norm that produces Y.", AttributeProto::FLOAT, 1e-5f)
+        .Attr("post_epsilon", "Epsilon of the norm applied to update.", AttributeProto::FLOAT, 1e-6f)
+        .Input(0, "residual", "Residual stream with shape (..., H).", "T")
+        .Input(1, "update", "Optional sublayer output with the residual's shape, normalized and added to it.", "T",
+               OpSchema::Optional)
+        .Input(2, "scale", "Scale of the norm that produces Y, with shape (H).", "tensor(float)")
+        .Input(3, "post_scale", "Scale of the norm applied to update, with shape (H). Required with update.",
+               "tensor(float)", OpSchema::Optional)
+        .Output(0, "Y", "Normalized updated residual with the residual's shape.", "T")
+        .Output(1, "residual_out", "Updated residual r with the residual's shape.", "T", OpSchema::Optional)
+        .TypeConstraint("T", {"tensor(float)", "tensor(float16)", "tensor(bfloat16)"},
+                        "Constrain the activations to floating-point tensors.")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          propagateElemTypeFromInputToOutput(ctx, 0, 0);
+          propagateShapeFromInputToOutput(ctx, 0, 0);
+          if (ctx.getNumOutputs() > 1) {
+            propagateElemTypeFromInputToOutput(ctx, 0, 1);
+            propagateShapeFromInputToOutput(ctx, 0, 1);
+          }
+        }));
+
 constexpr const char* ScaledSiLU_ver1_doc = R"DOC(
 Computes SiLU after scaling, with explicit T rounding:
 Z_T = cast_T(effective_scale * X), S_T = cast_T(sigmoid(Z_T)), and
@@ -7468,7 +7546,8 @@ up = cast_T(hidden @ up_weight), g = cast_T(sigmoid(up)), pre_output = cast_T(re
 inject = cast_T(hn @ inject_weight), post_gate = cast_T(cast_T(sigmoid(cast_T(inject / gate_div))) * gate_mul).
 sigmoid is evaluated in float32 with expf and rounded once to T; it does not reproduce a Sigmoid kernel that
 rounds to T after every elementary operation. The accumulation order of the matrix products is fixed, so the
-results are deterministic, but they are not bitwise identical to cuBLAS.
+results are deterministic, but they are not bitwise identical to cuBLAS. A kernel that fuses several steps may keep
+their intermediate results in float32 and approximate the sigmoid to a relative error of 1e-5 (0 below 2^-126).
 )DOC";
 
 ONNX_MS_OPERATOR_SET_SCHEMA(

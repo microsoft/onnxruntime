@@ -23,24 +23,7 @@ it('Browser E2E testing - WebGPU backend JSPI selection and Asyncify fallback', 
     delete WebAssembly.Suspending;
   }
 
-  const isWasmEhSupported = () => {
-    try {
-      return WebAssembly.validate(
-        new Uint8Array([
-          0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 10, 1, 8, 1, 1, 105, 31, 64, 0, 11, 11,
-        ]),
-      );
-    } catch {
-      return false;
-    }
-  };
-  const isJspiRuntimeSupported =
-    typeof WebAssembly !== 'undefined' &&
-    'Suspending' in WebAssembly &&
-    typeof WebAssembly.promising === 'function' &&
-    isWasmEhSupported();
-
-  const expectJspi = mode === 'true' || (mode === 'auto' && isJspiRuntimeSupported);
+  const expectJspi = mode === 'true' || (mode === 'auto' && isJspiSupported());
 
   try {
     await testFunction(ort, { executionProviders: ['webgpu'] });

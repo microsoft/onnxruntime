@@ -683,26 +683,12 @@ class MatMulNBitsQLoRAMlp final : public MatMulNBitsMlp {
           context, {{component_type, wgpu::SubgroupMatrixComponentType::F32, 8, 8, 8, 32, false}});
       // The batched shader needs seven storage buffers; WebGPU guarantees eight.
       if (down_config.has_value()) {
-        ORT_RETURN_IF_ERROR(ValidateQLoRABaseWeights(context.Input<Tensor>(3), context.Input<Tensor>(4), K_, N_));
-        ORT_RETURN_IF_ERROR(ValidateQLoRABaseWeights(context.Input<Tensor>(6), context.Input<Tensor>(7), K_, N_));
-        const TensorShape up_scale_shape{N_, 1};
-        ORT_RETURN_IF_NOT(context.Input<Tensor>(12)->Shape() == up_scale_shape &&
-                              context.Input<Tensor>(16)->Shape() == up_scale_shape,
-                          "Invalid adapter scales shape.");
         ORT_RETURN_IF_ERROR(ApplyBatchedSubgroupMatrixQLoRADown(
             projection_input,
             context.Input<Tensor>(9), context.Input<Tensor>(10), &t_gate,
             context.Input<Tensor>(13), context.Input<Tensor>(14), &t_up,
             nullptr, nullptr, nullptr,
             rows, 32, narrow<uint32_t>(K_), *down_config, context));
-        ORT_RETURN_IF_ERROR(ApplyMatMulNBits(
-            projection_input, context.Input<Tensor>(3), context.Input<Tensor>(4), nullptr, nullptr,
-            K_, N_, 32, accuracy_level_, 4, context, &gate, 0, nullptr, 0, nullptr,
-            &t_gate, gate_lora_b, nullptr, nullptr, context.Input<Tensor>(12)));
-        ORT_RETURN_IF_ERROR(ApplyMatMulNBits(
-            projection_input, context.Input<Tensor>(6), context.Input<Tensor>(7), nullptr, nullptr,
-            K_, N_, 32, accuracy_level_, 4, context, &up, 0, nullptr, 0, nullptr,
-            &t_up, up_lora_b, nullptr, nullptr, context.Input<Tensor>(16)));
         down_projections_applied = true;
       } else if (CanApplyDP4AMatrixMatMulNBits(context, accuracy_level_, 32, 32, narrow<uint32_t>(K_),
                                                8, GetMaxComponents(narrow<uint32_t>(K_)), m, false, &t_gate)) {
@@ -713,15 +699,18 @@ class MatMulNBitsQLoRAMlp final : public MatMulNBitsMlp {
             context.Input<Tensor>(9), context.Input<Tensor>(10), &t_gate,
             context.Input<Tensor>(13), context.Input<Tensor>(14), &t_up,
             rows, narrow<uint32_t>(K_)));
+        down_projections_applied = true;
+      }
+      if (down_projections_applied) {
+        auto* packed_input = down_config ? nullptr : &packed_subgroup_input;
         ORT_RETURN_IF_ERROR(ApplyMatMulNBitsQLoRAUpWithT(
             projection_input, context.Input<Tensor>(3), context.Input<Tensor>(4),
             gate_lora_b, context.Input<Tensor>(12), &t_gate,
-            K_, N_, accuracy_level_, context, &gate, shared_quantized_x, &packed_subgroup_input));
+            K_, N_, accuracy_level_, context, &gate, shared_quantized_x, packed_input));
         ORT_RETURN_IF_ERROR(ApplyMatMulNBitsQLoRAUpWithT(
             projection_input, context.Input<Tensor>(6), context.Input<Tensor>(7),
             up_lora_b, context.Input<Tensor>(16), &t_up,
-            K_, N_, accuracy_level_, context, &up, shared_quantized_x, &packed_subgroup_input));
-        down_projections_applied = true;
+            K_, N_, accuracy_level_, context, &up, shared_quantized_x, packed_input));
       }
     }
     if (!down_projections_applied) {

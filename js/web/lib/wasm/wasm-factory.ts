@@ -4,7 +4,11 @@
 import { Env } from 'onnxruntime-common';
 
 import type { OrtWasmModule } from './wasm-types';
-import { importWasmModule, inferWasmPathPrefixFromScriptSrc } from './wasm-utils-import';
+import {
+  constructWorkerWithCrossOriginFallback,
+  importWasmModule,
+  inferWasmPathPrefixFromScriptSrc,
+} from './wasm-utils-import';
 
 let wasm: OrtWasmModule | undefined;
 let initialized = false;
@@ -464,6 +468,7 @@ export const initializeWebAssembly = async (
       let importTimedOut = false;
       let objectUrl: string | undefined;
       let ortWasmFactory: Awaited<typeof importPromise>[1];
+      let embeddedWasmUrl: string | undefined;
       try {
         if (importRemainingTimeout !== undefined) {
           const raceResult = await Promise.race([
@@ -488,9 +493,9 @@ export const initializeWebAssembly = async (
             );
             throw new Error(`WebAssembly backend initializing failed due to timeout: ${timeout}ms`);
           }
-          [objectUrl, ortWasmFactory] = raceResult!;
+          [objectUrl, ortWasmFactory, embeddedWasmUrl] = raceResult!;
         } else {
-          [objectUrl, ortWasmFactory] = await importPromise;
+          [objectUrl, ortWasmFactory, embeddedWasmUrl] = await importPromise;
         }
       } finally {
         if (importTimeoutHandle !== undefined) {
@@ -531,12 +536,17 @@ export const initializeWebAssembly = async (
 
         // Track any pthread Workers spawned by this attempt so we can terminate them cleanly if instantiation fails
         // before retrying with Asyncify (Emscripten allocates the pthread pool before fetching/instantiating the .wasm).
+        // For bundled ESM builds, also fall back to a same-origin Blob shim if a bundler serves worker chunks from a
+        // cross-origin `publicPath` / `assetPrefix` CDN and `new Worker(...)` throws `SecurityError`.
         const spawnedWorkers: Worker[] = [];
         const originalWorker = typeof Worker !== 'undefined' ? Worker : undefined;
         if (numThreads > 1 && originalWorker && typeof globalThis !== 'undefined') {
           const trackingWorker = new Proxy(originalWorker, {
             construct: (target, argArray, newTarget) => {
-              const w = Reflect.construct(target, argArray, newTarget) as Worker;
+              const w =
+                BUILD_DEFS.IS_ESM && BUILD_DEFS.ENABLE_BUNDLE_WASM_JS && !BUILD_DEFS.IS_WORKER_BUNDLE
+                  ? constructWorkerWithCrossOriginFallback(target, argArray, newTarget)
+                  : (Reflect.construct(target, argArray, newTarget) as Worker);
               spawnedWorkers.push(w);
               return w;
             },
@@ -728,12 +738,12 @@ export const initializeWebAssembly = async (
               //   return new URL("ort-wasm-simd-threaded.jsep.wasm", import.meta.url).href;
               // ```
               config.locateFile = (fileName) => fileName;
-            } else if (effectiveWasmPath || wasmPrefixOverride) {
+            } else if (effectiveWasmPath || embeddedWasmUrl || wasmPrefixOverride) {
               // A callback function to locate the WebAssembly file. The function should return the full path of the
               // file.
               //
               // Since Emscripten 3.1.58, this function is only called for the .wasm file.
-              config.locateFile = (fileName) => effectiveWasmPath ?? wasmPrefixOverride + fileName;
+              config.locateFile = (fileName) => effectiveWasmPath ?? embeddedWasmUrl ?? wasmPrefixOverride + fileName;
             } else if (mjsPathOverride && mjsPathOverride.indexOf('blob:') !== 0) {
               // if mjs path is specified, use it as the base path for the .wasm file.
               config.locateFile = (fileName) => new URL(fileName, mjsPathOverride).href;

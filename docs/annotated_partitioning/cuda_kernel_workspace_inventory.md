@@ -379,7 +379,7 @@ the PA/PMHA adapter treats zero-shaped hints as unavailable.
 | `fpA_intB_zero_buffer_` | Same as scale buffer, when zero points exist | Weight shape + block size |
 | `packed_transposed_weight_space` | `packed_weight_bytes` (transient) | Weight shape |
 | `permutation_map_buffer` | `32 * sizeof(int32_t)` (transient) | Constant |
-| tactic-profiler scratch | Aligned synthetic A/B/scales/zeros/bias/output plus GEMM workspace | N, K, bits, block size, profile M, SM count |
+| tactic-profiler scratch | Aligned synthetic A/B/scales/zeros/bias/output plus GEMM workspace; several copies of B where the profiler streams weights from DRAM (`GetProfilerStreamingL2Bytes`) | N, K, bits, block size, profile M, SM count; for the copies also activation type, SM version, L2 size, `ep.cuda.disable_fpa_intb_gemv_tc` |
 
 **What's needed:** M, N, K dimensions, quantization bits, SM version.
 

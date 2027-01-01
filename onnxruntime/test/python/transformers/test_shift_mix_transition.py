@@ -14,6 +14,7 @@ import unittest
 from unittest import mock
 
 import numpy as np
+import torch
 from onnx import TensorProto, helper
 from test_gated_delta_net_mixer import _cuda_value, _cuda_value_to_numpy, _has_cuda, _round
 
@@ -96,9 +97,7 @@ def _shift(x, block):
     return shifted
 
 
-def _reference(feeds, elem_type, block, fused=False, epsilon=_EPSILON):
-    """fused: the projection gets the normalized rows before they are rounded, as in the fused kernel."""
-
+def _reference(feeds, elem_type, block, epsilon=_EPSILON):
     def rounded(x):
         return _round(x.astype(np.float32), elem_type)
 
@@ -116,7 +115,7 @@ def _reference(feeds, elem_type, block, fused=False, epsilon=_EPSILON):
     if "mix_weight" not in feeds:
         return normed, residual, None
     groups = feeds["mix_weight"].shape[1] // 4
-    projection = rounded((exact if fused else normed.astype(np.float64)) @ feeds["mix_weight"].astype(np.float64))
+    projection = rounded(normed.astype(np.float64) @ feeds["mix_weight"].astype(np.float64))
     c = rounded(projection.reshape(rows, 4, groups, 1) + feeds["base_mix"].reshape(1, 4, groups, hidden // groups))
     c = c.reshape(rows, 4, hidden)
     return mix(normed, c[:, 0], c[:, 1]), residual, c[:, 2:]
@@ -266,10 +265,27 @@ class TestShiftMixTransition(unittest.TestCase):
                     used = "fused" if fused else "cluster" if cluster else "cuBLAS"
                     with self._expect_projection(None if last else used):
                         got = self._run(feeds, elem_type, block, constant)
-                    self._check(got, _reference(feeds, elem_type, block, fused), elem_type)
+                    self._check(got, _reference(feeds, elem_type, block), elem_type)
+
+    def test_prepack_uses_provider_device(self):
+        if torch.cuda.device_count() < 2:
+            self.skipTest("The prepack device check needs two CUDA devices")
+        previous_device = torch.cuda.current_device()
+        try:
+            torch.cuda.set_device(0)
+            feeds = _make_feeds(np.random.default_rng(7), TensorProto.BFLOAT16, 8, 64, 1)
+            with self._expect_projection("fused"):
+                session, run_feeds = self._session(
+                    feeds, TensorProto.BFLOAT16, 8, True, device_id="1"
+                )
+                self.assertEqual(torch.cuda.current_device(), 0)
+                got = session.run(None, run_feeds)
+            self._check(got, _reference(feeds, TensorProto.BFLOAT16, 8), TensorProto.BFLOAT16)
+        finally:
+            torch.cuda.set_device(previous_device)
 
     def test_fused_toggle_narrow_and_wide(self):
-        # Verify narrow (<= 4096) and wide (6656, 8192) channels with and without ORT_SHIFT_MIX_FUSED=0.
+        # Verify narrow (<= 4096) and wide (6656, 8192) channels with constant and variable weights.
         rng = np.random.default_rng(5)
         for elem_type in (TensorProto.BFLOAT16, TensorProto.FLOAT16):
             for hidden, groups, rows, block in (
@@ -279,19 +295,26 @@ class TestShiftMixTransition(unittest.TestCase):
                 (8192, 512, 8, 8),
             ):
                 feeds = _make_feeds(rng, elem_type, rows, hidden, groups)
-                for fused_env in ("1", "0"):
-                    with (
-                        self.subTest(elem_type=elem_type, hidden=hidden, groups=groups, fused_env=fused_env),
-                        mock.patch.dict(os.environ, {"ORT_SHIFT_MIX_FUSED": fused_env}),
-                    ):
-                        fused = _fused_kernel(rows, hidden, groups)
-                        if fused_env == "0" or hidden > 2048:
-                            self.assertFalse(fused)
-                        cluster = _cluster_kernel(rows, hidden, groups)
-                        used = "fused" if fused else "cluster" if cluster else "cuBLAS"
-                        with self._expect_projection(used):
-                            got = self._run(feeds, elem_type, block, constant_weights=True)
-                        self._check(got, _reference(feeds, elem_type, block, fused), elem_type)
+                for constant in (True, False):
+                    for fused_env in ("1", "0"):
+                        with (
+                            self.subTest(
+                                elem_type=elem_type,
+                                hidden=hidden,
+                                groups=groups,
+                                constant=constant,
+                                fused_env=fused_env,
+                            ),
+                            mock.patch.dict(os.environ, {"ORT_SHIFT_MIX_FUSED": fused_env}),
+                        ):
+                            fused = constant and _fused_kernel(rows, hidden, groups)
+                            if fused_env == "0" or hidden > 2048 or not constant:
+                                self.assertFalse(fused)
+                            cluster = constant and _cluster_kernel(rows, hidden, groups)
+                            used = "fused" if fused else "cluster" if cluster else "cuBLAS"
+                            with self._expect_projection(used):
+                                got = self._run(feeds, elem_type, block, constant_weights=constant)
+                            self._check(got, _reference(feeds, elem_type, block), elem_type)
 
     def test_narrow_groups_and_many_rows(self):
         # More than 16 rows, more groups than SMs and a mix_weight that is not constant take the separate kernels.
@@ -312,7 +335,7 @@ class TestShiftMixTransition(unittest.TestCase):
                     fused = constant and _fused_kernel(rows, hidden, groups)
                     with self._expect_projection("fused" if fused else "cuBLAS"):
                         got = self._run(feeds, elem_type, block, constant)
-                    self._check(got, _reference(feeds, elem_type, block, fused), elem_type)
+                    self._check(got, _reference(feeds, elem_type, block), elem_type)
 
     def test_cublas_projection_when_the_cluster_cannot_be_launched(self):
         if not _has_cluster_kernel():
@@ -371,6 +394,38 @@ class TestShiftMixTransition(unittest.TestCase):
             for x, y in zip(got, want, strict=True):
                 np.testing.assert_array_equal(x, y)
 
+    def test_nonconstant_rows_per_block_is_rejected_during_cuda_graph_capture(self):
+        feeds = _make_feeds(np.random.default_rng(6), TensorProto.BFLOAT16, 8, 64, 1)
+        session, run_feeds = self._session(
+            feeds, TensorProto.BFLOAT16, 8, True, rows_per_block=4, enable_cuda_graph="1"
+        )
+        binding = session.io_binding()
+        keep = []
+        for name, value in run_feeds.items():
+            if name == "rows_per_block":
+                binding.bind_cpu_input(name, value)
+                continue
+            ortvalue = onnxruntime.OrtValue.ortvalue_from_numpy(value, "cuda", 0)
+            keep.append(ortvalue)
+            binding.bind_ortvalue_input(name, ortvalue)
+        output_shapes = {
+            "output_f32": (8, 64),
+            "residual_out_f32": (8, 64),
+            "finish_mix_out_f32": (8, 2, 64),
+        }
+        for name, shape in output_shapes.items():
+            ortvalue = onnxruntime.OrtValue.ortvalue_from_shape_and_type(shape, np.float32, "cuda", 0)
+            keep.append(ortvalue)
+            binding.bind_ortvalue_output(name, ortvalue)
+
+        for _ in range(3):
+            try:
+                session.run_with_iobinding(binding)
+            except Exception as error:
+                self.assertRegex(str(error), "cannot capture a nonconstant rows_per_block")
+                return
+        self.fail("CUDA graph capture did not reject the nonconstant rows_per_block input")
+
     def test_large_norm_weights(self):
         # The normalized row times these weights fits in bfloat16; the row times the weights would overflow float32.
         feeds = {
@@ -379,6 +434,34 @@ class TestShiftMixTransition(unittest.TestCase):
         }
         got = self._run(feeds, TensorProto.BFLOAT16, 8, constant_weights=True)
         np.testing.assert_allclose(got[0], _reference(feeds, TensorProto.BFLOAT16, 8)[0], rtol=2.0**-7)
+
+    def test_fused_projection_normalizes_before_accumulation(self):
+        rows, hidden, groups = 8, 64, 1
+        mix_weight = np.zeros((hidden, 4), dtype=np.float32)
+        mix_weight[:, 2] = 1.0 / hidden
+        base_mix = np.zeros((1, 1, 4, groups, hidden), dtype=np.float32)
+        for signed in (False, True):
+            with self.subTest(signed=signed):
+                norm_weight = np.full(hidden, 2.0**120, dtype=np.float32)
+                if signed:
+                    norm_weight[1::2] *= -1
+                feeds = {
+                    "residual": np.full((rows, hidden), 1024.0, dtype=np.float32),
+                    "norm_weight": norm_weight,
+                    "mix_weight": mix_weight,
+                    "base_mix": base_mix,
+                }
+                with (
+                    mock.patch.dict(os.environ, {"ORT_SHIFT_MIX_FUSED": "1"}),
+                    self._expect_projection("fused"),
+                ):
+                    got = self._run(feeds, TensorProto.BFLOAT16, rows, constant_weights=True)
+                want = _reference(feeds, TensorProto.BFLOAT16, rows)
+                self._check(got, want, TensorProto.BFLOAT16)
+                if signed:
+                    np.testing.assert_array_equal(got[2][:, 0], np.float32(0.0))
+                else:
+                    np.testing.assert_array_equal(got[2][:, 0], np.float32(2.0**120))
 
     def test_large_and_small_residuals(self):
         # The squares of these bfloat16 rows overflow or underflow float32. The normalized rows are ordinary.
@@ -416,7 +499,7 @@ class TestShiftMixTransition(unittest.TestCase):
         )
         fused = _fused_kernel(rows, hidden, groups)
         got = self._run(feeds, TensorProto.BFLOAT16, 1, constant_weights=True)
-        self._check(got, _reference(feeds, TensorProto.BFLOAT16, 1, fused), TensorProto.BFLOAT16)
+        self._check(got, _reference(feeds, TensorProto.BFLOAT16, 1), TensorProto.BFLOAT16)
 
     def test_tensors_at_an_element_offset(self):
         # The kernels read and write 16 bytes at a time, which needs aligned tensors. Others must give the same bits. This
@@ -464,6 +547,71 @@ class TestShiftMixTransition(unittest.TestCase):
         for name, got, want in zip(outputs, run(1), run(0), strict=True):
             self.assertGreater(np.abs(want).max(), 0)
             np.testing.assert_array_equal(got, want, err_msg=name)
+
+    def test_unaligned_tensors_with_constant_weights_use_fused_projection(self):
+        rng = np.random.default_rng(2)
+        rows, hidden, groups = 8, 64, 1
+        feeds = _make_feeds(rng, TensorProto.FLOAT16, rows, hidden, groups)
+        weight_names = ("norm_weight", "mix_weight", "base_mix")
+        input_names = ("block_output", "finish_mix", "residual")
+        output_shapes = {
+            "output": (rows, hidden),
+            "residual_out": (rows, hidden),
+            "finish_mix_out": (rows, 2, hidden),
+        }
+        node = helper.make_node(
+            "ShiftMixTransition",
+            ("block_output", "finish_mix", "residual", *weight_names),
+            list(output_shapes),
+            domain="com.microsoft",
+            block_length=rows,
+            epsilon=_EPSILON,
+        )
+        initializers = [
+            helper.make_tensor(name, TensorProto.FLOAT16, feeds[name].shape, feeds[name].ravel().tolist())
+            for name in weight_names
+        ]
+        graph = helper.make_graph(
+            [node],
+            "shift_mix_transition_unaligned_constant_weights",
+            [
+                helper.make_tensor_value_info(name, TensorProto.FLOAT16, feeds[name].shape)
+                for name in input_names
+            ],
+            [
+                helper.make_tensor_value_info(name, TensorProto.FLOAT16, shape)
+                for name, shape in output_shapes.items()
+            ],
+            initializer=initializers,
+        )
+        model = helper.make_model(
+            graph, opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)]
+        )
+        model.ir_version = 10
+        session = onnxruntime.InferenceSession(model.SerializeToString(), providers=["CUDAExecutionProvider"])
+
+        binding = session.io_binding()
+        buffers = {}
+        offset = 1
+        for name in input_names:
+            value = feeds[name]
+            buffers[name] = _cuda_value(np.concatenate([np.zeros(offset, np.float16), value.ravel()]))
+            pointer = buffers[name].data_ptr() + 2 * offset
+            self.assertNotEqual(pointer % 16, 0)
+            binding.bind_input(name, "cuda", 0, np.float16, value.shape, pointer)
+        for name, shape in output_shapes.items():
+            buffers[name] = _cuda_value(np.zeros(offset + int(np.prod(shape)), np.float16))
+            binding.bind_output(name, "cuda", 0, np.float16, shape, buffers[name].data_ptr() + 2 * offset)
+
+        with self._expect_projection("fused"):
+            session.run_with_iobinding(binding)
+        got = [
+            _cuda_value_to_numpy(buffers[name], np.zeros(offset + int(np.prod(shape)), np.float16))[
+                offset:
+            ].reshape(shape)
+            for name, shape in output_shapes.items()
+        ]
+        self._check(got, _reference(feeds, TensorProto.FLOAT16, rows), TensorProto.FLOAT16)
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@
 #include "allocator.h"
 #include "core/framework/compute_capability.h"
 #include "core/framework/data_transfer_manager.h"
+#include "core/framework/data_types.h"
 #include "core/framework/fallback_cpu_capability.h"
 #include "core/framework/kernel_registry.h"
 #include "core/framework/run_options.h"
@@ -39,6 +40,7 @@
 #include "core/providers/webgpu/tensor/gather.h"
 #include "core/providers/webgpu/tensor/grid_sample.h"
 #include "core/providers/webgpu/tensor/reshape.h"
+#include "core/providers/webgpu/generator/random.h"
 #include "core/providers/webgpu/generator/range.h"
 #include "core/providers/webgpu/tensor/tile.h"
 #include "core/providers/webgpu/tensor/trilu.h"
@@ -430,7 +432,10 @@ static const BuildKernelCreateInfoFn build_kernel_create_info_function_table[] =
     BuildKernelCreateInfo<class ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 18, 18, Pad)>,
     BuildKernelCreateInfo<class ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 19, 20, Pad)>,
     BuildKernelCreateInfo<class ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 21, 22, Pad)>,
-    BuildKernelCreateInfo<class ONNX_OPERATOR_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 23, Pad)>,
+    BuildKernelCreateInfo<class ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 23, 23, Pad)>,
+    BuildKernelCreateInfo<class ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 24, 24, Pad)>,
+    BuildKernelCreateInfo<class ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 25, 29, Pad)>,
+    BuildKernelCreateInfo<class ONNX_OPERATOR_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 30, Pad)>,
 
     BuildKernelCreateInfo<class ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 1, 10, If)>,
     BuildKernelCreateInfo<class ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 11, 12, If)>,
@@ -490,6 +495,16 @@ static const BuildKernelCreateInfoFn build_kernel_create_info_function_table[] =
     KERNEL_CREATE_INFO(14, GRU),
 
     BuildKernelCreateInfo<class ONNX_OPERATOR_VERSIONED_KERNEL_CLASS_NAME(kWebGpuExecutionProvider, kOnnxDomain, 16, 19, GridSample)>,
+
+    // generator
+    KERNEL_CREATE_INFO_VERSIONED(1, 21, RandomNormal),
+    KERNEL_CREATE_INFO(22, RandomNormal),
+    KERNEL_CREATE_INFO_VERSIONED(1, 21, RandomNormalLike),
+    KERNEL_CREATE_INFO(22, RandomNormalLike),
+    KERNEL_CREATE_INFO_VERSIONED(1, 21, RandomUniform),
+    KERNEL_CREATE_INFO(22, RandomUniform),
+    KERNEL_CREATE_INFO_VERSIONED(1, 21, RandomUniformLike),
+    KERNEL_CREATE_INFO(22, RandomUniformLike),
 };
 
 std::unique_ptr<KernelRegistry> RegisterKernels(bool enable_graph_capture, bool enable_int64) {
@@ -834,10 +849,35 @@ std::vector<std::unique_ptr<ComputeCapability>> WebGpuExecutionProvider::GetCapa
       }
     }
 
+    // Check for MatMulNBits
+    if (node.OpType() == "MatMulNBits" && node.Domain() == kMSDomain) {
+      // Current implementation does not support a fused activation. Leave the node to a provider that does (CUDA).
+      const auto& activation = node.GetAttributes().find("activation");
+      if (activation != node.GetAttributes().end() && !activation->second.s().empty()) {
+        continue;
+      }
+    }
+
     if (node.OpType() == "QuantizeLinear" && node.Domain() == kOnnxDomain) {
       const auto& precision = node.GetAttributes().find("precision");
       if (precision != node.GetAttributes().end() &&
           !webgpu::IsQuantizeLinearPrecisionSupported(precision->second.i())) {
+        continue;
+      }
+    }
+
+    // The Pad registrations include FP16, but the shared Pad shader requires ShaderF16.
+    // Leave FP16 Pad nodes unassigned for every opset so InsertCastTransformer can insert
+    // CPU FP16->FP32/FP32->FP16 casts and execute Pad on CPU when the device lacks ShaderF16.
+    if (node.OpType() == "Pad" && node.Domain() == kOnnxDomain &&
+        !DeviceHasFeature(wgpu::FeatureName::ShaderF16)) {
+      const auto& inputs = node.InputDefs();
+      if (!inputs.empty() && inputs[0] != nullptr && inputs[0]->Type() != nullptr &&
+          DataTypeImpl::TypeFromProto(*inputs[0]->TypeAsProto()) ==
+              DataTypeImpl::GetTensorType<MLFloat16>()) {
+        LOGS(*GetLogger(), INFO)
+            << "Fallback Pad with FP16 input to CPU because the WebGPU device lacks ShaderF16. Node: "
+            << node.Name();
         continue;
       }
     }
@@ -1035,6 +1075,7 @@ Status WebGpuExecutionProvider::OnRunEnd(bool /* sync_stream */, const onnxrunti
     }
 #endif
   });
+  const bool is_profiling = (session_profiler_ && session_profiler_->Enabled()) || run_options.enable_profiling;
   // When capturing, flushing creates the replay-ready dispatch entries before
   // CaptureEnd() detaches their external storage.
   Status flush_status = context_.Flush(BufferManager(), *recording_);
@@ -1048,6 +1089,9 @@ Status WebGpuExecutionProvider::OnRunEnd(bool /* sync_stream */, const onnxrunti
         commands_it->second.clear();
       }
     }
+    if (is_profiling) {
+      context_.DiscardProfilingData();
+    }
     graph_buffer_mgr_active_ = false;
     if (context_.ValidationMode() >= ValidationMode::Basic) {
       static_cast<void>(context_.PopErrorScope());
@@ -1056,22 +1100,27 @@ Status WebGpuExecutionProvider::OnRunEnd(bool /* sync_stream */, const onnxrunti
     return flush_status;
   }
 
+  Status run_status = Status::OK();
   if (IsGraphCaptureEnabled() && !IsGraphCaptured(current_graph_annotation_id_)) {
     if (current_graph_annotation_id_ != -1 && IsGraphCaptureAllowed()) {
       context_.CaptureEnd(*recording_);
       captured_graph_ids_.insert(current_graph_annotation_id_);
-      ORT_RETURN_IF_ERROR(ReplayGraph(current_graph_annotation_id_));
+      run_status = ReplayGraph(current_graph_annotation_id_);
     } else {
       IncrementRegularRunCountBeforeGraphCapture();
     }
   }
 
-  if (session_profiler_ && session_profiler_->Enabled()) {
+  if (!run_status.IsOK()) {
+    if (is_profiling) {
+      context_.DiscardProfilingData();
+    }
+  } else if (session_profiler_ && session_profiler_->Enabled()) {
     // Session-level profiling: collect into profiler's own events storage.
-    context_.CollectProfilingData(session_profiler_->GpuEvents());
+    run_status = context_.CollectProfilingData(session_profiler_->GpuEvents());
   } else if (run_options.enable_profiling) {
     // Run-level profiling: collect into shared events vector.
-    context_.CollectProfilingData();
+    run_status = context_.CollectProfilingData();
   }
 
 #if defined(ENABLE_PIX_FOR_WEBGPU_EP)
@@ -1085,10 +1134,12 @@ Status WebGpuExecutionProvider::OnRunEnd(bool /* sync_stream */, const onnxrunti
   run_active_.store(false);
 
   if (context_.ValidationMode() >= ValidationMode::Basic) {
-    return context_.PopErrorScope();
-  } else {
-    return Status::OK();
+    // Always pop the scope that OnRunStart pushed, but report the earlier error.
+    Status scope_status = context_.PopErrorScope();
+    ORT_RETURN_IF_ERROR(run_status);
+    return scope_status;
   }
+  return run_status;
 }
 
 bool WebGpuExecutionProvider::IsGraphCaptureEnabled() const {
@@ -1123,14 +1174,18 @@ Status WebGpuExecutionProvider::ReplayGraph(int graph_annotation_id, bool /*sync
   if (session_profiler_ && session_profiler_->Enabled()) {
     context_.StartProfiling();
   }
-  context_.Replay(captured_graphs_.at(graph_annotation_id),
-                  *per_graph_buffer_mgrs_.at(graph_annotation_id),
-                  *recording_);
+  Status status = context_.Replay(captured_graphs_.at(graph_annotation_id),
+                                  *per_graph_buffer_mgrs_.at(graph_annotation_id),
+                                  *recording_);
   if (session_profiler_ && session_profiler_->Enabled()) {
-    // Session-level profiling: collect into profiler's own events storage.
-    context_.CollectProfilingData(session_profiler_->GpuEvents());
+    if (status.IsOK()) {
+      // Session-level profiling: collect into profiler's own events storage.
+      status = context_.CollectProfilingData(session_profiler_->GpuEvents());
+    } else {
+      context_.DiscardProfilingData();
+    }
   }
-  return Status::OK();
+  return status;
 }
 
 Status WebGpuExecutionProvider::ReleaseCapturedGraph(int graph_annotation_id) {

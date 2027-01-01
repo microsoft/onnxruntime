@@ -499,7 +499,8 @@ static const char* const kOrtSessionOptionsCudaFpAIntBLargeMReuseMinM = "ep.cuda
 /// 4-bit block_size-32 weights without zero points or bias, SM80-interleaved layout) for M = 5..8. The
 /// profiler keeps it only for shapes where it is faster than the default GEMV and the CUTLASS kernels.
 /// "0", "off", or unset (default) disables it; "force" offers only that tactic for M = 5..8 (for testing and
-/// benchmarking); any other value enables it as an extra candidate.
+/// benchmarking); any other value enables it as an extra candidate. Every value, "force" included, has no effect on
+/// nodes that the kernel does not support, among them those with a fused activation (activation = "swiglu").
 /// Overrides the process-wide ORT_FPA_INTB_GEMV_PAIRED_K environment variable. Requires the fpA_intB path.
 /// Experimental: separate FP16 partial sums can overflow before cancellation, producing non-finite
 /// results even when the default GEMV stays finite. Tactic profiling checks speed, not numerical safety.
@@ -663,15 +664,24 @@ static const char* const kOrtSessionOptionsCudaMoeGemvTcMinRows = "ep.cuda.moe_g
 /// the threshold holds for every decode launch. Overrides ORT_QMOE_INT3_TC_MIN_ROUTES.
 static const char* const kOrtSessionOptionsCudaQmoeInt3TcMinRoutes = "ep.cuda.qmoe_int3_tc_min_routes";
 
-/// Minimum number of rows M from which the INT8 MatMulNBits (fpA_intB path, no zero points, no bias) dequantizes the
-/// weight once and runs one cuBLAS GEMM instead of the row-chunked CUTLASS mixed-input GEMM. "0" disables. Default 512
-/// on SM 9.0 and 0 (disabled) on other architectures. Overrides ORT_FPA_INTB_DEQUANT_GEMM_MIN_M.
+/// Minimum number of rows M from which the INT8 or INT4 MatMulNBits (fpA_intB path, no zero points, no bias)
+/// dequantizes the weight once (INT4: in column slices) and runs cuBLAS GEMMs instead of the row-chunked CUTLASS
+/// mixed-input GEMM. "0" disables. Default 512 on SM 9.0 and 0 (disabled) on other architectures. Overrides
+/// ORT_FPA_INTB_DEQUANT_GEMM_MIN_M.
 static const char* const kOrtSessionOptionsCudaFpAIntBDequantGemmMinM = "ep.cuda.fpa_intb_dequant_gemm_min_m";
 
 /// "1" lets 8-bit MatMulNBits nodes with the default accuracy_level 0 take the SM 12.0 W8A8 INT8 Tensor Core prefill
-/// path, which rounds activations to INT8 ("0" or unset: only accuracy_level 4 nodes take it). Overrides
-/// ORT_MATMUL_NBITS_W8A8_PREFILL. CUDA graph capture uses the CUTLASS route instead.
+/// path, which rounds activations to INT8 ("0" or unset: only accuracy_level 4 nodes take it). "2" lets 4-bit nodes with
+/// accuracy_level 0 or 4 take it as well, on SM 12.x only. Overrides ORT_MATMUL_NBITS_W8A8_PREFILL. CUDA graph capture
+/// uses the CUTLASS route instead.
 static const char* const kOrtSessionOptionsCudaMatMulNBitsW8A8Prefill = "ep.cuda.matmul_nbits_w8a8_prefill";
+
+/// "1" lets 4-bit MatMulNBits nodes (BF16 or FP16 activations, SM80 weight layout, no zero points, no bias) on SM 9.0
+/// run their large-M products (the rows that take the dequantize + cuBLAS route, see
+/// kOrtSessionOptionsCudaFpAIntBDequantGemmMinM) as FP8 E4M3 GEMMs: activation rows and weight columns are rounded to
+/// E4M3 with power-of-two scales. Decode-sized products keep the exact path. Default "0". Overrides
+/// ORT_MATMUL_NBITS_FP8_PREFILL. CUDA graph capture uses the CUTLASS route instead.
+static const char* const kOrtSessionOptionsCudaMatMulNBitsFp8Prefill = "ep.cuda.matmul_nbits_fp8_prefill";
 
 /// CUDA QMoE INT3 grouped-prefill controls. Resolved once when the kernel is created; session entries override the
 /// corresponding environment variables. Switches accept only "0" or "1"; invalid values fail initialization.
@@ -1262,3 +1272,12 @@ static const char* const kOrtSessionOptionsExternalDataLoaderChunkBytes =
 // Not supported in minimal builds. Honored by both the built-in CUDA EP and plugin EPs (such as the CUDA plugin EP).
 static const char* const kOrtSessionOptionsExternalDataLoaderMinSizeBytes =
     "session.external_data_loader.min_size_bytes";
+
+// Set to "1" to disable per-session caching of LoRA adapter inputs copied to a WebGPU device.
+// The default is "0" (enabled for eligible synchronized runs where the WebGPU EP supplies
+// the allocator selected by the session for the target device).
+// Cached device copies are bounded per session (up to 2 live adapters, evicting the least-recently-used
+// adapter before allocating on a full-cache miss) and expired entries are reclaimed on subsequent runs
+// after an adapter is reloaded or released, or when the session is destroyed.
+static const char* const kOrtSessionOptionsConfigDisableLoraInputCache =
+    "session.disable_lora_input_cache";

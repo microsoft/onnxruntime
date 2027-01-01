@@ -953,21 +953,52 @@ TEST(InferenceSessionTests, WebGpuEpFactoryRejectsVirtualDeviceWithoutCompileOnl
   virtual_gpu.type = OrtHardwareDeviceType_GPU;
   virtual_gpu.vendor = "Microsoft";
   virtual_gpu.metadata.Add(kOrtHardwareDevice_MetadataKey_IsVirtual, "1");
-  const OrtHardwareDevice* devices[] = {&virtual_gpu};
 
   EpFactoryInternal factory(std::make_unique<WebGpuEpFactory>(/*allow_virtual_devices=*/true));
+
+  OrtEpDevice virtual_ep_device{};
+  virtual_ep_device.device = &virtual_gpu;
+  const OrtEpDevice* selected_ep_devices[] = {&virtual_ep_device};
 
   Ort::SessionOptions session_options;  // no session.compile_only set -> a runnable (non-compile-only) session
   const OrtSessionOptions* c_session_options = session_options;
   std::unique_ptr<IExecutionProvider> ep;
   // logger is unused on the rejection path (CreateIExecutionProvider returns before it is dereferenced).
-  OrtStatus* status = factory.CreateIExecutionProvider(devices, /*ep_metadata_pairs=*/nullptr, /*num_devices=*/1,
-                                                       c_session_options, /*logger=*/nullptr, &ep);
+  OrtStatus* status = factory.CreateIExecutionProvider(selected_ep_devices, c_session_options, /*logger=*/nullptr,
+                                                       &ep);
   ASSERT_NE(status, nullptr);
-  Ort::Status ort_status{status};  // takes ownership; releases on scope exit
+  Ort::Status ort_status{status};  // Takes ownership of the OrtStatus.
   EXPECT_EQ(ort_status.GetErrorCode(), ORT_INVALID_ARGUMENT);
   EXPECT_EQ(ep, nullptr);
 }
+
+#if !defined(ORT_NO_EXCEPTIONS)
+// Parsing an invalid WebGPU option throws an exception. Verify that the factory's noexcept
+// CreateIExecutionProvider returns an error status instead of terminating the process.
+TEST(InferenceSessionTests, WebGpuEpFactoryReturnsStatusForInvalidOption) {
+  OrtHardwareDevice gpu{};
+  gpu.type = OrtHardwareDeviceType_GPU;
+  gpu.vendor = "TestVendor";
+
+  EpFactoryInternal factory(std::make_unique<WebGpuEpFactory>(/*allow_virtual_devices=*/false));
+
+  OrtEpDevice ep_device{};
+  ep_device.device = &gpu;
+  const OrtEpDevice* selected_ep_devices[] = {&ep_device};
+
+  Ort::SessionOptions session_options;
+  session_options.AddConfigEntry("ep.webgpuexecutionprovider.preferredLayout", "invalid");
+  const OrtSessionOptions* c_session_options = session_options;
+  std::unique_ptr<IExecutionProvider> ep;
+  // The session logger is not used because option parsing fails before the EP is created.
+  OrtStatus* status = factory.CreateIExecutionProvider(selected_ep_devices, c_session_options, /*logger=*/nullptr,
+                                                       &ep);
+  ASSERT_NE(status, nullptr);
+  Ort::Status ort_status{status};
+  EXPECT_NE(ort_status.GetErrorMessage().find("Invalid preferred layout"), std::string::npos);
+  EXPECT_EQ(ep, nullptr);
+}
+#endif  // !defined(ORT_NO_EXCEPTIONS)
 
 // A device-free (compile-only) WebGPU EP must hand out the no-op "dummy" allocator instead of a real
 // GpuBufferAllocator, which can't be constructed without a Dawn device. Asserts the allocator *type*, which
@@ -1390,6 +1421,47 @@ TEST(InferenceSessionTests, LoadInvalidGraphReturnsError) {
   }
   ASSERT_FALSE(status.IsOK()) << "Invalid graph (undefined node input) should be rejected gracefully";
   ASSERT_THAT(status.ErrorMessage(), ::testing::HasSubstr("undefined_input"));
+}
+
+TEST(InferenceSessionTests, StringInitializerWithoutDataRejectedBeforeAllocation) {
+  // A string initializer whose shape declares elements but carries no string_data must be rejected
+  // by the embedded data validation, not after allocating a std::string per declared element.
+  ONNX_NAMESPACE::ModelProto model_proto;
+  model_proto.set_ir_version(7);
+  auto* opset = model_proto.add_opset_import();
+  opset->set_domain("");
+  opset->set_version(13);
+
+  auto* graph_proto = model_proto.mutable_graph();
+  graph_proto->set_name("string_initializer_without_data");
+  auto* initializer = graph_proto->add_initializer();
+  initializer->set_name("S");
+  initializer->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_STRING);
+  initializer->add_dims(1000);
+
+  auto* node = graph_proto->add_node();
+  node->set_op_type("Identity");
+  node->set_domain("");
+  node->add_input("S");
+  node->add_output("Y");
+  auto* output = graph_proto->add_output();
+  output->set_name("Y");
+  output->mutable_type()->mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_STRING);
+
+  std::string serialized;
+  ASSERT_TRUE(model_proto.SerializeToString(&serialized));
+
+  SessionOptions so;
+  so.session_logid = "InferenceSessionTests.StringInitializerWithoutDataRejectedBeforeAllocation";
+  // Constant folding would validate the initializer first and report the same error.
+  so.graph_optimization_level = TransformerLevel::Default;
+  InferenceSession session_object{so, GetEnvironment()};
+  auto status = session_object.Load(serialized.data(), static_cast<int>(serialized.size()));
+  if (status.IsOK()) {
+    status = session_object.Initialize();
+  }
+  ASSERT_FALSE(status.IsOK());
+  ASSERT_THAT(status.ErrorMessage(), ::testing::HasSubstr("does not match expected count from shape"));
 }
 
 TEST(InferenceSessionTests, CheckRunLogger) {

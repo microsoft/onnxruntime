@@ -98,9 +98,14 @@ import { initializeWebAssembly } from '../wasm-factory.js';
 import { scriptSrc } from '../wasm-utils-import.js';
 
 const WORKER_NAME = 'ort-wasm-proxy-worker';
-const isProxyWorker = globalThis.self?.name === WORKER_NAME;
+const isProxyWorker = globalThis.self?.name?.startsWith(WORKER_NAME);
 
-if (isProxyWorker) {
+// Register the proxy message handler in non-bundled builds, dedicated worker bundles, and standalone Blob-backed
+// embedded bundles (`scriptSrc` starting with `blob:`), where self-spawning re-enters the main bundle.
+if (
+  isProxyWorker &&
+  (!BUILD_DEFS.ENABLE_BUNDLE_WASM_JS || BUILD_DEFS.IS_WORKER_BUNDLE || scriptSrc?.startsWith('blob:'))
+) {
   // Worker thread
   self.onmessage = (ev: MessageEvent<OrtWasmMessage>): void => {
     const { type, in: message } = ev.data;
@@ -192,7 +197,23 @@ if (isProxyWorker) {
   };
 }
 
-export default isProxyWorker
+export default isProxyWorker || BUILD_DEFS.IS_WORKER_BUNDLE
   ? null
-  : (urlOverride?: string) =>
-      new Worker(urlOverride ?? scriptSrc!, { type: BUILD_DEFS.IS_ESM ? 'module' : 'classic', name: WORKER_NAME });
+  : (urlOverride?: string) => {
+      if (urlOverride) {
+        return new Worker(urlOverride, { type: BUILD_DEFS.IS_ESM ? 'module' : 'classic', name: WORKER_NAME });
+      }
+      if (BUILD_DEFS.IS_ESM && BUILD_DEFS.ENABLE_BUNDLE_WASM_JS) {
+        if (scriptSrc?.startsWith('blob:')) {
+          return new Worker(scriptSrc, { type: 'module', name: BUILD_DEFS.PROXY_WORKER_NAME! });
+        }
+        // Keep the options object statically analyzable (string literal `name`) for Vite/Webpack worker transforms,
+        // and namespace the name per worker bundle so Webpack does not collide worker chunks when an app imports
+        // multiple entry points (e.g., `onnxruntime-web` and `onnxruntime-web/webgpu`) in the same compilation.
+        return new Worker(new URL(BUILD_DEFS.WORKER_RELATIVE_URL!, BUILD_DEFS.ESM_IMPORT_META_URL), {
+          type: 'module',
+          name: BUILD_DEFS.PROXY_WORKER_NAME!,
+        });
+      }
+      return new Worker(scriptSrc!, { type: BUILD_DEFS.IS_ESM ? 'module' : 'classic', name: WORKER_NAME });
+    };

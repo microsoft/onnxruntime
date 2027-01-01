@@ -718,6 +718,51 @@ TEST(MathOpTest, MatMulFloat16SharedInitializerWithKernelOwnedPrepack) {
 }
 #endif
 
+#ifdef USE_CUDA
+// Batch dims that differ but hold the same number of matrices, e.g. [1,3] and [3,1], must be broadcast.
+// Runs on the CUDA EP explicitly, so that it can't pass by only running on another EP.
+template <typename T>
+void RunMatMulCudaBroadcastSameBatchCountTest() {
+  struct Case {
+    std::vector<int64_t> a_dims, b_dims, y_dims;
+    std::vector<float> expected;
+  };
+  // Every matrix is 1x1, so each output value is the product of one value of A and one value of B.
+  const std::vector<Case> cases{
+      {{1, 3, 1, 1}, {3, 1, 1, 1}, {3, 3, 1, 1}, {1, 2, 3, 2, 4, 6, 3, 6, 9}},
+      {{3, 1, 1, 1}, {1, 3, 1, 1}, {3, 3, 1, 1}, {1, 2, 3, 2, 4, 6, 3, 6, 9}},
+      {{2, 1, 1, 1}, {2, 1, 1}, {2, 2, 1, 1}, {1, 2, 2, 4}},
+      // Equal batch dims, apart from leading 1s: one product per batch.
+      {{1, 3, 1, 1}, {3, 1, 1}, {1, 3, 1, 1}, {1, 4, 9}},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(MakeString("A: ", TensorShape(c.a_dims), " B: ", TensorShape(c.b_dims)));
+    std::vector<T> a, b, expected;
+    for (int64_t i = 1; i <= TensorShape(c.a_dims).Size(); ++i) a.push_back(static_cast<T>(static_cast<float>(i)));
+    for (int64_t i = 1; i <= TensorShape(c.b_dims).Size(); ++i) b.push_back(static_cast<T>(static_cast<float>(i)));
+    for (float value : c.expected) expected.push_back(static_cast<T>(value));
+
+    OpTester test("MatMul", 13);
+    test.AddInput<T>("A", c.a_dims, a);
+    test.AddInput<T>("B", c.b_dims, b);
+    test.AddOutput<T>("Y", c.y_dims, expected);
+    test.ConfigEp(DefaultCudaExecutionProvider()).RunWithConfig();
+  }
+}
+
+TEST(MathOpTest, MatMulCudaBroadcastSameBatchCount) {
+  RunMatMulCudaBroadcastSameBatchCountTest<float>();
+}
+
+TEST(MathOpTest, MatMulCudaBroadcastSameBatchCount_Double) {
+  RunMatMulCudaBroadcastSameBatchCountTest<double>();
+}
+
+TEST(MathOpTest, MatMulCudaBroadcastSameBatchCount_Float16) {
+  RunMatMulCudaBroadcastSameBatchCountTest<MLFloat16>();
+}
+#endif
+
 #if defined(USE_CUDA) || defined(USE_DNNL)
 TEST(MathOpTest, MatMul_bfloat16) {
 #ifdef USE_CUDA

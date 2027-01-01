@@ -1009,7 +1009,7 @@ within a block and 0 in the first row of a block. H is the hidden width, G the n
 
 r is rounded to T before the normalization, as in SkipSimplifiedLayerNormalization. block_output and finish_mix are
 given together (absent for the first sublayer). mix_weight and base_mix are given together (absent after the last
-sublayer; output is then n). On CUDA, H must be a multiple of 8 up to 8192 and H / G a multiple of 8.
+sublayer; output is then n).
 )DOC")
         .Attr("block_length", "Rows per draft block.", AttributeProto::INT, static_cast<int64_t>(8))
         .Attr("epsilon", "Normalization epsilon.", AttributeProto::FLOAT, 1e-6f)
@@ -4896,6 +4896,14 @@ Empty packed weights are currently supported by the CPU and WebGPU execution pro
             "2: prepacked in the CUDA SM90 (Hopper) fpA_intB layout, consumed by the native SM90 kernel "
             "(requires a compute capability 9.0 device and block_size in {64, 128}).",
             AttributeProto::INT, static_cast<int64_t>(0))
+      .Attr("activation",
+            "Optional activation fused into the output. Empty (default): none, Y has N columns. \"swiglu\": the N "
+            "weight rows alternate blocks of 4 gate rows and 4 up rows (gate rows 4j..4j+3 are rows 8j..8j+3 and the "
+            "matching up rows are 8j+4..8j+7), and Y = SiLU(gate) * up with N / 2 columns, each product rounded to T1 "
+            "before the activation like a MatMulNBits followed by a default SwiGLU. Requires N to be a multiple of 8 "
+            "and no bias; currently implemented by the CUDA execution provider only (INT4 weights, not prepacked or "
+            "in the SM80 layout).",
+            AttributeProto::STRING, std::string())
       .Input(0, "A", "The input tensor, not quantized.", "T1")
       .Input(1, "B",
              "Packed uint8 tensor of shape (N, k_blocks, blob_size), "
@@ -4925,7 +4933,17 @@ Empty packed weights are currently supported by the CPU and WebGPU execution pro
         // Shape inference
         int64_t in_features = getAttribute(ctx, "K", -1);
         int64_t out_features = getAttribute(ctx, "N", -1);
-        MatmulWithQuantWeightShapeInference(ctx, in_features, out_features, true);
+        const std::string activation = getAttribute(ctx, "activation", std::string());
+        if (!activation.empty()) {
+          if (activation != "swiglu") {
+            fail_shape_inference("unsupported activation: ", activation);
+          }
+          if (out_features % 8 != 0 || ctx.hasInput(5)) {
+            fail_shape_inference("activation=swiglu requires N to be a multiple of 8 and no bias");
+          }
+        }
+        MatmulWithQuantWeightShapeInference(ctx, in_features, activation.empty() ? out_features : out_features / 2,
+                                            true);
 
         // validate bias shape
         if (ctx.hasInput(5)) {

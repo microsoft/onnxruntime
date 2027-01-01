@@ -11,41 +11,44 @@ import shutil
 import sys
 from pathlib import Path
 
-CONFIG = "RelWithDebInfo"
+DEFAULT_CONFIG = "RelWithDebInfo"
 REPO_ROOT = Path(__file__).resolve().parents[4]
 MANIFEST = "dml-test-paths.json"
+NATIVE_ARTIFACTS = (
+    "onnxruntime_test_all.exe",
+    "onnxruntime_provider_test.exe",
+    "onnxruntime.dll",
+    "DirectML.dll",
+    "testdata",
+)
+PYTHON_ARTIFACTS = (
+    "onnxruntime_test_python.py",
+    "onnxruntime_test_python_iobinding.py",
+    "onnxruntime_test_python_dmlgraph.py",
+    "onnxruntime/capi/onnxruntime_pybind11_state.pyd",
+    "onnxruntime/capi/DirectML.dll",
+)
 
 sys.path.insert(0, str(REPO_ROOT / "tools" / "python"))
 from update_ctest_path import replace_ctest_paths  # noqa: E402
 
 
-def require_runtime(build_dir: Path):
-    for name in (
-        "onnxruntime_test_all.exe",
-        "onnxruntime_provider_test.exe",
-        "onnxruntime.dll",
-        "DirectML.dll",
-        "onnxruntime_test_python.py",
-        "onnxruntime_test_python_iobinding.py",
-        "onnxruntime_test_python_dmlgraph.py",
-        "testdata",
-        "onnxruntime/capi/onnxruntime_pybind11_state.pyd",
-        "onnxruntime/capi/DirectML.dll",
-    ):
-        if not (build_dir / CONFIG / name).exists():
-            raise FileNotFoundError(f"Required DirectML test artifact is missing: {build_dir / CONFIG / name}")
+def require_runtime(build_dir: Path, config: str, python: bool):
+    for name in NATIVE_ARTIFACTS + (PYTHON_ARTIFACTS if python else ()):
+        if not (build_dir / config / name).exists():
+            raise FileNotFoundError(f"Required DirectML test artifact is missing: {build_dir / config / name}")
     if not (build_dir / "CTestTestfile.cmake").is_file():
         raise FileNotFoundError(f"Missing CTest registration: {build_dir}")
-    if len(list((build_dir / CONFIG / "dist").glob("*.whl"))) != 1:
+    if python and len(list((build_dir / config / "dist").glob("*.whl"))) != 1:
         raise ValueError("Expected exactly one DirectML wheel in the test artifact")
 
 
-def stage(build_dir: Path, output: Path):
-    require_runtime(build_dir)
+def stage(build_dir: Path, output: Path, config: str, python: bool):
+    require_runtime(build_dir, config, python)
     # Keep fixtures and Python packages intact; leave intermediates and debug symbols on the CPU runner.
     shutil.copytree(
-        build_dir / CONFIG,
-        output / CONFIG,
+        build_dir / config,
+        output / config,
         ignore=shutil.ignore_patterns("*.obj", "*.pch", "*.lib", "*.exp", "*.pdb", "*.tlog", "*.dir"),
     )
     for ctest_file in build_dir.rglob("CTestTestfile.cmake"):
@@ -79,8 +82,8 @@ def stage(build_dir: Path, output: Path):
     )
 
 
-def prepare(build_dir: Path):
-    require_runtime(build_dir)
+def prepare(build_dir: Path, config: str, python: bool):
+    require_runtime(build_dir, config, python)
     paths = json.loads((build_dir / MANIFEST).read_text(encoding="utf-8"))
     cmake_command = shutil.which("cmake")
     if cmake_command is None:
@@ -100,15 +103,22 @@ def prepare(build_dir: Path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("stage", "prepare"))
-    parser.add_argument("--build-dir", type=Path, required=True, help="The RelWithDebInfo CMake build directory.")
+    parser.add_argument("--build-dir", type=Path, required=True, help="The CMake build directory for --config.")
     parser.add_argument("--output", type=Path, help="Fresh artifact staging directory (stage only).")
+    parser.add_argument("--config", default=DEFAULT_CONFIG, help="The build configuration.")
+    parser.add_argument(
+        "--without-python",
+        dest="python",
+        action="store_false",
+        help="The build has no Python bindings or wheel.",
+    )
     args = parser.parse_args()
     if args.mode == "stage":
         if args.output is None:
             parser.error("--output is required for stage")
-        stage(args.build_dir.resolve(), args.output.resolve())
+        stage(args.build_dir.resolve(), args.output.resolve(), args.config, args.python)
     else:
-        prepare(args.build_dir.resolve())
+        prepare(args.build_dir.resolve(), args.config, args.python)
 
 
 if __name__ == "__main__":

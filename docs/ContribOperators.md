@@ -140,6 +140,7 @@ Do not modify directly.*
   * <a href="#com.microsoft.RouterGateUpProj">com.microsoft.RouterGateUpProj</a>
   * <a href="#com.microsoft.SampleOp">com.microsoft.SampleOp</a>
   * <a href="#com.microsoft.Sampling">com.microsoft.Sampling</a>
+  * <a href="#com.microsoft.SandwichNorm">com.microsoft.SandwichNorm</a>
   * <a href="#com.microsoft.ScaledSiLU">com.microsoft.ScaledSiLU</a>
   * <a href="#com.microsoft.ShiftMixTransition">com.microsoft.ShiftMixTransition</a>
   * <a href="#com.microsoft.SkipGroupNorm">com.microsoft.SkipGroupNorm</a>
@@ -2727,7 +2728,7 @@ This version of the operator has been available since version 1 of the 'com.micr
   runs its tokens from that state. When `state_update` is produced and capture is active and covers every token of
   request b (`min(capture_count[b], C) == sequence_length > 0`), `final_state` holds the state after the pending
   transitions but before the request's tokens; the caller commits a prefix of the tokens by passing
-  the captured `state_update` as the next call's `pending_state_update`, which must not share memory with `state_update`. Without the `state_update` output no request is
+  the captured `state_update` as the next call's `pending_state_update`, which must not share memory with `final_state` or `state_update`. Without the `state_update` output no request is
   deferred. For a CUDA graph replay with an active row count (`ep.cuda.decode_active_rows_ptr`), sequence_length is
   the number of active tokens. Other requests write the state
   after their last token as usual. This lets a speculative-decoding verifier keep any accepted prefix
@@ -2890,6 +2891,18 @@ This version of the operator has been available since version 1 of the 'com.micr
   num_heads_v * head_size_v)). An implementation may sum the recurrence in another order than GatedDeltaNet, so its
   float results, and through them the rounded outputs, can differ from the composition by rounding errors.
   
+  Deferred state updates. pending_conv_state_update, pending_recurrent_state_update and pending_count are given together
+  and hold the state updates an earlier call captured. Request b with pending_count[b] >= 0 first applies its first
+  min(pending_count[b], state_update_capacity) pending rows to its past states, then runs its tokens from there. When
+  capture_count[b] also covers all of its tokens and the node has both state update outputs, the present states of the
+  request are the ones before its tokens: the caller commits any prefix of them by passing this call's state updates as
+  the pending ones of the next call, without a separate replay of the states. Other requests, and all requests with a
+  negative pending_count, get the states after their last token, and a negative pending_count applies nothing. With an
+  active row count (ep.cuda.decode_active_rows_ptr) the tokens of a request are its active ones.
+  
+  past_conv_state and present_conv_state may be the same buffer, and so may past_recurrent_state and
+  present_recurrent_state. No other input may share memory with an output.
+  
   The CUDA implementation computes a sequence of at most 8 tokens with head sizes 128, a 4-tap convolution and 16-bit T
   in one kernel on sm_90 and newer, with the arithmetic of the staged decode kernel of GatedDeltaNet (which GatedDeltaNet
   runs for 16 query/key heads and 48 value heads at batch size 1); other shapes run the composition's kernels.
@@ -2915,7 +2928,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>When 1, transpose the (num_heads_qk, num_heads_v / num_heads_qk) grid of value heads in the output and gate positions, as described above. Default is 0.</dd>
 </dl>
 
-#### Inputs (11 - 12)
+#### Inputs (11 - 15)
 
 <dl>
 <dt><tt>projected</tt> : T</dt>
@@ -2942,6 +2955,12 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Gated RMS normalization weight, shape (head_size_v).</dd>
 <dt><tt>capture_count</tt> (optional) : TI</dt>
 <dd>Number of leading token transitions to capture for each request, shape (batch_size). Clamped on device to [0, min(state_update_capacity, sequence_length)]. Required exactly when state_update_capacity is positive.</dd>
+<dt><tt>pending_conv_state_update</tt> (optional) : T</dt>
+<dd>Deferred convolution rows of an earlier call, shaped as conv_state_update. Provided together with pending_recurrent_state_update and pending_count.</dd>
+<dt><tt>pending_recurrent_state_update</tt> (optional) : TS</dt>
+<dd>Deferred transitions of an earlier call, shaped as recurrent_state_update.</dd>
+<dt><tt>pending_count</tt> (optional) : TI</dt>
+<dd>Number of leading pending rows to apply to the past states of each request, shape (batch_size). At most state_update_capacity are applied. A negative count turns deferral off for the request.</dd>
 </dl>
 
 #### Outputs (3 - 5)
@@ -2969,7 +2988,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>TG</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
 <dd>Decay and beta are float or the element type of projected. Gate arithmetic is float.</dd>
 <dt><tt>TI</tt> : tensor(int32)</dt>
-<dd>Constrain capture_count to int32.</dd>
+<dd>Constrain capture_count and pending_count to int32.</dd>
 </dl>
 
 
@@ -3959,7 +3978,8 @@ This version of the operator has been available since version 1 of the 'com.micr
   inject = cast_T(hn @ inject_weight), post_gate = cast_T(cast_T(sigmoid(cast_T(inject / gate_div))) * gate_mul).
   sigmoid is evaluated in float32 with expf and rounded once to T; it does not reproduce a Sigmoid kernel that
   rounds to T after every elementary operation. The accumulation order of the matrix products is fixed, so the
-  results are deterministic, but they are not bitwise identical to cuBLAS.
+  results are deterministic, but they are not bitwise identical to cuBLAS. A kernel that fuses several steps may keep
+  their intermediate results in float32 and approximate the sigmoid to a relative error of 1e-5 (0 below 2^-126).
 
 #### Version
 
@@ -4924,6 +4944,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Output feature dimension of the weight matrix.</dd>
 <dt><tt>accuracy_level</tt> : int</dt>
 <dd>The minimum accuracy level of input A, can be: 0(unset), 1(fp32), 2(fp16), 3(bf16), or 4(int8) (default unset). It is used to control how input A is quantized or downcast internally while doing computation, for example: 0 means input A will not be quantized or downcast while doing computation. 4 means input A can be quantized with the same block_size to int8 internally from type T1.</dd>
+<dt><tt>activation</tt> : string</dt>
+<dd>Optional activation fused into the output. Empty (default): none, Y has N columns. "swiglu": the N weight rows alternate blocks of 4 gate rows and 4 up rows (gate rows 4j..4j+3 are rows 8j..8j+3 and the matching up rows are 8j+4..8j+7), and Y = SiLU(gate) * up with N / 2 columns, each product rounded to T1 before the activation like a MatMulNBits followed by a default SwiGLU. Requires N to be a multiple of 8 and no bias; currently implemented by the CUDA execution provider only (INT4 weights, not prepacked or in the SM80 layout).</dd>
 <dt><tt>bits</tt> : int</dt>
 <dd>Bit-width used to quantize the weights (supported values: 2, 4, 8)</dd>
 <dt><tt>block_size</tt> : int (required)</dt>
@@ -6942,8 +6964,9 @@ This version of the operator has been available since version 1 of the 'com.micr
   
   Conditional requirements:
     - 'rel_query' and 'rel_pos_table' must be provided together.
-    - 'output_gate', 'q_clip_scale', 'r_clip_scale', 'position_ids', 'qk_clip', 'rel_clip', 'v_rms_norm' and
-      'log_scale_alpha' currently require 'rel_query'. Without it, they must be omitted or keep their defaults.
+    - 'q_clip_scale', 'r_clip_scale', 'position_ids', 'qk_clip', 'rel_clip', 'v_rms_norm' and 'log_scale_alpha'
+      currently require 'rel_query'. Without it, they must be omitted or keep their defaults. 'output_gate' is
+      supported with and without 'rel_query'; without it the gate is applied as T(output * T(sigmoid(output_gate))).
     - 'log_scale_alpha' > 0 requires 'position_ids' and 'log_scale_floor' > 0.
   
   The CUDA implementation of relative-position attention is specialized. It requires bfloat16 activations on
@@ -6983,6 +7006,8 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dd>Position floor of the log temperature 1 + log_scale_alpha * log(max(1, (position_ids + 1) / log_scale_floor)). Must be finite and non-negative, and positive when 'log_scale_alpha' > 0. Default value is 0.</dd>
 <dt><tt>num_heads</tt> : int (required)</dt>
 <dd>Number of attention heads for q</dd>
+<dt><tt>output_gate_packed</tt> : int</dt>
+<dd>When 1, the packed QKV 'query' carries the output gate after V: its rows are (num_heads + 2 * kv_num_heads + num_heads) * head_size wide, and the trailing num_heads * head_size channels act as 'output_gate' (which must then be absent), so a single projection can produce Q, K, V and the gate. Requires packed QKV and kv_cache_layout 'SEPARATE'. Default value is 0.</dd>
 <dt><tt>qk_clip</tt> : float</dt>
 <dd>L2 norm clipping threshold applied independently per head to Q before attention and to K before the KV-cache write; see the relative-position attention section for the order of operations. Must be finite and non-negative. Default value is 0, which disables clipping. Currently requires 'rel_query'.</dd>
 <dt><tt>qk_norm_epsilon</tt> : float</dt>
@@ -7031,7 +7056,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>past_seqlens</tt> : S</dt>
 <dd>A tensor with shape (batch_size). It specifies the past lengths of cached sequences. CUDA sanitizes malformed values on device: an invalid value suppresses that sequence's cache writes and produces zero output. A backend requiring exact host lengths may instead return INVALID_ARGUMENT when attention_metadata is absent.</dd>
 <dt><tt>block_table</tt> : S</dt>
-<dd>2D tensor with shape (batch_size, max_blocks_per_sequence) that maps each sequence in the batch to itscorresponding blocks in the KV cache. -1 denotes an unmapped page. CUDA converts values below -1 or greater than or equal to num_blocks to the unmapped sentinel before resolving cache addresses; mapped pages remain attendable.</dd>
+<dd>2D tensor with shape (batch_size, max_blocks_per_sequence) that maps each sequence in the batch to itscorresponding blocks in the KV cache. -1 denotes an unmapped page. CUDA converts values below -1 or greater than or equal to num_blocks to the unmapped sentinel before resolving cache addresses; mapped pages remain attendable. A page must be mapped if a query token can attend to it: backends that gather the cache into a dense buffer read an unmapped page as zeros instead of masking it.</dd>
 <dt><tt>cos_cache</tt> (optional) : T</dt>
 <dd>2D tensor with shape (max total seqlen, head_size / 2).</dd>
 <dt><tt>sin_cache</tt> (optional) : T</dt>
@@ -7055,7 +7080,7 @@ This version of the operator has been available since version 1 of the 'com.micr
 <dt><tt>rel_pos_table</tt> (optional) : T_PARAM</dt>
 <dd>Learned relative-position projection table with shape (d_rel, rel_extent). Column d is the projection for query-key distance d, and other distances contribute zero. Required when 'rel_query' is provided.</dd>
 <dt><tt>output_gate</tt> (optional) : T</dt>
-<dd>Output gate with shape (num_tokens, num_heads * head_size). The attention output is multiplied element-wise by sigmoid(output_gate). Currently requires 'rel_query'.</dd>
+<dd>Output gate with shape (num_tokens, num_heads * head_size). The attention output is multiplied element-wise by sigmoid(output_gate).</dd>
 <dt><tt>q_clip_scale</tt> (optional) : T_PARAM</dt>
 <dd>Learned per-channel query scale with shape (num_heads, head_size), applied before 'qk_clip' clipping. Currently requires 'rel_query'.</dd>
 <dt><tt>r_clip_scale</tt> (optional) : T_PARAM</dt>
@@ -9122,6 +9147,63 @@ This version of the operator has been available since version 1 of the 'com.micr
 </dl>
 
 
+### <a name="com.microsoft.SandwichNorm"></a><a name="com.microsoft.sandwichnorm">**com.microsoft.SandwichNorm**</a>
+
+  Sandwich RMS normalization: the post-sublayer norm of a block output, the residual add and the pre-sublayer norm
+  of the next block, as in models that normalize both sides of each sublayer (Gemma 2/3 and Muse Glimmer). Along
+  the last axis of size H:
+  
+    r = residual                                                             (update absent)
+    r = T(residual + T(update / sqrt(mean(update^2) + post_epsilon) * post_scale))   (update present)
+    Y = T(r / sqrt(mean(r^2) + epsilon) * scale)
+  
+  All arithmetic is in float and T(.) marks a rounding to the activation type, which matches a reference that
+  normalizes in float and stores activations in T. The scales are float, so offset-parameterized norm weights
+  (1 + w) keep full precision. residual_out returns r.
+
+#### Version
+
+This version of the operator has been available since version 1 of the 'com.microsoft' operator set.
+
+#### Attributes
+
+<dl>
+<dt><tt>epsilon</tt> : float</dt>
+<dd>Epsilon of the norm that produces Y.</dd>
+<dt><tt>post_epsilon</tt> : float</dt>
+<dd>Epsilon of the norm applied to update.</dd>
+</dl>
+
+#### Inputs (3 - 4)
+
+<dl>
+<dt><tt>residual</tt> : T</dt>
+<dd>Residual stream with shape (..., H).</dd>
+<dt><tt>update</tt> (optional) : T</dt>
+<dd>Optional sublayer output with the residual's shape, normalized and added to it.</dd>
+<dt><tt>scale</tt> : tensor(float)</dt>
+<dd>Scale of the norm that produces Y, with shape (H).</dd>
+<dt><tt>post_scale</tt> (optional) : tensor(float)</dt>
+<dd>Scale of the norm applied to update, with shape (H). Required with update.</dd>
+</dl>
+
+#### Outputs (1 - 2)
+
+<dl>
+<dt><tt>Y</tt> : T</dt>
+<dd>Normalized updated residual with the residual's shape.</dd>
+<dt><tt>residual_out</tt> (optional) : T</dt>
+<dd>Updated residual r with the residual's shape.</dd>
+</dl>
+
+#### Type Constraints
+
+<dl>
+<dt><tt>T</tt> : tensor(float), tensor(float16), tensor(bfloat16)</dt>
+<dd>Constrain the activations to floating-point tensors.</dd>
+</dl>
+
+
 ### <a name="com.microsoft.ScaledSiLU"></a><a name="com.microsoft.scaledsilu">**com.microsoft.ScaledSiLU**</a>
 
   Computes SiLU after scaling, with explicit T rounding:
@@ -10333,7 +10415,7 @@ This version of the operator has been available since version 1 of the 'com.micr
   initial_state window. When state_update is produced and clamp(capture_count[b], 0,
   state_update_capacity) equals the request's sequence length, final_state for that request holds
   this post-pending window, before the request's own tokens; the caller is expected to supply the
-  captured values as the next call's pending updates. pending_state_update must not share memory with state_update. Empty requests still shift in their pending values. Otherwise final_state is the state after the
+  captured values as the next call's pending updates. pending_state_update must not share memory with final_state or state_update. Empty requests still shift in their pending values. Otherwise final_state is the state after the
   request's final token. Pending updates require the basic (non-dynamic, unpacked) mode; the WebGPU
   implementation rejects them.
 

@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <bit>
 #include <sstream>
-#include <fstream>
 #include <memory>
 #include <locale>
 
@@ -22,16 +21,6 @@ namespace onnxruntime {
 namespace webgpu {
 
 namespace detail {
-
-std::function<void(std::string_view)> CreateShaderDumpFunction(std::string dump_file_path) {
-  static std::mutex dump_mutex{};  // one single mutex is shared across all of the shader dump functions
-  auto dump_file = std::make_shared<std::ofstream>(dump_file_path.c_str(), std::ios::app);
-  return [dump_file = std::move(dump_file)](std::string_view shader_content) {
-    std::lock_guard lock{dump_mutex};
-    *dump_file << shader_content << "\n";
-    dump_file->flush();
-  };
-}
 
 Status NormalizeDispatchGroupSize(uint32_t& x, uint32_t& y, uint32_t& z, uint32_t limit_per_dimension) {
   ORT_RETURN_IF(x == 0 || y == 0 || z == 0, "Invalid dispatch group size (", x, ", ", y, ", ", z, ")");
@@ -102,22 +91,19 @@ ProgramManager::ProgramManager(WebGpuContext& webgpu_context)
   if (onnxruntime::detail::GetEnvironmentVar("ORT_WEBGPU_EP_VALIDATE_SHADER_CACHE") == "1") {
     shader_cache_validator_ = std::make_unique<detail::ShaderCacheValidator>();
   }
-  if (std::string dump_file_path = onnxruntime::detail::GetEnvironmentVar("ORT_WEBGPU_EP_SHADER_DUMP_FILE");
-      !dump_file_path.empty()) {
-    shader_dump_fn_ = detail::CreateShaderDumpFunction(std::move(dump_file_path));
-  }
 }
 
 Status ProgramManager::NormalizeDispatchGroupSize(uint32_t& x, uint32_t& y, uint32_t& z) const {
   return detail::NormalizeDispatchGroupSize(x, y, z, webgpu_context_.DeviceLimits().maxComputeWorkgroupsPerDimension);
 }
 
-Status ProgramManager::CalculateSegmentsForInputsAndOutputs(const ProgramBase& program, std::vector<uint32_t>& inputs_segments, std::vector<uint32_t>& outputs_segments) const {
+uint64_t ProgramManager::CalculateSegmentsForInputsAndOutputs(const ProgramBase& program, std::vector<uint32_t>& inputs_segments, std::vector<uint32_t>& outputs_segments) const {
   inputs_segments.resize(program.Inputs().size(), 0);
   outputs_segments.resize(program.Outputs().size(), 0);
 
   const uint64_t maxStorageBufferBindingSize = webgpu_context_.DeviceLimits().maxStorageBufferBindingSize;
 
+  uint64_t bindings = 0;
   // Inputs
   for (size_t i = 0; i < program.Inputs().size(); ++i) {
     if (program.InputBufferOwner(i) != i) {
@@ -126,6 +112,7 @@ Status ProgramManager::CalculateSegmentsForInputsAndOutputs(const ProgramBase& p
     const auto& input = program.Inputs()[i];
     inputs_segments[i] =
         input.tensor ? GetStorageBufferSegmentCount(input.tensor->SizeInBytes(), maxStorageBufferBindingSize) : 1;
+    bindings += inputs_segments[i];
   }
   // Outputs
   for (size_t i = 0; i < program.Outputs().size(); ++i) {
@@ -135,8 +122,9 @@ Status ProgramManager::CalculateSegmentsForInputsAndOutputs(const ProgramBase& p
     const auto& output = program.Outputs()[i];
     outputs_segments[i] =
         output.tensor ? GetStorageBufferSegmentCount(output.tensor->SizeInBytes(), maxStorageBufferBindingSize) : 1;
+    bindings += outputs_segments[i];
   }
-  return Status::OK();
+  return bindings;
 }
 
 namespace {
@@ -362,26 +350,18 @@ Status ProgramManager::Build(const ProgramBase& program,
   auto pipeline_layout = CreatePipelineLayout(program, inputs_segments, outputs_segments,
                                               shape_uniform_ranks, bind_group_layout);
 
-  // Dump shader code, if requested. It is dumped to `shader_dump_fn_` if set or VERBOSE logging otherwise.
-  {
-    const auto shader_content = [this, &program, &program_key, &code]() {
-      // Generated WGSL source depends on these device settings as well as the program key.
-      const auto configuration = MakeStringWithClassicLocale(
-          "subgroups=", webgpu_context_.DeviceHasFeature(wgpu::FeatureName::Subgroups),
-          ";subgroup_matrix=", webgpu_context_.DeviceHasFeature(wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix),
-          ";max_storage_buffer_binding_size=", webgpu_context_.DeviceLimits().maxStorageBufferBindingSize);
-      const auto header = MakeString("=== WebGPU Shader code [", program.Name(),
-                                     ", Configuration=\"", configuration,
-                                     "\", Key=\"", program_key, "\"]");
-      return MakeString("\n", header, " Start ===\n\n", code, "\n", header, " End ===\n");
-    };
-
-    if (shader_dump_fn_) {
-      shader_dump_fn_(shader_content());
-    } else {
-      LOGS_DEFAULT(VERBOSE) << shader_content();
-    }
-  }
+  const auto shader_content = [this, &program, &program_key, &code]() {
+    // Generated WGSL source depends on these device settings as well as the program key.
+    const auto configuration = MakeStringWithClassicLocale(
+        "subgroups=", webgpu_context_.DeviceHasFeature(wgpu::FeatureName::Subgroups),
+        ";subgroup_matrix=", webgpu_context_.DeviceHasFeature(wgpu::FeatureName::ChromiumExperimentalSubgroupMatrix),
+        ";max_storage_buffer_binding_size=", webgpu_context_.DeviceLimits().maxStorageBufferBindingSize);
+    const auto header = MakeString("=== WebGPU Shader code [", program.Name(),
+                                   ", Configuration=\"", configuration,
+                                   "\", Key=\"", program_key, "\"]");
+    return MakeString("\n", header, " Start ===\n\n", code, "\n", header, " End ===\n");
+  };
+  LOGS_DEFAULT(VERBOSE) << shader_content();
 
   wgpu::ShaderSourceWGSL wgsl_source{};
   wgsl_source.code = code.c_str();

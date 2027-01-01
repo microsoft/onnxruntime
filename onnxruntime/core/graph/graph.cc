@@ -3984,8 +3984,10 @@ Status Graph::ConvertInitializersIntoOrtValues() {
 
       // String tensors cannot use the raw buffer in-memory optimization because their raw data
       // contains std::string objects (with internal pointers), not serializable content.
-      // They are kept as regular TensorProtos and deserialized normally during inference.
+      // They are kept as regular TensorProtos and deserialized normally during inference,
+      // but still need the declared element count checked against the supplied strings.
       if (utils::HasString(tensor_proto)) {
+        ORT_RETURN_IF_ERROR(utils::ValidateStringTensorProtoElementCount(tensor_proto));
         continue;
       }
 

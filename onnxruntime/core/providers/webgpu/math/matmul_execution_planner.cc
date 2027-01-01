@@ -56,6 +56,8 @@ bool IsMatMulAlgorithmConfigurationCompatible(const MatMulExecutionPlan& plan) {
       return std::holds_alternative<MatMulSubgroupMatrixConfiguration>(plan.configuration);
     case MatMulAlgorithm::Gemv:
       return std::holds_alternative<MatMulGemvConfiguration>(plan.configuration);
+    case MatMulAlgorithm::SmallKN:
+      return std::holds_alternative<MatMulSmallKNConfiguration>(plan.configuration);
     case MatMulAlgorithm::Naive:
       return std::holds_alternative<MatMulNaiveConfiguration>(plan.configuration);
     case MatMulAlgorithm::Subgroup:
@@ -172,6 +174,12 @@ MatMulAlgorithm MatMulExecutionPlanner::SelectCommonAlgorithm(
   if (params.can_use_subgroup_matrix) {
     return MatMulAlgorithm::SubgroupMatrix;
   }
+  // This range for FP16 direct weight loads was measured on Intel, NVIDIA, Adreno, and Apple GPUs.
+  if (params.can_run_small_kn && params.a_data_type == ONNX_NAMESPACE::TensorProto_DataType_FLOAT16 &&
+      params.packed_m >= 64 && params.packed_m <= 576 &&
+      params.k >= 16 && params.k <= 24 && params.n >= 20 && params.n <= 24) {
+    return MatMulAlgorithm::SmallKN;
+  }
   if (ShouldUseGemv(params)) {
     return MatMulAlgorithm::Gemv;
   }
@@ -192,6 +200,8 @@ MatMulAlgorithmConfiguration MatMulExecutionPlanner::SelectCommonConfiguration(
       return MatMulSubgroupMatrixConfiguration{};
     case MatMulAlgorithm::Gemv:
       return MatMulGemvConfiguration{};
+    case MatMulAlgorithm::SmallKN:
+      return MatMulSmallKNConfiguration{};
     case MatMulAlgorithm::Naive:
       return MatMulNaiveConfiguration{};
     case MatMulAlgorithm::Subgroup:
@@ -229,6 +239,10 @@ Status MatMulExecutionPlanner::ValidateExecutionPlan(
                             IsUint32Dimension(params.n) &&
                             IsUint32Dimension(params.k),
                         "MatMul algorithm gemv does not support these inputs or this device.");
+      break;
+    case MatMulAlgorithm::SmallKN:
+      ORT_RETURN_IF_NOT(params.can_run_small_kn,
+                        "MatMul algorithm small_kn does not support these inputs or this device.");
       break;
     case MatMulAlgorithm::Naive:
       ORT_RETURN_IF_NOT(IsMatMulNaiveOutputSizeValid(params),
@@ -349,9 +363,12 @@ bool MatMulExecutionPlanner::ShouldUseSplitK(
 
 bool MatMulExecutionPlanner::ShouldUseGemv(
     const MatMulAlgorithmSelectionParams& params) const {
-  return params.can_run_gemv &&
-         params.n >= 16 && params.n <= 64 &&
-         params.k >= 2048 && params.k <= 8192;
+  const bool single_row_projection =
+      params.packed_m == 1 && params.n >= 8 && params.n <= 128 && params.k <= 2048;
+  // Narrow projections have too few output tiles to amortize a packed MatMul.
+  const int64_t min_k = params.n <= 32 ? 1024 : 2048;
+  const bool long_reduction = params.n >= 16 && params.n <= 64 && params.k >= min_k && params.k <= 8192;
+  return params.can_run_gemv && (single_row_projection || long_reduction);
 }
 
 }  // namespace webgpu
