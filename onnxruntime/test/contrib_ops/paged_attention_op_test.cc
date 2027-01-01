@@ -107,6 +107,7 @@ struct IoBindingCase {
   // Scores that rise with the position of the key: later tiles and splits keep raising the softmax maximum.
   bool rising_scores = false;
   bool poison_first_value_cache_page = false;
+  bool identity_rotary = false;
   // The replays may leave rows behind the last sequence. Their output is not checked.
   bool trailing_rows = false;
   std::vector<int32_t> past_seqlens;
@@ -495,6 +496,15 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
       "block_table",
       add_tensor_type(ONNX_NAMESPACE::TensorProto_DataType_INT32, {batch_size, max_num_blocks_per_seq}));
   auto& empty_optional_arg = graph.GetOrCreateNodeArg("", nullptr);
+  NodeArg* cos_cache_arg = &empty_optional_arg;
+  NodeArg* sin_cache_arg = &empty_optional_arg;
+  const TensorShape rotary_shape({max_num_blocks_per_seq * block_size, head_size / 2});
+  if (c.identity_rotary) {
+    const auto rotary_type = add_tensor_type(
+        query_elem_type, {max_num_blocks_per_seq * block_size, head_size / 2});
+    cos_cache_arg = &graph.GetOrCreateNodeArg("cos_cache", rotary_type);
+    sin_cache_arg = &graph.GetOrCreateNodeArg("sin_cache", rotary_type);
+  }
   NodeArg* attention_metadata_arg = &empty_optional_arg;
   if (!c.attention_metadata.empty()) {
     attention_metadata_arg = &graph.GetOrCreateNodeArg(
@@ -521,8 +531,8 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
   }
   std::vector<NodeArg*> input_defs = {&query_arg, &key_arg, &value_arg, &key_cache_arg, &value_cache_arg,
                                       &cumulative_sequence_length_arg, &past_seqlens_arg, &block_table_arg,
-                                      /*cos_cache=*/&empty_optional_arg,
-                                      /*sin_cache=*/&empty_optional_arg,
+                                      cos_cache_arg,
+                                      sin_cache_arg,
                                       /*slot_mapping=*/&empty_optional_arg,
                                       /*head_sink=*/&empty_optional_arg,
                                       /*q_norm_weight=*/&empty_optional_arg,
@@ -556,7 +566,7 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
       {"num_heads", utils::MakeAttribute("num_heads", int64_t{num_heads})},
       {"kv_num_heads", utils::MakeAttribute("kv_num_heads", int64_t{kv_num_heads})},
       {"scale", utils::MakeAttribute("scale", c.scale)},
-      {"do_rotary", utils::MakeAttribute("do_rotary", int64_t{0})},
+      {"do_rotary", utils::MakeAttribute("do_rotary", static_cast<int64_t>(c.identity_rotary))},
       {"is_causal", utils::MakeAttribute("is_causal", static_cast<int64_t>(c.is_causal))},
   };
   if (c.local_window_size > 0) {
@@ -906,6 +916,14 @@ void RunIoBindingCase(std::unique_ptr<IExecutionProvider> execution_provider,
   ASSERT_STATUS_OK(io_binding->BindInput("cumulative_sequence_length", cumulative_sequence_length_value));
   ASSERT_STATUS_OK(io_binding->BindInput("past_seqlens", past_seqlens_value));
   ASSERT_STATUS_OK(io_binding->BindInput("block_table", block_table_value));
+  if (c.identity_rotary) {
+    ASSERT_TRUE(c.bf16_query);
+    const auto size = static_cast<size_t>(rotary_shape.Size());
+    ASSERT_STATUS_OK(io_binding->BindInput(
+        "cos_cache", make_gpu(std::vector<BFloat16>(size, BFloat16(1.0f)), rotary_shape)));
+    ASSERT_STATUS_OK(io_binding->BindInput(
+        "sin_cache", make_gpu(std::vector<BFloat16>(size, BFloat16(0.0f)), rotary_shape)));
+  }
   if (quantized_cache) {
     ASSERT_STATUS_OK(io_binding->BindInput("k_scale", k_scale_value));
     ASSERT_STATUS_OK(io_binding->BindInput("v_scale", v_scale_value));
@@ -2451,7 +2469,7 @@ INSTANTIATE_TEST_SUITE_P(
 
 // A short step of one sequence over a BF16 cache whose window or capacity is at most 8K keys
 // (paged_block_attention.cu).
-static void RunBlockAttentionCase(IoBindingCase c) {
+static void RunBlockAttentionCase(IoBindingCase c, const char* expected_splits = nullptr) {
 #if defined(USE_FLASH_ATTENTION)
   ScopedEnvironmentVariables scoped_env_vars{
       EnvVarMap{
@@ -2476,14 +2494,20 @@ static void RunBlockAttentionCase(IoBindingCase c) {
   c.bf16_query = true;
   c.enable_cuda_graph = true;
   const int capacity = c.num_blocks * c.block_size;
-  c.attention_metadata = {c.token_count, capacity, capacity};
+  if (c.attention_metadata.empty()) {
+    c.attention_metadata = {c.token_count, capacity, capacity};
+  }
 
   testing::internal::CaptureStdout();
   RunIoBindingCase(CudaExecutionProviderWithOptions(&provider_options), kCudaExecutionProvider, true, false, c);
   const std::string debug_output = testing::internal::GetCapturedStdout();
   EXPECT_NE(debug_output.find("SdpaKernel=BLOCK_ATTENTION"), std::string::npos) << debug_output;
+  if (expected_splits != nullptr) {
+    EXPECT_NE(debug_output.find(expected_splits), std::string::npos) << debug_output;
+  }
 #else
   ORT_UNUSED_PARAMETER(c);
+  ORT_UNUSED_PARAMETER(expected_splits);
   GTEST_SKIP() << "Flash Attention is not enabled in this build.";
 #endif
 }
@@ -2499,6 +2523,7 @@ TEST_P(PagedAttentionBlockTest, CudaGraphReplays) {
   c.irregular_layout = true;
   c.discriminating_attention = true;
   c.trailing_rows = true;
+  c.skip_input_sanitizer = "1";
   c.block_table = {7, 2, 11, 4, 9, 0, 5, 10, 1, 8, 3, 6};
   c.replay_past_seqlens = {{1000}, {0}, {3}, {1016}, {1023}, {125}, {1400}};
   c.replay_cumulative_seqlens_q = {{0, 16}, {0, 9}, {0, 16}, {0, 11}, {0, 16}, {0, 1}, {0, 12}};
@@ -2517,6 +2542,33 @@ TEST(PagedAttention, BlockAttentionMergesManyTiles) {
   c.cumulative_seqlens_q = {0, 16};
   for (int i = 0; i < c.num_blocks; ++i) c.block_table.push_back(i * 7 % c.num_blocks);
   c.replay_past_seqlens = {{3819}, {3819}};
+  RunBlockAttentionCase(std::move(c));
+}
+
+TEST(PagedAttention, BlockAttentionGraphReplayWithRotaryAndNoSlotMapping) {
+  IoBindingCase c;
+  c.num_heads = 8;
+  c.num_blocks = 8;
+  c.identity_rotary = true;
+  c.discriminating_attention = true;
+  c.trailing_rows = true;
+  c.skip_input_sanitizer = "1";
+  c.attention_metadata = {16, 640, 0};
+  c.replay_past_seqlens = {{126}, {250}, {512}};
+  c.replay_cumulative_seqlens_q = {{0, 16}, {0, 7}, {0, 15}};
+  RunBlockAttentionCase(std::move(c), "NumSplits=5");
+}
+
+TEST(PagedAttention, BlockAttentionMasksNonfiniteValuesWithinTile) {
+  IoBindingCase c;
+  c.num_heads = 8;
+  c.num_blocks = 4;
+  c.local_window_size = 1;
+  c.poison_first_value_cache_page = true;
+  c.discriminating_attention = true;
+  c.block_table = {0, 1, 2, 3};
+  c.cumulative_seqlens_q = {0, 16};
+  c.replay_past_seqlens = {{111}, {121}};
   RunBlockAttentionCase(std::move(c));
 }
 

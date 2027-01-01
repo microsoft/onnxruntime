@@ -1812,6 +1812,9 @@ slot in ahead of it under the same priority.
 
 Backend selection must depend only on values that are constant for a captured CUDA graph (§4.7):
 shapes, attributes, and type constraints. It must never depend on a device-resident sequence length.
+Block attention uses the replay-wide `max_kv_len_bound` from `attention_metadata` to size its split workspace,
+falling back to block-table capacity when no bound is supplied. Explicit `sdpa_kernel` selection takes precedence
+over the automatic substitution of block attention for FlashAttention.
 
 Feature × backend matrix (target state):
 

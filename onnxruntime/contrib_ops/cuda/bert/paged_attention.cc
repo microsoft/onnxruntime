@@ -1661,14 +1661,15 @@ Status PagedAttention<T, TK, TV>::ComputeStandard(OpKernelContext* context) cons
     }
     // Block-drafting and other short steps of one sequence share the keys and values between the heads of a group.
     int block_attention_splits = 0;
-    if (enable_block_attention_ && use_flash_attention && parameters.batch_size == 1 && max_query_len > 1 &&
+    if (enable_block_attention_ && !kernel_options_->HasExplicitKernelSelection() && use_flash_attention &&
+        parameters.batch_size == 1 && max_query_len > 1 &&
         parameters.token_count <= kFlashSplitKvMaxQueryLength && parameters.is_causal && parameters.softcap == 0.0f &&
         !parameters.use_smooth_softmax && tree_parent_ids == nullptr && aligned16(key_cache) &&
         aligned16(value_cache) && aligned16(output) &&
         (parameters.is_packed_qkv || needs_qk_prologue || aligned16(query))) {
       block_attention_splits = PagedBlockAttentionSplits(
           parameters.num_heads, parameters.kv_num_heads, parameters.head_size, parameters.block_size,
-          max_kv_len_capacity, parameters.local_window_size);
+          max_kv_len_bound, parameters.local_window_size);
       use_flash_attention = block_attention_splits == 0;
     }
     // XQA decode and the split-KV GQA kernel (decode and causal speculative verification) read each sequence's length

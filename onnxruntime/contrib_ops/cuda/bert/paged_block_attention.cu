@@ -83,7 +83,10 @@ struct Step {
       : past(max(0, __ldcg(p.past_seqlens))),
         count(max(0, min(p.tokens, __ldcg(p.cumulative_seqlens_q + 1)))),
         window(p.local_window) {}
-  __device__ __forceinline__ int First(int i) const { return window > 0 ? max(0, past + i + 1 - window) : 0; }
+  __device__ __forceinline__ int First(int i) const {
+    if (window <= 0 || i >= count) return 0;
+    return max(0, past + (i + 1 - window));
+  }
 };
 
 // Grid (splits, kv heads, row blocks). Warp w takes 16 query rows (w / 4) and 32 keys (w % 4) for the scores, and the
@@ -109,17 +112,19 @@ __global__ void __launch_bounds__(kThreads, 1) PagedBlockAttentionKernel(const P
   const Step step(p);
   const int last_token = min(step.count, first_token + block_tokens) - 1;
   const int tile = step.First(first_token) / kTileKeys + static_cast<int>(blockIdx.x);
-  if (last_token < first_token || tile * kTileKeys > step.past + last_token) {
+  const int64_t tile_start_wide = static_cast<int64_t>(tile) * kTileKeys;
+  if (last_token < first_token || tile_start_wide > static_cast<int64_t>(step.past) + last_token) {
     // The merge skips the splits past the last key.
     if (p.metadata_ready) onnxruntime::cuda::PdlWait();
     return;
   }
 
-  const int page = tile * kTileKeys / p.block_size;
+  const int tile_start = static_cast<int>(tile_start_wide);
+  const int page = tile_start / p.block_size;
   const int block = page < p.max_blocks_per_seq ? __ldcg(p.block_table + page) : -1;
   const bool mapped = block >= 0 && block < p.num_blocks;
   const int64_t slot =
-      mapped ? static_cast<int64_t>(block) * p.block_size + (tile * kTileKeys - page * p.block_size) : 0;
+      mapped ? static_cast<int64_t>(block) * p.block_size + (tile_start - page * p.block_size) : 0;
   const int64_t cache_base = (slot * p.kv_heads + hk) * kHead;
   const int64_t cache_stride = static_cast<int64_t>(p.kv_heads) * kHead;
   const uint32_t q_shared = static_cast<uint32_t>(__cvta_generic_to_shared(shared));
@@ -127,7 +132,7 @@ __global__ void __launch_bounds__(kThreads, 1) PagedBlockAttentionKernel(const P
   const uint32_t v_shared = k_shared + kTileKeys * kRowStride * 2;
 
   // Requests the keys [first, last) of the tile. Those past the end of the sequence become zero without a load.
-  const int tile_end = step.past + last_token + 1 - tile * kTileKeys;
+  const int tile_end = static_cast<int>(static_cast<int64_t>(step.past) + last_token + 1 - tile_start);
   const auto request_keys = [&](int first, int last) {
 #pragma unroll
     for (int i = 0; i < kTileKeys * 16 / kThreads; ++i) {
@@ -142,7 +147,7 @@ __global__ void __launch_bounds__(kThreads, 1) PagedBlockAttentionKernel(const P
     }
   };
   // The rows of earlier steps are complete when this kernel starts, those of this step after the wait.
-  const int complete = p.metadata_ready ? min(kTileKeys, max(0, step.past - tile * kTileKeys)) : 0;
+  const int complete = p.metadata_ready ? min(kTileKeys, max(0, step.past - tile_start)) : 0;
   if (complete > 0) request_keys(0, complete);
   if (p.metadata_ready) onnxruntime::cuda::PdlWait();
   const int64_t q_base = (static_cast<int64_t>(first_token) * p.num_heads + hk * group) * kHead;
@@ -192,7 +197,7 @@ __global__ void __launch_bounds__(kThreads, 1) PagedBlockAttentionKernel(const P
   for (int nt = 0; nt < 4; ++nt) {
 #pragma unroll
     for (int c = 0; c < 2; ++c) {
-      const int key = tile * kTileKeys + part * 32 + 8 * nt + 2 * t + c;
+      const int key = tile_start + part * 32 + 8 * nt + 2 * t + c;
       score[nt][c] = mapped && key >= first0 && key < end0 ? score[nt][c] * score_scale : -INFINITY;
       score[nt][2 + c] = mapped && key >= first1 && key < end1 ? score[nt][2 + c] * score_scale : -INFINITY;
       max0 = fmaxf(max0, score[nt][c]);
@@ -243,6 +248,7 @@ __global__ void __launch_bounds__(kThreads, 1) PagedBlockAttentionKernel(const P
   __syncthreads();
 
   float out[4][4]{};
+  bool nonfinite = false;
 #pragma unroll
   for (int key = 0; key < kTileKeys; key += 16) {
     uint32_t weights[4];
@@ -252,9 +258,38 @@ __global__ void __launch_bounds__(kThreads, 1) PagedBlockAttentionKernel(const P
       uint32_t values[4];
       LoadMatrixTransposed(values,
                            v_shared + ((key + (lane & 15)) * kRowStride + part * 32 + i * 16 + (lane >> 4) * 8) * 2);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        constexpr uint32_t exponent = 0x7f80;
+        nonfinite |= (values[j] & exponent) == exponent ||
+                     (values[j] & (exponent << 16)) == (exponent << 16);
+      }
       MmaBf16(out[2 * i], weights[0], weights[1], weights[2], weights[3], values[0], values[1]);
       MmaBf16(out[2 * i + 1], weights[0], weights[1], weights[2], weights[3], values[2], values[3]);
     }
+  }
+  if (__any_sync(0xffffffffu, nonfinite)) {
+    // Zero probabilities cannot mask NaN or infinity inside an MMA. Read only keys visible to each query row.
+    const auto* values_bf16 = reinterpret_cast<const __nv_bfloat16*>(shared + (v_shared - q_shared));
+    const auto* weights = reinterpret_cast<const __nv_bfloat16*>(probabilities);
+    const auto accumulate_row = [&](int row, int first, int end, int acc) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        out[i][acc] = 0.0f;
+        out[i][acc + 1] = 0.0f;
+      }
+      for (int key = max(0, first - tile_start); key < min(kTileKeys, end - tile_start); ++key) {
+        const float weight = __bfloat162float(weights[row * kRowStride + key]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const int dim = part * 32 + i * 8 + 2 * t;
+          out[i][acc] = fmaf(weight, __bfloat162float(values_bf16[key * kRowStride + dim]), out[i][acc]);
+          out[i][acc + 1] = fmaf(weight, __bfloat162float(values_bf16[key * kRowStride + dim + 1]), out[i][acc + 1]);
+        }
+      }
+    };
+    accumulate_row(row0, first0, end0, 0);
+    accumulate_row(row0 + 8, first1, end1, 2);
   }
 
   const int64_t partial =
