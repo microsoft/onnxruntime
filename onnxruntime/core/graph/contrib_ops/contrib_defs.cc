@@ -994,6 +994,73 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         }));
 
 ONNX_MS_OPERATOR_SET_SCHEMA(
+    DraftCandidateScores, 1,
+    OpSchema()
+        .SetDoc(R"DOC(
+The draft candidates of a DFlash2 drafter and the scores of all pairs of consecutive ones. Every batch has D drafts, one
+row of logits and of hidden each. K is top_k, R the rank of the codebooks. CUDA requires SM80+, R a multiple of 16 up to
+1024, K equal to 16 or 32, V in [K, 1,048,576], and batch * D at most 65,535. A codebook ID in [-N, N) selects a row
+(negative IDs count from the end); any other ID contributes a zero codebook vector. Candidate IDs outside the int32
+range are represented by -1.
+
+  values, rows            = TopK(logits, K), largest first, the lower index first among equal values
+  candidate_ids[b, d, k]  = token_ids[rows[b, d, k]]                                          (rows without token_ids)
+  previous[b, d, i]       = candidate_ids[b, d - 1, i], or for d = 0 the first token of batch b in input_ids
+  pair[b, d, i, j]        = round_T(sum over r of
+                              round_T(predecessors[previous[b, d, i], r] * hidden[b, d, r]) * successors[candidate_ids[b, d, j], r])
+  scores[b, d, i, j]      = pair[b, d, i, j] * pair_scale[d] + values[b, d, j] * unary_scale[d]
+)DOC")
+        .Attr("top_k", "Candidates per draft, K. Must be 16 or 32.", AttributeProto::INT)
+        .Input(0, "logits", "Shape (batch * D, V).", "T")
+        .Input(1, "hidden",
+               "Projected hidden states of the drafts, shape (batch * D, R); R is a multiple of 16 up to 1024.", "T")
+        .Input(2, "input_ids", "The tokens of the draft blocks, (batch * block_length) values.", "tensor(int64)")
+        .Input(3, "predecessors", "Codebook of the first token of a pair, shape (N, R).", "T")
+        .Input(4, "successors", "Codebook of the second token of a pair, shape (N, R).", "T")
+        .Input(5, "unary_scale", "D values.", "tensor(float)")
+        .Input(6, "pair_scale", "D values.", "tensor(float)")
+        .Input(7, "token_ids",
+               "The token of every column of logits, V values. Out-of-range codebook IDs use zero rows.",
+               "tensor(int64)", OpSchema::Optional)
+        .Output(0, "candidate_ids", "Shape (batch, D, K).", "tensor(int32)")
+        .Output(1, "scores", "Shape (batch, D, K, K).", "tensor(float)")
+        .TypeConstraint("T", {"tensor(bfloat16)", "tensor(float16)"}, "Constrain the data type to 16-bit floats.")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          updateOutputElemType(ctx, 0, ONNX_NAMESPACE::TensorProto::INT32);
+          updateOutputElemType(ctx, 1, ONNX_NAMESPACE::TensorProto::FLOAT);
+          const int64_t top_k = getAttribute(ctx, "top_k", 0);
+          if (top_k != 16 && top_k != 32) fail_shape_inference("top_k must be 16 or 32.");
+          int64_t drafts = 0, batch = 0;
+          if (hasInputShape(ctx, 5)) {
+            drafts = 1;
+            for (const auto& dim : getInputShape(ctx, 5).dim()) drafts *= dim.has_dim_value() ? dim.dim_value() : 0;
+          }
+          if (hasInputShape(ctx, 0)) {
+            const auto& logits = getInputShape(ctx, 0);
+            if (logits.dim_size() != 2) fail_shape_inference("logits must have rank 2.");
+            if (logits.dim(0).has_dim_value() && logits.dim(0).dim_value() >= 65536) {
+              fail_shape_inference("batch * D must be at most 65535.");
+            }
+            if (logits.dim(1).has_dim_value() &&
+                (logits.dim(1).dim_value() < top_k || logits.dim(1).dim_value() > 1048576)) {
+              fail_shape_inference("V must be between top_k and 1048576.");
+            }
+            if (drafts > 0 && logits.dim(0).has_dim_value()) {
+              if (logits.dim(0).dim_value() % drafts != 0) fail_shape_inference("logits must have batch * D rows.");
+              batch = logits.dim(0).dim_value() / drafts;
+            }
+          }
+          for (int i = 0; i < 2; ++i) {
+            auto* shape = getOutputShape(ctx, i);
+            auto* batch_dim = shape->add_dim();
+            if (batch > 0) batch_dim->set_dim_value(batch);
+            auto* draft_dim = shape->add_dim();
+            if (drafts > 0) draft_dim->set_dim_value(drafts);
+            for (int k = 0; k <= i; ++k) shape->add_dim()->set_dim_value(top_k);
+          }
+        }));
+
+ONNX_MS_OPERATOR_SET_SCHEMA(
     GatherPacked, 1,
     OpSchema()
         .SetDoc("Gather rows from a 2D block-packed embedding table and dequantize on the fly.\n"
