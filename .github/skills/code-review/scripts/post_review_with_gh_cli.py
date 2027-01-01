@@ -17,11 +17,13 @@ Input is a JSON file:
       ]
     }
 
-`repo` defaults to the current gh repository. `side` defaults to RIGHT. `body_file` is resolved relative to the input
-file. Writing comment bodies in files or JSON strings avoids shell quoting and newline escaping problems.
+`repo` accepts owner/name or host/owner/name and defaults to the current gh repository. The preview identifies the
+resolved host, which is used for all API calls. `side` defaults to RIGHT. `body_file` is resolved relative to the
+input file.
 
-The script previews the review by default. Pass --post to submit it, then read it back and verify each comment's
-placement and body.
+The script previews the review by default. Pass --post to submit and verify it. Submission is rejected if the
+PR head changed or an existing comment matches both the placement and body of a requested comment. If the review
+was posted but verification failed, inspect the reported review before retrying.
 """
 
 from __future__ import annotations
@@ -33,8 +35,9 @@ import subprocess
 import sys
 from collections import Counter
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -53,8 +56,8 @@ query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
       reviewThreads(first: 100, after: $cursor) {
         pageInfo { hasNextPage endCursor }
         nodes {
-          path line diffSide startLine startDiffSide
-          comments(first: 1) { nodes { databaseId } }
+          path line diffSide startLine startDiffSide isOutdated
+          comments(first: 1) { nodes { id } }
         }
       }
     }
@@ -115,44 +118,37 @@ class Review:
     repo: str | None = None
 
 
-@dataclass
-class DiffLines:
-    """Commentable lines mapped to the containing hunk and diff position."""
-
-    lines: dict[str, dict[int, int]] = field(default_factory=lambda: {side: {} for side in SIDES})
-    positions: dict[str, dict[int, int]] = field(default_factory=lambda: {side: {} for side in SIDES})
+@dataclass(frozen=True)
+class Repository:
+    host: str
+    name: str
 
 
-def parse_patch(patch: str) -> DiffLines:
-    diff_lines = DiffLines()
+def parse_patch(patch: str) -> dict[str, dict[int, int]]:
+    """Map commentable lines on each side to their containing hunk."""
+    lines: dict[str, dict[int, int]] = {side: {} for side in SIDES}
     left = right = 0
     hunk = -1
-    position = 0
-    for text in patch.splitlines():
+    for text in patch.split("\n"):
         header = _HUNK_HEADER.match(text)
         if header:
             hunk += 1
             left, right = int(header.group(1)), int(header.group(2))
             continue
-        if hunk < 0 or text.startswith("\\"):
+        if hunk < 0 or not text.startswith(("-", "+", " ")):
             continue
-        position += 1
         if text.startswith("-"):
-            diff_lines.lines["LEFT"][left] = hunk
-            diff_lines.positions["LEFT"][left] = position
+            lines["LEFT"][left] = hunk
             left += 1
         elif text.startswith("+"):
-            diff_lines.lines["RIGHT"][right] = hunk
-            diff_lines.positions["RIGHT"][right] = position
+            lines["RIGHT"][right] = hunk
             right += 1
         else:
-            diff_lines.lines["LEFT"][left] = hunk
-            diff_lines.lines["RIGHT"][right] = hunk
-            diff_lines.positions["LEFT"][left] = position
-            diff_lines.positions["RIGHT"][right] = position
+            lines["LEFT"][left] = hunk
+            lines["RIGHT"][right] = hunk
             left += 1
             right += 1
-    return diff_lines
+    return lines
 
 
 # (path, line, side, (start_line, start_side) for multi-line comments, else None)
@@ -219,8 +215,10 @@ def load_review(path: Path) -> Review:
     if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-fA-F]{7,40}", commit):
         raise UsageError("commit must be a commit SHA")
     repo = data.get("repo")
-    if repo is not None and (not isinstance(repo, str) or not re.fullmatch(r"[^/\s]+/[^/\s]+", repo)):
-        raise UsageError("repo must have the form owner/name")
+    if repo is not None and (
+        not isinstance(repo, str) or not re.fullmatch(r"(?:[a-zA-Z0-9.-]+/)?[\w.-]+/[\w.-]+", repo, re.ASCII)
+    ):
+        raise UsageError("repo must have the form owner/name or host/owner/name")
     body = data.get("body", "")
     if not isinstance(body, str):
         raise UsageError("body must be a string")
@@ -234,11 +232,20 @@ def load_review(path: Path) -> Review:
 
 
 class GitHub:
-    def __init__(self, runner: GhRunner = run_gh):
+    def __init__(self, repo: Repository, runner: GhRunner):
+        self.repo = repo
         self._runner = runner
 
+    def _api(self, args: Sequence[str], payload: dict | None = None):
+        stdin = json.dumps(payload) if payload is not None else None
+        response = self._runner(["api", "--hostname", self.repo.host, *args], stdin)
+        try:
+            return json.loads(response)
+        except json.JSONDecodeError as e:
+            raise ReviewError(f"gh api {args[0]} returned invalid JSON: {e}") from e
+
     def get(self, endpoint: str):
-        return json.loads(self._runner(["api", endpoint], None))
+        return self._api([endpoint])
 
     def get_all(self, endpoint: str) -> list:
         items = []
@@ -252,11 +259,11 @@ class GitHub:
             page += 1
 
     def post(self, endpoint: str, payload: dict):
-        return json.loads(self._runner(["api", "--method", "POST", endpoint, "--input", "-"], json.dumps(payload)))
+        return self._api([endpoint, "--method", "POST", "--input", "-"], payload)
 
-    def review_threads(self, repo: str, pr: int) -> dict[int, Placement]:
-        """Map each review thread's first comment ID to the thread's placement."""
-        owner, name = repo.split("/")
+    def review_threads(self, pr: int) -> dict[str, Placement | None]:
+        """Map each current review thread's first comment ID to its placement."""
+        owner, name = self.repo.name.split("/")
         threads = {}
         cursor = None
         while True:
@@ -264,33 +271,43 @@ class GitHub:
                 "query": _REVIEW_THREADS_QUERY,
                 "variables": {"owner": owner, "name": name, "number": pr, "cursor": cursor},
             }
-            response = json.loads(self._runner(["api", "graphql", "--input", "-"], json.dumps(request)))
+            response = self._api(["graphql", "--input", "-"], request)
             if response.get("errors"):
                 raise ReviewError(f"GraphQL review thread query failed: {response['errors']}")
             connection = response["data"]["repository"]["pullRequest"]["reviewThreads"]
             for thread in connection["nodes"]:
                 first_comments = thread["comments"]["nodes"]
-                if first_comments:
-                    threads[first_comments[0]["databaseId"]] = _placement(
+                if first_comments and not thread["isOutdated"]:
+                    threads[first_comments[0]["id"]] = _placement(
                         thread["path"], thread["line"], thread["diffSide"], thread["startLine"], thread["startDiffSide"]
                     )
             if not connection["pageInfo"]["hasNextPage"]:
                 return threads
             cursor = connection["pageInfo"]["endCursor"]
 
-    def current_repo(self) -> str:
-        return self._runner(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], None).strip()
+def resolve_repo(repo: str | None, runner: GhRunner) -> Repository:
+    args = ["repo", "view", "--json", "url,nameWithOwner", *(["--", repo] if repo else [])]
+    try:
+        result = json.loads(runner(args, None))
+        host = urlsplit(result["url"]).hostname
+        name = result["nameWithOwner"]
+    except (KeyError, TypeError, ValueError, AttributeError) as e:
+        raise ReviewError(f"cannot resolve the GitHub repository: {e}") from e
+    if not host or not isinstance(name, str) or not re.fullmatch(r"[\w.-]+/[\w.-]+", name, re.ASCII):
+        raise ReviewError("gh repo view did not return a GitHub hostname and owner/name")
+    if repo and repo.count("/") == 2 and host != repo.split("/", 1)[0].lower():
+        raise ReviewError(f"gh repo view resolved {repo} to unexpected host {host}")
+    return Repository(host, name)
 
 
-def validate(review: Review, github: GitHub, repo: str) -> tuple[str, list[str]]:
+def validate(review: Review, github: GitHub, pr_endpoint: str, *, submitting: bool) -> tuple[str, list[str]]:
     """Return the full head SHA and any warnings. Raise ReviewError if the review cannot be posted as written."""
-    pr_endpoint = f"repos/{repo}/pulls/{review.pr}"
     head = github.get(pr_endpoint)["head"]["sha"]
     if not head.lower().startswith(review.commit):
         raise ReviewError(f"PR head is {head}, but the review is for {review.commit}; review the new head first")
 
     patches = {item["filename"]: item.get("patch") for item in github.get_all(f"{pr_endpoint}/files")}
-    diffs: dict[str, DiffLines] = {}
+    diffs: dict[str, dict[str, dict[int, int]]] = {}
     errors = []
     for comment in review.comments:
         if comment.path not in patches:
@@ -301,7 +318,7 @@ def validate(review: Review, github: GitHub, repo: str) -> tuple[str, list[str]]
             continue
         if comment.path not in diffs:
             diffs[comment.path] = parse_patch(patches[comment.path])
-        hunks = diffs[comment.path].lines[comment.side]
+        hunks = diffs[comment.path][comment.side]
         if comment.line not in hunks:
             errors.append(f"{comment.location()}: line {comment.line} is not in the diff")
         elif comment.start_line is not None:
@@ -313,17 +330,27 @@ def validate(review: Review, github: GitHub, repo: str) -> tuple[str, list[str]]
         raise ReviewError("invalid comment anchors:\n  " + "\n  ".join(errors))
 
     warnings = []
-    existing = github.get_all(f"{pr_endpoint}/comments")
+    duplicates = []
+    existing = [item for item in github.get_all(f"{pr_endpoint}/comments") if item.get("path") in diffs]
+    placements = _comment_placements(existing, github, review.pr)
     for comment in review.comments:
-        position = diffs[comment.path].positions[comment.side][comment.line]
-        if any(
-            item.get("path") == comment.path
-            and (
-                (item.get("line"), item.get("side")) == (comment.line, comment.side) or item.get("position") == position
-            )
-            for item in existing
-        ):
-            warnings.append(f"{comment.location()}: an existing review comment is on this line; check for duplicates")
+        placement = _placement(comment.path, comment.line, comment.side, comment.start_line, comment.side)
+        overlap = False
+        for item, other in zip(existing, placements, strict=True):
+            if other is None or other[0] != comment.path:
+                continue
+            if other == placement and item.get("body") == comment.body:
+                duplicates.append(comment.location())
+                break
+            overlap = overlap or other[1:3] == (comment.line, comment.side)
+        else:
+            if overlap:
+                warnings.append(f"{comment.location()}: an existing review comment is on this line; check for duplicates")
+    if duplicates:
+        message = "exact duplicate of an existing review comment at: " + ", ".join(duplicates)
+        if submitting:
+            raise ReviewError(f"{message}; remove duplicates before submitting")
+        warnings.append(message)
     for name, text in [("review body", review.body)] + [(c.location(), c.body) for c in review.comments]:
         if "\\n" in text and "\n" not in text:
             warnings.append(f"{name}: contains a literal \\n but no line breaks; check the escaping")
@@ -337,8 +364,8 @@ def build_payload(review: Review, head: str, event: str) -> dict:
     return payload
 
 
-def preview(review: Review, repo: str, head: str, event: str) -> str:
-    lines = [f"Review of {repo}#{review.pr} at {head} ({event}, {len(review.comments)} comments)"]
+def preview(review: Review, repo: Repository, head: str, event: str) -> str:
+    lines = [f"Review of {repo.host}/{repo.name}#{review.pr} at {head} ({event}, {len(review.comments)} comments)"]
     if review.body:
         lines += ["", "Review body:", *(f"  {line}" for line in review.body.splitlines())]
     for comment in review.comments:
@@ -350,43 +377,51 @@ def _normalize_body(body: str) -> str:
     return body.replace("\r\n", "\n").strip()
 
 
-def post(review: Review, github: GitHub, repo: str, head: str, event: str) -> str:
+def _comment_placements(items: Sequence[dict], github: GitHub, pr: int) -> list[Placement | None]:
+    placements = [
+        _placement(item.get("path"), item.get("line"), item.get("side"), item.get("start_line"), item.get("start_side"))
+        for item in items
+    ]
+    # REST can omit line and side; use the thread's placement rather than interpreting diff positions.
+    if any(placement is None for placement in placements):
+        threads = github.review_threads(pr)
+        for i, placement in enumerate(placements):
+            if placement is None:
+                placements[i] = threads.get(items[i]["node_id"])
+    return placements
+
+
+def post(review: Review, github: GitHub, pr_endpoint: str, head: str, event: str) -> str:
     """Post the review, verify each comment's placement and body, and return the review URL."""
-    pr_endpoint = f"repos/{repo}/pulls/{review.pr}"
-    response = github.post(f"{pr_endpoint}/reviews", build_payload(review, head, event))
+    payload = build_payload(review, head, event)
+    current_head = github.get(pr_endpoint)["head"]["sha"]
+    if current_head.lower() != head.lower():
+        raise ReviewError(f"PR head changed from {head} to {current_head}; review the new head first")
+    response = github.post(f"{pr_endpoint}/reviews", payload)
     review_ref = response.get("html_url") or str(response["id"])
-    posted = github.get_all(f"{pr_endpoint}/reviews/{response['id']}/comments")
+    try:
+        posted = github.get_all(f"{pr_endpoint}/reviews/{response['id']}/comments")
+        verify_comments(review, github, posted)
+    except (ReviewError, KeyError, TypeError, ValueError, AttributeError, OSError) as e:
+        raise ReviewError(f"review {review_ref} was posted, not verified: {e}") from e
+    return review_ref
 
+
+def verify_comments(review: Review, github: GitHub, posted: list) -> None:
     if len(posted) != len(review.comments):
-        raise ReviewError(
-            f"review {review_ref} was posted, but read-back returned {len(posted)} of {len(review.comments)} comments"
-        )
+        raise ReviewError(f"read-back returned {len(posted)} of {len(review.comments)} comments")
 
-    placements = {
-        item["id"]: _placement(
-            item.get("path"), item.get("line"), item.get("side"), item.get("start_line"), item.get("start_side")
-        )
-        for item in posted
-    }
-    # The REST API can omit line and side metadata and return only a diff position; GraphQL review threads keep them.
-    if any(placement is None for placement in placements.values()):
-        threads = github.review_threads(repo, review.pr)
-        for comment_id, placement in placements.items():
-            if placement is None and comment_id in threads:
-                placements[comment_id] = threads[comment_id]
-
+    placements = _comment_placements(posted, github, review.pr)
     expected = Counter(
         (_placement(c.path, c.line, c.side, c.start_line, c.side), _normalize_body(c.body)) for c in review.comments
     )
-    actual = Counter((placements[item["id"]], _normalize_body(item.get("body", ""))) for item in posted)
+    actual = Counter(
+        (placement, _normalize_body(item.get("body", ""))) for placement, item in zip(placements, posted, strict=True)
+    )
     if expected != actual:
         missing = [_describe(key) for key in (expected - actual).elements()]
         unexpected = [_describe(key) for key in (actual - expected).elements()]
-        raise ReviewError(
-            f"review {review_ref} was posted, but read-back does not match the request; "
-            f"missing: {missing}, unexpected: {unexpected}"
-        )
-    return review_ref
+        raise ReviewError(f"read-back does not match the request; missing: {missing}, unexpected: {unexpected}")
 
 
 def _describe(key: tuple[Placement | None, str]) -> str:
@@ -412,17 +447,18 @@ def main(argv: Sequence[str] | None = None, runner: GhRunner = run_gh) -> int:
         print(f"error: {e}", file=sys.stderr)
         return EXIT_USAGE
 
-    github = GitHub(runner)
     try:
-        repo = review.repo or github.current_repo()
-        head, warnings = validate(review, github, repo)
+        repo = resolve_repo(review.repo, runner)
+        github = GitHub(repo, runner)
+        pr_endpoint = f"repos/{repo.name}/pulls/{review.pr}"
+        head, warnings = validate(review, github, pr_endpoint, submitting=args.post)
         for warning in warnings:
             print(f"warning: {warning}", file=sys.stderr)
         print(preview(review, repo, head, args.event))
         if not args.post:
             print("\nDry run only. Rerun with --post to submit this review.")
             return EXIT_OK
-        review_ref = post(review, github, repo, head, args.event)
+        review_ref = post(review, github, pr_endpoint, head, args.event)
     except ReviewError as e:
         print(f"error: {e}", file=sys.stderr)
         return EXIT_ERROR
