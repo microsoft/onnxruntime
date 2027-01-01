@@ -994,6 +994,117 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         }));
 
 ONNX_MS_OPERATOR_SET_SCHEMA(
+    EngramInjection, 1,
+    OpSchema()
+        .SetDoc(R"DOC(
+Adds the embeddings of an n-gram table to the streams of a hyper connection. R is num_branches, H the hidden size. memory
+has a key for every branch and one value: [key_0, .., key_(R-1), value]. Branch r of a row is computed as
+
+  x         = streams[r] + round_T(post_gate[r] * block_output)                 (x = streams[r] without block_output)
+  score     = sum(round_T(RMSNorm(key_r, key_scale[r]) * RMSNorm(x, query_scale[r])))
+  s         = round_T(round_T(score) / round_T(score_divisor))
+  gate      = sigmoid(sign(s) * sqrt(max(abs(s), round_T(score_epsilon))))
+  v         = round_T(gate * value)
+  n         = RMSNorm(v, value_scale[r])
+  c         = CausalConvWithState(n, conv_weight, past_state, tree_parent_ids) with activation silu
+  output[r] = x + round_T(v + c)
+
+RMSNorm is that of BranchwiseRMSNorm, with epsilon. The convolution is depthwise over all R * H channels, and its states
+and trees are those of CausalConvWithState with channels_last = 1 and state_channels_last = 0: present_state has the last
+state_length rows of n, state_update the first state_update_capacity rows, zero behind the step. tree_parent_ids has the
+parent of every row of a speculative tree, -1 for the root, and starts with -2 when the rows are a sequence. H must be a
+multiple of 4 and at most 2048; the convolution has 4 taps. Trees with more than 32 rows are treated as sequences.
+batch and length + max(state_length, state_update_capacity) must each be less than 65536.
+)DOC")
+        .Attr("num_branches", "Streams of the hyper connection, R.", AttributeProto::INT)
+        .Attr("epsilon", "Epsilon of the normalizations.", AttributeProto::FLOAT, 1e-6f)
+        .Attr("score_divisor", "Divides the score before its square root.", AttributeProto::FLOAT, 1.0f)
+        .Attr("score_epsilon", "Smallest magnitude of the score under the square root.", AttributeProto::FLOAT, 1e-6f)
+        .Attr("dilation", "Dilation of the convolution.", AttributeProto::INT, static_cast<int64_t>(1))
+        .Attr("state_length", "Rows of the state, 0 for 3 * dilation.", AttributeProto::INT,
+              static_cast<int64_t>(0))
+        .Attr("state_update_capacity", "Rows of state_update.", AttributeProto::INT, static_cast<int64_t>(0))
+        .Input(0, "streams", "Shape (batch, length, R * H).", "T")
+        .Input(1, "block_output", "Output of the block before, shape (batch, length, H).", "T", OpSchema::Optional)
+        .Input(2, "post_gate", "Shape (batch, length, R). Given together with block_output.", "T", OpSchema::Optional)
+        .Input(3, "memory", "Projected n-gram embeddings, shape (batch, length, (R + 1) * H).", "T")
+        .Input(4, "key_scale", "R * H values.", "M")
+        .Input(5, "query_scale", "R * H values.", "M")
+        .Input(6, "value_scale", "R * H values.", "M")
+        .Input(7, "conv_weight", "Shape (R * H, 1, 4).", "T")
+        .Input(8, "past_state", "Shape (batch, R * H, state_length). Zeros when absent.", "T", OpSchema::Optional)
+        .Input(9, "tree_parent_ids", "Shape (batch * length).", "TI", OpSchema::Optional)
+        .Output(0, "output", "Shape (batch, length, R * H).", "T")
+        .Output(1, "present_state", "Shape (batch, R * H, state_length).", "T")
+        .Output(2, "state_update", "Shape (batch, state_update_capacity, R * H).", "T", OpSchema::Optional)
+        .TypeConstraint("T", {"tensor(bfloat16)", "tensor(float16)"}, "Constrain the data type to 16-bit floats.")
+        .TypeConstraint("M", {"tensor(float)"}, "Constrain the scales to float.")
+        .TypeConstraint("TI", {"tensor(int32)"}, "Constrain the tree to 32-bit integers.")
+        .TypeAndShapeInferenceFunction([](ONNX_NAMESPACE::InferenceContext& ctx) {
+          const int outputs = static_cast<int>(ctx.getNumOutputs());
+          for (int i = 0; i < outputs; ++i) propagateElemTypeFromInputToOutput(ctx, 0, i);
+          if (!hasInputShape(ctx, 0)) return;
+          const auto& streams = getInputShape(ctx, 0);
+          if (streams.dim_size() != 3) fail_shape_inference("streams must have rank 3.");
+          const int64_t branches = getAttribute(ctx, "num_branches", 0);
+          if (branches <= 0) fail_shape_inference("num_branches must be positive.");
+          if (streams.dim(2).has_dim_value()) {
+            const int64_t channels = streams.dim(2).dim_value();
+            if (channels <= 0 || channels % branches != 0) {
+              fail_shape_inference("streams channels must be a positive multiple of num_branches.");
+            }
+            const int64_t hidden = channels / branches;
+            if (hidden % 4 != 0 || hidden > 2048) {
+              fail_shape_inference("EngramInjection supports a hidden size that is a multiple of 4 up to 2048.");
+            }
+          }
+          if (hasInputShape(ctx, 7)) {
+            const auto& weight = getInputShape(ctx, 7);
+            if (weight.dim_size() != 3) fail_shape_inference("conv_weight must have rank 3.");
+            if (weight.dim(1).has_dim_value() && weight.dim(1).dim_value() != 1) {
+              fail_shape_inference("conv_weight must have one channel per group.");
+            }
+            if (weight.dim(2).has_dim_value() && weight.dim(2).dim_value() != 4) {
+              fail_shape_inference("conv_weight must have exactly four taps.");
+            }
+          }
+          propagateShapeFromInputToOutput(ctx, 0, 0);
+          const int64_t dilation = getAttribute(ctx, "dilation", 1);
+          if (dilation <= 0 || dilation > 21845) fail_shape_inference("dilation must be in [1, 21845].");
+          const int64_t min_state_length = 3 * dilation;
+          int64_t state_length = getAttribute(ctx, "state_length", 0);
+          if (state_length < 0) fail_shape_inference("state_length must be non-negative.");
+          if (state_length == 0) {
+            state_length = min_state_length;
+          } else if (state_length < min_state_length) {
+            fail_shape_inference("state_length must be at least 3 * dilation.");
+          }
+          const int64_t state_update_capacity = getAttribute(ctx, "state_update_capacity", 0);
+          if (state_update_capacity < 0) fail_shape_inference("state_update_capacity must be non-negative.");
+          const int64_t state_rows = state_length > state_update_capacity ? state_length : state_update_capacity;
+          if (state_rows >= 65536) fail_shape_inference("EngramInjection has too many state rows.");
+          if (streams.dim(0).has_dim_value() && streams.dim(0).dim_value() >= 65536) {
+            fail_shape_inference("EngramInjection batch must be less than 65536.");
+          }
+          if (streams.dim(1).has_dim_value() && streams.dim(1).dim_value() >= 65536 - state_rows) {
+            fail_shape_inference("EngramInjection has too many positions.");
+          }
+          if (outputs > 1) {
+            auto* state = getOutputShape(ctx, 1);
+            *state->add_dim() = streams.dim(0);
+            *state->add_dim() = streams.dim(2);
+            auto* rows = state->add_dim();
+            if (state_length > 0) rows->set_dim_value(state_length);
+          }
+          if (outputs > 2) {
+            auto* update = getOutputShape(ctx, 2);
+            *update->add_dim() = streams.dim(0);
+            update->add_dim()->set_dim_value(state_update_capacity);
+            *update->add_dim() = streams.dim(2);
+          }
+        }));
+
+ONNX_MS_OPERATOR_SET_SCHEMA(
     GatherPacked, 1,
     OpSchema()
         .SetDoc("Gather rows from a 2D block-packed embedding table and dequantize on the fly.\n"
