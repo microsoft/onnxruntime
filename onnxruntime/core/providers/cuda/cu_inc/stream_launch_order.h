@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 
 namespace onnxruntime {
@@ -23,6 +24,9 @@ namespace cuda {
 // If there was a barrier between the launch that wrote the data and the launch that reads it, the writer has finished
 // when the reader starts. A captured graph keeps the order of its launches, so this holds for its replays as well.
 //
+// Tracking is disabled for a stream after notes arrive from multiple host threads because launch order and bookkeeping
+// must have the same host-thread order.
+//
 // Both per-stream writer tables and the stream table itself are bounded; eviction drops entries conservatively so
 // WriterFinished() always fails closed (returns false) rather than reporting a false positive.
 class StreamLaunchOrder {
@@ -37,7 +41,8 @@ class StreamLaunchOrder {
     const std::lock_guard<std::mutex> lock(state.mutex);
     const auto entry = state.streams.find(stream);
     if (entry != state.streams.end()) {
-      ++entry->second.barriers;
+      Stream& stream_state = entry->second;
+      if (stream_state.ObserveSubmissionThread(std::this_thread::get_id())) ++stream_state.barriers;
     }
   }
 
@@ -49,9 +54,10 @@ class StreamLaunchOrder {
     auto it = state.streams.find(stream);
     if (it == state.streams.end()) {
       if (state.streams.size() >= kMaxStreams) state.streams.clear();
-      it = state.streams.emplace(stream, Stream{}).first;
+      it = state.streams.emplace(stream, Stream{std::this_thread::get_id()}).first;
     }
     Stream& entry = it->second;
+    if (!entry.ObserveSubmissionThread(std::this_thread::get_id())) return;
     if (entry.writers.size() >= kMaxWriters && entry.writers.find(data) == entry.writers.end()) {
       entry.writers.clear();
     }
@@ -68,6 +74,7 @@ class StreamLaunchOrder {
     const std::lock_guard<std::mutex> lock(state.mutex);
     const auto entry = state.streams.find(stream);
     if (entry == state.streams.end()) return false;
+    if (!entry->second.ObserveSubmissionThread(std::this_thread::get_id())) return false;
     const auto writer = entry->second.writers.find(data);
     return writer != entry->second.writers.end() && entry->second.barriers > writer->second;
   }
@@ -86,6 +93,18 @@ class StreamLaunchOrder {
 
  private:
   struct Stream {
+    explicit Stream(std::thread::id thread) : owner_thread(thread) {}
+
+    bool ObserveSubmissionThread(std::thread::id thread) {
+      if (owner_thread != thread) {
+        concurrent_submission = true;
+        writers.clear();
+      }
+      return !concurrent_submission;
+    }
+
+    std::thread::id owner_thread;
+    bool concurrent_submission = false;
     uint64_t barriers = 0;
     std::unordered_map<const void*, uint64_t> writers;  // barriers noted before the launch of the writer
   };
