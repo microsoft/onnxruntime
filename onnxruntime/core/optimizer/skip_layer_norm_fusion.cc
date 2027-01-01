@@ -17,6 +17,9 @@ static constexpr std::array supported_data_types{
 
 static bool IsSupportedDataType(const Node& node) {
   for (const auto& input_arg : node.InputDefs()) {
+    if (!input_arg->Exists()) {
+      continue;
+    }
     if (std::find(supported_data_types.begin(), supported_data_types.end(),
                   *(input_arg->Type())) == supported_data_types.end()) {
       return false;
