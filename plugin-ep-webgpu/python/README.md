@@ -18,23 +18,24 @@ pip install -r requirements-build-wheel.txt
 Wheels are built via `build_wheel.py`. Running `pip install` or `pip wheel` directly against this directory is not
 supported — the source tree contains `pyproject.toml.in` (a template), not a real `pyproject.toml`.
 
-The wheel is platform-specific. Each platform's wheel is built from binaries produced on that platform —
-`build_wheel.py` does not cross-build. See the
+The wheel is platform-specific. By default, `build_wheel.py` tags the wheel for the current platform. To package
+binaries built for another platform of the same OS, e.g. Windows arm64 binaries cross-compiled on x64, pass that
+platform's wheel tag with `--platform-tag win_arm64`. See the
 [bundled wheel readme](onnxruntime_ep_webgpu/README.md#supported-platforms) for the list of supported platforms.
 
 ```bash
-python build_wheel.py --binary_dir <path-to-built-binaries> --version <PEP-440-version> --output_dir <output-directory>
+python build_wheel.py --binary-dir <path-to-built-binaries> --version <PEP-440-version> --output-dir <output-directory>
 ```
 
 Example:
 
 ```bash
-python build_wheel.py --binary_dir ./build/Release --version 0.1.0.devYYYYMMDD --output_dir ./dist
+python build_wheel.py --binary-dir ./build/Release --version 0.1.0.devYYYYMMDD --output-dir ./dist
 ```
 
 The script combines the pre-built plugin EP binaries with the package source to produce a platform-specific wheel.
 
-The following files are required under `--binary_dir` for each platform:
+The following files are required under `--binary-dir` for each platform:
 
 | Platform | Required files |
 |---|---|
@@ -44,7 +45,7 @@ The following files are required under `--binary_dir` for each platform:
 
 ### Windows Agility SDK inputs
 
-Local non-Agility builds may omit the SDK DLLs. For Agility-enabled builds, place both files under `--binary_dir`:
+Local non-Agility builds may omit the SDK DLLs. For Agility-enabled builds, place both files under `--binary-dir`:
 
 - `D3D12/D3D12Core.dll`
 - `D3D12/d3d12SDKLayers.dll`
@@ -52,7 +53,7 @@ Local non-Agility builds may omit the SDK DLLs. For Agility-enabled builds, plac
 Use `--use-dawn-agility-sdk` to include and require both files:
 
 ```bash
-python build_wheel.py --binary_dir ./build/Release --version 0.1.0.devYYYYMMDD --output_dir ./dist --use-dawn-agility-sdk
+python build_wheel.py --binary-dir ./build/Release --version 0.1.0.devYYYYMMDD --output-dir ./dist --use-dawn-agility-sdk
 ```
 
 The flag is supported only for Windows wheels; it does not enable Agility in the plugin.

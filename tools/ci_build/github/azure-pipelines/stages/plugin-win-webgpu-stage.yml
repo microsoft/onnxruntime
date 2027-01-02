@@ -202,8 +202,8 @@ stages:
       - powershell: |
           python -m pip install -r "$(Build.SourcesDirectory)\plugin-ep-webgpu\python\requirements-build-wheel.txt"
           python "$(Build.SourcesDirectory)\plugin-ep-webgpu\python\build_wheel.py" `
-            --binary_dir "$(Build.BinariesDirectory)\plugin_artifacts\bin" `
+            --binary-dir "$(Build.BinariesDirectory)\plugin_artifacts\bin" `
             --version "$(PluginPythonPackageVersion)" `
             --use-dawn-agility-sdk `
-            --output_dir "$(Build.ArtifactStagingDirectory)\python"
+            --output-dir "$(Build.ArtifactStagingDirectory)\python"
         displayName: 'Build Python wheel'

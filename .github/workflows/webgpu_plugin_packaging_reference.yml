@@ -14,6 +14,10 @@ on:
         type: choice
         options: [dev, release]
         default: dev
+      cross_compile_win_arm64:
+        description: Cross-compile the win-arm64 binaries on an x64 runner instead of building them on an arm64 runner.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -44,14 +48,18 @@ jobs:
           if-no-files-found: error
 
   build_windows:
-    name: Build ${{ matrix.platform }}
+    name: Build ${{ matrix.platform }}${{ matrix.host_arch != matrix.arch && ' (cross-compiled)' || '' }}
     needs: build_info
     strategy:
       fail-fast: false
       matrix:
+        # arch is the architecture of the binaries, and host_arch is the architecture of the runner.
         include:
-          - { platform: win-x64, arch: x64, runner: ort-github-win-16-amd-scus-ss }
-          - { platform: win-arm64, arch: arm64, runner: ort-github-win-16-arm64-scus-ss }
+          - { platform: win-x64, arch: x64, host_arch: x64, runner: ort-github-win-16-amd-scus-ss }
+          - platform: win-arm64
+            arch: arm64
+            host_arch: ${{ inputs.cross_compile_win_arm64 && 'x64' || 'arm64' }}
+            runner: ${{ inputs.cross_compile_win_arm64 && 'ort-github-win-16-amd-scus-ss' || 'ort-github-win-16-arm64-scus-ss' }}
     runs-on: ["${{ matrix.runner }}"]
     timeout-minutes: 360
     steps:
@@ -60,12 +68,12 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-          architecture: ${{ matrix.arch }}
+          architecture: ${{ matrix.host_arch }}
 
       - name: Locate vcvarsall and Setup Env
         uses: ./.github/actions/locate-vcvarsall-and-setup-env
         with:
-          architecture: ${{ matrix.arch }}
+          architecture: ${{ matrix.host_arch }}
 
       - name: Setup VCPKG Cache
         uses: ./.github/actions/setup-vcpkg-cache
@@ -92,10 +100,15 @@ jobs:
           --input-build-info-dir "${{ runner.temp }}/build_info"
           --build-dir "${{ runner.temp }}/build"
           --output-binaries-dir "${{ runner.temp }}/binaries"
+          --target-platform ${{ matrix.platform }}
           -- --use_vcpkg_ms_internal_asset_cache
 
       - name: Package wheel
-        run: python $env:RUN_TASK package-wheel --input-binaries-dir "${{ runner.temp }}/binaries" --output-wheel-dir "${{ runner.temp }}/wheel"
+        run: >-
+          python $env:RUN_TASK package-wheel
+          --input-binaries-dir "${{ runner.temp }}/binaries"
+          --output-wheel-dir "${{ runner.temp }}/wheel"
+          --target-platform ${{ matrix.platform }}
 
       # Upload the symbols separately, so that the packaging jobs that download the binaries don't download them too.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

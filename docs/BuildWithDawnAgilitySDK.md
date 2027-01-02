@@ -16,10 +16,10 @@ python tools\ci_build\build.py `
   --parallel
 
 python plugin-ep-webgpu\python\build_wheel.py `
-  --binary_dir build\WebGpuPlugin\Release\Release `
+  --binary-dir build\WebGpuPlugin\Release\Release `
   --version 0.1.0.devYYYYMMDD `
   --use-dawn-agility-sdk `
-  --output_dir dist
+  --output-dir dist
 ```
 
 For a local ONNX Runtime Python wheel with the built-in WebGPU EP:
