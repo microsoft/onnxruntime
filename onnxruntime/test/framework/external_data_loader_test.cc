@@ -32,10 +32,18 @@
 #include "core/common/path_string.h"
 #include "core/framework/external_data_loader.h"
 #include "core/framework/session_state.h"
+#include "core/framework/tensor_external_data_info.h"
+#include "core/framework/tensorprotoutils.h"
 #include "core/graph/onnx_protobuf.h"
 #include "core/providers/cpu/cpu_execution_provider.h"
 #include "core/session/inference_session.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
+#ifdef _WIN32
+#include <Windows.h>
+#elif defined(__linux__) || defined(__ANDROID__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include "test/test_environment.h"
 #include "test/unittest_util/framework_test_utils.h"
 #include "test/util/include/file_util.h"
@@ -503,6 +511,170 @@ TEST_F(ExternalDataLoaderLifetimeTest, RecreatesLoaderAfterFactoryFailure) {
 }
 #endif
 
+#endif
+
+#if !defined(ORT_MINIMAL_BUILD) && !defined(DISABLE_EXTERNAL_INITIALIZERS)
+TEST(ExternalDataLoaderManagerTest, NormalizeRelativeFileSourceKeyNormalizesSafeSubpathsAndRejectsUnsafeKeys) {
+  PathString normalized;
+  ASSERT_STATUS_OK(ExternalDataInfo::NormalizeRelativeFileSourceKey(ORT_TSTR("weights.bin"), normalized));
+  EXPECT_EQ(normalized, PathString(ORT_TSTR("weights.bin")));
+
+  ASSERT_STATUS_OK(
+      ExternalDataInfo::NormalizeRelativeFileSourceKey(ORT_TSTR("./sub\\dir/./shard//weights.bin"), normalized));
+  EXPECT_EQ(normalized, PathString(ORT_TSTR("sub/dir/shard/weights.bin")));
+
+  PathString in_place_short = ORT_TSTR("weights.bin");
+  ASSERT_STATUS_OK(ExternalDataInfo::NormalizeRelativeFileSourceKey(in_place_short, in_place_short));
+  EXPECT_EQ(in_place_short, PathString(ORT_TSTR("weights.bin")));
+
+  PathString in_place_long = ORT_TSTR("./sub\\dir/./very_long_shard_directory_name//weights.bin");
+  ASSERT_STATUS_OK(ExternalDataInfo::NormalizeRelativeFileSourceKey(in_place_long, in_place_long));
+  EXPECT_EQ(in_place_long, PathString(ORT_TSTR("sub/dir/very_long_shard_directory_name/weights.bin")));
+
+  for (const auto& invalid : {
+           PathString{},
+           PathString(ORT_TSTR(".")),
+           PathString(ORT_TSTR("./.")),
+           PathString(ORT_TSTR("..")),
+           PathString(ORT_TSTR("sub/../weights.bin")),
+           PathString(ORT_TSTR("/abs/weights.bin")),
+           PathString(ORT_TSTR("\\unc\\weights.bin")),
+           PathString(ORT_TSTR("C:weights.bin")),
+           PathString(ORT_TSTR("C:\\weights.bin")),
+           PathString(ORT_TSTR("sub/dir/")),
+           PathString(ORT_TSTR("sub/dir/.")),
+           PathString(utils::kTensorProtoLittleEndianMemoryAddressTag),
+           PathString(utils::kTensorProtoNativeEndianMemoryAddressTag),
+           PathString(ORT_TSTR("./")) + PathString(utils::kTensorProtoLittleEndianMemoryAddressTag),
+       }) {
+    EXPECT_FALSE(ExternalDataInfo::NormalizeRelativeFileSourceKey(invalid, normalized).IsOK());
+  }
+
+  const PathChar embedded_nul[] = {ORT_TSTR('a'), ORT_TSTR('\0'), ORT_TSTR('b')};
+  EXPECT_FALSE(ExternalDataInfo::NormalizeRelativeFileSourceKey(
+                   std::basic_string_view<PathChar>(embedded_nul, 3), normalized)
+                   .IsOK());
+}
+
+#if defined(_WIN32) || defined(__linux__) || defined(__ANDROID__) || defined(__APPLE__)
+TEST(ExternalDataLoaderManagerTest, CreateRandomAccessFileFromHandleDuplicatesReadOnlyHandleAndRejectsInvalidHandles) {
+  PathString data_path = ORT_TSTR("external_file_source_dup_XXXXXX");
+  ScopedFileDeleter data_deleter;
+  const std::string payload = "0123456789abcdefghijklmnopqrstuvwxyz";
+  ASSERT_NO_FATAL_FAILURE(WriteTestFile(payload, data_path, data_deleter));
+
+  std::unique_ptr<RandomAccessFile> duplicated;
+#ifdef _WIN32
+  EXPECT_FALSE(Env::Default().CreateRandomAccessFileFromHandle(nullptr, duplicated).IsOK());
+  EXPECT_FALSE(Env::Default().CreateRandomAccessFileFromHandle(INVALID_HANDLE_VALUE, duplicated).IsOK());
+
+  const HANDLE dir_handle = CreateFileW(
+      ORT_TSTR("."), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  ASSERT_NE(dir_handle, INVALID_HANDLE_VALUE);
+  std::unique_ptr<void, decltype(&CloseHandle)> dir_owner(dir_handle, CloseHandle);
+  EXPECT_FALSE(Env::Default().CreateRandomAccessFileFromHandle(dir_handle, duplicated).IsOK());
+
+  HANDLE raw_handle = CreateFileW(
+      data_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  ASSERT_NE(raw_handle, INVALID_HANDLE_VALUE);
+  ASSERT_STATUS_OK(Env::Default().CreateRandomAccessFileFromHandle(raw_handle, duplicated));
+  ASSERT_TRUE(CloseHandle(raw_handle));
+#else
+  EXPECT_FALSE(Env::Default().CreateRandomAccessFileFromHandle(-1, duplicated).IsOK());
+
+  const int dir_fd = open(".", O_RDONLY);
+  ASSERT_GE(dir_fd, 0);
+  EXPECT_FALSE(Env::Default().CreateRandomAccessFileFromHandle(dir_fd, duplicated).IsOK());
+  ASSERT_EQ(close(dir_fd), 0);
+
+  const int rw_fd = open(data_path.c_str(), O_RDWR);
+  ASSERT_GE(rw_fd, 0);
+  EXPECT_FALSE(Env::Default().CreateRandomAccessFileFromHandle(rw_fd, duplicated).IsOK());
+  ASSERT_EQ(close(rw_fd), 0);
+
+#ifdef O_DIRECT
+  const int direct_fd = open(data_path.c_str(), O_RDONLY | O_DIRECT);
+  if (direct_fd >= 0) {
+    EXPECT_FALSE(Env::Default().CreateRandomAccessFileFromHandle(direct_fd, duplicated).IsOK());
+    ASSERT_EQ(close(direct_fd), 0);
+  }
+#endif
+
+  const int ro_fd = open(data_path.c_str(), O_RDONLY);
+  ASSERT_GE(ro_fd, 0);
+  ASSERT_STATUS_OK(Env::Default().CreateRandomAccessFileFromHandle(ro_fd, duplicated));
+  ASSERT_EQ(close(ro_fd), 0);
+#endif
+
+  ASSERT_NE(duplicated, nullptr);
+  ASSERT_TRUE(duplicated->GetNativeHandle().has_value());
+  uint64_t file_length = 0;
+  ASSERT_STATUS_OK(duplicated->GetLength(file_length));
+  EXPECT_EQ(file_length, payload.size());
+
+  RandomAccessFile::MappedMemoryPtr mapped;
+  ASSERT_STATUS_OK(duplicated->Map(10, 12, mapped));
+  ASSERT_NE(mapped, nullptr);
+  EXPECT_EQ(std::string_view(mapped.get(), 12), std::string_view(payload.data() + 10, 12));
+
+  std::array<char, 8> read_buf{};
+  ASSERT_STATUS_OK(duplicated->Read(4, gsl::make_span(read_buf.data(), read_buf.size())));
+  EXPECT_EQ(std::string_view(read_buf.data(), read_buf.size()), std::string_view(payload.data() + 4, read_buf.size()));
+}
+#endif
+
+#ifdef _WIN32
+TEST(ExternalDataLoaderManagerTest, CreateRandomAccessFileFromHandleReadPreservesCallerCursor) {
+  PathString data_path = ORT_TSTR("external_file_source_cursor_XXXXXX");
+  ScopedFileDeleter data_deleter;
+  constexpr size_t kPayloadBytes = 5 * 1024 * 1024 + 123;
+  std::string payload(kPayloadBytes, '\0');
+  for (size_t i = 0; i < payload.size(); ++i) {
+    payload[i] = static_cast<char>(((i * 131) ^ (i >> 8) ^ (i >> 16) ^ (i >> 22)) & 0xFF);
+  }
+  ASSERT_NO_FATAL_FAILURE(WriteTestFile(payload, data_path, data_deleter));
+
+  const HANDLE raw_handle = CreateFileW(
+      data_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  ASSERT_NE(raw_handle, INVALID_HANDLE_VALUE);
+  std::unique_ptr<void, decltype(&CloseHandle)> caller_file(raw_handle, CloseHandle);
+
+  LARGE_INTEGER requested_pos{};
+  requested_pos.QuadPart = 7;
+  LARGE_INTEGER new_pos{};
+  ASSERT_TRUE(SetFilePointerEx(raw_handle, requested_pos, &new_pos, FILE_BEGIN));
+  ASSERT_EQ(new_pos.QuadPart, 7);
+
+  std::unique_ptr<RandomAccessFile> duplicated;
+  ASSERT_STATUS_OK(Env::Default().CreateRandomAccessFileFromHandle(raw_handle, duplicated));
+  ASSERT_NE(duplicated, nullptr);
+  ASSERT_TRUE(duplicated->GetNativeHandle().has_value());
+
+  // Span both an unaligned >64 KiB allocation-granularity offset and the 4 MiB mapped-read window.
+  constexpr size_t kReadOffset = 70001;
+  constexpr size_t kReadLength = 4 * 1024 * 1024 + 90000;
+  std::vector<char> buffer(kReadLength);
+  ASSERT_STATUS_OK(duplicated->Read(static_cast<FileOffsetType>(kReadOffset),
+                                    gsl::make_span(buffer.data(), buffer.size())));
+  EXPECT_EQ(std::string_view(buffer.data(), buffer.size()),
+            std::string_view(payload.data() + kReadOffset, buffer.size()));
+
+  // Reading past EOF must still fail with unexpected end of file.
+  std::array<char, 10> tail_buffer{};
+  EXPECT_FALSE(duplicated->Read(static_cast<FileOffsetType>(payload.size() - 4),
+                                gsl::make_span(tail_buffer.data(), tail_buffer.size()))
+                   .IsOK());
+
+  // The caller's synchronous file handle cursor must remain at 7.
+  LARGE_INTEGER current_pos{};
+  const LARGE_INTEGER zero{};
+  ASSERT_TRUE(SetFilePointerEx(raw_handle, zero, &current_pos, FILE_CURRENT));
+  EXPECT_EQ(current_pos.QuadPart, 7);
+}
+#endif
 #endif
 
 #if !defined(ORT_MINIMAL_BUILD)

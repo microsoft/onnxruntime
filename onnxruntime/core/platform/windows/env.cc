@@ -359,10 +359,37 @@ common::Status WindowsEnv::GetFileLength(int fd, /*out*/ size_t& file_size) cons
 
 namespace {
 
+bool CopyFromMappedViewNoThrow(void* destination, const void* source, size_t bytes,
+                               ULONG_PTR& in_page_status) noexcept {
+  in_page_status = 0;
+#ifdef _MSC_VER
+  __try {
+    std::memcpy(destination, source, bytes);
+    return true;
+  } __except (GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR
+                  ? (in_page_status = (GetExceptionInformation()->ExceptionRecord != nullptr &&
+                                       GetExceptionInformation()->ExceptionRecord->NumberParameters >= 3)
+                                          ? GetExceptionInformation()->ExceptionRecord->ExceptionInformation[2]
+                                          : 0,
+                     EXCEPTION_EXECUTE_HANDLER)
+                  : EXCEPTION_CONTINUE_SEARCH) {
+    return false;
+  }
+#else
+  std::memcpy(destination, source, bytes);
+  return true;
+#endif
+}
+
 class WindowsRandomAccessFile final : public RandomAccessFile {
  public:
-  explicit WindowsRandomAccessFile(wil::unique_hfile file_handle) : file_handle_(std::move(file_handle)) {}
+  explicit WindowsRandomAccessFile(wil::unique_hfile file_handle, bool use_mapped_read = false)
+      : file_handle_(std::move(file_handle)), use_mapped_read_(use_mapped_read) {}
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(WindowsRandomAccessFile);
+
+#if !defined(ORT_MINIMAL_BUILD) || defined(ENABLE_D3D12_FILE_LOADING)
+  std::optional<OrtFileHandle> GetNativeHandle() const noexcept override { return file_handle_.get(); }
+#endif
 
   Status GetLength(uint64_t& length) const override {
     LARGE_INTEGER file_size{};
@@ -463,6 +490,54 @@ class WindowsRandomAccessFile final : public RandomAccessFile {
     if (buffer.empty()) {
       return Status::OK();
     }
+    if (use_mapped_read_) {
+      // Handles created via DuplicateHandle share the caller's underlying FILE_OBJECT cursor when
+      // the caller opened the file synchronously. Satisfy positional Read via bounded read-only mapped
+      // windows so the shared file cursor is never modified, large reads do not require a second
+      // full-buffer virtual address range, and in-page I/O errors convert to normal Status failures.
+      uint64_t file_size = 0;
+      ORT_RETURN_IF_ERROR(GetLength(file_size));
+      const uint64_t requested_end = SafeInt<uint64_t>(offset) + buffer.size();
+      if (file_size < requested_end) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "RandomAccessFile: unexpected end of file");
+      }
+
+      wil::unique_handle mapping{CreateFileMappingW(file_handle_.get(), nullptr, PAGE_READONLY, 0, 0, nullptr)};
+      ORT_RETURN_IF(mapping.get() == nullptr, "CreateFileMappingW failed: ", GetLastError());
+
+      SYSTEM_INFO sysinfo{};
+      GetSystemInfo(&sysinfo);
+      constexpr size_t kMappedReadWindowBytes = 4 * 1024 * 1024;
+
+      size_t total_copied = 0;
+      while (total_copied < buffer.size()) {
+        const size_t chunk_bytes = std::min(buffer.size() - total_copied, kMappedReadWindowBytes);
+        const uint64_t current_offset = static_cast<uint64_t>(offset) + total_copied;
+        const uint64_t offset_to_granularity = current_offset % sysinfo.dwAllocationGranularity;
+        const uint64_t mapped_offset = current_offset - offset_to_granularity;
+        const SIZE_T mapped_length = SafeInt<SIZE_T>(offset_to_granularity) + chunk_bytes;
+        void* const mapped_base = MapViewOfFile(mapping.get(), FILE_MAP_READ,
+                                                static_cast<DWORD>(mapped_offset >> 32),
+                                                static_cast<DWORD>(mapped_offset & 0xFFFFFFFF),
+                                                mapped_length);
+        ORT_RETURN_IF(mapped_base == nullptr, "MapViewOfFile failed: ", GetLastError());
+        auto unmap_view = gsl::finally([mapped_base]() noexcept {
+          UnmapViewOfFile(mapped_base);
+        });
+
+        ULONG_PTR in_page_status = 0;
+        if (!CopyFromMappedViewNoThrow(
+                buffer.data() + total_copied,
+                static_cast<const char*>(mapped_base) + offset_to_granularity,
+                chunk_bytes, in_page_status)) {
+          return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
+                                 "RandomAccessFile: in-page I/O error while reading mapped file, status = ",
+                                 in_page_status);
+        }
+        total_copied += chunk_bytes;
+      }
+      return Status::OK();
+    }
 
     // Each caller owns its event and OVERLAPPED; neither the file cursor nor another caller's event is used.
     wil::unique_handle event{CreateEventExW(nullptr, nullptr, CREATE_EVENT_MANUAL_RESET, EVENT_ALL_ACCESS)};
@@ -514,9 +589,30 @@ class WindowsRandomAccessFile final : public RandomAccessFile {
   }
 
   wil::unique_hfile file_handle_;
+  bool use_mapped_read_ = false;
 };
 
 }  // namespace
+
+#if !defined(ORT_MINIMAL_BUILD)
+Status WindowsEnv::CreateRandomAccessFileFromHandle(
+    OrtFileHandle handle, std::unique_ptr<RandomAccessFile>& file) const {
+  ORT_RETURN_IF(handle == nullptr || handle == INVALID_HANDLE_VALUE, "Invalid external initializer file handle.");
+  wil::unique_hfile copy;
+  ORT_RETURN_IF_NOT(DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), copy.put(),
+                                    FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE, FALSE, 0),
+                    "Cannot duplicate external initializer file handle: ", GetLastError());
+  ORT_RETURN_IF(GetFileType(copy.get()) != FILE_TYPE_DISK,
+                "External initializer handle must identify a regular file.");
+  BY_HANDLE_FILE_INFORMATION information{};
+  ORT_RETURN_IF_NOT(GetFileInformationByHandle(copy.get(), &information),
+                    "Cannot query external initializer file handle: ", GetLastError());
+  ORT_RETURN_IF((information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0,
+                "External initializer handle must identify a regular file.");
+  file = std::make_unique<WindowsRandomAccessFile>(std::move(copy), /*use_mapped_read=*/true);
+  return Status::OK();
+}
+#endif
 
 Status WindowsEnv::OpenRandomAccessFile(_In_z_ const ORTCHAR_T* file_path,
                                         std::unique_ptr<RandomAccessFile>& file) const {

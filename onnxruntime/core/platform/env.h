@@ -19,6 +19,7 @@ limitations under the License.
 #include <iosfwd>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -151,6 +152,20 @@ class RandomAccessFile {
    * An empty buffer succeeds for any nonnegative offset. On failure, buffer may be partially written.
    */
   virtual common::Status Read(FileOffsetType offset, gsl::span<char> buffer) const = 0;
+
+#if !defined(ORT_MINIMAL_BUILD) || defined(ENABLE_D3D12_FILE_LOADING)
+  /**
+   * Return a borrowed view of the underlying native handle for this open file, or `std::nullopt`
+   * when unavailable.
+   *
+   * Ownership remains with `*this`: callers must not close the returned handle and it remains valid
+   * only while `*this` is alive. On Windows, the handle may be either synchronous or
+   * `FILE_FLAG_OVERLAPPED` (so `ReadFile` with `OVERLAPPED` can still move a synchronous caller's
+   * shared cursor). Callers must not change shared file cursors or descriptor status flags; prefer
+   * `pread` on POSIX and read-only file mappings or `ReOpenFile` on Windows.
+   */
+  virtual std::optional<OrtFileHandle> GetNativeHandle() const noexcept { return std::nullopt; }
+#endif
 
  protected:
   RandomAccessFile() = default;
@@ -347,6 +362,28 @@ class Env {
                                               std::unique_ptr<RandomAccessFile>& /*file*/) const {
     return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED, "This environment does not support random-access files.");
   }
+
+#if !defined(ORT_MINIMAL_BUILD)
+  /**
+   * Create a `RandomAccessFile` backed by a duplicate of `handle`.
+   *
+   * - `handle` is borrowed: on success, the returned `RandomAccessFile` owns a duplicated OS handle,
+   *   the caller retains ownership of `handle`, and `Read` / `Map` operations on the returned file
+   *   preserve the caller's file cursor.
+   * - `handle` must refer to a regular file: on Windows, a readable disk `HANDLE` (duplicated with
+   *   read-only access); on supported POSIX platforms, a file descriptor already opened read-only
+   *   (`O_RDONLY`, without `O_PATH` or `O_DIRECT`). On POSIX, the duplicate shares open-file status
+   *   flags with `handle` (which callers must keep unchanged while the returned file is in use), and
+   *   destroying the returned `RandomAccessFile` closes its duplicated descriptor, which per POSIX
+   *   `close()` semantics releases any process-associated `fcntl` record locks on that file.
+   * - On failure, any provisional duplicate is closed and `file` is left unchanged.
+   */
+  virtual common::Status CreateRandomAccessFileFromHandle(
+      OrtFileHandle /*handle*/, std::unique_ptr<RandomAccessFile>& /*file*/) const {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                           "Pre-opened external initializer files are unsupported on this platform.");
+  }
+#endif
 
  protected:
   Env();

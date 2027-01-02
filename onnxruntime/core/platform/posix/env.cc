@@ -39,6 +39,7 @@ limitations under the License.
 #include <climits>
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <thread>
 #include <utility>  // for std::forward
@@ -139,6 +140,10 @@ class PosixRandomAccessFile final : public RandomAccessFile {
  public:
   PosixRandomAccessFile(ScopedFileDescriptor descriptor, std::string path)
       : descriptor_(std::move(descriptor)), path_(std::move(path)) {}
+
+#if !defined(ORT_MINIMAL_BUILD) || defined(ENABLE_D3D12_FILE_LOADING)
+  std::optional<OrtFileHandle> GetNativeHandle() const noexcept override { return descriptor_.Get(); }
+#endif
 
   common::Status GetLength(uint64_t& length) const override {
     struct stat file_stat{};
@@ -539,6 +544,47 @@ class PosixEnv : public Env {
     file = std::make_unique<PosixRandomAccessFile>(std::move(descriptor), file_path);
     return Status::OK();
   }
+
+#if !defined(ORT_MINIMAL_BUILD)
+  common::Status CreateRandomAccessFileFromHandle(
+      OrtFileHandle descriptor, std::unique_ptr<RandomAccessFile>& file) const override {
+#if defined(__linux__) || defined(__ANDROID__) || defined(__APPLE__)
+    const auto validate_descriptor = [](int fd, struct stat& info) -> common::Status {
+      const int flags = fcntl(fd, F_GETFL);
+      ORT_RETURN_IF(flags < 0, "Cannot query external initializer descriptor: ", strerror(errno));
+      ORT_RETURN_IF((flags & O_ACCMODE) != O_RDONLY,
+                    "External initializer descriptor must be open read-only.");
+#ifdef O_PATH
+      ORT_RETURN_IF((flags & O_PATH) != 0, "External initializer descriptor must not be path-only.");
+#endif
+#ifdef O_DIRECT
+      ORT_RETURN_IF((flags & O_DIRECT) != 0, "External initializer descriptor must not use O_DIRECT.");
+#endif
+      ORT_RETURN_IF(fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 0,
+                    "External initializer descriptor must identify a regular file.");
+      return Status::OK();
+    };
+
+    // Validate before duplicating so rejecting an invalid descriptor never closes a duplicate fd
+    // and inadvertently releases the caller's POSIX fcntl record locks on that file.
+    struct stat initial_info{};
+    ORT_RETURN_IF_ERROR(validate_descriptor(descriptor, initial_info));
+    ScopedFileDescriptor copy{fcntl(descriptor, F_DUPFD_CLOEXEC, 0)};
+    ORT_RETURN_IF(!copy.IsValid(), "Cannot duplicate external initializer descriptor: ", strerror(errno));
+    struct stat dup_info{};
+    ORT_RETURN_IF_ERROR(validate_descriptor(copy.Get(), dup_info));
+    ORT_RETURN_IF(dup_info.st_dev != initial_info.st_dev || dup_info.st_ino != initial_info.st_ino,
+                  "External initializer descriptor changed during duplication.");
+    file = std::make_unique<PosixRandomAccessFile>(std::move(copy), "pre-opened initializer");
+    return Status::OK();
+#else
+    ORT_UNUSED_PARAMETER(descriptor);
+    ORT_UNUSED_PARAMETER(file);
+    return ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                           "Pre-opened external initializer files are unsupported on this platform.");
+#endif
+  }
+#endif
 
   Status ReadFileIntoBuffer(const ORTCHAR_T* file_path, FileOffsetType offset, size_t length,
                             gsl::span<char> buffer) const override {
