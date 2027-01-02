@@ -35,6 +35,7 @@
 #include "contrib_ops/cuda/llm/fpA_intB_gemm/fpA_intB_gemm.h"
 #include "contrib_ops/cuda/llm/fpA_intB_gemm_adaptor.h"
 #include "contrib_ops/cuda/math/swiglu_impl.h"
+#include "contrib_ops/cuda/llm/common/tma_gemv.h"
 #include "contrib_ops/cuda/llm/fpA_intB_gemm_preprocessors.h"
 #include "contrib_ops/cuda/llm/common/cuda_runtime_utils.h"
 #include "contrib_ops/cuda/quantization/matmul_nbits_fp8_prefill.h"
@@ -934,18 +935,21 @@ static std::optional<Level1MemoryEstimate> EstimateMatMulNBitsMemoryImpl(
       const int w8a8_min_m = ComputeMatMulNBitsW8A8MinM(
           ParseEnvironmentVariableWithDefault<int>(kW8A8MinMEnvVar, -1), device_sm, sm, N, K, nbits,
           get_attr("accuracy_level", 0), w8a8_prefill, w8a8_fused, has_zero_points, has_bias, swiglu);
-      if (w8a8_min_m > 0 && (!m.has_value() || *m >= w8a8_min_m)) {
+      const bool w8a8_reachable = w8a8_min_m > 0 && (!m.has_value() || *m >= w8a8_min_m);
+      const int64_t m_or_max = m.value_or(std::numeric_limits<int64_t>::max());
+      if (w8a8_reachable) {
         estimate->runtime_workspace_bytes = std::max(
             *estimate->runtime_workspace_bytes,
-            MatMulNBitsW8A8ScratchBytes(m.value_or(std::numeric_limits<int64_t>::max()), N, K, nbits, w8a8_fused,
-                                        device_prop));
+            MatMulNBitsW8A8ScratchBytes(m_or_max, N, K, nbits, w8a8_fused, swiglu, device_prop));
       }
 
       // activation="swiglu" stages up to [rows per launch, N] products next to the GEMM or dequantized weights.
       if (swiglu && maximum_runtime_rows.has_value()) {
+        const int64_t staging_rows =
+            std::max(*maximum_runtime_rows, w8a8_reachable && w8a8_fused ? MatMulNBitsW8A8SwiGluStagingRows(m_or_max) : 0);
         estimate->runtime_workspace_bytes = static_cast<size_t>(
             SafeInt<size_t>(*estimate->runtime_workspace_bytes) +
-            SafeInt<size_t>(*maximum_runtime_rows) * N * element_size);
+            SafeInt<size_t>(staging_rows) * N * element_size);
       } else if (swiglu) {
         estimate->runtime_workspace_bytes.reset();
       }
@@ -1496,9 +1500,10 @@ Status MatMulNBits<T>::DeclareWorkspaceRequirements(
         declared_bytes = std::max(declared_bytes, DequantGemmScratchBytes());
       }
       // The W8A8 route also applies to total M; its scratch grows with M up to the rows of one launch.
-      if (w8a8_min_m_ > 0 && (!has_m || m_or_max >= w8a8_min_m_)) {
+      const bool w8a8_reachable = w8a8_min_m_ > 0 && (!has_m || m_or_max >= w8a8_min_m_);
+      if (w8a8_reachable) {
         declared_bytes = std::max(declared_bytes, MatMulNBitsW8A8ScratchBytes(m_or_max, N_, K_, nbits_, w8a8_fused_,
-                                                                              this->GetDeviceProp()));
+                                                                              swiglu_, this->GetDeviceProp()));
       }
       // The FP8 prefill route replaces the dequantize + cuBLAS route at the same M; its scratch grows with M up to one
       // chunk of FP8 activation rows.
@@ -1508,8 +1513,10 @@ Status MatMulNBits<T>::DeclareWorkspaceRequirements(
       requirements.push_back(WorkspaceRequirement{declared_bytes, /*slot_id=*/0, /*alignment_bytes=*/0});
       if (swiglu_) {
         // The activation="swiglu" staging buffer is live together with the GEMM workspace.
+        const int64_t staging_rows =
+            std::max(workspace_m, w8a8_reachable && w8a8_fused_ ? MatMulNBitsW8A8SwiGluStagingRows(m_or_max) : 0);
         requirements.push_back(WorkspaceRequirement{
-            static_cast<size_t>(SafeInt<size_t>(workspace_m) * N_ * sizeof(T)), /*slot_id=*/1, /*alignment_bytes=*/0});
+            static_cast<size_t>(SafeInt<size_t>(staging_rows) * N_ * sizeof(T)), /*slot_id=*/1, /*alignment_bytes=*/0});
       }
     }
     return Status::OK();
@@ -1778,6 +1785,36 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
         }
       }
 
+#if defined(ORT_ENABLE_BLOCKQUANT_SM120)
+      if constexpr (std::is_same_v<T, MLFloat16> || std::is_same_v<T, BFloat16>) {
+        namespace tma = onnxruntime::llm::kernels::tma_gemv;
+        if (m <= tma::kMaxRows && sm_ == 120 && nbits_ == 4 && block_size_ == 32 && programmatic_launch_ &&
+            HasConstantWeights() && tensor_core_gemv_ && short_scales_ && !bias_data && !has_zero_points_ &&
+            FpAIntBPackingSmForKernel() == 80) {
+          tma::Params params{};
+          params.format = tma::WeightFormat::kInt4;
+          params.act = a_data;
+          params.weights = fpA_intB_weight;
+          params.weight_scales = fpA_intB_scale_buffer_.get();
+          params.out = out_data;
+          params.m = static_cast<int>(m);
+          params.n = static_cast<int>(n);
+          params.k = static_cast<int>(k);
+          params.is_bf16 = std::is_same_v<T, BFloat16>;
+          params.swiglu = swiglu_;
+          static const bool enabled = ParseEnvironmentVariableWithDefault<int>("ORT_TMA_GEMV", 1) != 0;
+          if (enabled && tma::IsSupported(params, sm_) && tma::Launch(params, stream)) {
+            last_compute_workspace_bytes_.store(0, std::memory_order_relaxed);
+            if (fpA_intB_debug) {
+              std::cout << "[fpA_intB_debug] M=" << m << " N=" << n << " K=" << k << " nbits=" << nbits_
+                        << " block_size=" << block_size_ << " kernel=tma GEMV" << std::endl;
+            }
+            return CUDA_CALL(cudaGetLastError());
+          }
+        }
+      }
+#endif
+
       if constexpr (std::is_same_v<T, MLFloat16> || std::is_same_v<T, BFloat16>) {
         static const int int4_tc_short_gemm_env =
             ParseEnvironmentVariableWithDefault<int>("ORT_INT4_TC_SHORT_GEMM", -1);
@@ -1883,7 +1920,7 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
       // devices, and less aligned tensors, run chunked cublasGemmEx(CUDA_R_8I -> CUDA_R_32I) with an epilogue kernel.
       {
         // Tensors bound at an offset that no W8A8 kernel can take fall back to the paths below.
-        const W8A8Kernel w8a8_kernel = SelectW8A8Kernel(w8a8_fused_, nbits_, a_data, out_data);
+        const W8A8Kernel w8a8_kernel = SelectW8A8Kernel(w8a8_fused_, nbits_, n, k, swiglu_, a_data, out_data);
         // Rounding activations to INT8 is allowed when the node asks for INT8 compute (accuracy_level 4)
         // or when explicitly opted in via ep.cuda.matmul_nbits_w8a8_prefill on default accuracy_level 0;
         // w8a8_min_m_ is 0 otherwise.
@@ -1907,8 +1944,26 @@ Status MatMulNBits<T>::ComputeInternal(OpKernelContext* ctx) const {
             params.block_size = static_cast<int>(block_size_);
             params.weight_bits = static_cast<int>(nbits_);
             params.is_bf16 = std::is_same_v<T, BFloat16>;
+            IAllocatorUniquePtr<T> staging;
+            size_t staging_bytes = 0;
+            Status swiglu_status = Status::OK();
+            if (swiglu_) {
+              const int64_t staged_rows = MatMulNBitsW8A8SwiGluStagingRows(m);
+              staging_bytes = static_cast<size_t>(staged_rows) * n * sizeof(T);
+              staging = this->template GetScratchBuffer<T>(static_cast<size_t>(staged_rows) * n,
+                                                           this->GetComputeStream(ctx));
+              params.output = staging.get();
+              params.max_rows_per_launch = kW8A8SwiGluRows;
+              params.consume = [&](int first_row, int num_rows) {
+                if (!swiglu_status.IsOK()) return;
+                swiglu_status = LaunchSwiGLUBlock4<T>(stream, num_rows, n, staging.get(), n,
+                                                      reinterpret_cast<T*>(out_data) + static_cast<int64_t>(first_row) * (n / 2),
+                                                      n / 2);
+              };
+            }
             fused::Launch(params, scratch.get(), device_prop.multiProcessorCount, device_prop.integrated != 0, stream);
-            last_compute_workspace_bytes_.store(scratch_bytes, std::memory_order_relaxed);
+            ORT_RETURN_IF_ERROR(swiglu_status);
+            last_compute_workspace_bytes_.store(scratch_bytes + staging_bytes, std::memory_order_relaxed);
             if (fpA_intB_debug) {
               std::cout << "[fpA_intB_debug] M=" << m << " N=" << n << " K=" << k << " nbits=" << nbits_
                         << " block_size=" << block_size_ << " kernel=w8a8_int8_tc fused" << std::endl;

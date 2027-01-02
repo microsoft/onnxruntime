@@ -618,16 +618,26 @@ TEST(MatMulNBitsWorkspace, EligibilitySm90PrepackedConstraints) {
 }
 #endif
 
-// The kernel and both workspace estimates share ComputeMatMulNBitsW8A8MinM. The W8A8 route writes all N columns, so 4-bit
-// nodes with activation="swiglu", whose output has N / 2, must not take it.
-TEST(MatMulNBitsWorkspace, W8A8RouteSkipsFusedSwiGlu) {
-  const auto min_m = [](int64_t nbits, bool swiglu) {
-    return ComputeMatMulNBitsW8A8MinM(/*min_m_env*/ -1, /*device_sm*/ 120, /*packing_sm*/ 80, /*n*/ 256, /*k*/ 1024, nbits,
-                                      /*accuracy_level*/ 0, /*w8a8_prefill*/ "2", /*fused*/ true,
+// The kernel and both workspace estimates share ComputeMatMulNBitsW8A8MinM. Only the fused SM 12.x kernel stages the
+// [rows, N] product for activation="swiglu"; the cuBLAS route writes all N columns, so it must not take those nodes.
+TEST(MatMulNBitsWorkspace, W8A8SwiGluOnlyOnFusedRoute) {
+  const auto min_m = [](int device_sm, int64_t nbits, bool fused, bool swiglu) {
+    return ComputeMatMulNBitsW8A8MinM(/*min_m_env*/ -1, device_sm, /*packing_sm*/ 80, /*n*/ 256, /*k*/ 1024, nbits,
+                                      /*accuracy_level*/ 0, /*w8a8_prefill*/ "2", fused,
                                       /*has_zero_points*/ false, /*has_bias*/ false, swiglu);
   };
-  EXPECT_EQ(min_m(4, /*swiglu*/ false), 512);
-  EXPECT_EQ(min_m(4, /*swiglu*/ true), 0);
+  // Fused SM 12.0 kernel: 4- and 8-bit weights, with or without the SwiGLU epilogue.
+  EXPECT_EQ(min_m(120, 4, /*fused*/ true, /*swiglu*/ false), 512);
+  EXPECT_EQ(min_m(120, 4, /*fused*/ true, /*swiglu*/ true), 512);
+  EXPECT_EQ(min_m(120, 8, /*fused*/ true, /*swiglu*/ true), 512);
+  // cuBLAS route (no fused kernel, e.g. SM 8.9): 8-bit only, and never with SwiGLU.
+  EXPECT_EQ(min_m(89, 8, /*fused*/ false, /*swiglu*/ false), 512);
+  EXPECT_EQ(min_m(89, 8, /*fused*/ false, /*swiglu*/ true), 0);
+  EXPECT_EQ(min_m(120, 8, /*fused*/ false, /*swiglu*/ true), 0);
+  EXPECT_EQ(min_m(120, 4, /*fused*/ false, /*swiglu*/ true), 0);
+  // Ampere has no W8A8 route.
+  EXPECT_EQ(min_m(86, 8, /*fused*/ false, /*swiglu*/ false), 0);
+  EXPECT_EQ(min_m(86, 8, /*fused*/ false, /*swiglu*/ true), 0);
 }
 
 // The route starts at 512 rows on SM 12.0 and SM 8.9 and is off on the others. ORT_FPA_INTB_W8A8_MIN_M replaces both.
@@ -649,7 +659,8 @@ TEST(MatMulNBitsWorkspace, W8A8MinimumRowsByDevice) {
 TEST(MatMulNBitsWorkspace, W8A8KernelFollowsTensorAlignment) {
   const auto select = [](bool fused, int64_t nbits, uintptr_t a_offset, uintptr_t y_offset) {
     constexpr uintptr_t kAligned = 4096;
-    return SelectW8A8Kernel(fused, nbits, reinterpret_cast<const void*>(kAligned + a_offset),
+    return SelectW8A8Kernel(fused, nbits, /*n*/ 256, /*k*/ 1024, /*swiglu*/ false,
+                            reinterpret_cast<const void*>(kAligned + a_offset),
                             reinterpret_cast<const void*>(kAligned + y_offset));
   };
   EXPECT_EQ(select(true, 8, 32, 64), W8A8Kernel::kFused);
@@ -661,6 +672,39 @@ TEST(MatMulNBitsWorkspace, W8A8KernelFollowsTensorAlignment) {
   EXPECT_EQ(select(true, 8, 0, 2), W8A8Kernel::kNone);
   EXPECT_EQ(select(true, 4, 16, 0), W8A8Kernel::kNone);
   EXPECT_EQ(select(false, 4, 0, 0), W8A8Kernel::kNone);
+}
+
+// The fused kernel takes up to 512M weights, the cuBLAS route's INT8 weight copy 128M. A fused node whose tensors are
+// not aligned for the fused kernel must not take the cuBLAS route above its cap, nor with activation="swiglu", whose
+// epilogue only the fused kernel has.
+TEST(MatMulNBitsWorkspace, W8A8FallbackKeepsCublasLimits) {
+  const auto select = [](int64_t n, bool swiglu, uintptr_t a_offset, uintptr_t y_offset) {
+    constexpr uintptr_t kAligned = 4096;
+    return SelectW8A8Kernel(/*fused*/ true, /*nbits*/ 8, n, /*k*/ 2048, swiglu,
+                            reinterpret_cast<const void*>(kAligned + a_offset),
+                            reinterpret_cast<const void*>(kAligned + y_offset));
+  };
+  // N * K = 128M is the cuBLAS limit; 16 more columns exceed it.
+  constexpr int64_t kAtCap = 65536, kAboveCap = 65552;
+  for (const bool swiglu : {false, true}) {
+    SCOPED_TRACE(swiglu ? "swiglu" : "no activation");
+    EXPECT_EQ(select(kAtCap, swiglu, 0, 0), W8A8Kernel::kFused);
+    EXPECT_EQ(select(kAboveCap, swiglu, 0, 0), W8A8Kernel::kFused);
+    const W8A8Kernel fallback = swiglu ? W8A8Kernel::kNone : W8A8Kernel::kCublas;
+    EXPECT_EQ(select(kAtCap, swiglu, 16, 0), fallback);
+    EXPECT_EQ(select(kAtCap, swiglu, 0, 8), fallback);
+    EXPECT_EQ(select(kAboveCap, swiglu, 16, 0), W8A8Kernel::kNone);
+    EXPECT_EQ(select(kAboveCap, swiglu, 0, 8), W8A8Kernel::kNone);
+  }
+  // Without the fused kernel, the cuBLAS route has the same limits.
+  const auto select_unfused = [](int64_t n, bool swiglu) {
+    constexpr uintptr_t kAligned = 4096;
+    return SelectW8A8Kernel(/*fused*/ false, /*nbits*/ 8, n, /*k*/ 2048, swiglu, reinterpret_cast<const void*>(kAligned),
+                            reinterpret_cast<const void*>(kAligned));
+  };
+  EXPECT_EQ(select_unfused(kAtCap, false), W8A8Kernel::kCublas);
+  EXPECT_EQ(select_unfused(kAboveCap, false), W8A8Kernel::kNone);
+  EXPECT_EQ(select_unfused(kAtCap, true), W8A8Kernel::kNone);
 }
 
 // ---------------------------------------------------------------------------

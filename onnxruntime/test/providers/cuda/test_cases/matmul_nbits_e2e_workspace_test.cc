@@ -38,6 +38,7 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <cuda_runtime_api.h>
@@ -105,7 +106,8 @@ std::string BuildMatMulNBitsModelBytes(const char* m_dim_param = nullptr,
                                        uint8_t packed_weight_byte = 0,
                                        [[maybe_unused]] bool include_bias = true,
                                        int64_t bits = kE2eBits,
-                                       int32_t elem_type = ONNX_NAMESPACE::TensorProto_DataType_FLOAT16) {
+                                       int32_t elem_type = ONNX_NAMESPACE::TensorProto_DataType_FLOAT16,
+                                       bool swiglu = false) {
   const int64_t k_blocks = (k + kE2eBlockSize - 1) / kE2eBlockSize;
   const int64_t blob_size = (kE2eBlockSize * bits + 7) / 8;  // 16 for int4, 32 for int8
 
@@ -146,7 +148,7 @@ std::string BuildMatMulNBitsModelBytes(const char* m_dim_param = nullptr,
   set_fp16_shape(a, m_dim_param, m_dim_value, k);
   auto* y = graph->add_output();
   y->set_name("Y");
-  set_fp16_shape(y, m_dim_param, m_dim_value, n);
+  set_fp16_shape(y, m_dim_param, m_dim_value, swiglu ? n / 2 : n);
 
   // B initializer: uint8 {N, k_blocks, blob_size}, filled with `packed_weight_byte`.
   auto* b = graph->add_initializer();
@@ -213,6 +215,12 @@ std::string BuildMatMulNBitsModelBytes(const char* m_dim_param = nullptr,
   add_int_attr("accuracy_level", 0);
   if (weight_prepacked != 0) {
     add_int_attr("weight_prepacked", weight_prepacked);
+  }
+  if (swiglu) {
+    auto* attr = node->add_attribute();
+    attr->set_name("activation");
+    attr->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_STRING);
+    attr->set_s("swiglu");
   }
 
   std::string bytes;
@@ -1827,6 +1835,53 @@ TEST(MatMulNBitsWorkspace, FusedW8A8ScratchAgreementAcrossLevels) {
       EXPECT_EQ(declared_bytes, std::max(fused_bytes, offset_bytes));
       EXPECT_EQ(offset_bytes > fused_bytes, bits == 8 && rows == 32768);
     }
+  }
+}
+
+TEST(MatMulNBitsWorkspace, FusedW8A8SwiGluStagingExceedsGemmChunk) {
+  if (!HasFusedW8A8Kernel(/*device_id=*/0, CudaDeviceComputeCapabilityOrNegative())) {
+    GTEST_SKIP() << "Requires an SM 12.x device and a build with the fused W8A8 prefill kernel for it";
+  }
+
+  ScopedEnvironmentVariables scoped_env(
+      EnvVarMap{{"ORT_FPA_INTB_W8A8_MIN_M", "512"},
+                {"ORT_FPA_INTB_W8A8_FUSED", "1"},
+                {"ORT_MATMULNBITS_FORCE_CHUNKED", "1"}});
+  const std::string model_bytes = BuildMatMulNBitsModelBytes(
+      "seq", 0, 0, kE2eN, kE2eK, 0x99, /*include_bias=*/false, /*bits=*/4,
+      ONNX_NAMESPACE::TensorProto_DataType_FLOAT16, /*swiglu=*/true);
+  SessionOptions so;
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBGemm, "1"));
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaFpAIntBProfileM, "16"));
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaMatMulNBitsMChunkSize, "256"));
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsCudaMatMulNBitsW8A8Prefill, "2"));
+  InferenceSessionWrapper session(so, GetEnvironment());
+  auto cuda_ep = std::make_shared<CUDAExecutionProvider>(CUDAExecutionProviderInfo{});
+  ASSERT_STATUS_OK(session.RegisterExecutionProvider(cuda_ep));
+  ASSERT_STATUS_OK(session.Load(model_bytes.data(), static_cast<int>(model_bytes.size())));
+  ASSERT_STATUS_OK(session.Initialize());
+  const Node* node = FindNodeByOpType(session.GetGraph(), "MatMulNBits");
+  ASSERT_NE(node, nullptr);
+  const OpKernel* kernel = session.GetSessionState().GetKernel(node->Index());
+  ASSERT_NE(kernel, nullptr);
+
+  contrib::cuda::MatMulNBitsMemoryEstimateOptions options{};
+  options.fpa_intb_gemm = std::string_view{"1"};
+  options.m_chunk_size = std::string_view{"256"};
+  options.w8a8_prefill = std::string_view{"2"};
+  for (const auto& [rows, staged_rows] : {std::pair{511, 256}, std::pair{512, 512}, std::pair{2049, 1024}}) {
+    SCOPED_TRACE(MakeString("M=", rows));
+    const TensorShape shape({rows, kE2eK});
+    const auto level1 = EstimateMatMulNBitsMemoryForTest(node, shape.GetDims(), cuda_ep->GetDeviceProp(), options);
+    ASSERT_TRUE(level1.has_value());
+    const std::array<WorkspaceInputShape, 1> shapes{WorkspaceInputShape::PresentWithShape(shape)};
+    InlinedVector<WorkspaceRequirement> requirements;
+    ASSERT_STATUS_OK(kernel->DeclareWorkspaceRequirements(gsl::make_span(shapes), requirements));
+    ASSERT_EQ(requirements.size(), 2u);
+    const size_t staging_bytes = static_cast<size_t>(staged_rows) * kE2eN * sizeof(MLFloat16);
+    EXPECT_EQ(requirements[1].size_bytes, staging_bytes);
+    EXPECT_EQ(level1->runtime_workspace_bytes, std::optional<size_t>{requirements[0].size_bytes + staging_bytes});
   }
 }
 

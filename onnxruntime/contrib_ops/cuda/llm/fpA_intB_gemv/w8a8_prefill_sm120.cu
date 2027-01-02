@@ -833,7 +833,7 @@ void LaunchGrid(void (*kernel)(KernelArgs), int num_blocks, int num_threads, siz
 }
 
 template <typename T, int Bits>
-void LaunchTyped(KernelArgs args, int max_rows, int num_sms, cudaStream_t stream) {
+void LaunchTyped(KernelArgs args, int max_rows, int num_sms, const Params& params, cudaStream_t stream) {
   const int total_rows = args.num_rows;
   for (int first_row = 0; first_row < total_rows; first_row += max_rows) {
     args.num_rows = std::min(max_rows, total_rows - first_row);
@@ -850,7 +850,11 @@ void LaunchTyped(KernelArgs args, int max_rows, int num_sms, cudaStream_t stream
     LaunchGrid(quantize_rows, (args.num_rows + 15) / 16, kQuantizeThreads, 0, first_row == 0, stream, args);
     LaunchGrid(MultiplyKernel<T, Bits>, args.num_blocks, kThreads, kSharedMemoryBytes, true, stream, args);
     args.input = static_cast<const uint16_t*>(args.input) + static_cast<size_t>(max_rows) * args.k;
-    args.output = static_cast<uint16_t*>(args.output) + static_cast<size_t>(max_rows) * args.n;
+    if (params.consume) {
+      params.consume(first_row, args.num_rows);
+    } else {
+      args.output = static_cast<uint16_t*>(args.output) + static_cast<size_t>(max_rows) * args.n;
+    }
   }
 }
 
@@ -891,7 +895,10 @@ size_t GetWorkspaceSize(int64_t num_rows, int n, int k, int num_sms, bool integr
 }
 
 void Launch(const Params& params, void* workspace, int num_sms, bool integrated, cudaStream_t stream) {
-  const int max_rows = GetMaxRowsPerLaunch(params.k, integrated);
+  int max_rows = GetMaxRowsPerLaunch(params.k, integrated);
+  if (params.max_rows_per_launch > 0) {
+    max_rows = std::min(max_rows, std::max(params.max_rows_per_launch / kTileRows, 1) * kTileRows);
+  }
   const Layout layout = GetLayout(std::min(params.num_rows, max_rows), params.n, params.k, num_sms);
   uint8_t* base = static_cast<uint8_t*>(workspace);
   KernelArgs args{};
@@ -911,11 +918,11 @@ void Launch(const Params& params, void* workspace, int num_sms, bool integrated,
   args.block_size = params.block_size;
   args.columns_first = integrated;
   if (params.is_bf16) {
-    params.weight_bits == 4 ? LaunchTyped<__nv_bfloat16, 4>(args, max_rows, num_sms, stream)
-                            : LaunchTyped<__nv_bfloat16, 8>(args, max_rows, num_sms, stream);
+    params.weight_bits == 4 ? LaunchTyped<__nv_bfloat16, 4>(args, max_rows, num_sms, params, stream)
+                            : LaunchTyped<__nv_bfloat16, 8>(args, max_rows, num_sms, params, stream);
   } else {
-    params.weight_bits == 4 ? LaunchTyped<half, 4>(args, max_rows, num_sms, stream)
-                            : LaunchTyped<half, 8>(args, max_rows, num_sms, stream);
+    params.weight_bits == 4 ? LaunchTyped<half, 4>(args, max_rows, num_sms, params, stream)
+                            : LaunchTyped<half, 8>(args, max_rows, num_sms, params, stream);
   }
 }
 
