@@ -17,7 +17,7 @@ namespace ep {
 
 OrtSyncStreamImpl* CreateWebGpuSyncStream(WebGpuExecutionProvider& ep);
 CommandRecordingState& GetWebGpuStreamCommandState(const OrtSyncStream* stream);
-common::Status CopyTensorOnWebGpuStream(const OrtSyncStream* stream, const void* src_data,
+common::Status CopyTensorOnWebGpuStream(const OrtSyncStream* stream, int device_id, const void* src_data,
                                         bool src_is_gpu, void* dst_data, bool dst_is_gpu, size_t bytes);
 void UploadTensorsOnWebGpuStream(const OrtSyncStream* stream, int device_id,
                                  gsl::span<const BufferManager::UploadInfo> uploads);

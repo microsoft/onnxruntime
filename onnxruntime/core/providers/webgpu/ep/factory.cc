@@ -10,7 +10,10 @@
 #include "core/graph/constants.h"
 
 #include <algorithm>
+#include <charconv>
 #include <functional>
+#include <string_view>
+#include <vector>
 
 #include "core/framework/execution_provider.h"
 #include "core/framework/config_options.h"
@@ -110,36 +113,37 @@ OrtStatus* ORT_API_CALL Factory::GetSupportedDevicesImpl(
   EXCEPTION_TO_RETURNED_STATUS_BEGIN
   auto factory = static_cast<Factory*>(this_ptr);
 
-  size_t& num_ep_devices = *p_num_ep_devices;
-  num_ep_devices = 0;
+  // The host takes ownership only on success. Keep all entries local until registration is complete.
+  *p_num_ep_devices = 0;
+  std::vector<Ort::EpDevice> pending;
+  auto add_device = [&](const OrtHardwareDevice* hardware, bool with_allocators) -> OrtStatus* {
+    OrtEpDevice* device = nullptr;
+    ORT_API_RETURN_IF_ERROR(Api().ep.CreateEpDevice(this_ptr, hardware, nullptr, nullptr, &device));
+    Ort::EpDevice owner{device};
+    if (with_allocators) {
+      ORT_API_RETURN_IF_ERROR(Api().ep.EpDevice_AddAllocatorInfo(device, factory->default_memory_info_));
+      ORT_API_RETURN_IF_ERROR(Api().ep.EpDevice_AddAllocatorInfo(device, factory->readonly_memory_info_));
+    }
+    pending.push_back(std::move(owner));
+    return nullptr;
+  };
 
-  for (size_t i = 0; i < num_devices && num_ep_devices < max_ep_devices; ++i) {
+  for (size_t i = 0; i < num_devices && pending.size() < max_ep_devices; ++i) {
     const OrtHardwareDevice& device = *devices[i];
     if (Api().ort.HardwareDevice_Type(&device) == OrtHardwareDeviceType::OrtHardwareDeviceType_GPU) {
-      // TODO: any metadata or options to add?
-      OrtEpDevice* ep_device = nullptr;
-      ORT_API_RETURN_IF_ERROR(Api().ep.CreateEpDevice(this_ptr,
-                                                      &device, nullptr, nullptr,
-                                                      &ep_device));
-      ORT_API_RETURN_IF_ERROR(Api().ep.EpDevice_AddAllocatorInfo(ep_device, factory->default_memory_info_));
-      ORT_API_RETURN_IF_ERROR(Api().ep.EpDevice_AddAllocatorInfo(ep_device, factory->readonly_memory_info_));
-      ep_devices[num_ep_devices++] = ep_device;
+      ORT_API_RETURN_IF_ERROR(add_device(&device, true));
     }
   }
 
   // Fall back to advertising WebGPU against the CPU device when no GPU-backed WebGPU EP device was added.
   if (factory->config_.allow_software_adapter &&
-      num_ep_devices == 0 && num_devices > 0 && max_ep_devices > 0) {
+      pending.empty() && num_devices > 0 && max_ep_devices > 0) {
     const auto* devices_end = devices + num_devices;
     const auto* cpu_device_it = std::find_if(devices, devices_end, [](const OrtHardwareDevice* device) {
       return Api().ort.HardwareDevice_Type(device) == OrtHardwareDeviceType::OrtHardwareDeviceType_CPU;
     });
     if (cpu_device_it != devices_end) {
-      OrtEpDevice* ep_device = nullptr;
-      ORT_API_RETURN_IF_ERROR(Api().ep.CreateEpDevice(this_ptr, *cpu_device_it, nullptr, nullptr, &ep_device));
-      ORT_API_RETURN_IF_ERROR(Api().ep.EpDevice_AddAllocatorInfo(ep_device, factory->default_memory_info_));
-      ORT_API_RETURN_IF_ERROR(Api().ep.EpDevice_AddAllocatorInfo(ep_device, factory->readonly_memory_info_));
-      ep_devices[num_ep_devices++] = ep_device;
+      ORT_API_RETURN_IF_ERROR(add_device(*cpu_device_it, true));
     }
   }
 
@@ -148,14 +152,15 @@ OrtStatus* ORT_API_CALL Factory::GetSupportedDevicesImpl(
   // enumeration finds no GPU (e.g. a Win32k-lockdown sandbox). It is offered *in addition* to any real
   // GPU device, so the device-free path remains exercisable on a host that also has a real GPU. Since
   // allow_virtual_devices is opt-in, normal (real GPU) usage is unaffected.
-  if (factory->config_.allow_virtual_devices && num_ep_devices < max_ep_devices) {
-    OrtEpDevice* ep_device = nullptr;
-    ORT_API_RETURN_IF_ERROR(Api().ep.CreateEpDevice(this_ptr, factory->virtual_hw_device_,
-                                                    nullptr, nullptr, &ep_device));
+  if (factory->config_.allow_virtual_devices && pending.size() < max_ep_devices) {
     // No allocator info: a virtual device only backs a device-free compile-only session, which stops
     // before session-state finalization and never allocates. Leaving the memory info unset also avoids
     // ORT trying to create a shared WebGPU allocator (environment.cc) with no underlying device.
-    ep_devices[num_ep_devices++] = ep_device;
+    ORT_API_RETURN_IF_ERROR(add_device(factory->virtual_hw_device_, false));
+  }
+
+  for (auto& device : pending) {
+    ep_devices[(*p_num_ep_devices)++] = device.release();
   }
 
   return nullptr;
@@ -207,7 +212,27 @@ OrtStatus* ORT_API_CALL Factory::CreateEpImpl(
         "a compile-only session (session.compile_only=1). Select a real GPU device to run inference.");
   }
 
-  auto webgpu_ep_factory = WebGpuProviderFactoryCreator::Create(config_options);
+  std::optional<uint64_t> adapter_luid;
+#if defined(_WIN32) && defined(DAWN_ENABLE_D3D12)
+  // Windows discovery exposes the physical adapter LUID as an unsigned decimal string.
+  // A WebGPU deviceId instead identifies a logical context and cannot select the adapter.
+  if (!compile_only && Api().ort.HardwareDevice_Type(devices[0]) == OrtHardwareDeviceType_GPU &&
+      config_options.GetConfigOrDefault(options::kDawnBackendType, options::kDawnBackendType_D3D12) ==
+          options::kDawnBackendType_D3D12) {
+    const char* value = device_metadata ? Api().ort.GetKeyValue(device_metadata, "LUID") : nullptr;
+    if (!value) {
+      return Api().ort.CreateStatus(ORT_INVALID_ARGUMENT, "The selected WebGPU D3D12 device has no adapter LUID.");
+    }
+    const std::string_view text{value};
+    uint64_t luid{};
+    const auto result = std::from_chars(text.data(), text.data() + text.size(), luid);
+    if (result.ec != std::errc{} || result.ptr != text.data() + text.size()) {
+      return Api().ort.CreateStatus(ORT_INVALID_ARGUMENT, "Invalid adapter LUID on the selected WebGPU D3D12 device.");
+    }
+    adapter_luid = luid;
+  }
+#endif
+  auto webgpu_ep_factory = WebGpuProviderFactoryCreator::Create(config_options, adapter_luid);
   auto webgpu_ep = webgpu_ep_factory->CreateProvider(*session_options, *logger);
   static_cast<WebGpuExecutionProvider*>(webgpu_ep.get())->SetEpLogger(logger);
   auto factory = static_cast<Factory*>(this_ptr);
