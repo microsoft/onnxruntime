@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 
 #include "core/providers/webgpu/nn/conv.h"
+
+#include "core/common/safeint.h"
 #include "core/providers/webgpu/nn/conv2d_mm.h"
 #include "core/providers/webgpu/nn/conv2d_spatial_tiled.h"
 #include "core/providers/webgpu/nn/conv3d_naive.h"
@@ -74,6 +76,27 @@ Status ComputeConvGeometry(const ConvAttributes& conv_attrs, const TensorShape& 
   return Status::OK();
 }
 
+namespace {
+
+// A Conv3D whose kernel covers a single unpadded, unstrided element in H and W never mixes spatial columns,
+// so it is equivalent to a Conv2D with a [kernel_depth, 1] kernel over [depth, height * width].
+// Depends only on the attributes and the OIDHW kernel shape so that prepacking and execution agree.
+bool CanLowerConv3DToConv2D(const ConvAttributes& conv_attrs, const TensorShape& kernel_shape) {
+  if (kernel_shape.NumDimensions() != 5 || conv_attrs.group != 1 || kernel_shape[3] != 1 || kernel_shape[4] != 1) {
+    return false;
+  }
+  const auto& strides = conv_attrs.strides;
+  if (!strides.empty() && (strides.size() != 3 || strides[1] != 1 || strides[2] != 1)) {
+    return false;
+  }
+  // Automatic padding of a unit kernel with unit stride is always zero.
+  const auto& pads = conv_attrs.pads;
+  return conv_attrs.auto_pad != AutoPadType::NOTSET || pads.empty() ||
+         (pads.size() == 6 && pads[1] == 0 && pads[2] == 0 && pads[4] == 0 && pads[5] == 0);
+}
+
+}  // namespace
+
 template <bool is_channels_last, bool is_fused>
 typename Conv<is_channels_last, is_fused>::ConvOptImpl*
 Conv<is_channels_last, is_fused>::ConvOptImplCache::GetOrCreate(
@@ -106,17 +129,24 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
   const bool has_bias = bias != nullptr;
   TensorShape input_shape = input->Shape();
   ORT_ENFORCE(kernel != nullptr, "Conv kernel tensor is required.");
-  // Prepacked kernels are stored permuted; recover the logical OIHW shape.
+  // Prepacked kernels are stored permuted; recover the logical OIHW (OIDHW for Conv3D) shape.
   TensorShape kernel_shape = kernel->Shape();
   switch (kernel_layout_) {
     case KernelLayout::OIHW:
       break;
     case KernelLayout::HWIO:
-      kernel_shape = TensorShape(TensorShapeVector{kernel_shape[3], kernel_shape[2], kernel_shape[0], kernel_shape[1]});
+      kernel_shape = kernel_shape.NumDimensions() == 5
+                         ? TensorShape({kernel_shape[4], kernel_shape[3],
+                                        kernel_shape[0], kernel_shape[1], kernel_shape[2]})
+                         : TensorShape({kernel_shape[3], kernel_shape[2], kernel_shape[0], kernel_shape[1]});
       break;
     case KernelLayout::OHWI:
       kernel_shape = TensorShape(TensorShapeVector{kernel_shape[0], kernel_shape[3], kernel_shape[1], kernel_shape[2]});
       break;
+  }
+  if (kernel_shape.NumDimensions() != input_shape.NumDimensions()) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "Conv input and kernel must have the same rank. Input: ",
+                           input_shape.ToString(), ", kernel: ", kernel_shape.ToString());
   }
   std::vector<uint32_t> pads;
   std::vector<uint32_t> strides;
@@ -156,6 +186,17 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
   const InlinedVector<size_t> perm = {2, 3, 1, 0};
   if (rank > 5) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "Only Conv1d, Conv2d, and Conv3d are supported.");
+  } else if (rank == 5 && CanLowerConv3DToConv2D(conv_attrs_, kernel_shape)) {
+    const auto lower_shape = [](const TensorShape& shape) {
+      return is_channels_last ? TensorShape({shape[0], shape[1], SafeMul<int64_t>(shape[2], shape[3]), shape[4]})
+                              : TensorShape({shape[0], shape[1], shape[2], SafeMul<int64_t>(shape[3], shape[4])});
+    };
+    input_shape = lower_shape(input_shape);
+    output_shape_vector = lower_shape(output_shape).AsShapeVector();
+    kernel_shape = TensorShape({kernel_shape[0], kernel_shape[1], kernel_shape[2], 1});
+    pads = {pads[0], 0, pads[3], 0};
+    strides = {strides[0], 1};
+    dilations = {dilations[0], 1};
   } else if (rank == 5) {
     // Conv3D - use naive per-element shader (matching JS implementation)
     if (conv_attrs_.group != 1) {
@@ -319,8 +360,15 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
     return context.RunProgram(program);
   }
 
-  const auto same_size = is_channels_last && input_height == kernel_height && input_width == kernel_width && pads[0] == 0 && pads[1] == 0;
-  if (!has_residual && (same_size || (kernel_height == 1 && kernel_width == 1 && pads[0] == 0 && pads[1] == 0 && strides[0] == 1 && strides[1] == 1))) {
+  // A dilated kernel of the same size skips input elements, so it is not a full dot product.
+  const auto same_size = is_channels_last && input_height == kernel_height && input_width == kernel_width &&
+                         output_height == 1 && output_width == 1 && pads[0] == 0 && pads[1] == 0 &&
+                         dilations[0] == 1 && dilations[1] == 1;
+  // Tail-only padding leaves the head pads at zero but grows the output, which a MatMul cannot produce.
+  const auto is_pointwise = kernel_height == 1 && kernel_width == 1 && pads[0] == 0 && pads[1] == 0 &&
+                            strides[0] == 1 && strides[1] == 1 &&
+                            output_height == input_height && output_width == input_width;
+  if (!has_residual && (same_size || is_pointwise)) {
     Tensor transposed_kernel;
     TensorShape matmul_a_shape;
     TensorShape matmul_b_shape;
@@ -369,8 +417,9 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
     conv_kernel = &transposed_kernel;
   }
   inputs[1] = conv_kernel;
-  TensorShape transposed_kernel_shape = conv_kernel->Shape();
-  modified_input_output_shapes[1] = transposed_kernel_shape;
+  // A prepacked Conv3D kernel is rank 5, so derive the HWIO shape from the logical one.
+  modified_input_output_shapes[1] =
+      TensorShape({kernel_shape[2], kernel_shape[3], kernel_shape[1], kernel_shape[0]});
   const auto& limits = context.DeviceLimits();
 
   // Spatial-tiled 3x3 path: reuse the input halo across all 9 taps in workgroup memory.
@@ -561,8 +610,10 @@ Status Conv<is_channels_last, is_fused>::PrePackInternal(ComputeContextBase& con
   const auto& kernel_shape = tensor.Shape();
   const auto& dims = kernel_shape.GetDims();
 
-  // Conv kernels must be 4D: [O, I, H, W]
-  if (dims.size() != 4) {
+  // Conv kernels must be 4D [O, I, H, W], or 5D [O, I, D, 1, 1] when Conv3D is lowered to Conv2D.
+  // The latter puts D in the H position everywhere below, and its W (dims[3]) is 1.
+  const bool is_lowered_conv3d = CanLowerConv3DToConv2D(conv_attrs_, kernel_shape);
+  if (dims.size() != 4 && !is_lowered_conv3d) {
     return Status::OK();
   }
 
@@ -656,7 +707,8 @@ Status Conv<is_channels_last, is_fused>::PrePackInternal(ComputeContextBase& con
 
   // Perform the transpose using same logic as TransposeKernel
   // For 4D: perm = {2, 3, 1, 0} transforms [O, I, H, W] -> [H, W, I, O]
-  const InlinedVector<size_t> perm = InlinedVector<size_t>{2, 3, 1, 0};
+  // For 5D: perm = {2, 3, 4, 1, 0} transforms [O, I, D, 1, 1] -> [D, 1, 1, I, O]
+  const auto perm = is_lowered_conv3d ? InlinedVector<size_t>{2, 3, 4, 1, 0} : InlinedVector<size_t>{2, 3, 1, 0};
   auto rank = kernel_shape.NumDimensions();
 
   TensorShapeVector transposed_kernel_shape_vector(rank);
