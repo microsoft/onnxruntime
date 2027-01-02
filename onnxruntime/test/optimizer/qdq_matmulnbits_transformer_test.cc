@@ -606,8 +606,12 @@ TEST(QDQTransformerTests, DQMatMulConvertedToMatMulNBits_IfBranchLocalWeight) {
   RunDQMatMulInIfBranches(false /*weight_outer*/, false /*scale_outer*/, false /*zp_outer*/);
 }
 
-TEST(QDQTransformerTests, DQMatMulNotConvertedToMatMulNBits_OuterScopeWeight) {
+TEST(QDQTransformerTests, DQMatMulNotConvertedToMatMulNBits_OuterScopeAll) {
   RunDQMatMulInIfBranches(true /*weight_outer*/, true /*scale_outer*/, true /*zp_outer*/);
+}
+
+TEST(QDQTransformerTests, DQMatMulNotConvertedToMatMulNBits_OuterScopeWeight) {
+  RunDQMatMulInIfBranches(true /*weight_outer*/, false /*scale_outer*/, false /*zp_outer*/);
 }
 
 TEST(QDQTransformerTests, DQMatMulNotConvertedToMatMulNBits_OuterScopeScale) {
