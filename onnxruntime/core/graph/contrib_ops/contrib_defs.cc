@@ -1020,6 +1020,10 @@ sublayer; output is then n).
         .Input(3, "norm_weight", "Shape (H).", "T")
         .Input(4, "mix_weight", "Shape (H, 4 * G).", "T", OpSchema::Optional)
         .Input(5, "base_mix", "Shape (1, 1, 4, G, H / G).", "T", OpSchema::Optional)
+        .Input(6, "rows_per_block",
+               "Rows per draft block, one value in CPU memory. Overrides block_length, so that one graph computes blocks of "
+               "several lengths.",
+               "tensor(int64)", OpSchema::Optional)
         .Output(0, "output", "Input of the next projection, shape (rows, H).", "T")
         .Output(1, "residual_out", "Updated residual stream, shape (rows, H).", "T", OpSchema::Optional)
         .Output(2, "finish_mix_out", "Shape (rows, 2, H). Requires mix_weight.", "T", OpSchema::Optional)
