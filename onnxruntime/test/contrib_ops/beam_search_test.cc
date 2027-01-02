@@ -16,6 +16,7 @@
 #include "contrib_ops/cpu/transformers/generation_device_helper.h"
 #include "contrib_ops/cpu/transformers/generation_shared.h"
 #include "contrib_ops/cpu/transformers/beam_search_parameters.h"
+#include "contrib_ops/cpu/transformers/beam_search_scorer.h"
 #include "contrib_ops/cpu/transformers/logits_processor.h"
 #include "contrib_ops/cpu/transformers/subgraph_gpt.h"
 #include "contrib_ops/cpu/transformers/subgraph_whisper_encoder.h"
@@ -264,6 +265,46 @@ void LoadGptBeamSearchGraph(std::shared_ptr<Model>& model,
 }
 
 }  // namespace
+
+TEST(BeamSearchScorerTest, EarlyStopCheckUsesOwnBatchScores) {
+  // Regression test: with early_stopping=false, the "can this batch still
+  // improve" check must look at the batch entry's own next_scores window
+  // (batch * 2 * num_beams), not at a window starting at batch * num_beams,
+  // which contains the previous batch entry's scores.
+  contrib::transformers::IGenerationParameters parameters{};
+  parameters.eos_token_id = 99;
+  parameters.pad_token_id = 0;
+  parameters.early_stopping = false;
+  parameters.max_length = 10;
+  parameters.num_beams = 2;
+  parameters.num_return_sequences = 2;
+  parameters.length_penalty = 1.0f;
+  parameters.batch_size = 2;
+  parameters.sequence_length = 1;
+
+  AllocatorPtr allocator = CPUAllocator::DefaultInstance();
+  contrib::transformers::BeamSearchScorer scorer(parameters, allocator);
+  TestSequences sequences({1});
+
+  // First step: batch 1 finishes two hypotheses with scores -2 and -2.5.
+  // Batch 0 has much better scores (-1.5...) but finishes nothing.
+  std::vector<float> scores = {-1.5f, -1.6f, -1.7f, -1.8f, -2.0f, -2.5f, -3.0f, -3.5f};
+  std::vector<int32_t> tokens = {5, 6, 7, 8, 99, 99, 5, 6};
+  std::vector<int32_t> indices = {0, 1, 0, 1, 0, 1, 0, 1};
+  gsl::span<const float> scores_span = scores;
+  gsl::span<const int32_t> tokens_span = tokens;
+  gsl::span<const int32_t> indices_span = indices;
+  scorer.Process(sequences, scores_span, tokens_span, indices_span);
+  EXPECT_FALSE(scorer.beam_hyps_[1].done_);
+
+  // Second step: batch 1's best next score is -12, far below its worst
+  // finished hypothesis (-2.5), so it cannot improve and must be done.
+  // Reading batch 0's scores instead would wrongly keep it alive.
+  scores = {-1.5f, -1.6f, -1.7f, -1.8f, -12.0f, -12.5f, -13.0f, -13.5f};
+  scorer.Process(sequences, scores_span, tokens_span, indices_span);
+  EXPECT_TRUE(scorer.beam_hyps_[1].done_);
+  EXPECT_FALSE(scorer.beam_hyps_[0].done_);
+}
 
 TEST(BeamSearchTest, GptSubgraphRejectsMissingLogitsShape) {
   std::shared_ptr<Model> model;
