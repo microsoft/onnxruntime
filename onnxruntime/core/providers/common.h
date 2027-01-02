@@ -113,7 +113,7 @@ inline Status ComputePad(const int64_t in_dim,
       // is `ceil (in_dim / stride)`. The following line of code is essentially just that and
       // is retained as is
       SafeInt<int64_t> legacy_target_size = (SafeInt<int64_t>(in_dim) + stride - 1) / stride;
-      SafeInt<int64_t> pad_needed = (legacy_target_size - 1) * stride + kernel - in_dim;
+      SafeInt<int64_t> pad_needed = std::max<int64_t>(0, (legacy_target_size - 1) * stride + kernel - in_dim);
       // out_dim = floor((in_dim + 2p - k) / s) + 1
       // => if (in_dim + 2p - k) is not divisible by s we can remove the floor with following equation:
       // out_dim + eps = ((in_dim + 2p - k) / s) + 1 ;where eps is in [0.0, 1.0]

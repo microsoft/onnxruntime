@@ -4,6 +4,7 @@
 #include "dnnl_pool.h"
 #include "dnnl_subgraph.h"
 #include "dnnl_subgraph_primitive.h"
+#include <algorithm>
 
 namespace onnxruntime {
 namespace ort_dnnl {
@@ -155,7 +156,8 @@ std::vector<int64_t> DnnlPool::InferPadding(DnnlNode& node, const dnnl::memory::
       padding.resize(shape * 2, 0);
       for (size_t dim = 0; dim < src_dims.size() - 2; ++dim) {
         int64_t legacy_target_size = (src_dims[dim + 2] + strides[dim] - 1) / strides[dim];
-        int64_t pad_needed = (legacy_target_size - 1) * strides[dim] + kernel_shape[dim] - src_dims[dim + 2];
+        int64_t pad_needed = std::max<int64_t>(
+            0, (legacy_target_size - 1) * strides[dim] + kernel_shape[dim] - src_dims[dim + 2]);
         int64_t pad_head = pad_needed / 2;
         int64_t pad_tail = pad_needed - pad_head;
         padding[dim] = pad_head;
@@ -168,7 +170,8 @@ std::vector<int64_t> DnnlPool::InferPadding(DnnlNode& node, const dnnl::memory::
       padding.resize(shape * 2, 0);
       for (size_t dim = 0; dim < src_dims.size() - 2; ++dim) {
         int64_t legacy_target_size = (src_dims[dim + 2] + strides[dim] - 1) / strides[dim];
-        int64_t pad_needed = (legacy_target_size - 1) * strides[dim] + kernel_shape[dim] - src_dims[dim + 2];
+        int64_t pad_needed = std::max<int64_t>(
+            0, (legacy_target_size - 1) * strides[dim] + kernel_shape[dim] - src_dims[dim + 2]);
         int64_t pad_head = (pad_needed + 1) / 2;
         int64_t pad_tail = pad_needed - pad_head;
         padding[dim] = pad_head;

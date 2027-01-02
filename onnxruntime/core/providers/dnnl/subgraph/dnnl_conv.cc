@@ -4,6 +4,7 @@
 #include "dnnl_conv.h"
 #include "dnnl_subgraph.h"
 #include "dnnl_subgraph_primitive.h"
+#include <algorithm>
 #include <cassert>
 
 namespace onnxruntime {
@@ -287,7 +288,7 @@ bool DnnlConv::ComputePad(const int64_t in_dim,
       // is `ceil (in_dim / stride)`. The following line of code is essentially just that and
       // is retained as is
       int64_t legacy_target_size = (in_dim + stride - 1) / stride;
-      int64_t pad_needed = (legacy_target_size - 1) * stride + kernel - in_dim;
+      int64_t pad_needed = std::max<int64_t>(0, (legacy_target_size - 1) * stride + kernel - in_dim);
       // make sure padding is symmetric
       if (force_symmetric_auto_padding) {
         // Inlining math::roundUpPow2() from util/math.h to avoid bringing in the transitive dependencies.
