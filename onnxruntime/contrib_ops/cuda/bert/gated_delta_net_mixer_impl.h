@@ -49,6 +49,8 @@ struct Params {
   // conv_weight, conv_bias, a_log, dt_bias and norm_weight are constant, so the kernel may load them while the preceding
   // kernel is still running.
   bool constant_weights = false;
+  // [B * S] or null: the parents of the rows of speculative trees (see the op); -2 in every row of a linear request.
+  const int32_t* tree_parent_ids = nullptr;
   // Device scalar with the number of leading rows a batch-1 verify window computes (see GatedDeltaNet); null otherwise.
   const int64_t* active_rows = nullptr;
   T* output = nullptr;  // [B, S, Hv * Dv]
@@ -81,16 +83,19 @@ template <typename T>
 Status LaunchGatedDeltaNetMixer(const Params<T>& params, cudaStream_t stream);
 
 // folded = the history past_conv [B, conv_channels, state_length] after the first pending_count[b] rows of
-// pending_conv.
+// pending_conv. For a malformed tree request, past_conv is copied unchanged.
 template <typename T>
-Status LaunchFoldConvHistory(const T* past_conv, const T* pending_conv, const int32_t* pending_count, T* folded,
-                             int batch, int conv_channels, int state_length, int capacity, cudaStream_t stream);
+Status LaunchFoldConvHistory(const T* past_conv, const T* pending_conv, const int32_t* pending_count,
+                             const int32_t* tree_parent_ids, T* folded, int batch, int seq_len, int conv_channels,
+                             int state_length, int capacity, cudaStream_t stream);
 
-// Copies folded into present_conv for the requests whose state update is deferred (see GatedDeltaNetMixer).
+// Copies folded into present_conv for the requests whose state update is deferred or whose tree is malformed (see
+// GatedDeltaNetMixer).
 template <typename T>
 Status LaunchKeepDeferredConvHistory(const T* folded, const int32_t* pending_count, const int32_t* capture_count,
-                                     const int64_t* active_rows, T* present_conv, int batch, int seq_len,
-                                     int conv_channels, int state_length, int capacity, cudaStream_t stream);
+                                     const int64_t* active_rows, const int32_t* tree_parent_ids, T* present_conv,
+                                     int batch, int seq_len, int conv_channels, int state_length, int capacity,
+                                     cudaStream_t stream);
 
 // Gated RMS normalization of the recurrence output core [tokens, Hv, 128] into output [tokens, Hv * 128] with the
 // head permutation of the op and the gate z [tokens, z_stride]. Same arithmetic as GatedRMSNorm on 16-bit types.
