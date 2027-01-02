@@ -53,11 +53,11 @@ struct alignas(256) QkChunk {
 // relative prefix exp(G_i - G_0) before restoring the normalization, so a large state that the chunk decays into range
 // cannot overflow and a small decayed state does not round to zero in BF16.
 struct alignas(256) Control {
-  float solve[kCK * kCK];  // (I + L)^-1 diag(beta) in TF32 MMA A-fragment order
+  float solve[kCK * kCK];  // (I + L)^-1 diag(beta) in TF32 MMA A-fragment order; the zeros above the diagonal are exact
   float mqk[kCK * kCK];    // decayed inclusive lower Q K^T in TF32 MMA A-fragment order
-  float prefix[kCK];       // exp(G_i - G_0)
+  float prefix[kCK];       // exp(G_i - G_0), or NaN if row i of solve is not finite
   float suffix[kCK];       // exp(G_last - G_i)
-  float head[4];           // [0] = exp(G_0), [1] = the sum of |solve| over all of its elements; others zero
+  float head[4];           // [0] = exp(G_0), [1] = the sum of |solve| over all elements, never NaN; others zero
   uint32_t pad[28];
 };
 
@@ -73,6 +73,14 @@ static_assert(sizeof(QkChunk) == 8192, "QkChunk size");
 static_assert(sizeof(Control) == 2304, "Control size");
 static_assert(sizeof(ControlTile) == 2192, "ControlTile size");
 static_assert(offsetof(Control, head) == offsetof(ControlTile, head), "ControlTile must be a prefix of Control");
+
+// What the scan of one chunk reads, in shared memory.
+template <int kDV>
+struct alignas(16) ScanStage {
+  QkTile qk;
+  ControlTile control;
+  __nv_bfloat16 value[kCK * kDV];
+};
 
 __host__ __device__ constexpr int VectorIndex(int row, int col) { return row * kS + (col ^ (row * 8)); }
 __host__ __device__ constexpr int SquareIndex(int row, int col) {
@@ -103,6 +111,16 @@ __device__ __forceinline__ float FastEx2(float x) {
   float y;
   asm("ex2.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
   return y;
+}
+
+// 2^n, which has to be a normal number.
+__device__ __forceinline__ float Exp2(int n) { return __int_as_float((n + 127) << 23); }
+
+// The smaller value, or NaN if one of them is NaN, where fminf returns the other one.
+__device__ __forceinline__ float MinOrNan(float x, float y) {
+  float r;
+  asm("min.NaN.f32 %0, %1, %2;" : "=f"(r) : "f"(x), "f"(y));
+  return r;
 }
 
 __device__ __forceinline__ uint32_t PackBf16x2(float lo, float hi) {
@@ -235,6 +253,259 @@ __device__ __forceinline__ void AbsRowSums(float (&sums)[2], const float* m, int
     sums[1] += __shfl_xor_sync(0xffffffffu, sums[1], o);
   }
 }
+
+// Sets the flags of all rows behind a flagged one in the same column. flag is in MMA accumulator layout, like d below.
+__device__ __forceinline__ void FlagLaterRows(bool (&flag)[4], int lane) {
+  const uint32_t column_lanes = 0x11111111u << (lane & 3);
+  const uint32_t up_to_lane = 0xffffffffu >> (31 - lane);
+#pragma unroll
+  for (int c = 0; c < 2; ++c) {
+    const uint32_t rows0to7 = __ballot_sync(0xffffffffu, flag[c]) & column_lanes;
+    const uint32_t rows8to15 = __ballot_sync(0xffffffffu, flag[c + 2]) & column_lanes;
+    flag[c] = (rows0to7 & up_to_lane) != 0;
+    flag[c + 2] = rows0to7 != 0 || (rows8to15 & up_to_lane) != 0;
+  }
+}
+
+// One chunk of the scan for the warp that owns 8 value columns of the state st. ScanDeltas computes the unscaled outputs
+// and the value deltas d of the transitions, and ScanUpdateState then advances the state. They are separate because the
+// split scan is about 3% faster if it stores its outputs in between. out and d are in MMA accumulator layout: the rows
+// (lane >> 2) and (lane >> 2) + 8 of the column pair at col, which is 8 * w + 2 * (lane & 3) for the w-th warp of the stage.
+// With kSpecial = false, ScanDeltas returns false if the chunk needs FP64 or has a NaN or an infinity. The caller then
+// starts it again with kSpecial = true. Such chunks are rare, and their code would take registers from the common path.
+// Trace is void except in the kernel tests, where the warp calls Trace::Record(wide).
+template <bool kSpecial, int kDV, typename Trace = void, typename State>
+__device__ __forceinline__ bool ScanDeltas(const State& st, const ScanStage<kDV>& stage, int col, int lane,
+                                           float (&out)[4], float (&d)[4]) {
+  constexpr int kMT = kS / 16;  // 8 key tiles of 16
+  const __nv_bfloat16* q_tile = stage.qk.q;
+  const __nv_bfloat16* k_tile = stage.qk.k;
+  const ControlTile& ctl = stage.control;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  // The state products run on a BF16 copy of exp(G_0) * S (see Control). Pack it range-normalized, as
+  // S'' = exp(G_0) * S * 2^-E with max |S''| <= 2^-8, so a decayed state does not round to zero in BF16 and
+  // Q S'' / K S'' cannot overflow for BF16 Q and K. The FP32 results are scaled back by 2^E only after each row's
+  // relative decay (prefix) is applied. Power-of-two scaling is exact, so normal-range results are unchanged.
+  const float head_decay = ctl.head[0];
+  float state_max = 0.0f;
+#pragma unroll
+  for (int m = 0; m < kMT; ++m) {
+    state_max = fmaxf(state_max, fmaxf(fmaxf(fabsf(st[m][0]), fabsf(st[m][1])),
+                                       fmaxf(fabsf(st[m][2]), fabsf(st[m][3]))));
+  }
+  state_max = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(state_max)));
+  int state_exp = 0;
+  int decay_exp = 0;
+  (void)frexpf(state_max, &state_exp);
+  const float decay_mantissa = frexpf(head_decay, &decay_exp);
+  const int pack_shift = -state_exp - 8;
+  const int pack_shift_a = pack_shift / 2;
+  const float pack_a = Exp2(pack_shift_a);
+  const float pack_b = decay_mantissa * Exp2(pack_shift - pack_shift_a);
+  const int unpack_exp = decay_exp - pack_shift;
+  const int unpack_a = unpack_exp / 3;
+  const int unpack_b = (unpack_exp - unpack_a) / 2;
+  const float unpack0 = Exp2(unpack_a);
+  const float unpack1 = Exp2(unpack_b);
+  const float unpack2 = Exp2(unpack_exp - unpack_a - unpack_b);
+  const auto unpack = [&](float x) { return x * unpack0 * unpack1 * unpack2; };
+
+  float hist[4] = {};
+  float pred[4] = {};
+  uint32_t smallest = UINT32_MAX;  // the bits of the smallest |st| that is not zero, minus one
+#pragma unroll
+  for (int m = 0; m < kMT; ++m) {
+    uint32_t ka[4];
+    uint32_t qa[4];
+    LoadBf16A(k_tile, m * 16, lane, ka);
+    LoadBf16A(q_tile, m * 16, lane, qa);
+    float scaled[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float x = st[m][j];
+      scaled[j] = x * pack_a * pack_b;
+      smallest = min(smallest, __float_as_uint(fabsf(x)) - 1);
+    }
+    const uint32_t b0 = MovmatrixTrans(PackBf16x2(scaled[0], scaled[1]));
+    const uint32_t b1 = MovmatrixTrans(PackBf16x2(scaled[2], scaled[3]));
+    MmaBf16(pred, ka[0], ka[1], ka[2], ka[3], b0, b1);
+    MmaBf16(hist, qa[0], qa[1], qa[2], qa[3], b0, b1);
+  }
+  const bool loses_range = smallest != UINT32_MAX && __uint_as_float(smallest + 1) * pack_a * pack_b < 0x1p-126f;
+
+  const float2 v0p = __bfloat1622float2(
+      *reinterpret_cast<const __nv_bfloat162*>(stage.value + ValueIndex<kDV>(g, col)));
+  const float2 v1p = __bfloat1622float2(
+      *reinterpret_cast<const __nv_bfloat162*>(stage.value + ValueIndex<kDV>(g + 8, col)));
+  const float values[4] = {v0p.x, v0p.y, v1p.x, v1p.y};
+  // From the first row on whose value or prediction is NaN or infinite, the deltas and outputs of a column are NaN, as
+  // in the recurrence. The prefix is NaN where the key, decay or beta of the token make the solve NaN. A query affects
+  // only the output of its token. A caller may keep the rows before that one, so they must be the same as without it:
+  // they are computed as if the chunk ended there.
+  bool lost[4] = {};
+  if constexpr (kSpecial) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      lost[j] = !isfinite(values[j]) || !isfinite(pred[j]) || !isfinite(ctl.prefix[g + (j >= 2 ? 8 : 0)]);
+    }
+    FlagLaterRows(lost, lane);
+  }
+  float r[4];
+  bool needs_wide = loses_range && head_decay != 0.0f;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float prefix = ctl.prefix[g + (j >= 2 ? 8 : 0)];
+    // A large restoration exponent can make a flushed MMA result significant.
+    const bool flushes = prefix != 0.0f && head_decay != 0.0f && unpack_exp > 32;
+    r[j] = lost[j] ? 0.0f : values[j] - unpack(prefix * pred[j]);
+    out[j] = unpack(prefix * hist[j]);
+    needs_wide |= !lost[j] && (!isfinite(r[j]) || (flushes && fabsf(pred[j]) < 0x1p-126f));
+    if (!kSpecial || (!lost[j] && isfinite(hist[j]))) {
+      needs_wide |= !isfinite(out[j]) || (flushes && fabsf(hist[j]) < 0x1p-126f);
+    }
+  }
+
+  // Unscaled output = diag(prefix) * Q S + mqk * Delta.
+  for (float& x : d) x = 0.0f;
+  needs_wide = __any_sync(0xffffffffu, needs_wide);
+  if (!needs_wide) {
+    MatrixX(d, ctl.solve, r, lane);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      if (lost[j]) d[j] = 0.0f;
+    }
+    MatrixX(out, ctl.mqk, d, lane);
+
+    // A product with the prefix that underflows changes its residual or output by less than e = 2^(unpack_exp - 126),
+    // and row i of Delta by less than e * sum_j |solve[i][j]|. Next to a result that is at least 2^24 times larger this is
+    // below the rounding error of FP32, the precision in which the wide path returns its results, too. The residuals do
+    // not tell, because the solve can cancel larger ones. The products of fast-decaying heads underflow in most chunks
+    // of a real prompt, next to values of ordinary size, so look for them only when a result is small.
+    const float matters_below = unpack_exp > 0 ? __int_as_float(min(unpack_exp + 25, 255) << 23) : 0.0f;  // 2^24 e
+    const float smallest_d = fminf(fminf(fabsf(d[0]), fabsf(d[1])), fminf(fabsf(d[2]), fabsf(d[3])));
+    // A delta that overflows shows in it as a NaN.
+    const float smallest_out = MinOrNan(MinOrNan(fabsf(out[0]), fabsf(out[1])),
+                                        MinOrNan(fabsf(out[2]), fabsf(out[3])));
+    if (__any_sync(0xffffffffu, smallest_d < matters_below * ctl.head[1] || !(smallest_out >= matters_below))) {
+      bool prediction_underflows[4];
+      bool history_underflows[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        // Read it again instead of keeping the scaled products in registers for this check.
+        const float prefix = *const_cast<const volatile float*>(&ctl.prefix[g + (j >= 2 ? 8 : 0)]);
+        const bool has_decay = !lost[j] && prefix != 0.0f;
+        prediction_underflows[j] = has_decay && pred[j] != 0.0f && fabsf(prefix * pred[j]) < 0x1p-126f;
+        history_underflows[j] = has_decay && hist[j] != 0.0f && fabsf(prefix * hist[j]) < 0x1p-126f;
+      }
+      // The rows of a column of Delta depend on the residuals of all of its rows.
+      const uint32_t column_lanes = 0x11111111u << t;
+      const bool column_underflows[2] = {
+          (__ballot_sync(0xffffffffu, prediction_underflows[0] || prediction_underflows[2]) & column_lanes) != 0,
+          (__ballot_sync(0xffffffffu, prediction_underflows[1] || prediction_underflows[3]) & column_lanes) != 0};
+      float solve_sums[2];
+      AbsRowSums(solve_sums, ctl.solve, lane);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        needs_wide |= !lost[j] && column_underflows[j & 1] && fabsf(d[j]) < matters_below * solve_sums[j >> 1];
+        needs_wide |= history_underflows[j] && fabsf(out[j]) < matters_below;
+        needs_wide |= !isfinite(d[j]);
+      }
+      needs_wide = __any_sync(0xffffffffu, needs_wide);
+    }
+  }
+  if (!kSpecial && needs_wide) return false;
+  if constexpr (!std::is_void_v<Trace>) {
+    if (lane == 0) Trace::Record(needs_wide);
+  }
+  if (needs_wide) {
+    // Restore Q*S in wide arithmetic, and keep the residual wide through the beta-weighted solve.
+    double q_sum[4] = {};
+    double k_sum[4] = {};
+#pragma unroll
+    for (int m = 0; m < kMT; ++m) {
+#pragma unroll 1
+      for (int r = 0; r < 16; ++r) {
+        const int key = m * 16 + r;
+        const int src_lane = (r & 7) * 4 + t;
+        const double s0 = __shfl_sync(0xffffffffu, r < 8 ? st[m][0] : st[m][2], src_lane);
+        const double s1 = __shfl_sync(0xffffffffu, r < 8 ? st[m][1] : st[m][3], src_lane);
+        const int idx0 = VectorIndex(g, key);
+        const int idx1 = VectorIndex(g + 8, key);
+        const double q0 = __bfloat162float(q_tile[idx0]);
+        const double q1 = __bfloat162float(q_tile[idx1]);
+        const double k0 = __bfloat162float(k_tile[idx0]);
+        const double k1 = __bfloat162float(k_tile[idx1]);
+        q_sum[0] += q0 * s0;
+        q_sum[1] += q0 * s1;
+        q_sum[2] += q1 * s0;
+        q_sum[3] += q1 * s1;
+        k_sum[0] += k0 * s0;
+        k_sum[1] += k0 * s1;
+        k_sum[2] += k1 * s0;
+        k_sum[3] += k1 * s1;
+      }
+    }
+    double residual[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const double decay = static_cast<double>(head_decay) * ctl.prefix[g + (j >= 2 ? 8 : 0)];
+      residual[j] = lost[j] ? 0.0 : values[j] - k_sum[j] * decay;
+      out[j] = static_cast<float>(q_sum[j] * decay);
+    }
+    double delta[4] = {};
+#pragma unroll 1
+    for (int row = 0; row < kCK; ++row) {
+      const int src_lane = (row & 7) * 4 + t;
+      const double r0 = __shfl_sync(0xffffffffu, row < 8 ? residual[0] : residual[2], src_lane);
+      const double r1 = __shfl_sync(0xffffffffu, row < 8 ? residual[1] : residual[3], src_lane);
+      const double a0 = ctl.solve[FragmentIndex(g, row)];
+      const double a1 = ctl.solve[FragmentIndex(g + 8, row)];
+      delta[0] += a0 * r0;
+      delta[1] += a0 * r1;
+      delta[2] += a1 * r0;
+      delta[3] += a1 * r1;
+    }
+    // A delta can still leave the range of FP32.
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      d[j] = static_cast<float>(delta[j]);
+      lost[j] = lost[j] || !isfinite(d[j]);
+    }
+    FlagLaterRows(lost, lane);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      if (lost[j]) d[j] = 0.0f;
+    }
+    MatrixX(out, ctl.mqk, d, lane);
+  }
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    if (lost[j]) d[j] = out[j] = NAN;
+  }
+  return true;
+}
+
+// S = exp(G_last - G_0) * (exp(G_0) * S) + K^T * diag(suffix) * Delta (state stays FP32 in registers).
+template <int kDV>
+__device__ __forceinline__ void ScanUpdateState(float (&st)[kS / 16][4], const ScanStage<kDV>& stage,
+                                                const float (&d)[4], int lane) {
+  constexpr int kMT = kS / 16;
+  const int g = lane >> 2;
+  const ControlTile& ctl = stage.control;
+  const uint32_t db0 = MovmatrixTrans(PackBf16x2(d[0] * ctl.suffix[g], d[1] * ctl.suffix[g]));
+  const uint32_t db1 = MovmatrixTrans(PackBf16x2(d[2] * ctl.suffix[g + 8], d[3] * ctl.suffix[g + 8]));
+  const float head_decay = ctl.head[0];
+  const float decay = ctl.prefix[kCK - 1];
+#pragma unroll
+  for (int m = 0; m < kMT; ++m) {
+#pragma unroll
+    for (float& x : st[m]) x = x * head_decay * decay;
+    uint32_t af[4];
+    LoadBf16ATrans(stage.qk.k, m * 16, lane, af);
+    MmaBf16(st[m], af[0], af[1], af[2], af[3], db0, db1);
+  }
+}
 #endif
 
 template <int kG>
@@ -247,13 +518,6 @@ struct PrepareShared {
   float lower[kG][kCK * kCK];
   float inv[kG][kCK * kCK];
   float sumsq[kPrepThreads / 32][kCK];
-};
-
-template <int kDV>
-struct alignas(16) ScanStage {
-  QkTile qk;
-  ControlTile control;
-  __nv_bfloat16 value[kCK * kDV];
 };
 
 template <int kDV>
@@ -433,15 +697,22 @@ __global__ void __launch_bounds__(kPrepThreads, 2) GatedDeltaNetReg16PrepareKern
     sum = lane < kCK ? sum * fabsf(sm.beta[warp][c]) : 0.0f;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
-    if (lane == 0) sm.control[warp].head[1] = sum;
+    if (lane == 0) sm.control[warp].head[1] = isfinite(sum) ? sum : INFINITY;
   }
   __syncthreads();
 
-  for (int e = tid; e < kG * kCK * kCK; e += kPrepThreads) {
-    const int j = e / (kCK * kCK);
-    const int r = (e / kCK) % kCK;
-    const int c = e % kCK;
-    sm.control[j].solve[FragmentIndex(r, c)] = sm.inv[j][SquareIndex(r, c)] * sm.beta[j][c];
+  static_assert(kPrepThreads == kCK * kCK && kCK == 16,
+                "Each iteration covers one value head, with each half-warp on one row.");
+  const int r = tid / kCK;
+  const int c = tid % kCK;
+  const uint32_t row_mask = 0xffffu << (lane & 16);
+  for (int j = 0; j < kG; ++j) {
+    const float value = r >= c ? sm.inv[j][SquareIndex(r, c)] * sm.beta[j][c] : 0.0f;
+    sm.control[j].solve[FragmentIndex(r, c)] = value;
+    const uint32_t bad = __ballot_sync(0xffffffffu, !isfinite(value));
+    if (c == 0 && (bad & row_mask) != 0u) {
+      sm.control[j].prefix[r] = NAN;
+    }
   }
   __syncthreads();
 
@@ -478,7 +749,6 @@ constexpr int kScanBlocksPerSm = 4;
 constexpr int kScanBlocksPerSm = 3;
 #endif
 
-// Trace is void except in the kernel tests, where a warp calls Trace::Record(wide) for each chunk.
 template <int kDV, typename Trace = void>
 __global__ void __launch_bounds__((kDV / 8 + 1) * 32, kScanBlocksPerSm) GatedDeltaNetReg16ScanKernel(
     VariantPack<__nv_bfloat16> pack, KernelParams p, const QkChunk* __restrict__ qk_in,
@@ -597,214 +867,24 @@ __global__ void __launch_bounds__((kDV / 8 + 1) * 32, kScanBlocksPerSm) GatedDel
   for (int c_local = 0; c_local < run_chunks; ++c_local) {
     const int slot = c_local % kStages;
     MbarWait(&sm.full[slot], (c_local / kStages) & 1);
-    const ScanStage<kDV>& sg = sm.stage[slot];
-    const ControlTile& ctl = sg.control;
-
-    // The state products run on a BF16 copy of exp(G_0) * S (see Control). Pack it range-normalized, as
-    // S'' = exp(G_0) * S * 2^-E with max |S''| <= 2^-8, so a decayed state does not round to zero in BF16 and
-    // Q S'' / K S'' cannot overflow for BF16 Q and K. The FP32 results are scaled back by 2^E only after each row's
-    // relative decay (prefix) is applied. Power-of-two scaling is exact, so normal-range results are unchanged.
-    const float head_decay = ctl.head[0];
-    float state_max = 0.0f;
-#pragma unroll
-    for (int m = 0; m < kMT; ++m) {
-      state_max = fmaxf(state_max, fmaxf(fmaxf(fabsf(st[m][0]), fabsf(st[m][1])),
-                                         fmaxf(fabsf(st[m][2]), fabsf(st[m][3]))));
-    }
-    state_max = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(state_max)));
-    int state_exp = 0;
-    int decay_exp = 0;
-    (void)frexpf(state_max, &state_exp);
-    const float decay_mantissa = frexpf(head_decay, &decay_exp);
-    const int pack_shift = -state_exp - 8;
-    const int pack_shift_a = pack_shift / 2;
-    const float pack_a = ldexpf(1.0f, pack_shift_a);
-    const float pack_b = ldexpf(decay_mantissa, pack_shift - pack_shift_a);
-    const int unpack_exp = decay_exp - pack_shift;
-    const int unpack_a = unpack_exp / 3;
-    const int unpack_b = (unpack_exp - unpack_a) / 2;
-    const float unpack0 = ldexpf(1.0f, unpack_a);
-    const float unpack1 = ldexpf(1.0f, unpack_b);
-    const float unpack2 = ldexpf(1.0f, unpack_exp - unpack_a - unpack_b);
-    const auto unpack = [&](float x) { return x * unpack0 * unpack1 * unpack2; };
-
-    float hist[4] = {};
-    float pred[4] = {};
-    bool loses_range = false;
-#pragma unroll
-    for (int m = 0; m < kMT; ++m) {
-      uint32_t ka[4];
-      uint32_t qa[4];
-      LoadBf16A(sg.qk.k, m * 16, lane, ka);
-      LoadBf16A(sg.qk.q, m * 16, lane, qa);
-      float scaled[4];
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        scaled[j] = st[m][j] * pack_a * pack_b;
-        loses_range |= st[m][j] != 0.0f && fabsf(scaled[j]) < 0x1p-126f;
-      }
-      const uint32_t b0 = MovmatrixTrans(PackBf16x2(scaled[0], scaled[1]));
-      const uint32_t b1 = MovmatrixTrans(PackBf16x2(scaled[2], scaled[3]));
-      MmaBf16(pred, ka[0], ka[1], ka[2], ka[3], b0, b1);
-      MmaBf16(hist, qa[0], qa[1], qa[2], qa[3], b0, b1);
-    }
-
-    const float2 v0p = __bfloat1622float2(
-        *reinterpret_cast<const __nv_bfloat162*>(sg.value + ValueIndex<kDV>(g, col)));
-    const float2 v1p = __bfloat1622float2(
-        *reinterpret_cast<const __nv_bfloat162*>(sg.value + ValueIndex<kDV>(g + 8, col)));
-    const float values[4] = {v0p.x, v0p.y, v1p.x, v1p.y};
-    float r[4];
-    bool needs_wide = loses_range && head_decay != 0.0f;
-    float p_scaled[4];
-    float h_scaled[4];
-    float hist_acc[4];
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const float prefix = ctl.prefix[g + (j >= 2 ? 8 : 0)];
-      p_scaled[j] = prefix * pred[j];
-      h_scaled[j] = prefix * hist[j];
-      // A large restoration exponent can make a flushed MMA result significant.
-      needs_wide |= prefix != 0.0f && head_decay != 0.0f && unpack_exp > 32 &&
-                    (fabsf(pred[j]) < 0x1p-126f || fabsf(hist[j]) < 0x1p-126f);
-      r[j] = values[j] - unpack(p_scaled[j]);
-      hist_acc[j] = unpack(h_scaled[j]);
-      needs_wide |= !isfinite(r[j]) || !isfinite(hist_acc[j]);
-    }
-
-    // Output = scale * (diag(prefix) * Q S + mqk * Delta).
-    float d[4] = {};
-    needs_wide = __any_sync(0xffffffffu, needs_wide);
-    if (!needs_wide) {
-      MatrixX(d, ctl.solve, r, lane);
-      MatrixX(hist_acc, ctl.mqk, d, lane);
-
-      // A product with the prefix that underflows changes its residual or output by less than e = 2^(unpack_exp - 126),
-      // and row i of Delta by less than e * sum_j |solve[i][j]|. Next to a result that is at least 2^24 times larger this is
-      // below the rounding error of FP32, the precision in which the wide path returns its results, too. The residuals do
-      // not tell, because the solve can cancel larger ones. The products of fast-decaying heads underflow in most chunks
-      // of a real prompt, next to values of ordinary size, so look for them only when a result is small.
-      const float matters_below = unpack_exp > 0 ? __int_as_float(min(unpack_exp + 25, 255) << 23) : 0.0f;  // 2^24 e
-      const float smallest_d = fminf(fminf(fabsf(d[0]), fabsf(d[1])), fminf(fabsf(d[2]), fabsf(d[3])));
-      const float smallest_out = fminf(fminf(fabsf(hist_acc[0]), fabsf(hist_acc[1])),
-                                       fminf(fabsf(hist_acc[2]), fabsf(hist_acc[3])));
-      if (__any_sync(0xffffffffu, smallest_d < matters_below * ctl.head[1] || smallest_out < matters_below)) {
-        bool prediction_underflows[4];
-        bool history_underflows[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          const bool has_decay = ctl.prefix[g + (j >= 2 ? 8 : 0)] != 0.0f;
-          prediction_underflows[j] = has_decay && pred[j] != 0.0f && fabsf(p_scaled[j]) < 0x1p-126f;
-          history_underflows[j] = has_decay && hist[j] != 0.0f && fabsf(h_scaled[j]) < 0x1p-126f;
-        }
-        // The rows of a column of Delta depend on the residuals of all of its rows.
-        const uint32_t column_lanes = 0x11111111u << t;
-        const bool column_underflows[2] = {
-            (__ballot_sync(0xffffffffu, prediction_underflows[0] || prediction_underflows[2]) & column_lanes) != 0,
-            (__ballot_sync(0xffffffffu, prediction_underflows[1] || prediction_underflows[3]) & column_lanes) != 0};
-        float solve_sums[2];
-        AbsRowSums(solve_sums, ctl.solve, lane);
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          needs_wide |= column_underflows[j & 1] && fabsf(d[j]) < matters_below * solve_sums[j >> 1];
-          needs_wide |= history_underflows[j] && fabsf(hist_acc[j]) < matters_below;
-        }
-        needs_wide = __any_sync(0xffffffffu, needs_wide);
-      }
-    }
-    if constexpr (!std::is_void_v<Trace>) {
-      if (lane == 0) Trace::Record(needs_wide);
-    }
-    if (needs_wide) {
-      // Restore Q*S in wide arithmetic, and keep the residual wide through the beta-weighted solve.
-      double q_sum[4] = {};
-      double k_sum[4] = {};
-#pragma unroll
-      for (int m = 0; m < kMT; ++m) {
-#pragma unroll 1
-        for (int r = 0; r < 16; ++r) {
-          const int key = m * 16 + r;
-          const int src_lane = (r & 7) * 4 + t;
-          const double s0 = __shfl_sync(0xffffffffu, r < 8 ? st[m][0] : st[m][2], src_lane);
-          const double s1 = __shfl_sync(0xffffffffu, r < 8 ? st[m][1] : st[m][3], src_lane);
-          const int idx0 = VectorIndex(g, key);
-          const int idx1 = VectorIndex(g + 8, key);
-          const double q0 = __bfloat162float(sg.qk.q[idx0]);
-          const double q1 = __bfloat162float(sg.qk.q[idx1]);
-          const double k0 = __bfloat162float(sg.qk.k[idx0]);
-          const double k1 = __bfloat162float(sg.qk.k[idx1]);
-          q_sum[0] += q0 * s0;
-          q_sum[1] += q0 * s1;
-          q_sum[2] += q1 * s0;
-          q_sum[3] += q1 * s1;
-          k_sum[0] += k0 * s0;
-          k_sum[1] += k0 * s1;
-          k_sum[2] += k1 * s0;
-          k_sum[3] += k1 * s1;
-        }
-      }
-      double residual[4];
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        const double decay = static_cast<double>(head_decay) * ctl.prefix[g + (j >= 2 ? 8 : 0)];
-        residual[j] = values[j] - k_sum[j] * decay;
-        hist_acc[j] = static_cast<float>(q_sum[j] * decay);
-      }
-      double delta[4] = {};
-#pragma unroll 1
-      for (int row = 0; row < kCK; ++row) {
-        const int src_lane = (row & 7) * 4 + t;
-        const double r0 = __shfl_sync(0xffffffffu, row < 8 ? residual[0] : residual[2], src_lane);
-        const double r1 = __shfl_sync(0xffffffffu, row < 8 ? residual[1] : residual[3], src_lane);
-        const double a0 = ctl.solve[FragmentIndex(g, row)];
-        const double a1 = ctl.solve[FragmentIndex(g + 8, row)];
-        delta[0] += a0 * r0;
-        delta[1] += a0 * r1;
-        delta[2] += a1 * r0;
-        delta[3] += a1 * r1;
-      }
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        d[j] = static_cast<float>(delta[j]);
-      }
-      MatrixX(hist_acc, ctl.mqk, d, lane);
-    }
-
-#pragma unroll
-    for (int m = 0; m < kMT; ++m) {
-      // The FP32 state carries the first-token decay from here on.
-      st[m][0] *= head_decay;
-      st[m][1] *= head_decay;
-      st[m][2] *= head_decay;
-      st[m][3] *= head_decay;
+    float out[4];
+    float d[4];
+    if (!ScanDeltas<false, kDV, Trace>(st, sm.stage[slot], col, lane, out, d)) {
+      ScanDeltas<true, kDV, Trace>(st, sm.stage[slot], col, lane, out, d);
     }
 
     const int t0 = (chunk_base + c_local) * kCK + g;
     if (t0 < seq_len) {
       __nv_bfloat16* o0 = pack.output + (tok_base + t0) * v_out_stride + static_cast<int64_t>(hv) * kS + v0 + col;
-      *reinterpret_cast<__nv_bfloat162*>(o0) = __floats2bfloat162_rn(hist_acc[0] * p.scale, hist_acc[1] * p.scale);
+      *reinterpret_cast<__nv_bfloat162*>(o0) = __floats2bfloat162_rn(out[0] * p.scale, out[1] * p.scale);
     }
     if (t0 + 8 < seq_len) {
       __nv_bfloat16* o1 =
           pack.output + (tok_base + t0 + 8) * v_out_stride + static_cast<int64_t>(hv) * kS + v0 + col;
-      *reinterpret_cast<__nv_bfloat162*>(o1) = __floats2bfloat162_rn(hist_acc[2] * p.scale, hist_acc[3] * p.scale);
+      *reinterpret_cast<__nv_bfloat162*>(o1) = __floats2bfloat162_rn(out[2] * p.scale, out[3] * p.scale);
     }
 
-    // S = exp(G_last - G_0) * (exp(G_0) * S) + K^T * diag(suffix) * Delta (state stays FP32 in registers).
-    const uint32_t db0 = MovmatrixTrans(PackBf16x2(d[0] * ctl.suffix[g], d[1] * ctl.suffix[g]));
-    const uint32_t db1 = MovmatrixTrans(PackBf16x2(d[2] * ctl.suffix[g + 8], d[3] * ctl.suffix[g + 8]));
-    const float decay = ctl.prefix[kCK - 1];
-#pragma unroll
-    for (int m = 0; m < kMT; ++m) {
-      st[m][0] *= decay;
-      st[m][1] *= decay;
-      st[m][2] *= decay;
-      st[m][3] *= decay;
-      uint32_t af[4];
-      LoadBf16ATrans(sg.qk.k, m * 16, lane, af);
-      MmaBf16(st[m], af[0], af[1], af[2], af[3], db0, db1);
-    }
-
+    ScanUpdateState(st, sm.stage[slot], d, lane);
     __syncwarp();
     if (lane == 0) MbarArrive(&sm.empty[slot]);
   }

@@ -65,6 +65,10 @@ Status LaunchGatedDeltaNet(const Descriptor& desc, const Plan& plan, const Varia
                            float scale, int max_threads_per_block,
                            size_t max_shared_memory_per_block, cudaStream_t stream);
 
+// Writes final_state = initial_state + the pending transitions of the pack (see VariantPack::pending_state_update).
+template <typename T>
+Status LaunchFoldPendingState(const Descriptor& desc, const VariantPack<T>& pack, cudaStream_t stream);
+
 // Engine::kChunkedSplit. Defined in gated_delta_net_split_impl.cu; float16 and bfloat16.
 template <typename T>
 Status LaunchGatedDeltaNetSplit(const Descriptor& desc, const Plan& plan,

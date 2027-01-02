@@ -3,7 +3,8 @@
 
 // Whether the register-resident prompt scan of GatedDeltaNet computes a chunk in FP32 or in FP64. Each warp decides that
 // for its 8 value columns, so the test counts the decisions on the device. gated_delta_net_op_test.cc checks the results
-// of the operator for the same inputs.
+// of the operator for the same inputs. Chunks with a NaN or an overflow are only here: the tokens before it must not
+// change.
 
 #include "contrib_ops/cuda/bert/gated_delta_net_reg16_impl.cuh"
 
@@ -12,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -81,7 +83,7 @@ class GatedDeltaNetReg16ScanTest : public testing::Test {
     ASSERT_TRUE(gdn::reg16::Reg16KernelImageReady());
   }
 
-  // Expects that `wide` of the chunks of all warps take the FP64 path.
+  // Expects that `wide` of the chunks of all warps take the FP64 path. Leaves the bits of the output in output_.
   void CheckPaths(const Geometry& g, const Inputs& in, uint32_t wide) {
     gdn::Descriptor desc{};
     desc.total_tokens = g.total_tokens;
@@ -130,9 +132,12 @@ class GatedDeltaNetReg16ScanTest : public testing::Test {
     CheckCuda(cudaMemcpyFromSymbol(counts, scan_path_counts, sizeof(counts)));
     EXPECT_EQ(counts[0] + counts[1], chunks * g.hv * kWarpsPerHead);
     EXPECT_EQ(counts[1], wide);
+    output_.resize(in.v.size());
+    CheckCuda(cudaMemcpy(output_.data(), output.get(), in.v.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
   }
 
   cudaDeviceProp device_{};
+  std::vector<uint16_t> output_;
 };
 
 TEST_F(GatedDeltaNetReg16ScanTest, UnderflowsNextToOrdinaryValuesStayInFp32) {
@@ -192,6 +197,58 @@ TEST_F(GatedDeltaNetReg16ScanTest, ProductsOutsideTheFp32RangeTakeFp64) {
     in.q[kDim] = 0x1p-90f;
     in.decay[1] = -80.0f;
     CheckPaths(g, in, 1);
+  }
+}
+
+TEST_F(GatedDeltaNetReg16ScanTest, TokensBeforeANanAreComputedAsWithoutIt) {
+  const Geometry g{64, 1, 1, 1, kDim, kDim};
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  // In the first chunk, behind the token that needs FP64 in the second case.
+  constexpr size_t kToken = 9;
+  constexpr size_t kChannel = 5;
+  const auto check = [&](const Inputs& in, uint32_t wide) {
+    CheckPaths(g, in, wide);
+    const std::vector<uint16_t> want = output_;
+    const auto check_input = [&](const char* name, std::vector<float> Inputs::* input, size_t index, float value) {
+      SCOPED_TRACE(testing::Message() << name << " " << value);
+      Inputs changed = in;
+      (changed.*input)[index] = value;
+      CheckPaths(g, changed, wide);
+      EXPECT_TRUE(std::equal(want.begin(), want.begin() + kToken * kDim, output_.begin()));
+      EXPECT_FALSE(std::isfinite(__bfloat162float(__ushort_as_bfloat16(output_[kToken * kDim + kChannel]))));
+    };
+    for (const float value : {nan, inf}) {
+      check_input("query", &Inputs::q, kToken * kDim + kChannel, value);
+      check_input("key", &Inputs::k, kToken * kDim + kChannel, value);
+      check_input("value", &Inputs::v, kToken * kDim + kChannel, value);
+      check_input("beta", &Inputs::beta, kToken, value);
+    }
+    check_input("decay", &Inputs::decay, kToken, nan);
+  };
+  {
+    SCOPED_TRACE("FP32");
+    check(FastDecayInputs(g), 0);
+  }
+  {
+    SCOPED_TRACE("FP64");
+    check(UnderflowedPredictionInputs(g), 1);
+  }
+}
+
+TEST_F(GatedDeltaNetReg16ScanTest, TokensBeforeADeltaThatOverflowsStayFinite) {
+  // Tokens 8 and 9 have the same key and opposite values, so the delta of token 9 is twice its value. With a state this
+  // small no underflow matters, so nothing else asks for FP64.
+  const Geometry g{64, 1, 1, 1, kDim, kDim};
+  Inputs in = IdleInputs(g);
+  in.state0[0] = 0x1p-20f;
+  for (const size_t token : {size_t{8}, size_t{9}}) {
+    in.q[token * kDim] = in.k[token * kDim] = in.beta[token] = 1.0f;
+    in.v[token * kDim] = token == 8 ? -3e38f : 3e38f;
+  }
+  CheckPaths(g, in, 1);
+  for (size_t token = 0; token < 10; ++token) {
+    EXPECT_EQ(std::isfinite(__bfloat162float(__ushort_as_bfloat16(output_[token * kDim]))), token < 9) << token;
   }
 }
 

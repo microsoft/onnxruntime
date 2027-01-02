@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -79,6 +80,14 @@ bool FusedKernelAvailable(int sm_major);
 
 template <typename T>
 Status LaunchGatedDeltaNetMixer(const Params<T>& params, cudaStream_t stream);
+
+// The prompt chunks the bfloat16 kernel of gated_delta_net_mixer_prompt_impl.cu serves: at least 32 tokens, all of them
+// active, whose states need no pending updates.
+bool SupportsPromptKernel(int sm_major, size_t max_shared_memory_per_block, int batch, int seq_len, int num_heads_qk,
+                          int num_heads_v, int head_size_qk, int head_size_v, int kernel_size, int state_length,
+                          int capacity);
+
+Status LaunchGatedDeltaNetMixerPrompt(const Params<__nv_bfloat16>& params, cudaStream_t stream);
 
 // folded = the history past_conv [B, conv_channels, state_length] after the first pending_count[b] rows of
 // pending_conv.

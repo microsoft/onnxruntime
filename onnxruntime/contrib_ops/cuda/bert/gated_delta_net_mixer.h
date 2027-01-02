@@ -48,7 +48,13 @@ class GatedDeltaNetMixer final : public onnxruntime::cuda::CudaKernel {
            (layout.num_heads_v + static_cast<int64_t>(layout.num_heads_qk) * layout.head_size_qk + layout.value_width);
   }
 
-  // The composition of CausalConvWithState, GatedDeltaNet and GatedRMSNorm, for the shapes the fused kernel does not
+  // The precision of the session option or the environment variable.
+  Status GetBf16Precision(gated_delta_net::Bf16Precision& precision) const;
+
+  // The recurrence of the composition, as a GatedDeltaNet node with packed QKV input describes it.
+  Status GetRecurrenceDescriptor(const Layout& layout, gated_delta_net::Descriptor& desc) const;
+
+  // The composition of CausalConvWithState, GatedDeltaNet and GatedRMSNorm, for the shapes the fused kernels do not
   // serve (prefill chunks, other head sizes, float).
   Status ComputeUnfused(OpKernelContext* context, const Layout& layout) const;
 

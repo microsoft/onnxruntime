@@ -29,6 +29,7 @@
 #include "test/contrib_ops/gated_delta_net_test_inputs.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/unittest_util/framework_test_utils.h"
+#include "test/unittest_util/test_dynamic_plugin_ep.h"
 #include "test/util/include/default_providers.h"
 #include "test/util/include/scoped_env_vars.h"
 #include "test/util/include/test_environment.h"
@@ -5506,6 +5507,66 @@ TEST(GatedDeltaNetTest, MoEGroupRouterCpuAndCuda) {
     std::vector<std::unique_ptr<IExecutionProvider>> eps;
     eps.push_back(use_cpu ? DefaultCpuExecutionProvider() : DefaultCudaExecutionProvider());
     test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+  }
+}
+
+// The fused prompt kernel needs code for SM 8.0 or later in the build and serves BF16 operands. It fits the shared memory of
+// all these devices. The routes give matching results, so the log has to show which one ran.
+TEST(GatedDeltaNetMixerTest, BFloat16PromptRunsTheFusedKernelWhereItExists) {
+  if (DefaultCudaExecutionProvider() == nullptr) {
+    GTEST_SKIP() << "CUDA is not available";
+  }
+  if (dynamic_plugin_ep_infra::GetEpName().has_value()) {
+    GTEST_SKIP() << "A plugin EP keeps the log severity from its registration, so the route is not in the log";
+  }
+#ifdef HAS_SM80_OR_LATER
+  const bool kernel_exists = GetCudaArchitecture() >= 800;
+#else
+  const bool kernel_exists = false;
+#endif
+  for (const char* precision : {"bf16", "fp32"}) {
+    SCOPED_TRACE(precision);
+    ScopedEnvironmentVariables scoped_env_vars{
+        EnvVarMap{{"ORT_GDN_PLAN", ""}, {"ORT_GDN_BF16_PRECISION", precision}}};
+
+    // One query, key and value head of 128 channels. Zero inputs give zero outputs on every route.
+    constexpr int64_t kTokens = 32;
+    constexpr int64_t kHead = 128;
+    OpTester test("GatedDeltaNetMixer", 1, onnxruntime::kMSDomain);
+    test.AddAttribute<int64_t>("state_length", 3);
+    test.AddAttribute<std::string>("norm_activation", "sigmoid");
+    const auto zeros = [](int64_t count) { return std::vector<BFloat16>(static_cast<size_t>(count)); };
+    const std::vector<float> state(static_cast<size_t>(kHead * kHead), 0.0f);
+    test.AddInput<BFloat16>("projected", {1, kTokens, 4 * kHead}, zeros(kTokens * 4 * kHead));
+    test.AddOptionalInputEdge<BFloat16>();
+    test.AddInput<BFloat16>("decay", {1, kTokens, 2}, zeros(kTokens * 2));
+    test.AddOptionalInputEdge<BFloat16>();
+    test.AddInput<BFloat16>("conv_weight", {3 * kHead, 1, 4}, zeros(3 * kHead * 4));
+    test.AddOptionalInputEdge<BFloat16>();
+    test.AddInput<BFloat16>("past_conv_state", {1, 3 * kHead, 3}, zeros(3 * kHead * 3));
+    test.AddInput<float>("past_recurrent_state", {1, 1, kHead, kHead}, state);
+    test.AddInput<float>("a_log", {1}, {0.0f});
+    test.AddInput<float>("dt_bias", {1}, {0.0f});
+    test.AddInput<BFloat16>("norm_weight", {kHead}, zeros(kHead));
+    test.AddOutput<BFloat16>("output", {1, kTokens, kHead}, zeros(kTokens * kHead));
+    test.AddOutput<BFloat16>("present_conv_state", {1, 3 * kHead, 3}, zeros(3 * kHead * 3));
+    test.AddOutput<float>("present_recurrent_state", {1, 1, kHead, kHead}, state);
+
+    const auto severity = logging::LoggingManager::DefaultLogger().GetSeverity();
+    logging::LoggingManager::SetDefaultLoggerSeverity(logging::Severity::kVERBOSE);
+    testing::internal::CaptureStderr();
+    std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+    execution_providers.push_back(DefaultCudaExecutionProvider());
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+    const std::string log = testing::internal::GetCapturedStderr();
+    logging::LoggingManager::SetDefaultLoggerSeverity(severity);
+
+    const std::string receipt = "GatedDeltaNetMixer: using the ";
+    const size_t begin = log.find(receipt);
+    ASSERT_NE(begin, std::string::npos);
+    EXPECT_EQ(log.rfind(receipt), begin);
+    const std::string route = log.substr(begin, log.find_first_of("\r\n", begin) - begin);
+    EXPECT_EQ(route == receipt + "fused prompt kernel", kernel_exists && std::string(precision) == "bf16") << route;
   }
 }
 

@@ -9,14 +9,18 @@ kernel (at most 8 tokens, head sizes 128, 16-bit types) runs the recurrence of G
 which the composition runs for the Qwen3.8 geometry at batch 1, so that is bit-identical too. Other geometries run
 GatedDeltaNet's warp kernel, which sums the rows of a state column in another order: there the recurrence results
 match within rounding errors and everything else is bit-identical. A float64 NumPy reference checks the composition.
+
+Prompt chunks of bfloat16 have a kernel of their own when the session asks for bf16 operands. It rounds other intermediate
+results than the composition does, so the NumPy reference checks it.
 """
 
 import ctypes
+import itertools
 import os
 import re
 import threading
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from unittest import mock
 
 import numpy as np
@@ -519,6 +523,11 @@ def _check_transitions(geo, capacity, count, got, want, delta_tolerance):
         offset += capacity * width
 
 
+def _sigmoid(x):
+    e = np.exp(-np.abs(x))  # does not overflow for large negative x
+    return np.where(x > 0, 1.0, e) / (1.0 + e)
+
+
 def _numpy_reference(geo, feeds, elem_type, transpose, activation, scale=None):
     """The composition in float64, rounding to T where the ops do."""
     f64 = {k: np.asarray(v, dtype=np.float64) for k, v in feeds.items()}
@@ -542,16 +551,16 @@ def _numpy_reference(geo, feeds, elem_type, transpose, activation, scale=None):
     for t in range(seq_len):
         window = history[:, geo.state_length + t - (k_taps - 1) : geo.state_length + t + 1, :]
         conv[:, t, :] = np.einsum("bkc,ck->bc", window, weight) + bias
-    conv = conv / (1.0 + np.exp(-conv))
+    conv = conv * _sigmoid(conv)
     conv = _round(conv.astype(np.float32), elem_type).astype(np.float64)
     q = conv[..., : geo.key_width].reshape(batch, seq_len, geo.hk, geo.dk)
     k = conv[..., geo.key_width : 2 * geo.key_width].reshape(batch, seq_len, geo.hk, geo.dk)
     v = conv[..., 2 * geo.key_width :].reshape(batch, seq_len, geo.hv, geo.dv)
     q = q / np.sqrt(np.sum(q * q, axis=-1, keepdims=True) + 1e-12)
     k = k / np.sqrt(np.sum(k * k, axis=-1, keepdims=True) + 1e-12)
-    softplus = np.log1p(np.exp(gates[..., : geo.hv] + dt_bias))
+    softplus = np.logaddexp(0.0, gates[..., : geo.hv] + dt_bias)
     decay = np.exp(-np.exp(a_log) * softplus)
-    beta = 1.0 / (1.0 + np.exp(-gates[..., geo.hv :]))
+    beta = _sigmoid(gates[..., geo.hv :])
     scale = scale if scale is not None else 1.0 / np.sqrt(geo.dk)
     group = geo.hv // geo.hk
     core = np.zeros((batch, seq_len, geo.hv, geo.dv))
@@ -569,7 +578,7 @@ def _numpy_reference(geo, feeds, elem_type, transpose, activation, scale=None):
         core = core.reshape(batch, seq_len, geo.hk, group, geo.dv).transpose(0, 1, 3, 2, 4)
     core = core.reshape(batch, seq_len, geo.hv, geo.dv)
     zz = z.reshape(batch, seq_len, geo.hv, geo.dv)
-    gate = 1.0 / (1.0 + np.exp(-zz))
+    gate = _sigmoid(zz)
     if activation in ("silu", "swish"):
         gate = zz * gate
     normed = core / np.sqrt(np.mean(core * core, axis=-1, keepdims=True) + 1e-6) * norm_w * gate
@@ -587,6 +596,7 @@ def _logged_routes():
 
     def record(_severity, _category, _logid, _location, message):
         routes.extend(re.findall(r"GatedDeltaNetMixer: using the (\w+) engine on (\w+) query, key and value", message))
+        routes.extend(re.findall(r"GatedDeltaNetMixer: using the (fused prompt kernel)", message))
 
     onnxruntime.set_default_logger_callback(record, severity=0)
     try:
@@ -777,6 +787,225 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
         outputs = session.run_with_ort_values(names, values)
         return {name: value.numpy() for name, value in zip(names, outputs, strict=True)}
 
+    @contextmanager
+    def _prompt_route(self, fused=True):
+        """Checks from the log that the prompt chunk run in this context takes the fused prompt kernel, or with fused=False
+        the kernels of the composition. All devices from SM 8.0 on have the shared memory that the fused kernel needs, and
+        default builds have its code, so a fallback there is an error."""
+        if any(d.ep_name == _CUDA for d in onnxruntime.get_ep_devices()):
+            yield  # there is no log to check, see _logged_routes
+            return
+        with _logged_routes() as routes:
+            yield
+        self.assertEqual(len(routes), 1, routes)
+        self.assertEqual(routes[0] == "fused prompt kernel", fused and _cuda_sm() >= 80, routes)
+
+    def test_bf16_prompt_matches_numpy_reference(self):
+        bf16 = TensorProto.BFLOAT16
+        for geo, batch, seq_len, transpose, activation, with_bias, combined, counts in (
+            (_Geometry(2, 4), 1, 32, True, "sigmoid", False, True, [0]),
+            (_Geometry(2, 6), 2, 37, False, "silu", True, False, [5, 0]),
+            (_Geometry(3, 3, state_length=3), 1, 130, True, "sigmoid", True, True, [9]),
+        ):
+            with self.subTest(heads=(geo.hk, geo.hv), batch=batch, seq_len=seq_len):
+                capacity = 8
+                args = (geo, batch, seq_len, bf16, capacity, transpose, activation, with_bias, combined, False)
+                feeds = _make_feeds(
+                    geo,
+                    batch,
+                    seq_len,
+                    bf16,
+                    capacity,
+                    with_bias,
+                    combined,
+                    False,
+                    np.random.default_rng(seq_len),
+                    counts,
+                )
+                with self._prompt_route():
+                    got = self._run(self._bf16_session(_build_model(*args, fused=True)), feeds)
+                output, state = _numpy_reference(geo, feeds, bf16, transpose, activation)
+                np.testing.assert_allclose(got["output_f32"], output, rtol=3e-2, atol=3e-2)
+                np.testing.assert_allclose(got["present_recurrent_state"], state, rtol=1e-2, atol=5e-3)
+                # The convolution states are copies, and the transitions are those of the composition.
+                want = self._run(self._bf16_session(_build_model(*args, fused=False)), feeds)
+                for name in ("present_conv_state_f32", "conv_state_update_f32"):
+                    np.testing.assert_array_equal(got[name], want[name], err_msg=name)
+                for b in range(batch):
+                    n = min(counts[b], capacity)
+                    offset = 0
+                    for width in (geo.hv, geo.key_width, geo.value_width):
+                        section = slice(offset, offset + n * width)
+                        np.testing.assert_allclose(
+                            got["recurrent_state_update"][b][section],
+                            want["recurrent_state_update"][b][section],
+                            rtol=1e-2,
+                            atol=1e-2,
+                        )
+                        offset += capacity * width
+
+    def test_bf16_prompt_with_strong_decay_and_large_state(self):
+        # The products of a chunk underflow or start from large states; neither may show in the normalized output.
+        geo, seq_len, bf16 = _Geometry(2, 4), 70, TensorProto.BFLOAT16
+        session = self._bf16_session(
+            _build_model(geo, 1, seq_len, bf16, 0, True, "sigmoid", False, True, False, fused=True)
+        )
+        for a_log, state_scale in ((4.0, 1.0), (-6.0, 1e4), (4.0, 1e20)):
+            with self.subTest(a_log=a_log, state_scale=state_scale):
+                feeds = _make_feeds(geo, 1, seq_len, bf16, 0, False, True, False, np.random.default_rng(3))
+                feeds["a_log"][:] = a_log
+                feeds["past_recurrent_state"] *= state_scale
+                with self._prompt_route():
+                    got = self._run(session, feeds)
+                output, _ = _numpy_reference(geo, feeds, bf16, True, "sigmoid")
+                np.testing.assert_allclose(got["output_f32"], output, rtol=5e-2, atol=5e-2)
+
+    def test_bf16_prompt_with_weak_decays_after_a_reset(self):
+        # A log decay of -1e8 clears the state. In a running sum it also rounds away the log decays of the tokens behind it,
+        # so differences of such sums would leave the later tokens of its chunk without any decay.
+        geo, seq_len, bf16 = _Geometry(2, 4), 70, TensorProto.BFLOAT16
+        rng = np.random.default_rng(5)
+        feeds = _make_feeds(geo, 1, seq_len, bf16, 0, False, True, False, rng)
+        feeds["a_log"][:] = 0
+        feeds["dt_bias"][:] = 0
+        decay = feeds["gates_f32"][0, :, : geo.hv]
+        decay[:] = rng.uniform(-3, -1, decay.shape)  # log decays from -0.31 to -0.05
+        for head, resets in enumerate(([5], [16], [31, 40], [64])):  # chunks have 16 tokens, and the last one 6
+            decay[resets, head] = 1e8
+        decay[:] = _round_bf16(decay)
+        args = (geo, 1, seq_len, bf16, 0, True, "sigmoid", False, True, False)
+        with self._prompt_route():
+            got = self._run(self._bf16_session(_build_model(*args, fused=True)), feeds)
+        output, state = _numpy_reference(geo, feeds, bf16, True, "sigmoid")
+        np.testing.assert_allclose(got["output_f32"], output, rtol=3e-2, atol=3e-2)
+        np.testing.assert_allclose(got["present_recurrent_state"], state, rtol=1e-2, atol=5e-3)
+
+    def test_bf16_prompt_with_vanishing_queries_and_keys(self):
+        # SiLU(-32) is about -4e-13, far below the epsilon of the L2 normalization, and SiLU(-3e38) is 0, so the tokens
+        # neither read nor write the state. A sigmoid that stops at 2^-30, or for -3e38 at 2^-150, would turn these queries
+        # and keys into ones of ordinary size.
+        geo, seq_len, capacity, bf16 = _Geometry(2, 4), 40, 8, TensorProto.BFLOAT16
+        args = (geo, 1, seq_len, bf16, capacity, True, "sigmoid", True, True, False)
+        session = self._bf16_session(_build_model(*args, fused=True))
+        feeds = _make_feeds(geo, 1, seq_len, bf16, capacity, True, True, False, np.random.default_rng(9))
+        feeds["conv_weight_f32"][: 2 * geo.key_width] = 0
+        for bias, key in ((-32, -32 * np.exp(-32.0) * 1e6), (-3e38, 0)):
+            with self.subTest(bias=bias):
+                feeds["conv_bias_f32"][: 2 * geo.key_width] = bias
+                with self._prompt_route():
+                    got = self._run(session, feeds)
+                output, state = _numpy_reference(geo, feeds, bf16, True, "sigmoid")
+                np.testing.assert_allclose(got["output_f32"], output, rtol=0, atol=1e-3)
+                np.testing.assert_allclose(got["present_recurrent_state"], state, rtol=1e-2, atol=1e-5)
+                keys = got["recurrent_state_update"][0][capacity * geo.hv :][: capacity * geo.key_width]
+                np.testing.assert_allclose(keys, key, rtol=1e-2)
+
+    def test_bf16_prompt_with_extreme_gates(self):
+        # A closed gate undoes products that overflow without it. A NaN gives a NaN, and a NaN gate only one in its own
+        # channel, although the kernel divides four channels at a time.
+        geo, seq_len, bf16 = _Geometry(2, 4), 40, TensorProto.BFLOAT16
+        for activation, closed in (("sigmoid", -89), ("silu", -93)):
+            with self.subTest(activation=activation):
+                feeds = _make_feeds(geo, 1, seq_len, bf16, 0, False, True, False, np.random.default_rng(13))
+                projected = feeds["projected_f32"][0]
+                z = projected[:, geo.conv_channels :]
+                z[:, 1::8] = -3e38
+                z[::3, 2::8] = np.nan
+                # The activated gate times this weight is about 0.7 or -1.1.
+                z[:, 3::8] = closed
+                feeds["norm_weight_f32"][3::8] = 3e38
+                # A channel of the first key head, at the start of a chunk: its value heads are NaN from this token on.
+                projected[16, geo.key_width + 5] = np.nan
+                args = (geo, 1, seq_len, bf16, 0, True, activation, False, True, False)
+                with self._prompt_route():
+                    got = self._run(self._bf16_session(_build_model(*args, fused=True)), feeds)
+                output, state = _numpy_reference(geo, feeds, bf16, True, activation)
+                np.testing.assert_allclose(got["output_f32"], output, rtol=3e-2, atol=3e-2)
+                np.testing.assert_allclose(got["present_recurrent_state"], state, rtol=1e-2, atol=5e-3)
+
+    def test_bf16_prompt_keeps_the_tokens_before_a_nan(self):
+        # A caller may commit only the finite transitions of a chunk. They and the outputs of these tokens must be the same,
+        # bit for bit, as with finite tokens behind them, although the kernel computes 16 tokens at a time.
+        if _cuda_sm() < 80:
+            self.skipTest("the fused prompt kernel needs an SM 8.0 device")
+        geo, seq_len, capacity, bf16 = _Geometry(2, 4), 40, 8, TensorProto.BFLOAT16
+        args = (geo, 1, seq_len, bf16, capacity, True, "sigmoid", False, True, False)
+        session = self._bf16_session(_build_model(*args, fused=True))
+        channels = {
+            "query": ("projected_f32", 5),
+            "key": ("projected_f32", geo.key_width + 5),
+            "value": ("projected_f32", 2 * geo.key_width + 5),
+            "decay": ("gates_f32", 0),
+            "beta": ("gates_f32", geo.hv),
+        }
+
+        def before(got, token):
+            count = min(token, capacity)
+            results = {"output": got["output_f32"][0, :token], "inputs": got["conv_state_update_f32"][0, :count]}
+            offset = 0
+            for name, width in (("decays", geo.hv), ("keys", geo.key_width), ("deltas", geo.value_width)):
+                results[name] = got["recurrent_state_update"][0, offset : offset + count * width]
+                offset += capacity * width
+            return results
+
+        for case in ("ordinary values", "products that underflow", "products that need float64"):
+            feeds = _make_feeds(geo, 1, seq_len, bf16, capacity, False, True, False, np.random.default_rng(21))
+            if case == "products that underflow":
+                # Fast decays; next to values of ordinary size the kernel stays in float32.
+                feeds["a_log"][:] = 0
+                feeds["dt_bias"][:] = 0
+                feeds["gates_f32"][0, :, : geo.hv] = np.random.default_rng(4).integers(5, 20, (seq_len, geo.hv))
+                feeds["past_recurrent_state"] *= 1024
+            elif case == "products that need float64":
+                # The keys are zero in the first channel, so nothing changes the tiny elements of the state there.
+                feeds["conv_weight_f32"][geo.key_width : 2 * geo.key_width : geo.dk] = 0
+                feeds["past_recurrent_state"][..., 0] = 1e-37
+            with self._prompt_route():
+                want = self._run(session, feeds)
+            for (name, (feed, channel)), bad, token in itertools.product(
+                channels.items(), (np.nan, np.inf, -np.inf), (5, 11, 21)
+            ):
+                with self.subTest(case=case, input=name, bad=bad, token=token):
+                    changed = {**feeds, feed: feeds[feed].copy()}
+                    changed[feed][0, token, channel] = bad
+                    with self._prompt_route():
+                        got = self._run(session, changed)
+                    expected = before(want, token)
+                    for result, value in before(got, token).items():
+                        np.testing.assert_array_equal(value, expected[result], err_msg=result)
+                    if np.isnan(bad):
+                        output, state = _numpy_reference(geo, changed, bf16, True, "sigmoid")
+                        np.testing.assert_allclose(got["output_f32"], output, rtol=5e-2, atol=5e-2)
+                        np.testing.assert_allclose(got["present_recurrent_state"], state, rtol=1e-2, atol=5e-3)
+
+    def test_bf16_prompt_with_unaligned_state_updates(self):
+        # The prompt kernel stores captured keys 16 bytes at a time; for another address the composition takes over.
+        geo, seq_len, capacity, bf16 = _Geometry(2, 4), 32, 8, TensorProto.BFLOAT16
+        args = (geo, 1, seq_len, bf16, capacity, True, "sigmoid", False, True, False)
+        feeds = _make_feeds(geo, 1, seq_len, bf16, capacity, False, True, False, np.random.default_rng(7))
+        want = self._run(self._bf16_session(_build_model(*args, fused=False)), feeds)
+        session = self._bf16_session(_build_model(*args, fused=True))
+        update = want["recurrent_state_update"]
+        padded = np.zeros(update.size + 2, np.float32)
+        buffer = _cuda_value(padded)
+        binding = session.io_binding()
+        for name, value in feeds.items():
+            binding.bind_cpu_input(name, value)
+        names = [o.name for o in session.get_outputs()]
+        for name in names:
+            if name == "recurrent_state_update":
+                binding.bind_output(name, "cuda", 0, np.float32, update.shape, buffer.data_ptr() + 8)
+            else:
+                binding.bind_output(name, "cpu")
+        with self._prompt_route(fused=False):
+            session.run_with_iobinding(binding)
+        for name, value in zip(names, binding.get_outputs(), strict=True):
+            if name == "recurrent_state_update":
+                got = _cuda_value_to_numpy(buffer, padded)[2:].reshape(update.shape)
+            else:
+                got = value.numpy()
+            np.testing.assert_array_equal(got, want[name], err_msg=name)
+
     def test_deferred_state_updates(self):
         # Applying the first n captured transitions at the start of the next call equals running that call from the
         # states after n tokens. Request 1 has nothing pending and must behave as without the inputs. Float runs the
@@ -834,7 +1063,11 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
                 for update_outputs in (True, False):
                     with self.subTest(applied=applied, seq_len=seq_len, capture=capture, update_outputs=update_outputs):
                         session = build(seq_len, pending=True, constant_weights=first, update_outputs=update_outputs)
-                        got = self._run(session, deferred)
+                        route = nullcontext()
+                        if seq_len > capacity:
+                            route = self._prompt_route(fused=elem_type == TensorProto.BFLOAT16 and capacity == 8)
+                        with route:
+                            got = self._run(session, deferred)
                         np.testing.assert_allclose(got["output_f32"], want["output_f32"], rtol=2e-2, atol=2e-2)
                         want_conv = want["present_conv_state_f32"].copy()
                         want_state = want["present_recurrent_state"].copy()
