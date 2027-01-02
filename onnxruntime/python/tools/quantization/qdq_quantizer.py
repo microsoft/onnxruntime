@@ -481,7 +481,7 @@ class QDQQuantizer(BaseQuantizer):
             num_elems = weight_scale.shape[0]
 
             for i in range(num_elems):
-                bias_rmax = np.abs(bias_float_data[i])
+                bias_rmax = np.abs(bias_float_data[..., i]).max()
                 bias_smallest_valid_scale = multiplicative_epsilon * (2.0 * bias_rmax) / qrange
 
                 input_scale_fp64 = np.array(input_scale.item(), dtype=np.float64)
@@ -1293,7 +1293,7 @@ class QDQQuantizer(BaseQuantizer):
             quantized_bias_scale_name,
             quantized_bias_zp_name,
             QuantizedValueType.Initializer,
-            0 if bias_scale_data.size > 1 else None,
+            len(bias_initializer.dims) - 1 if bias_scale_data.size > 1 else None,
             node_type=node_type,
             node_qtype=node_qtype,
         )
