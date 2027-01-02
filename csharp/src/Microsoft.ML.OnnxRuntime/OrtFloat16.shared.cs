@@ -1314,9 +1314,8 @@ namespace Microsoft.ML.OnnxRuntime
             {
                 if (sig != 0)
                 {
-                    // Shift sig left 54 bits to get a 64-bit integer
-                    // to cut off all but 8 bits of the significant
-                    return BitOpsUtils.CreateSingleNaN(sign, (ulong)sig << 56);
+                    // Move the 7 significand bits to the top of a 64-bit integer
+                    return BitOpsUtils.CreateSingleNaN(sign, (ulong)sig << 57);
                 }
                 return sign ? float.NegativeInfinity : float.PositiveInfinity;
             }
