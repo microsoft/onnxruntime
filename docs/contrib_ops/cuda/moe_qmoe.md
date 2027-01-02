@@ -314,6 +314,47 @@ disable the Tensor-Core GEMV when its weight underflow is unacceptable.
 `ORT_QMOE_SHARED_RESIDENT_LOG=1` (set before the first launch) also reports successful INT2 Tensor-Core
 launches with their projection (`swiglu`), route count, and row threshold.
 
+**BF16 INT4 W4A8 INT8×INT8 prefill (`moe_gemm_w4a8_int8.cuh`).** For symmetric
+BF16 `INT4` QMoE with `block_size = 32`, interleaved `swiglu_fusion = 1`,
+`experts_per_token >= 2`, `num_experts <= 512`, `hidden % 128 == 0`, and
+`inter % 64 == 0`, `CutlassMoeFCRunner` can run the custom SM80+ W4A8
+(`mma.sync.aligned.m16n8k32.s32.s8.s8.s32`) prefill pipeline in
+[moe_gemm_w4a8_int8.cuh](onnxruntime/contrib_ops/cuda/llm/moe_gemm/moe_gemm_w4a8_int8.cuh)
+instead of Ampere `GemmGrouped`. It is enabled by default at `num_rows >= 128`
+on SM 8.9 and SM 12.0 (override via `ep.cuda.qmoe_w4a8_prefill` — `auto`, `off`,
+`on`/`hybrid`, `row`, `group`, or a non-negative row threshold — or
+`ORT_QMOE_W4A8_MIN_ROWS` / `ORT_QMOE_W4A8_PER_GROUP`), provided the loaded
+kernel images target SM80+.
+- **Row-map indirection for FC1**: tokens are quantized once into permuted INT8
+  (`QuantizeRowsInt8PermutedKernel`) without an expanded per-route copy; FC1
+  gathers activation rows and scales through `permuted_row_to_unpermuted_row`
+  (`row_map[r] % num_src_rows`), keeping prompt activations resident in L2.
+- **Empty 16-row group skipping**: the two warp rows along M interleave 16-row
+  strips (`wm * 16 + mi * 32`) so both warps stay active down to 17 routes and
+  each warp skips empty 16-row strips without skipping the CTA barrier.
+- **4-stage single-barrier pipeline**: `kStages = 4` (`kPendingStages = 2`,
+  ~36 KB static shared memory, 2 CTAs/SM) queues two future async loads and
+  waits until at most one remains pending before multiplication. One
+  `__syncthreads()` per K tile protects the prior stage.
+- **Non-finite fallback**: by default, `FixNonFiniteW4A8RowsKernel` checks 64
+  expanded rows per CTA (including partial tail blocks `< 64`) and exits
+  immediately when all scales are finite. A CTA repairs its flagged rows
+  serially, which favors the sparse exceptional case. Set
+  `ORT_QMOE_W4A8_NONFINITE_FIXUP_ROW_PARALLEL=1` before running to use one CTA
+  per expanded row when many rows need repair. Both modes recompute from BF16
+  inputs and dequantized weights so infinities preserve their signs through
+  clipped SwiGLU.
+
+Regression tests in [test_qmoe_cuda.py](onnxruntime/test/python/transformers/test_qmoe_cuda.py)
+(`test_swiglu_qmoe_w4a8_prefill_nonfinite_row`,
+`test_swiglu_qmoe_w4a8_prefill_nonfinite_tail_and_multiblock`,
+`test_swiglu_qmoe_w4a8_prefill_tiny_rows`, and
+`test_swiglu_qmoe_w4a8_prefill_sparse_uneven_routing_parity`) cover sparse/uneven
+routing with empty 16-row groups, the three-step expert map for prompts longer
+than 256 tokens, and multi-block and tail-block non-finite checks. They compare
+against BF16 across the hybrid, per-row, and per-group activation modes,
+including positive infinity through unclipped SwiGLU and FC2.
+
 ### 4.1 Per-mode dispatch matrix
 
 | Mode | SM75-89 (Ampere/Ada) | SM90 (Hopper) | SM100 (Blackwell) | SM120 (RTX 5090) |

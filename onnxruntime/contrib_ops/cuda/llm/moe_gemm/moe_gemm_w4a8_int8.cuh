@@ -22,16 +22,18 @@
 #include <cuda_runtime.h>
 #include <math_constants.h>
 
+#include <cstdlib>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 
 namespace onnxruntime::llm::kernels::fpA_intB_gemv {
 namespace moe_w4a8 {
 
 constexpr int kBM = 64;
 constexpr int kBN = 128;
-constexpr int kBK = 64;  // two K=32 weight scale groups per pipeline stage
-constexpr int kStages = 3;
+constexpr int kBK = 64;        // two K=32 weight scale groups per pipeline stage
+constexpr int kStages = 4;     // circular buffers for the prior, current, and two queued tiles
 constexpr int kThreads = 256;  // 8 warps: 2 along M (WM=32) x 4 along N (WN=32)
 
 struct TileDesc {
@@ -274,39 +276,6 @@ __global__ void QuantizeRowsInt8PermutedKernel(const __nv_bfloat16* __restrict__
   }
 }
 
-// Expands pre-quantized INT8 rows [num_rows, K] -> [expanded_num_rows, K] (half the bytes of BF16 expand)
-// along with their FP32 scales. One CTA per expanded row.
-template <bool kPerGroupScale>
-__global__ void ExpandQuantizedInt8RowsKernel(const int8_t* __restrict__ unexpanded_i8,
-                                              const float* __restrict__ unexpanded_scales,
-                                              const int* __restrict__ permuted_row_to_unpermuted_row,
-                                              int8_t* __restrict__ expanded_i8,
-                                              float* __restrict__ expanded_scales,
-                                              int64_t num_rows, int64_t expanded_num_rows, int K) {
-  const int64_t dst_row = static_cast<int64_t>(blockIdx.x);
-  if (dst_row >= expanded_num_rows) return;
-  const int64_t src_row = static_cast<int64_t>(permuted_row_to_unpermuted_row[dst_row]) % num_rows;
-
-  const uint4* src_v = reinterpret_cast<const uint4*>(unexpanded_i8 + src_row * K);
-  uint4* dst_v = reinterpret_cast<uint4*>(expanded_i8 + dst_row * K);
-  const int nvec = K >> 4;
-  for (int i = static_cast<int>(threadIdx.x); i < nvec; i += static_cast<int>(blockDim.x)) {
-    dst_v[i] = src_v[i];
-  }
-  if constexpr (kPerGroupScale) {
-    const int num_groups = K >> 5;
-    const float* ss = unexpanded_scales + src_row * num_groups;
-    float* ds = expanded_scales + dst_row * num_groups;
-    for (int i = static_cast<int>(threadIdx.x); i < num_groups; i += static_cast<int>(blockDim.x)) {
-      ds[i] = ss[i];
-    }
-  } else {
-    if (threadIdx.x == 0) {
-      expanded_scales[dst_row] = unexpanded_scales[src_row];
-    }
-  }
-}
-
 // Single-CTA (< 1.5 us) tile table builder mapping each M-tile index to (expert, row_start, row_count).
 __global__ void BuildMoeTilesKernel(const int64_t* __restrict__ expert_first_token_offset,
                                     int num_experts,
@@ -379,8 +348,10 @@ __device__ __forceinline__ int PermutedGroup32Element(int p) {
 
 // Recomputes rows whose INT8 activations carry a NaN scale (a non-finite input) from their BF16 inputs with the
 // BF16 path's dequantized weights, so infinities keep their signs through the projections and the SwiGLU clamps
-// instead of becoming NaN. Rows with finite scales exit immediately; one CTA per expanded row.
-//   src rows are src_row_map[row] % num_src_rows when src_row_map is set, else the expanded row itself.
+// instead of becoming NaN. A block looks at kFixRowsPerBlock expanded rows and usually finds nothing to do.
+//   src and A_scales rows are src_row_map[row] % num_src_rows when src_row_map is set, else the expanded row itself.
+constexpr int kFixRowsPerBlock = 64;
+
 template <bool kSwiglu, bool kPerGroupScale>
 __global__ void FixNonFiniteW4A8RowsKernel(const __nv_bfloat16* __restrict__ src,
                                            const int* __restrict__ src_row_map,
@@ -396,66 +367,84 @@ __global__ void FixNonFiniteW4A8RowsKernel(const __nv_bfloat16* __restrict__ src
                                            int64_t weight_expert_stride,
                                            int64_t scale_expert_stride,
                                            float swiglu_alpha, float swiglu_beta, float swiglu_limit,
-                                           bool swiglu_limit_after_activation, bool is_situ) {
-  const int64_t row = static_cast<int64_t>(blockIdx.x);
-  if (row >= num_rows) return;
+                                           bool swiglu_limit_after_activation, bool row_parallel_fixup,
+                                           bool is_situ) {
   const int num_groups = K >> 5;
-  bool nonfinite = false;
-  if constexpr (kPerGroupScale) {
-    for (int g = static_cast<int>(threadIdx.x); g < num_groups; g += static_cast<int>(blockDim.x)) {
-      nonfinite |= isnan(A_scales[row * num_groups + g]);
-    }
-  } else {
-    nonfinite = isnan(A_scales[row]);
-  }
-  if (__syncthreads_or(nonfinite) == 0) return;
-
-  int lo = 0;
-  int hi = num_experts;
-  while (hi - lo > 1) {
-    const int mid = (lo + hi) >> 1;
-    if (expert_first_token_offset[mid] <= row) {
-      lo = mid;
+  const auto source_row = [&](int64_t row) {
+    return (src_row_map != nullptr) ? static_cast<int64_t>(src_row_map[row]) % num_src_rows : row;
+  };
+  const auto is_nonfinite = [&](int64_t row) {
+    if constexpr (kPerGroupScale) {
+      const float* row_scales = A_scales + source_row(row) * num_groups;
+      bool found = false;
+      for (int g = 0; g < num_groups; ++g) found |= isnan(row_scales[g]);
+      return found;
     } else {
-      hi = mid;
+      return static_cast<bool>(isnan(A_scales[source_row(row)]));
     }
+  };
+  const int rows_per_block = row_parallel_fixup ? 1 : kFixRowsPerBlock;
+  const int64_t first_row = static_cast<int64_t>(blockIdx.x) * rows_per_block;
+  __shared__ bool s_nonfinite[kFixRowsPerBlock];
+  bool any = false;
+  const int tid = static_cast<int>(threadIdx.x);
+  if (tid < rows_per_block) {
+    const int64_t row = first_row + tid;
+    any = row < num_rows && is_nonfinite(row);
+    s_nonfinite[tid] = any;
   }
-  const int expert = lo;
-  const int64_t src_row = (src_row_map != nullptr) ? static_cast<int64_t>(src_row_map[row]) % num_src_rows : row;
-  const __nv_bfloat16* x = src + src_row * K;
-  const uint8_t* w_exp = W_u4 + static_cast<int64_t>(expert) * weight_expert_stride;
-  const __nv_bfloat16* sw_exp = W_scales + static_cast<int64_t>(expert) * scale_expert_stride;
-  const __nv_bfloat16* b_exp = (bias != nullptr) ? bias + static_cast<int64_t>(expert) * N : nullptr;
-  const int64_t row_bytes = 2 * static_cast<int64_t>(K);
+  if (__syncthreads_or(any) == 0) return;
 
-  auto project = [&](int n) -> float {
-    // SM80 layout: four interleaved columns per 2K-byte row; within each 64-element K tile, column n & 3 owns two
-    // 16-byte halves. Byte b of a half holds the low (k_mma = b) and high (k_mma = 16 + b) nibbles.
-    const uint8_t* w_col = w_exp + static_cast<int64_t>(n >> 2) * row_bytes + (n & 3) * 32;
-    float acc = 0.0f;
-    for (int g = 0; g < num_groups; ++g) {
-      const uint8_t* w_half = w_col + (g >> 1) * 128 + (g & 1) * 16;
-      const float scale = __bfloat162float(sw_exp[static_cast<int64_t>(g) * N + n]);
-      const __nv_bfloat16* xg = x + g * 32;
-#pragma unroll 4
-      for (int p = 0; p < 32; ++p) {
-        const uint8_t byte = w_half[p & 15];
-        const int q = static_cast<int>((p < 16) ? (byte & 0xF) : (byte >> 4)) - 8;
-        const float w = __bfloat162float(__float2bfloat16_rn(static_cast<float>(q) * scale));
-        acc = fmaf(w, __bfloat162float(xg[PermutedGroup32Element(p)]), acc);
+  for (int r = 0; r < rows_per_block; ++r) {
+    if (!s_nonfinite[r]) continue;
+    const int64_t row = first_row + r;
+    int lo = 0;
+    int hi = num_experts;
+    while (hi - lo > 1) {
+      const int mid = (lo + hi) >> 1;
+      if (expert_first_token_offset[mid] <= row) {
+        lo = mid;
+      } else {
+        hi = mid;
       }
     }
-    return acc + ((b_exp != nullptr) ? __bfloat162float(b_exp[n]) : 0.0f);
-  };
+    const int expert = lo;
+    const int64_t src_row = source_row(row);
+    const __nv_bfloat16* x = src + src_row * K;
+    const uint8_t* w_exp = W_u4 + static_cast<int64_t>(expert) * weight_expert_stride;
+    const __nv_bfloat16* sw_exp = W_scales + static_cast<int64_t>(expert) * scale_expert_stride;
+    const __nv_bfloat16* b_exp = (bias != nullptr) ? bias + static_cast<int64_t>(expert) * N : nullptr;
+    const int64_t row_bytes = 2 * static_cast<int64_t>(K);
 
-  if constexpr (kSwiglu) {
-    for (int c = static_cast<int>(threadIdx.x); c < N / 2; c += static_cast<int>(blockDim.x)) {
-      out[row * (N / 2) + c] = ApplyW4A8Swiglu(project(2 * c), project(2 * c + 1), swiglu_alpha, swiglu_beta,
-                                               swiglu_limit, swiglu_limit_after_activation, is_situ);
-    }
-  } else {
-    for (int n = static_cast<int>(threadIdx.x); n < N; n += static_cast<int>(blockDim.x)) {
-      out[row * N + n] = __float2bfloat16_rn(project(n));
+    auto project = [&](int n) -> float {
+      // SM80 layout: four interleaved columns per 2K-byte row; within each 64-element K tile, column n & 3 owns two
+      // 16-byte halves. Byte b of a half holds the low (k_mma = b) and high (k_mma = 16 + b) nibbles.
+      const uint8_t* w_col = w_exp + static_cast<int64_t>(n >> 2) * row_bytes + (n & 3) * 32;
+      float acc = 0.0f;
+      for (int g = 0; g < num_groups; ++g) {
+        const uint8_t* w_half = w_col + (g >> 1) * 128 + (g & 1) * 16;
+        const float scale = __bfloat162float(sw_exp[static_cast<int64_t>(g) * N + n]);
+        const __nv_bfloat16* xg = x + g * 32;
+#pragma unroll 4
+        for (int p = 0; p < 32; ++p) {
+          const uint8_t byte = w_half[p & 15];
+          const int q = static_cast<int>((p < 16) ? (byte & 0xF) : (byte >> 4)) - 8;
+          const float w = __bfloat162float(__float2bfloat16_rn(static_cast<float>(q) * scale));
+          acc = fmaf(w, __bfloat162float(xg[PermutedGroup32Element(p)]), acc);
+        }
+      }
+      return acc + ((b_exp != nullptr) ? __bfloat162float(b_exp[n]) : 0.0f);
+    };
+
+    if constexpr (kSwiglu) {
+      for (int c = static_cast<int>(threadIdx.x); c < N / 2; c += static_cast<int>(blockDim.x)) {
+        out[row * (N / 2) + c] = ApplyW4A8Swiglu(project(2 * c), project(2 * c + 1), swiglu_alpha, swiglu_beta,
+                                                 swiglu_limit, swiglu_limit_after_activation, is_situ);
+      }
+    } else {
+      for (int n = static_cast<int>(threadIdx.x); n < N; n += static_cast<int>(blockDim.x)) {
+        out[row * N + n] = __float2bfloat16_rn(project(n));
+      }
     }
   }
 }
@@ -464,10 +453,15 @@ __global__ void FixNonFiniteW4A8RowsKernel(const __nv_bfloat16* __restrict__ src
 // Grid: (N / kBN, max_m_tiles), Block: 256 threads (2x4 warps).
 //   kSwiglu == true : FC1 with interleaved [gate, up] columns -> writes BF16 [M, N/2] directly.
 //   kSwiglu == false: FC2 -> writes BF16 [M, N].
+// Half of the tiles of a prompt of 2,000 tokens are not full. A warp skips the 16-row groups without routes, and as the
+// warps take turns with these groups, both have work until the tile has less than 17 routes.
+// With a row_map, row r of an expert is row row_map[r] % num_src_rows of A_i8 and A_scales. A prompt has top-k times
+// fewer rows than routes, so FC1 reads its activations from the L2 cache instead of from a copy per route.
 template <bool kSwiglu, bool kPerGroupScale>
 __global__ void __launch_bounds__(kThreads, 2) MoeGemmW4A8Int8Kernel(
     const int8_t* __restrict__ A_i8,
     const float* __restrict__ A_scales,
+    const int* __restrict__ row_map, int num_src_rows,
     const uint8_t* __restrict__ W_u4,
     const __nv_bfloat16* __restrict__ W_scales,
     const __nv_bfloat16* __restrict__ bias,
@@ -489,19 +483,21 @@ __global__ void __launch_bounds__(kThreads, 2) MoeGemmW4A8Int8Kernel(
   const int row_count = td.row_count;
   const int col0 = static_cast<int>(blockIdx.x) * kBN;
 
+  const auto source_row = [&](int row) { return row_map != nullptr ? row_map[row] % num_src_rows : row; };
+
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
   const int g = lane >> 2;   // 0..7
   const int t = lane & 3;    // 0..3
-  const int wm = warp >> 2;  // 0..1 (each owns 32 rows = 2 x 16)
+  const int wm = warp >> 2;  // 0..1 (owns rows 16 wm .. 16 wm + 15 of both halves of the tile)
   const int wn = warp & 3;   // 0..3 (each owns 32 cols = 4 x 8)
 
-  // Shared memory layout (~27 KB for 3 stages, allowing 2-3 CTAs/SM):
-  //   smem_a : [3][64][64] int8 (XOR-swizzled on 16B chunks: phys_c16 = c16 ^ (row & 3))
-  //   smem_w : [3][128][32] uint8 (half_k XOR-swizzled by (col >> 2) & 1 for 0 bank conflicts)
-  //   smem_sw: [3][2][128] bf16
-  //   smem_sa: [3][64][2] float (only when kPerGroupScale == true)
+  // Shared memory layout (~37 KB for 4 stages, allowing 2 CTAs/SM):
+  //   smem_a : [4][64][64] int8 (XOR-swizzled on 16B chunks: phys_c16 = c16 ^ (row & 3))
+  //   smem_w : [4][128][32] uint8 (half_k XOR-swizzled by (col >> 2) & 1 for 0 bank conflicts)
+  //   smem_sw: [4][2][128] bf16
+  //   smem_sa: [4][64][2] float (only when kPerGroupScale == true)
   __shared__ __align__(16) int8_t smem_a[kStages][kBM][kBK];
   __shared__ __align__(16) uint8_t smem_w[kStages][kBN][kBK / 2];
   __shared__ __align__(16) __nv_bfloat16 smem_sw[kStages][2][kBN];
@@ -518,7 +514,7 @@ __global__ void __launch_bounds__(kThreads, 2) MoeGemmW4A8Int8Kernel(
   const int a_c16 = tid & 3;   // 0..3 (16B chunk along K=64)
   const int a_c16_phys = a_c16 ^ (a_row & 3);
   const bool a_valid = a_row < row_count;
-  const int8_t* a_gmem_base = A_i8 + static_cast<int64_t>(row0 + (a_valid ? a_row : 0)) * K + a_c16 * 16;
+  const int8_t* a_gmem_base = A_i8 + static_cast<int64_t>(source_row(row0 + (a_valid ? a_row : 0))) * K + a_c16 * 16;
 
   // Thread mapping for W_u4 cp.async: 256 threads -> 32 interleaved rows x 8 chunks of 16B (= 4 cols x 2 halves).
   const int w_irow = tid >> 3;  // 0..31 (interleaved 4-col row inside BN=128)
@@ -532,6 +528,11 @@ __global__ void __launch_bounds__(kThreads, 2) MoeGemmW4A8Int8Kernel(
   const int sw_hk = tid >> 4;        // 0..1 (for tid < 32)
   const int sw_c8 = (tid & 15) * 8;  // 0..120
 
+  const float* sa_row = nullptr;
+  if constexpr (kPerGroupScale) {
+    if (tid < row_count) sa_row = A_scales + static_cast<int64_t>(source_row(row0 + tid)) * num_groups;
+  }
+
   auto issue_stage = [&](int kt, int stage) {
     CpAsync16(&smem_a[stage][a_row][a_c16_phys * 16], a_gmem_base + kt * kBK, a_valid);
     CpAsync16(&smem_w[stage][w_col_local][w_hk_phys * 16], w_gmem_base + kt * 128, true);
@@ -541,7 +542,7 @@ __global__ void __launch_bounds__(kThreads, 2) MoeGemmW4A8Int8Kernel(
     if constexpr (kPerGroupScale) {
       if (tid < kBM) {
         if (tid < row_count) {
-          const float* sp = A_scales + static_cast<int64_t>(row0 + tid) * num_groups + kt * 2;
+          const float* sp = sa_row + kt * 2;
           smem_sa[stage][tid][0] = sp[0];
           smem_sa[stage][tid][1] = sp[1];
         } else {
@@ -553,9 +554,9 @@ __global__ void __launch_bounds__(kThreads, 2) MoeGemmW4A8Int8Kernel(
     CpAsyncCommit();
   };
 
-  // Prime pipeline with (kStages - 1) stages.
+  constexpr int kPendingStages = 2;
 #pragma unroll
-  for (int s = 0; s < kStages - 1; ++s) {
+  for (int s = 0; s < kPendingStages; ++s) {
     if (s < num_k_tiles) {
       issue_stage(s, s);
     }
@@ -582,92 +583,97 @@ __global__ void __launch_bounds__(kThreads, 2) MoeGemmW4A8Int8Kernel(
 #pragma unroll 1
   for (int kt = 0; kt < num_k_tiles; ++kt) {
     const int stage = kt % kStages;
-    const int next_kt = kt + (kStages - 1);
+    const int next_kt = kt + kPendingStages;
     if (next_kt < num_k_tiles) {
       issue_stage(next_kt, next_kt % kStages);
-      CpAsyncWait<kStages - 2>();
+      // Drain this tile and the next, leaving at most the newest load pending.
+      CpAsyncWait<kPendingStages - 1>();
     } else {
       CpAsyncWait<0>();
     }
+    // Also keeps the stage that the next iteration overwrites until every warp has read it.
     __syncthreads();
 
+    const auto multiply = [&](auto active_m_tiles) {
+      constexpr int kMTiles = decltype(active_m_tiles)::value;
 #pragma unroll
-    for (int hk = 0; hk < 2; ++hk) {
-      // Load 2 A fragments (each 16x32 int8) via ldmatrix.x4.
-      uint32_t a_frag[2][4];
-      const int c16_logical = hk * 2 + ldm_half16;
+      for (int hk = 0; hk < 2; ++hk) {
+        // Load the A fragments (each 16x32 int8) via ldmatrix.x4.
+        uint32_t a_frag[kMTiles][4];
+        const int c16_logical = hk * 2 + ldm_half16;
 #pragma unroll
-      for (int mi = 0; mi < 2; ++mi) {
-        const int r = wm * 32 + mi * 16 + ldm_row_off;
-        const int c16_phys = c16_logical ^ (r & 3);
-        LdMatrixX4(a_frag[mi], &smem_a[stage][r][c16_phys * 16]);
-      }
-
-      float sa0[2], sa1[2];
-      if constexpr (kPerGroupScale) {
-#pragma unroll
-        for (int mi = 0; mi < 2; ++mi) {
-          const int r0 = wm * 32 + mi * 16 + g;
-          sa0[mi] = smem_sa[stage][r0][hk];
-          sa1[mi] = smem_sa[stage][r0 + 8][hk];
+        for (int mi = 0; mi < kMTiles; ++mi) {
+          const int r = wm * 16 + mi * 32 + ldm_row_off;
+          const int c16_phys = c16_logical ^ (r & 3);
+          LdMatrixX4(a_frag[mi], &smem_a[stage][r][c16_phys * 16]);
         }
-      }
 
-      // Preload and unpack all 4 N-tile B operands & scales so MMA issues stay back-to-back
-      // and overlap Tensor Core latency with FP32 scale-accumulate.
-      uint32_t b0_all[4], b1_all[4];
-      float2 sw_all[4];
+        float sa0[kMTiles], sa1[kMTiles];
+        if constexpr (kPerGroupScale) {
 #pragma unroll
-      for (int ni = 0; ni < 4; ++ni) {
-        const int col_g = wn * 32 + ni * 8 + g;
-        const int hk_phys = hk ^ ((col_g >> 2) & 1);
-        const uint32_t w_word = *reinterpret_cast<const uint32_t*>(&smem_w[stage][col_g][hk_phys * 16 + t * 4]);
-        UnpackInt4WordToInt8Pair(w_word, b0_all[ni], b1_all[ni]);
-        const int col_d0 = wn * 32 + ni * 8 + 2 * t;
-        const __nv_bfloat162 sw_pair = *reinterpret_cast<const __nv_bfloat162*>(&smem_sw[stage][hk][col_d0]);
-        sw_all[ni] = __bfloat1622float2(sw_pair);
-      }
-
-      // Issue all 8 MMAs for this K=32 group (double-buffered by ni) so MMA latency hides
-      // behind FastSmallIntToFloat + fmaf.
-      int32_t c_buf[2][2][4];  // [ping/pong][mi][4]
-      MmaM16N8K32S8(c_buf[0][0], a_frag[0], b0_all[0], b1_all[0]);
-      MmaM16N8K32S8(c_buf[0][1], a_frag[1], b0_all[0], b1_all[0]);
-
-#pragma unroll
-      for (int ni = 0; ni < 4; ++ni) {
-        const int cur = ni & 1;
-        const int nxt = cur ^ 1;
-        if (ni + 1 < 4) {
-          MmaM16N8K32S8(c_buf[nxt][0], a_frag[0], b0_all[ni + 1], b1_all[ni + 1]);
-          MmaM16N8K32S8(c_buf[nxt][1], a_frag[1], b0_all[ni + 1], b1_all[ni + 1]);
+          for (int mi = 0; mi < kMTiles; ++mi) {
+            const int r0 = wm * 16 + mi * 32 + g;
+            sa0[mi] = smem_sa[stage][r0][hk];
+            sa1[mi] = smem_sa[stage][r0 + 8][hk];
+          }
         }
-        const float2 sw = sw_all[ni];
+
+        // Preload and unpack all 4 N-tile B operands & scales so MMA issues stay back-to-back
+        // and overlap Tensor Core latency with FP32 scale-accumulate.
+        uint32_t b0_all[4], b1_all[4];
+        float2 sw_all[4];
 #pragma unroll
-        for (int mi = 0; mi < 2; ++mi) {
-          const float f0 = FastSmallIntToFloat(c_buf[cur][mi][0]);
-          const float f1 = FastSmallIntToFloat(c_buf[cur][mi][1]);
-          const float f2 = FastSmallIntToFloat(c_buf[cur][mi][2]);
-          const float f3 = FastSmallIntToFloat(c_buf[cur][mi][3]);
-          if constexpr (kPerGroupScale) {
-            const float s00 = sa0[mi] * sw.x;
-            const float s01 = sa0[mi] * sw.y;
-            const float s10 = sa1[mi] * sw.x;
-            const float s11 = sa1[mi] * sw.y;
-            acc[mi][ni][0] = fmaf(f0, s00, acc[mi][ni][0]);
-            acc[mi][ni][1] = fmaf(f1, s01, acc[mi][ni][1]);
-            acc[mi][ni][2] = fmaf(f2, s10, acc[mi][ni][2]);
-            acc[mi][ni][3] = fmaf(f3, s11, acc[mi][ni][3]);
-          } else {
-            acc[mi][ni][0] = fmaf(f0, sw.x, acc[mi][ni][0]);
-            acc[mi][ni][1] = fmaf(f1, sw.y, acc[mi][ni][1]);
-            acc[mi][ni][2] = fmaf(f2, sw.x, acc[mi][ni][2]);
-            acc[mi][ni][3] = fmaf(f3, sw.y, acc[mi][ni][3]);
+        for (int ni = 0; ni < 4; ++ni) {
+          const int col_g = wn * 32 + ni * 8 + g;
+          const int hk_phys = hk ^ ((col_g >> 2) & 1);
+          const uint32_t w_word = *reinterpret_cast<const uint32_t*>(&smem_w[stage][col_g][hk_phys * 16 + t * 4]);
+          UnpackInt4WordToInt8Pair(w_word, b0_all[ni], b1_all[ni]);
+          const int col_d0 = wn * 32 + ni * 8 + 2 * t;
+          const __nv_bfloat162 sw_pair = *reinterpret_cast<const __nv_bfloat162*>(&smem_sw[stage][hk][col_d0]);
+          sw_all[ni] = __bfloat1622float2(sw_pair);
+        }
+
+        // Issue all MMAs of this K=32 group first so their latency hides behind each other and scaling.
+        int32_t c_buf[4][kMTiles][4];
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+#pragma unroll
+          for (int mi = 0; mi < kMTiles; ++mi) MmaM16N8K32S8(c_buf[ni][mi], a_frag[mi], b0_all[ni], b1_all[ni]);
+        }
+
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+          const float2 sw = sw_all[ni];
+#pragma unroll
+          for (int mi = 0; mi < kMTiles; ++mi) {
+            const float f0 = FastSmallIntToFloat(c_buf[ni][mi][0]);
+            const float f1 = FastSmallIntToFloat(c_buf[ni][mi][1]);
+            const float f2 = FastSmallIntToFloat(c_buf[ni][mi][2]);
+            const float f3 = FastSmallIntToFloat(c_buf[ni][mi][3]);
+            if constexpr (kPerGroupScale) {
+              const float s00 = sa0[mi] * sw.x;
+              const float s01 = sa0[mi] * sw.y;
+              const float s10 = sa1[mi] * sw.x;
+              const float s11 = sa1[mi] * sw.y;
+              acc[mi][ni][0] = fmaf(f0, s00, acc[mi][ni][0]);
+              acc[mi][ni][1] = fmaf(f1, s01, acc[mi][ni][1]);
+              acc[mi][ni][2] = fmaf(f2, s10, acc[mi][ni][2]);
+              acc[mi][ni][3] = fmaf(f3, s11, acc[mi][ni][3]);
+            } else {
+              acc[mi][ni][0] = fmaf(f0, sw.x, acc[mi][ni][0]);
+              acc[mi][ni][1] = fmaf(f1, sw.y, acc[mi][ni][1]);
+              acc[mi][ni][2] = fmaf(f2, sw.x, acc[mi][ni][2]);
+              acc[mi][ni][3] = fmaf(f3, sw.y, acc[mi][ni][3]);
+            }
           }
         }
       }
+    };
+    if (row_count > wm * 16 + 32) {
+      multiply(std::integral_constant<int, 2>{});
+    } else if (row_count > wm * 16) {
+      multiply(std::integral_constant<int, 1>{});
     }
-    __syncthreads();
   }
 
   CpAsyncWait<0>();
@@ -681,10 +687,10 @@ __global__ void __launch_bounds__(kThreads, 2) MoeGemmW4A8Int8Kernel(
 
 #pragma unroll
   for (int mi = 0; mi < 2; ++mi) {
-    const int r_lo = wm * 32 + mi * 16 + g;
+    const int r_lo = wm * 16 + mi * 32 + g;
     const int r_hi = r_lo + 8;
-    const float sc_lo = (!kPerGroupScale && r_lo < row_count) ? A_scales[row0 + r_lo] : 1.0f;
-    const float sc_hi = (!kPerGroupScale && r_hi < row_count) ? A_scales[row0 + r_hi] : 1.0f;
+    const float sc_lo = (!kPerGroupScale && r_lo < row_count) ? A_scales[source_row(row0 + r_lo)] : 1.0f;
+    const float sc_hi = (!kPerGroupScale && r_hi < row_count) ? A_scales[source_row(row0 + r_hi)] : 1.0f;
 
 #pragma unroll
     for (int ni = 0; ni < 4; ++ni) {
@@ -745,28 +751,27 @@ inline void LaunchW4A8PrefillPipeline(
   const int fc2_groups = inter_size >> 5;
 
   // Carve permuted_data_ws (size >= expanded_num_rows * hidden_size * 2 bytes):
-  //   [0] expanded_a1_i8      : expanded_num_rows * hidden_size bytes (50% of ws)
-  //   [1] expanded_a1_scales  : expanded_num_rows * (kFc1PerGroup ? fc1_groups : 1) * 4 bytes
-  //   [2] unexpanded_a1_i8    : num_rows * hidden_size bytes
-  //   [3] unexpanded_a1_scales: num_rows * (kFc1PerGroup ? fc1_groups : 1) * 4 bytes
+  //   [0] reserved            : expanded_num_rows * hidden_size bytes
+  //   [1] reserved            : expanded_num_rows * (kFc1PerGroup ? fc1_groups : 1) * sizeof(float)
+  //   [2] a1_i8               : num_rows * hidden_size bytes
+  //   [3] a1_scales           : num_rows * (kFc1PerGroup ? fc1_groups : 1) * 4 bytes
   //   [4] tiles               : max_m_tiles * sizeof(TileDesc)
   //   [5] d_num_tiles         : sizeof(int)
+  // Keep the reserved prefix in sync with tiles_off and needed_fc2_prefix in moe_kernels.cu.
   uint8_t* ws1 = static_cast<uint8_t*>(permuted_data_ws);
   size_t off = 0;
-  int8_t* exp_a1_i8 = reinterpret_cast<int8_t*>(ws1 + off);
   off += align256(static_cast<size_t>(expanded_num_rows) * hidden_size);
-  float* exp_a1_sc = reinterpret_cast<float*>(ws1 + off);
   off += align256(static_cast<size_t>(expanded_num_rows) * (kFc1PerGroup ? fc1_groups : 1) * sizeof(float));
-  int8_t* unexp_a1_i8 = reinterpret_cast<int8_t*>(ws1 + off);
+  int8_t* a1_i8 = reinterpret_cast<int8_t*>(ws1 + off);
   off += align256(static_cast<size_t>(num_rows) * hidden_size);
-  float* unexp_a1_sc = reinterpret_cast<float*>(ws1 + off);
+  float* a1_sc = reinterpret_cast<float*>(ws1 + off);
   off += align256(static_cast<size_t>(num_rows) * (kFc1PerGroup ? fc1_groups : 1) * sizeof(float));
   TileDesc* tiles = reinterpret_cast<TileDesc*>(ws1 + off);
   off += align256(static_cast<size_t>(max_m_tiles) * sizeof(TileDesc));
   int* d_num_tiles = reinterpret_cast<int*>(ws1 + off);
 
-  // Reuse the front of permuted_data_ws (which held exp_a1_i8 + exp_a1_sc, now dead after FC1,
-  // and completely disjoint from fc2_out == overlapped_gemm1_gemm2_outputs and from tiles/d_num_tiles).
+  // Reuse the front of permuted_data_ws (a1_i8 and a1_sc are dead after FC1; caller verifies exp_a2_i8 + exp_a2_sc
+  // fit before tiles/d_num_tiles, and this buffer is disjoint from fc2_out == overlapped_gemm1_gemm2_outputs).
   int8_t* exp_a2_i8 = reinterpret_cast<int8_t*>(ws1);
   float* exp_a2_sc = reinterpret_cast<float*>(ws1 + align256(static_cast<size_t>(expanded_num_rows) * inter_size));
   (void)glu_inter_ws;
@@ -774,13 +779,10 @@ inline void LaunchW4A8PrefillPipeline(
   // 1. Build expert M-tile descriptors (1 CTA, < 1.5 us).
   BuildMoeTilesKernel<<<1, 256, 0, stream>>>(expert_first_token_offset, num_experts, tiles, d_num_tiles);
 
-  // 2. Quantize unexpanded tokens once, then expand INT8 (half DRAM traffic of BF16 expand).
+  // 2. Quantize every token once; FC1 reads the rows of its routes through the row map.
   const int q1_threads = (fc1_groups >= 64) ? 64 : 32;
   QuantizeRowsInt8PermutedKernel<kFc1PerGroup><<<static_cast<unsigned>(num_rows), q1_threads, 0, stream>>>(
-      input_activations, unexp_a1_i8, unexp_a1_sc, num_rows, hidden_size);
-  ExpandQuantizedInt8RowsKernel<kFc1PerGroup><<<static_cast<unsigned>(expanded_num_rows), 128, 0, stream>>>(
-      unexp_a1_i8, unexp_a1_sc, permuted_row_to_unpermuted_row, exp_a1_i8, exp_a1_sc,
-      num_rows, expanded_num_rows, hidden_size);
+      input_activations, a1_i8, a1_sc, num_rows, hidden_size);
 
   // 3. FC1 W4A8 grouped GEMM with fused interleaved SwiGLU -> BF16 [expanded_num_rows, inter_size].
   const int fc1_n = 2 * inter_size;
@@ -788,15 +790,21 @@ inline void LaunchW4A8PrefillPipeline(
   const int64_t fc1_s_stride = static_cast<int64_t>(hidden_size / 32) * fc1_n;
   const dim3 fc1_grid(static_cast<unsigned>(fc1_n / kBN), static_cast<unsigned>(max_m_tiles));
   MoeGemmW4A8Int8Kernel<true, kFc1PerGroup><<<fc1_grid, kThreads, 0, stream>>>(
-      exp_a1_i8, exp_a1_sc, fc1_weights, fc1_scales, fc1_bias,
+      a1_i8, a1_sc, permuted_row_to_unpermuted_row, static_cast<int>(num_rows), fc1_weights, fc1_scales, fc1_bias,
       static_cast<__nv_bfloat16*>(fc1_result_ws), tiles, d_num_tiles,
       fc1_n, hidden_size, fc1_w_stride, fc1_s_stride,
       swiglu_alpha, swiglu_beta, swiglu_limit, swiglu_limit_after_activation, is_situ);
-  FixNonFiniteW4A8RowsKernel<true, kFc1PerGroup><<<static_cast<unsigned>(expanded_num_rows), 128, 0, stream>>>(
-      input_activations, permuted_row_to_unpermuted_row, num_rows, exp_a1_sc, expert_first_token_offset,
+  const char* row_parallel_setting = std::getenv("ORT_QMOE_W4A8_NONFINITE_FIXUP_ROW_PARALLEL");
+  const bool row_parallel_fixup = row_parallel_setting != nullptr && row_parallel_setting[0] == '1' &&
+                                  row_parallel_setting[1] == '\0';
+  const unsigned fix_blocks =
+      static_cast<unsigned>(row_parallel_fixup ? expanded_num_rows
+                                               : (expanded_num_rows + kFixRowsPerBlock - 1) / kFixRowsPerBlock);
+  FixNonFiniteW4A8RowsKernel<true, kFc1PerGroup><<<fix_blocks, 128, 0, stream>>>(
+      input_activations, permuted_row_to_unpermuted_row, num_rows, a1_sc, expert_first_token_offset,
       num_experts, fc1_weights, fc1_scales, fc1_bias, static_cast<__nv_bfloat16*>(fc1_result_ws),
       expanded_num_rows, fc1_n, hidden_size, fc1_w_stride, fc1_s_stride,
-      swiglu_alpha, swiglu_beta, swiglu_limit, swiglu_limit_after_activation, is_situ);
+      swiglu_alpha, swiglu_beta, swiglu_limit, swiglu_limit_after_activation, row_parallel_fixup, is_situ);
 
   // 4. Quantize FC1 SwiGLU output [expanded_num_rows, inter_size] -> permuted INT8.
   const int q2_threads = (fc2_groups >= 32) ? 64 : 32;
@@ -808,15 +816,15 @@ inline void LaunchW4A8PrefillPipeline(
   const int64_t fc2_s_stride = static_cast<int64_t>(inter_size / 32) * hidden_size;
   const dim3 fc2_grid(static_cast<unsigned>(hidden_size / kBN), static_cast<unsigned>(max_m_tiles));
   MoeGemmW4A8Int8Kernel<false, kFc2PerGroup><<<fc2_grid, kThreads, 0, stream>>>(
-      exp_a2_i8, exp_a2_sc, fc2_weights, fc2_scales, nullptr,
+      exp_a2_i8, exp_a2_sc, nullptr, 0, fc2_weights, fc2_scales, nullptr,
       fc2_out, tiles, d_num_tiles,
       hidden_size, inter_size, fc2_w_stride, fc2_s_stride,
       1.0f, 0.0f, std::numeric_limits<float>::infinity(), false, false);
-  FixNonFiniteW4A8RowsKernel<false, kFc2PerGroup><<<static_cast<unsigned>(expanded_num_rows), 128, 0, stream>>>(
+  FixNonFiniteW4A8RowsKernel<false, kFc2PerGroup><<<fix_blocks, 128, 0, stream>>>(
       static_cast<const __nv_bfloat16*>(fc1_result_ws), nullptr, expanded_num_rows, exp_a2_sc,
       expert_first_token_offset, num_experts, fc2_weights, fc2_scales, nullptr, fc2_out,
       expanded_num_rows, hidden_size, inter_size, fc2_w_stride, fc2_s_stride,
-      1.0f, 0.0f, std::numeric_limits<float>::infinity(), false, false);
+      1.0f, 0.0f, std::numeric_limits<float>::infinity(), false, row_parallel_fixup, false);
 }
 
 #endif  // defined(__CUDACC__)
