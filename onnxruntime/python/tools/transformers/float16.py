@@ -12,6 +12,7 @@
 # (5) handle Resize and GroupNorm with mixed float inputs
 # (6) allow convert_float_to_float16 to accept model path
 
+import heapq
 import itertools
 import logging
 import os
@@ -147,6 +148,73 @@ DEFAULT_OP_BLOCK_LIST = [
 # Some operators has data type fixed as float for some inputs. Key is op_type, value is list of input indices
 # Note that DirectML allows float16 gamma and beta in GroupNorm. Use force_fp16_inputs parameter could overwrite this.
 ALWAYS_FLOAT_INPUTS = {"Resize": [2], "GroupNorm": [1, 2], "SkipGroupNorm": [1, 2]}
+
+
+def _outer_scope_inputs(node: NodeProto):
+    """Names a node's subgraphs read from the enclosing graph (implicit inputs of If, Loop, Scan)."""
+    names = set()
+    for attr in node.attribute:
+        subgraphs = [attr.g] if attr.type == AttributeProto.GRAPH else list(attr.graphs)
+        for g in subgraphs:
+            local = {i.name for i in g.input} | {t.name for t in g.initializer}
+            local.update(t.values.name for t in g.sparse_initializer)
+            local.update(o for n in g.node for o in n.output)
+            for n in g.node:
+                names.update(i for i in itertools.chain(n.input, _outer_scope_inputs(n)) if i and i not in local)
+    return names
+
+
+def _sort_nodes_topologically(graph: GraphProto):
+    """Order the nodes so that every node comes after the nodes producing its inputs, as the ONNX spec requires.
+
+    The Cast nodes added by the conversion are appended at the end of the graph, after the nodes that consume them.
+    Each one moves to just before its first consumer, and the other nodes keep their original order: moving a node past
+    a later one would make that node's outputs visible inside its subgraphs, where a name a branch defines itself would
+    then be assigned twice. A graph that cannot be ordered (a cycle) is left unchanged.
+    """
+    nodes = list(graph.node)
+    producer = {}
+    for index, node in enumerate(nodes):
+        for output in node.output:
+            if output:
+                producer[output] = index
+    users = [[] for _ in nodes]
+    dep_counts = [0] * len(nodes)
+    for index, node in enumerate(nodes):
+        deps = {producer[name] for name in itertools.chain(node.input, _outer_scope_inputs(node)) if name in producer}
+        deps.discard(index)
+        dep_counts[index] = len(deps)
+        for dep in deps:
+            users[dep].append(index)
+
+    def kahn(rank):
+        pending = list(dep_counts)
+        ready = [(rank[index], index) for index, count in enumerate(pending) if count == 0]
+        heapq.heapify(ready)
+        order = []
+        while ready:
+            _, index = heapq.heappop(ready)
+            order.append(index)
+            for user in users[index]:
+                pending[user] -= 1
+                if pending[user] == 0:
+                    heapq.heappush(ready, (rank[user], user))
+        return order
+
+    order = kahn(range(len(nodes)))
+    if len(order) != len(nodes):
+        return
+    # A node ranks with the earliest of itself and the nodes reading its outputs: an appended Cast takes the rank of its
+    # first consumer, and every node of the original graph keeps its own position as its rank.
+    rank = list(range(len(nodes)))
+    for index in reversed(order):
+        for user in users[index]:
+            rank[index] = min(rank[index], rank[user])
+    order = kahn(rank)
+    if order == list(range(len(nodes))):
+        return
+    del graph.node[:]
+    graph.node.extend(nodes[index] for index in order)
 
 
 class InitializerTracker:
@@ -507,6 +575,8 @@ def convert_float_to_float16(
                     # change current node's output name
                     node.output[i] = output_cast_name
                     break
+
+    _sort_nodes_topologically(model.graph)
     return model
 
 
