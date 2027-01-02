@@ -29,6 +29,7 @@
 #include "test/contrib_ops/gated_delta_net_test_inputs.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/unittest_util/framework_test_utils.h"
+#include "test/unittest_util/test_dynamic_plugin_ep.h"
 #include "test/util/include/default_providers.h"
 #include "test/util/include/scoped_env_vars.h"
 #include "test/util/include/test_environment.h"
@@ -1919,8 +1920,8 @@ TEST(GatedDeltaNetTest, ChunkedSplit_FusedActivationsMatchReference) {
 // once, and uniform and ragged batches.
 TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16PrecisionBf16MatchesReference) {
   if (NeedSkipGatedDeltaNetSplitTest()) return;
-  ScopedEnvironmentVariables scoped_env_vars{
-      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+  ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{
+      {"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}, {"ORT_GDN_REG16_PREFILL", "1"}}};
 
   for (int ratio : {1, 2, 3, 4}) {
     for (int total : {33, 64, 149}) {
@@ -1953,8 +1954,8 @@ TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16PrecisionBf16MatchesReference) {
 // every decayed output is finite.
 TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16DecaysLargeStateBeforeProducts) {
   if (NeedSkipGatedDeltaNetSplitTest()) return;
-  ScopedEnvironmentVariables scoped_env_vars{
-      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+  ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{
+      {"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}, {"ORT_GDN_REG16_PREFILL", "1"}}};
 
   constexpr float kDecay = -10.0f;
   constexpr float kState = 1e37f;
@@ -1986,8 +1987,8 @@ TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16DecaysLargeStateBeforeProducts
 // the BF16 range, yet a large query brings the output back to ~0.12.
 TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16KeepsSmallDecayedState) {
   if (NeedSkipGatedDeltaNetSplitTest()) return;
-  ScopedEnvironmentVariables scoped_env_vars{
-      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+  ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{
+      {"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}, {"ORT_GDN_REG16_PREFILL", "1"}}};
 
   Geometry g{64, 1, 1, 1, kDim, kDim};
   Inputs in;
@@ -2009,8 +2010,8 @@ TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16KeepsSmallDecayedState) {
 
 TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16PreservesMixedMagnitudeState) {
   if (NeedSkipGatedDeltaNetSplitTest()) return;
-  ScopedEnvironmentVariables scoped_env_vars{
-      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+  ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{
+      {"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}, {"ORT_GDN_REG16_PREFILL", "1"}}};
 
   Geometry g{64, 1, 1, 1, kDim, kDim};
   Inputs in;
@@ -2038,8 +2039,8 @@ TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16PreservesMixedMagnitudeState) 
 
 TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16KeepsWideResidualUntilSolve) {
   if (NeedSkipGatedDeltaNetSplitTest()) return;
-  ScopedEnvironmentVariables scoped_env_vars{
-      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+  ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{
+      {"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}, {"ORT_GDN_REG16_PREFILL", "1"}}};
 
   Geometry g{64, 1, 1, 1, kDim, kDim};
   for (const bool overflow_prediction : {true, false}) {
@@ -2067,8 +2068,8 @@ TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16KeepsWideResidualUntilSolve) {
 
 TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16RestoresTinyHistoryAfterPrefix) {
   if (NeedSkipGatedDeltaNetSplitTest()) return;
-  ScopedEnvironmentVariables scoped_env_vars{
-      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+  ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{
+      {"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}, {"ORT_GDN_REG16_PREFILL", "1"}}};
 
   Geometry g{64, 1, 1, 1, kDim, kDim};
   Inputs in;
@@ -2090,8 +2091,8 @@ TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16RestoresTinyHistoryAfterPrefix
 
 TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16RestoresOverflowedHistoryAfterPrefix) {
   if (NeedSkipGatedDeltaNetSplitTest()) return;
-  ScopedEnvironmentVariables scoped_env_vars{
-      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+  ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{
+      {"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}, {"ORT_GDN_REG16_PREFILL", "1"}}};
 
   Geometry g{64, 1, 1, 1, kDim, kDim};
   Inputs in;
@@ -2118,8 +2119,8 @@ TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16RestoresOverflowedHistoryAfter
 
 TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16FastDecayMatchesReference) {
   if (NeedSkipGatedDeltaNetSplitTest()) return;
-  ScopedEnvironmentVariables scoped_env_vars{
-      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+  ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{
+      {"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}, {"ORT_GDN_REG16_PREFILL", "1"}}};
 
   Geometry g{149, 1, 1, 3, kDim, kDim};
   RunTypedCase<BFloat16>(g, Options{}, gated_delta_net::FastDecayInputs(g), 3e-2f, 3e-2f);
@@ -2130,8 +2131,8 @@ constexpr Geometry kReg16UnderflowGeometry{64, 1, 1, 1, kDim, kDim};
 // The first value of a token of the output, against its expected value before the scale 1 / sqrt(128).
 void CheckReg16Underflow(const Inputs& in, int token, double expected) {
   if (NeedSkipGatedDeltaNetSplitTest()) return;
-  ScopedEnvironmentVariables scoped_env_vars{
-      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+  ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{
+      {"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}, {"ORT_GDN_REG16_PREFILL", "1"}}};
 
   std::vector<OrtValue> fetches;
   RunTypedCase<BFloat16>(kReg16UnderflowGeometry, Options{}, in, 3e-2f, 3e-2f, false, &fetches);
@@ -2156,8 +2157,8 @@ TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16RestoresUnderflowedPredictionB
 // alone leaves it at 1e37, so the later rows' undecayed products overflow unless the BF16 copy is range-normalized.
 TEST(GatedDeltaNetTest, ChunkedSplit_BFloat16Reg16VaryingDecayLargeState) {
   if (NeedSkipGatedDeltaNetSplitTest()) return;
-  ScopedEnvironmentVariables scoped_env_vars{
-      EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}}};
+  ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{
+      {"ORT_GDN_PLAN", "chunked_split"}, {"ORT_GDN_BF16_PRECISION", "bf16"}, {"ORT_GDN_REG16_PREFILL", "1"}}};
 
   Geometry g{64, 1, 1, 1, kDim, kDim};
   Inputs in;
@@ -3552,7 +3553,8 @@ template <typename T = MLFloat16>
 void RunAliasedStateIoBindingCase(int total_tokens, std::unique_ptr<IExecutionProvider> ep,
                                   const char* execution_provider_type, const Options& options = Options{},
                                   size_t input_element_offset = 0, size_t output_element_offset = 0,
-                                  [[maybe_unused]] bool expect_single_subgroup = false) {
+                                  [[maybe_unused]] bool expect_single_subgroup = false,
+                                  const SessionOptions& session_options = SessionOptions{}) {
   ASSERT_NE(ep, nullptr);
 
   constexpr int kIoElemType = std::is_same_v<T, BFloat16> ? ONNX_NAMESPACE::TensorProto_DataType_BFLOAT16
@@ -3636,7 +3638,6 @@ void RunAliasedStateIoBindingCase(int total_tokens, std::unique_ptr<IExecutionPr
   std::string serialized;
   ASSERT_TRUE(model->ToProto().SerializeToString(&serialized));
   std::stringstream model_stream(serialized);
-  SessionOptions session_options;
   InferenceSession session(session_options, GetEnvironment());
   IExecutionProvider* ep_ptr = ep.get();
   ASSERT_STATUS_OK(session.RegisterExecutionProvider(std::move(ep)));
@@ -3810,6 +3811,114 @@ TEST(GatedDeltaNetTest, ChunkedMisalignedBFloat16IoBuffers) {
                                                kCudaExecutionProvider, options, input_offset, output_offset);
       }
     }
+  }
+}
+
+// On Hopper automatic selection takes the split engine only when the register-resident BF16 kernels are opted in
+// (via ep.cuda.gated_delta_net_reg16_prefill or ORT_GDN_REG16_PREFILL) and can be launched. By default Hopper stays
+// on the fused engine, and any opted-in call that cannot launch Reg16 (e.g. misaligned tensors) also stays on the
+// fused engine instead of running the slower generic split kernels. Every route gives matching results, so the log
+// has to show which one ran.
+TEST(GatedDeltaNetTest, LongBFloat16PrefillFallsBackWithoutReg16Kernels) {
+#ifdef HAS_SM80_OR_LATER
+  const bool build_has_chunked_engines = true;
+#else
+  const bool build_has_chunked_engines = false;
+#endif
+  if (!build_has_chunked_engines || NeedSkipGatedDeltaNetTest()) {
+    GTEST_SKIP() << "The chunked engines need an SM 8.0 device and SM 8.0 code in the build";
+  }
+  if (dynamic_plugin_ep_infra::GetEpName().has_value()) {
+    GTEST_SKIP() << "A plugin EP keeps the log severity from its registration, so the engine is not in the log";
+  }
+  // Discrete Blackwell and Ada split with the generic kernels, too, and other devices do not split this call at all.
+  const int arch = GetCudaArchitecture();
+  const bool always_splits = arch == 1200 || arch == 890;
+  const bool is_hopper = arch / 100 == 9;
+  const std::string reg16_route = always_splits || is_hopper
+                                      ? "chunked_split engine with the register-resident kernels"
+                                      : "chunked engine";
+  const std::string fallback_route = always_splits ? "chunked_split engine" : "chunked engine";
+  const std::string default_route = is_hopper ? fallback_route : reg16_route;
+
+  struct Case {
+    const char* name;
+    const char* env_reg16;
+    const char* session_reg16;
+    size_t input_element_offset;
+    size_t output_element_offset;
+    const std::string& route;
+  };
+  const Case cases[] = {
+      {"default", nullptr, nullptr, 0, 0, default_route},
+      {"env on", "1", nullptr, 0, 0, reg16_route},
+      {"env off", "0", nullptr, 0, 0, fallback_route},
+      {"session on overrides env off", "0", "1", 0, 0, reg16_route},
+      {"session off overrides env on", "1", "0", 0, 0, fallback_route},
+      {"values aligned to 16 bytes, outputs to 4", "1", nullptr, 8, 2, reg16_route},
+      {"values aligned to 2 bytes", "1", nullptr, 1, 0, fallback_route},
+      {"outputs aligned to 2 bytes", "1", nullptr, 0, 1, fallback_route},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{
+        {"ORT_GDN_PLAN", ""},
+        {"ORT_GDN_BF16_PRECISION", "bf16"},
+        {"ORT_GDN_REG16_PREFILL",
+         c.env_reg16 != nullptr ? optional<std::string>(c.env_reg16) : optional<std::string>()}}};
+    SessionOptions session_options;
+    if (c.session_reg16 != nullptr) {
+      ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(
+          kOrtSessionOptionsCudaGatedDeltaNetReg16Prefill, c.session_reg16));
+    }
+    const auto severity = logging::LoggingManager::DefaultLogger().GetSeverity();
+    logging::LoggingManager::SetDefaultLoggerSeverity(logging::Severity::kVERBOSE);
+    testing::internal::CaptureStderr();
+    RunAliasedStateIoBindingCase<BFloat16>(/*total_tokens=*/1024, DefaultCudaExecutionProvider(),
+                                           kCudaExecutionProvider, Options{}, c.input_element_offset,
+                                           c.output_element_offset, false, session_options);
+    const std::string log = testing::internal::GetCapturedStderr();
+    logging::LoggingManager::SetDefaultLoggerSeverity(severity);
+
+    std::vector<std::string> routes;
+    const std::string receipt = "GatedDeltaNet: using the ";
+    for (size_t pos = log.find(receipt); pos != std::string::npos; pos = log.find(receipt, pos)) {
+      pos += receipt.size();
+      routes.push_back(log.substr(pos, log.find_first_of("\r\n", pos) - pos));
+    }
+    EXPECT_EQ(routes, std::vector<std::string>(2, c.route));  // the case runs the session twice
+  }
+
+  // Invalid session or environment values must fail session initialization.
+  const std::string rejected_message =
+      "ep.cuda.gated_delta_net_reg16_prefill (ORT_GDN_REG16_PREFILL) must be exactly \"0\" or \"1\"";
+  for (const auto& [env_val, session_val] :
+       std::vector<std::pair<const char*, const char*>>{{nullptr, ""}, {nullptr, "2"}, {"2", nullptr}}) {
+    ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{
+        {"ORT_GDN_REG16_PREFILL",
+         env_val != nullptr ? optional<std::string>(env_val) : optional<std::string>()}}};
+    SessionOptions session_options;
+    if (session_val != nullptr) {
+      ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(
+          kOrtSessionOptionsCudaGatedDeltaNetReg16Prefill, session_val));
+    }
+    OpTester test("GatedDeltaNet", 1, onnxruntime::kMSDomain);
+    Geometry g{4, 1, 1, 1, kDim, kDim};
+    Inputs in = MakeInputs(g, 42);
+    test.AddInput<BFloat16>("query", {g.total_tokens, g.hq, g.dk}, ToTensorType<BFloat16>(in.q));
+    test.AddInput<BFloat16>("key", {g.total_tokens, g.hq, g.dk}, ToTensorType<BFloat16>(in.k));
+    test.AddInput<BFloat16>("value", {g.total_tokens, g.hv, g.dv}, ToTensorType<BFloat16>(in.v));
+    test.AddOptionalInputEdge<int32_t>();
+    test.AddInput<float>("decay", {g.total_tokens, g.hv}, in.decay);
+    test.AddInput<float>("beta", {g.total_tokens, g.hv}, in.beta);
+    test.AddInput<float>("initial_state", {g.batch, g.hv, g.dv, g.dk}, in.state0);
+    test.AddOutput<BFloat16>("output", {g.total_tokens, g.hv, g.dv},
+                             std::vector<BFloat16>(static_cast<size_t>(g.total_tokens) * g.hv * g.dv));
+    test.AddOutput<float>("final_state", {g.batch, g.hv, g.dv, g.dk},
+                          std::vector<float>(static_cast<size_t>(g.batch) * g.hv * g.dv * g.dk));
+    std::vector<std::unique_ptr<IExecutionProvider>> eps;
+    eps.push_back(DefaultCudaExecutionProvider());
+    test.Run(session_options, OpTester::ExpectResult::kExpectFailure, rejected_message, {}, nullptr, &eps);
   }
 }
 
@@ -4305,6 +4414,130 @@ TEST(GatedDeltaNetPlanTest, AutomaticSelectionKeepsTheFusedEngine) {
   forced.total_tokens = 1024;
   forced.preferred_engine = gdn::Engine::kChunked;
   EXPECT_EQ(gdn::SelectPlan(forced, 232448).engine, gdn::Engine::kChunked);
+}
+
+// On Hopper only the BF16 Reg16 split kernels beat the fused engine at every head count, so automatic selection must
+// pick the split exactly where they serve the call and can be launched.
+TEST(GatedDeltaNetPlanTest, HopperAutoSelectsTheSplitEngineOnlyForReg16Kernels) {
+  namespace gdn = onnxruntime::contrib::cuda::gated_delta_net;
+  gdn::Descriptor base{};
+  base.total_tokens = 1024;
+  base.batch = 1;
+  base.num_heads_q = 16;
+  base.num_heads_k = 16;
+  base.num_heads_v = 64;
+  base.head_size_qk = 128;
+  base.head_size_v = 128;
+  base.io_type = gdn::IoType::kBFloat16;
+  base.bf16_precision = gdn::Bf16Precision::kBf16;
+  base.reg16_split_available = true;
+  base.sm_major = 9;
+
+  auto engine_with = [&base](auto&& change) {
+    gdn::Descriptor d = base;
+    change(d);
+    return gdn::SelectPlan(d, 232448).engine;
+  };
+
+  EXPECT_EQ(engine_with([](gdn::Descriptor&) {}), gdn::Engine::kChunkedSplit);
+  EXPECT_EQ(engine_with([](gdn::Descriptor& d) { d.batch = 2; d.num_heads_v = 32; d.total_tokens = 2048; }),
+            gdn::Engine::kChunkedSplit);
+
+  // Short rows, more than 64 (batch x value-head) scans, and an explicit request keep the fused engine.
+  EXPECT_EQ(engine_with([](gdn::Descriptor& d) { d.total_tokens = 1023; }), gdn::Engine::kChunked);
+  EXPECT_EQ(engine_with([](gdn::Descriptor& d) { d.batch = 2; d.total_tokens = 2048; }), gdn::Engine::kChunked);
+  EXPECT_EQ(engine_with([](gdn::Descriptor& d) { d.preferred_engine = gdn::Engine::kChunked; }),
+            gdn::Engine::kChunked);
+
+  // Everything the Reg16 kernels do not implement would run on the slower generic split.
+  EXPECT_EQ(engine_with([](gdn::Descriptor& d) { d.bf16_precision = gdn::Bf16Precision::kFp32; }),
+            gdn::Engine::kChunked);
+  EXPECT_EQ(engine_with([](gdn::Descriptor& d) { d.bf16_precision = gdn::Bf16Precision::kFp16; }),
+            gdn::Engine::kChunked);
+  EXPECT_EQ(engine_with([](gdn::Descriptor& d) { d.io_type = gdn::IoType::kFloat16; }), gdn::Engine::kChunked);
+  EXPECT_EQ(engine_with([](gdn::Descriptor& d) { d.update_rule = gdn::UpdateRule::kDelta; }), gdn::Engine::kChunked);
+  EXPECT_EQ(engine_with([](gdn::Descriptor& d) { d.num_heads_q = d.num_heads_k = 8; }), gdn::Engine::kChunked);
+
+  // So would a call that they implement but cannot be launched for.
+  EXPECT_EQ(engine_with([](gdn::Descriptor& d) { d.reg16_split_available = false; }), gdn::Engine::kChunked);
+
+  // Data-center Ampere keeps the fused engine for the same call.
+  EXPECT_EQ(engine_with([](gdn::Descriptor& d) { d.sm_major = 8; }), gdn::Engine::kChunked);
+}
+
+// The launcher runs the kernels that the plan names, so the plan must name the Reg16 kernels exactly when they implement
+// the call, can be launched and get enough workspace.
+TEST(GatedDeltaNetPlanTest, SplitPlanNamesItsKernels) {
+  namespace gdn = onnxruntime::contrib::cuda::gated_delta_net;
+  gdn::Descriptor base{};
+  base.total_tokens = 1024;
+  base.batch = 1;
+  base.num_heads_q = 16;
+  base.num_heads_k = 16;
+  base.num_heads_v = 32;
+  base.head_size_qk = 128;
+  base.head_size_v = 128;
+  base.io_type = gdn::IoType::kBFloat16;
+  base.bf16_precision = gdn::Bf16Precision::kBf16;
+  base.reg16_split_available = true;
+
+  // Discrete Blackwell and Ada split with either set of kernels.
+  for (const auto& [major, minor] : {std::pair{12, 0}, std::pair{8, 9}}) {
+    SCOPED_TRACE("SM " + std::to_string(major) + "." + std::to_string(minor));
+    gdn::Descriptor d = base;
+    d.sm_major = major;
+    d.sm_minor = minor;
+    const gdn::Plan reg16 = gdn::SelectPlan(d, 101376);
+    EXPECT_EQ(reg16.engine, gdn::Engine::kChunkedSplit);
+    EXPECT_TRUE(reg16.reg16_split);
+    d.reg16_split_available = false;
+    const gdn::Plan generic = gdn::SelectPlan(d, 101376);
+    EXPECT_EQ(generic.engine, gdn::Engine::kChunkedSplit);
+    EXPECT_FALSE(generic.reg16_split);
+    EXPECT_EQ(generic.workspace_bytes, reg16.workspace_bytes);
+  }
+
+  // An explicit request splits on Hopper as well.
+  gdn::Descriptor forced = base;
+  forced.sm_major = 9;
+  forced.preferred_engine = gdn::Engine::kChunkedSplit;
+  EXPECT_TRUE(gdn::SelectPlan(forced, 232448).reg16_split);
+  forced.bf16_precision = gdn::Bf16Precision::kFp32;
+  EXPECT_FALSE(gdn::SelectPlan(forced, 232448).reg16_split);
+  forced.bf16_precision = gdn::Bf16Precision::kBf16;
+  forced.reg16_split_available = false;
+  EXPECT_EQ(gdn::SelectPlan(forced, 232448).engine, gdn::Engine::kChunkedSplit);
+  EXPECT_FALSE(gdn::SelectPlan(forced, 232448).reg16_split);
+
+  // Automatic selection on Hopper never ends at the generic split kernels.
+  for (int batch : {1, 2, 4}) {
+    for (int num_heads_k : {1, 8, 16}) {
+      for (int ratio : {1, 2, 3, 4}) {
+        for (int64_t tokens_per_row : {1024, 1040, 4096, 65535}) {
+          gdn::Descriptor d = base;
+          d.sm_major = 9;
+          d.batch = batch;
+          d.num_heads_q = d.num_heads_k = num_heads_k;
+          d.num_heads_v = num_heads_k * ratio;
+          d.total_tokens = tokens_per_row * batch;
+          const gdn::Plan plan = gdn::SelectPlan(d, 232448);
+          EXPECT_EQ(plan.engine == gdn::Engine::kChunkedSplit, batch * d.num_heads_v <= 64);
+          EXPECT_EQ(plan.reg16_split, plan.engine == gdn::Engine::kChunkedSplit)
+              << "batch " << batch << ", heads " << num_heads_k << " and " << d.num_heads_v << ", tokens per row "
+              << tokens_per_row;
+        }
+      }
+    }
+  }
+
+  // One 32-token chunk per row brings less workspace than the Reg16 kernels need.
+  gdn::Descriptor tiny = base;
+  tiny.sm_major = 12;
+  tiny.preferred_engine = gdn::Engine::kChunkedSplit;
+  tiny.total_tokens = 32;
+  EXPECT_FALSE(gdn::SelectPlan(tiny, 101376).reg16_split);
+  tiny.total_tokens = 33;
+  EXPECT_TRUE(gdn::SelectPlan(tiny, 101376).reg16_split);
 }
 
 // The split engine's whole point is that its scan can be narrow: the state-independent work

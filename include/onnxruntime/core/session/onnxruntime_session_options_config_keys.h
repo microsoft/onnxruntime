@@ -627,6 +627,18 @@ static const char* const kOrtSessionOptionsCudaEnableGemmAutoTune = "ep.cuda.ena
 static const char* const kOrtSessionOptionsCudaGatedDeltaNetBf16Precision =
     "ep.cuda.gated_delta_net_bf16_precision";
 
+/// Controls the register-resident BF16 split prefill kernels of CUDA GatedDeltaNet and GatedDeltaNetMixer
+/// (used with BFloat16 input and ep.cuda.gated_delta_net_bf16_precision="bf16").
+/// "1" enables them; on Hopper (SM 9.x) this also lets automatic plan selection pick the split engine for
+/// eligible long prompts (>= 1024 tokens per row, batch * num_heads_v <= 64) when the kernels can be launched.
+/// "0" disables them (Hopper stays on the fused chunked engine; SM 8.9 and SM 12.0 fall back to the generic
+/// split kernels). Default is "0" (opt-in) on Hopper (SM 9.x) and "1" on other architectures.
+/// Resolved once when the kernel is created, so a change needs a new session.
+/// Accepts only "0" and "1"; any other value, including an empty string, fails session initialization.
+/// Overrides the ORT_GDN_REG16_PREFILL environment variable.
+static const char* const kOrtSessionOptionsCudaGatedDeltaNetReg16Prefill =
+    "ep.cuda.gated_delta_net_reg16_prefill";
+
 /// Range guard of the CUDA GatedDeltaNet per-key-decay (KDA) chunked prefill for float16 input/output. The scan keeps its
 /// recurrent state in FP32 and rounds it to float16 for the tensor-core products. "1" (default) checks every tile for a
 /// state element beyond the float16 range (|x| > 65504) and computes the products of such a tile in exact FP32, so the

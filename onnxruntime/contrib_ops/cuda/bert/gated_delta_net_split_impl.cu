@@ -1707,6 +1707,14 @@ Status LaunchGatedDeltaNetSplitBT(const Descriptor& desc, const Plan& plan,
 
 }  // namespace
 
+bool Reg16SplitAvailable(const Descriptor& desc, const void* value, const void* output) {
+  // A call that is too short for the chunked engines must not load the kernels for the probe.
+  if (!Reg16SplitSupports(desc) || desc.total_tokens < kChunkedMinTokens) return false;
+  // The scan copies values with 16-byte cp.async and stores outputs in pairs.
+  if ((reinterpret_cast<uintptr_t>(value) & 15u) != 0 || (reinterpret_cast<uintptr_t>(output) & 3u) != 0) return false;
+  return reg16::Reg16KernelImageReady();
+}
+
 template <typename T>
 Status LaunchGatedDeltaNetSplit(const Descriptor& desc, const Plan& plan,
                                 const VariantPack<T>& pack, float scale, cudaStream_t stream) {
@@ -1714,7 +1722,7 @@ Status LaunchGatedDeltaNetSplit(const Descriptor& desc, const Plan& plan,
     return LaunchGatedDeltaNetKdaSplit<T>(desc, plan, pack, scale, stream);
   }
   if constexpr (std::is_same_v<T, __nv_bfloat16>) {
-    if (reg16::CanUseReg16Split(desc, plan, pack)) {
+    if (plan.reg16_split) {
       return reg16::LaunchGatedDeltaNetReg16Split(desc, plan, pack, scale, stream);
     }
   }

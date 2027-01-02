@@ -100,6 +100,8 @@ GatedDeltaNet<T>::GatedDeltaNet(const OpKernelInfo& info) : CudaKernel(info) {
 
   forced_engine_ = gdn::EngineFromName(
       ParseEnvironmentVariableWithDefault<std::string>("ORT_GDN_PLAN", ""));
+  reg16_split_enabled_ = ReadCudaSessionSwitch(
+      info, kOrtSessionOptionsCudaGatedDeltaNetReg16Prefill, "ORT_GDN_REG16_PREFILL", GetDeviceProp().major != 9);
 
   const auto from_config =
       info.GetConfigOptions().GetConfigEntry(gdn::kGatedDeltaNetBf16PrecisionConfig);
@@ -446,6 +448,10 @@ Status GatedDeltaNet<T>::ComputeInternal(OpKernelContext* context) const {
   const cudaDeviceProp& prop = GetDeviceProp();
   desc.sm_major = prop.major;
   desc.sm_minor = prop.minor;
+  // The split engine reads packed values in place.
+  const T* values = is_packed_qkv ? query->Data<T>() + 2 * static_cast<size_t>(num_heads_q) * head_size_qk
+                                  : value->Data<T>();
+  desc.reg16_split_available = reg16_split_enabled_ && gdn::Reg16SplitAvailable(desc, values, output->DataRaw());
 
   gdn::Plan plan = gdn::SelectPlan(desc, prop.sharedMemPerBlockOptin);
   if (forced_engine_ == gdn::Engine::kChunked ||
@@ -479,6 +485,8 @@ Status GatedDeltaNet<T>::ComputeInternal(OpKernelContext* context) const {
                       " bytes of shared memory but the device allows ",
                       prop.sharedMemPerBlockOptin);
   }
+  LOGS_DEFAULT(VERBOSE) << "GatedDeltaNet: using the " << gdn::EngineName(plan.engine) << " engine"
+                        << (plan.reg16_split ? " with the register-resident kernels" : "");
 
   const size_t query_row_bytes = static_cast<size_t>(num_heads_q) * head_size_qk * sizeof(T);
   const size_t key_row_bytes = static_cast<size_t>(num_heads_k) * head_size_qk * sizeof(T);

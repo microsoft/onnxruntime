@@ -23,7 +23,6 @@
 
 #include "contrib_ops/cuda/bert/gated_delta_net_impl.h"
 #include "contrib_ops/cuda/bert/gated_delta_net_mma.cuh"
-#include "core/platform/env_var_utils.h"
 #include "core/providers/cuda/cuda_common.h"
 #include "core/providers/cuda/cuda_per_device_flag.h"
 
@@ -69,8 +68,8 @@ struct alignas(16) ControlTile {
   float head[4];
 };
 
-static_assert(sizeof(QkChunk) == 8192, "QkChunk size");
-static_assert(sizeof(Control) == 2304, "Control size");
+static_assert(sizeof(QkChunk) == kReg16QkChunkBytes, "QkChunk size");
+static_assert(sizeof(Control) == kReg16ControlBytes, "Control size");
 static_assert(sizeof(ControlTile) == 2192, "ControlTile size");
 static_assert(offsetof(Control, head) == offsetof(ControlTile, head), "ControlTile must be a prefix of Control");
 
@@ -849,41 +848,17 @@ __global__ void __launch_bounds__((kDV / 8 + 1) * 32, kScanBlocksPerSm) GatedDel
 }
 
 // Whether the image loaded on the current device has the SM80+ implementation (m16n8k16 bf16, m16n8k8 tf32,
-// mbarrier) of the Reg16 kernels. Probed once per device.
+// mbarrier) of every kernel that LaunchGatedDeltaNetReg16Split launches. Probed once per device.
 inline bool Reg16KernelImageReady() {
   static onnxruntime::cuda::CudaPerDeviceFlag sm80_image;
   return sm80_image.Get([](int /*device*/) {
-    return onnxruntime::cuda::KernelImagesAtLeast(80, GatedDeltaNetReg16PrepareKernel<2>,
-                                                  GatedDeltaNetReg16ScanKernel<32>);
+    return onnxruntime::cuda::KernelImagesAtLeast(
+        80, GatedDeltaNetReg16PrepareKernel<1>, GatedDeltaNetReg16PrepareKernel<2>, GatedDeltaNetReg16PrepareKernel<3>,
+        GatedDeltaNetReg16PrepareKernel<4>, GatedDeltaNetReg16ScanKernel<32>);
   });
 }
 
-inline bool CanUseReg16Split(const Descriptor& desc, const Plan& plan, const VariantPack<__nv_bfloat16>& pack) {
-  static const bool enabled = onnxruntime::ParseEnvironmentVariableWithDefault<int>("ORT_GDN_REG16_PREFILL", 1) != 0;
-  if (!enabled) return false;
-  if (desc.bf16_precision != Bf16Precision::kBf16) return false;
-  if (desc.update_rule != UpdateRule::kGatedDelta || desc.decay_per_key_dim) return false;
-  if (desc.head_size_qk != kS || desc.head_size_v != kS) return false;
-  if (desc.num_heads_q != desc.num_heads_k || desc.num_heads_k <= 0 || desc.num_heads_v <= 0) return false;
-  if (desc.num_heads_v % desc.num_heads_k != 0) return false;
-  const int g = desc.num_heads_v / desc.num_heads_k;
-  if (g < 1 || g > 4) return false;
-  if (desc.sm_major < 8 || pack.workspace == nullptr) return false;
-  if ((reinterpret_cast<uintptr_t>(pack.value) & 15u) != 0 ||
-      (reinterpret_cast<uintptr_t>(pack.workspace) & 15u) != 0 ||
-      (reinterpret_cast<uintptr_t>(pack.output) & 3u) != 0) {
-    return false;
-  }
-  if (!Reg16KernelImageReady()) return false;
-  // Require enough workspace for at least 1 chunk + optional carry.
-  const size_t per_chunk =
-      static_cast<size_t>(desc.batch) * (static_cast<size_t>(desc.num_heads_k) * sizeof(QkChunk) +
-                                         static_cast<size_t>(desc.num_heads_v) * sizeof(Control));
-  const size_t carry_bytes =
-      sizeof(float) * static_cast<size_t>(desc.batch) * desc.num_heads_v * kS * kS;
-  return plan.workspace_bytes >= per_chunk + carry_bytes + 512;
-}
-
+// Runs a plan with reg16_split set, which SelectPlan gives only to calls that passed Reg16SplitAvailable.
 template <typename Trace = void>
 Status LaunchGatedDeltaNetReg16Split(const Descriptor& desc, const Plan& plan, const VariantPack<__nv_bfloat16>& pack,
                                      float scale, cudaStream_t stream) {

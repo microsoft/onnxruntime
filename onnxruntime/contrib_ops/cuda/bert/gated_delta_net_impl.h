@@ -65,6 +65,10 @@ Status LaunchGatedDeltaNet(const Descriptor& desc, const Plan& plan, const Varia
                            float scale, int max_threads_per_block,
                            size_t max_shared_memory_per_block, cudaStream_t stream);
 
+// Descriptor::reg16_split_available for a call on the current device that reads its values from `value` and writes to
+// `output`. Null stands for a scratch buffer, which is aligned for any access. Defined in gated_delta_net_split_impl.cu.
+bool Reg16SplitAvailable(const Descriptor& desc, const void* value = nullptr, const void* output = nullptr);
+
 // Engine::kChunkedSplit. Defined in gated_delta_net_split_impl.cu; float16 and bfloat16.
 template <typename T>
 Status LaunchGatedDeltaNetSplit(const Descriptor& desc, const Plan& plan,

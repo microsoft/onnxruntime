@@ -598,9 +598,12 @@ def _logged_routes():
 
 @unittest.skipUnless(_has_cuda(), "CUDA execution provider is not available")
 class TestGatedDeltaNetMixer(unittest.TestCase):
-    def _sessions(self, *args):
+    def _sessions(self, *args, session_config=None):
         options = onnxruntime.SessionOptions()
         options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
+        if session_config:
+            for key, value in session_config.items():
+                options.add_session_config_entry(key, value)
         fused = onnxruntime.InferenceSession(_build_model(*args, fused=True), options, providers=[_CUDA])
         unfused = onnxruntime.InferenceSession(_build_model(*args, fused=False), options, providers=[_CUDA])
         return fused, unfused
@@ -618,9 +621,20 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
         combined=True,
         float_gates=False,
         capture_counts=None,
+        session_config=None,
     ):
         fused, unfused = self._sessions(
-            geo, batch, seq_len, elem_type, capacity, transpose, activation, with_bias, combined, float_gates
+            geo,
+            batch,
+            seq_len,
+            elem_type,
+            capacity,
+            transpose,
+            activation,
+            with_bias,
+            combined,
+            float_gates,
+            session_config=session_config,
         )
         rng = np.random.default_rng(1000 * seq_len + 10 * batch + capacity)
         feeds = _make_feeds(
@@ -746,6 +760,64 @@ class TestGatedDeltaNetMixer(unittest.TestCase):
             self._compare(_Geometry(2, 4), 1, 6, TensorProto.FLOAT, 7, False, "sigmoid", with_bias=False)
         with self.subTest(case="state length 3"):
             self._compare(_Geometry(2, 4, state_length=3), 1, 2, TensorProto.BFLOAT16, 7, True, "sigmoid", False)
+
+    def test_long_bf16_prompt_selects_the_engine(self):
+        # SM 9.x stays on the fused engine by default and takes the split engine only when the register-resident
+        # kernels are opted in (via ep.cuda.gated_delta_net_reg16_prefill or ORT_GDN_REG16_PREFILL) and can run.
+        # SM 8.9 and 12.0 split with the generic kernels, too. No route may copy query, key and value.
+        sm = _cuda_sm()
+        if sm < 80:
+            self.skipTest("the chunked engines need an SM 8.0 device")
+        always_splits = sm in (89, 120)
+        is_hopper = sm // 10 == 9
+        geo = _Geometry(2, 6)
+        cases = (
+            ("default", "", None, always_splits),
+            ("env on", "1", None, always_splits or is_hopper),
+            ("env off", "0", None, always_splits),
+            ("session on overrides env off", "0", "1", always_splits or is_hopper),
+            ("session off overrides env on", "1", "0", always_splits),
+        )
+        for name, env_reg16, session_reg16, splits in cases:
+            with self.subTest(case=name):
+                env = {"ORT_GDN_PLAN": "", "ORT_GDN_BF16_PRECISION": "bf16", "ORT_GDN_REG16_PREFILL": env_reg16}
+                session_config = (
+                    {"ep.cuda.gated_delta_net_reg16_prefill": session_reg16} if session_reg16 is not None else None
+                )
+                with mock.patch.dict(os.environ, env), _logged_routes() as routes:
+                    feeds, got = self._compare(
+                        geo,
+                        1,
+                        1024,
+                        TensorProto.BFLOAT16,
+                        0,
+                        True,
+                        "sigmoid",
+                        with_bias=False,
+                        session_config=session_config,
+                    )
+                self.assertEqual(routes, [("chunked_split" if splits else "chunked", "packed")])
+                output, state = _numpy_reference(geo, feeds, TensorProto.BFLOAT16, True, "sigmoid")
+                np.testing.assert_allclose(got["output_f32"], output, rtol=2e-2, atol=2e-2)
+                np.testing.assert_allclose(got["present_recurrent_state"], state, rtol=0, atol=2e-3)
+
+        with (
+            self.subTest(case="invalid session option"),
+            self.assertRaisesRegex(Exception, 'ep\\.cuda\\.gated_delta_net_reg16_prefill.*must be exactly "0" or "1"'),
+        ):
+            self._sessions(
+                geo,
+                1,
+                1024,
+                TensorProto.BFLOAT16,
+                0,
+                True,
+                "sigmoid",
+                False,
+                True,
+                False,
+                session_config={"ep.cuda.gated_delta_net_reg16_prefill": "2"},
+            )
 
     def _bf16_session(self, model):
         options = onnxruntime.SessionOptions()
