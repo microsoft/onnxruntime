@@ -228,8 +228,9 @@ class StaticCodeGenerator:
             for param_name, param_type in template.generate_result.params.items():
                 cpp_type = "std::span<const int64_t>" if param_type == "int[]" else "int"
                 out.append(f"    {cpp_type} param_{param_name};")
-            for var_name in template.generate_result.variables:
-                out.append(f"    const ShaderVariableHelper* var_{var_name};")
+            for var_name, var_type in template.generate_result.variables.items():
+                helper = "ShaderIndicesHelper" if var_type == "shader-indices" else "ShaderVariableHelper"
+                out.append(f"    const {helper}* var_{var_name};")
             out.append("  };")
             out.append("};")
             out.append("")

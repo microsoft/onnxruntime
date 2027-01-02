@@ -87,6 +87,11 @@ class _GeneratorState:
     loop_count: int = 0
     array_read_count: int = 0
 
+    def use_variable(self, name: str, pattern: CodePattern) -> None:
+        # A storage operation in any branch requires the derived helper, regardless of use order.
+        if self.used_variables.get(name) != "shader-variable":
+            self.used_variables[name] = pattern.variable_type
+
 
 # ----------------------------------------------------------------------
 # Helpers
@@ -427,7 +432,7 @@ def _generate_impl(state: _GeneratorState, preserve_code_reference: bool) -> Non
             variable_name = matched
             if isinstance(pattern.replace, list) and pattern.replace and pattern.replace[0]:
                 variable_name = pattern.replace[0]
-            state.used_variables[variable_name] = pattern.variable_type or "shader-variable"
+            state.use_variable(variable_name, pattern)
             output("expression", cg.variable(variable_name))
 
         elif ptype in ("method", "function"):
@@ -439,7 +444,7 @@ def _generate_impl(state: _GeneratorState, preserve_code_reference: bool) -> Non
                 else:
                     span = match.span(1)
                     caller = restline[span[0] : span[1]]
-                state.used_variables[caller] = pattern.variable_type or "shader-variable"
+                state.use_variable(caller, pattern)
 
             # Resolve function/method name.
             replace_index = 1 if caller else 0
@@ -470,7 +475,7 @@ def _generate_impl(state: _GeneratorState, preserve_code_reference: bool) -> Non
             else:
                 span = match.span(1)
                 caller = restline[span[0] : span[1]]
-            state.used_variables[caller] = pattern.variable_type or "shader-variable"
+            state.use_variable(caller, pattern)
             if isinstance(pattern.replace, list) and len(pattern.replace) > 1 and pattern.replace[1]:
                 name = pattern.replace[1]
             else:

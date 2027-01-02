@@ -157,9 +157,11 @@ struct ShaderHelper {
   std::ostringstream ss;
   auto& AdditionalImplementation() { return ss; }
 };
-struct ShaderVariableHelper {
+class ShaderIndicesHelper {
+ public:
   std::string OffsetToIndices(std::string_view arg) const { return "offset(" + std::string(arg) + ")"; }
 };
+class ShaderVariableHelper : public ShaderIndicesHelper {};
 }
 }
 #define ORT_RETURN_IF_NOT(cond, message, ...) if (!(cond)) return {message};

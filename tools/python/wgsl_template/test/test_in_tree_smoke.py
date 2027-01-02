@@ -137,7 +137,7 @@ std::string GetElementAt(std::string_view, const TIdx&, TRank, bool = false) {
   return {};
 }
 
-class ShaderVariableHelper {
+class ShaderIndicesHelper {
  public:
   int NumComponents() const { return 1; }
   int Rank() const { return 1; }
@@ -147,6 +147,10 @@ class ShaderVariableHelper {
   std::string IndicesSet(std::string_view, const TIdx&, const TVal&) const { return {}; }
   template <StringOrIntegralArg TIdx>
   std::string IndicesGet(std::string_view, const TIdx&) const { return {}; }
+};
+
+class ShaderVariableHelper : public ShaderIndicesHelper {
+ public:
   template <StringOrIntegralArg... TArgs>
   std::string Set(TArgs&&...) const { return {}; }
   std::string SetByIndices(std::string_view, std::string_view) const { return {}; }
@@ -305,13 +309,13 @@ def _parse_gcc_included_files(output: str, include_root: Path, out_dir: Path) ->
     return _filter_included_paths(raw_paths, include_root, out_dir)
 
 
-def _run_cpp_syntax_check(compiler: str, include_root: Path, out_dir: Path) -> set[str]:
+def _run_cpp_syntax_check(compiler: str, include_root: Path, out_dir: Path, extra_source: str = "") -> set[str]:
     """Run ``-fsyntax-only -H`` (GCC/Clang) or ``/Zs /sourceDependencies`` (MSVC)
     on ``_SYNTAX_CHECK_HARNESS`` and return the relative paths under ``out_dir``
     actually included by the preprocessor."""
     is_msvc = Path(compiler).stem.lower() == "cl"
     harness_cpp = include_root / "syntax_check.cc"
-    harness_cpp.write_text(_SYNTAX_CHECK_HARNESS, encoding="utf-8")
+    harness_cpp.write_text(_SYNTAX_CHECK_HARNESS + extra_source, encoding="utf-8")
     deps_path = include_root / "syntax_check.deps.json"
     env = None
 
@@ -559,6 +563,53 @@ class InTreeTemplatesSmokeTest(unittest.TestCase):
                     f"(missing={sorted(expected_files - actually_included)}, "
                     f"unexpected={sorted(actually_included - expected_files)})",
                 )
+
+
+class IndicesBindingTest(unittest.TestCase):
+    def test_indices_and_storage_bindings(self) -> None:
+        template = """#use .rank .numComponents .offsetToIndices .indicesToOffset .indicesGet .indicesSet
+#use .getByOffset .setByOffset
+#param has_input
+$MAIN {
+  let rank = output.rank;
+#if has_input
+  let logical_rank = logical.rank;
+  let logical_components = logical.numComponents;
+  var pos = logical.offsetToIndices(global_idx);
+  logical.indicesSet(pos, 0, logical.indicesGet(pos, 0));
+  let offset = logical.indicesToOffset(pos);
+  let value = data.getByOffset(offset);
+  let components = data.numComponents;
+  output.setByOffset(global_idx, value);
+#endif
+}
+"""
+        checks = """
+namespace onnxruntime::webgpu {
+using Params = wgsl_gen::TemplateParameter<"indices.wgsl.template">::type;
+static_assert(std::is_convertible_v<const ShaderVariableHelper*, decltype(Params::var_logical)>);
+static_assert(!std::is_convertible_v<const ShaderIndicesHelper*, decltype(Params::var_data)>);
+static_assert(!std::is_convertible_v<const ShaderIndicesHelper*, decltype(Params::var_output)>);
+void bind(const ShaderVariableHelper& storage, const ShaderIndicesHelper& indices) {
+  Params present{1, &storage, &indices, &storage};
+  Params absent{0, nullptr, nullptr, &storage};
+}
+}
+"""
+        for generator in ("static-cpp", "static-cpp-literal"):
+            with self.subTest(generator=generator), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                src = root / "src"
+                src.mkdir()
+                (src / "indices.wgsl.template").write_text(template, encoding="utf-8")
+                out = root / _INCLUDE_PREFIX
+                build(source_dirs=[src], out_dir=out, generator=generator, include_path_prefix=_INCLUDE_PREFIX)
+                header = (out / "index.h").read_text(encoding="utf-8")
+                self.assertIn("const ShaderIndicesHelper* var_logical;", header)
+                self.assertIn("const ShaderVariableHelper* var_data;", header)
+                self.assertIn("const ShaderVariableHelper* var_output;", header)
+                if compiler := find_cpp_compiler():
+                    _run_cpp_syntax_check(compiler, root, out, checks)
 
 
 class InTreeSmokeHelpersTest(unittest.TestCase):

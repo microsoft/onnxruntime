@@ -128,6 +128,52 @@ template explicitly. Use `WGSL_TEMPLATE_VARIABLE` for required bindings and
 `WGSL_TEMPLATE_OPTIONAL_VARIABLE` for nullable pointers to conditional bindings.
 A corresponding template condition must guard every use of an optional variable.
 
+### Standalone indices
+
+Use `Program::AddIndices` to register a logical shape when the storage binding
+has a different shape, as in packed Pad. Call `ShaderHelper::AddIndices` in
+the same order and pass its result with the existing variable macros.
+For example, given a required output shape and an optional input shape:
+
+```cpp
+const auto& dst = shader.AddIndices("dst");
+const auto* src = has_input ? &shader.AddIndices("src") : nullptr;
+return WGSL_TEMPLATE_APPLY(shader, "example.wgsl.template",
+                           WGSL_TEMPLATE_PARAMETER(has_input, has_input),
+                           WGSL_TEMPLATE_VARIABLE(dst, dst),
+                           WGSL_TEMPLATE_OPTIONAL_VARIABLE(src, src));
+```
+
+```wgsl
+#use .offsetToIndices .indicesToOffset
+#param has_input
+
+$MAIN {
+  let coords = dst.offsetToIndices(global_idx);
+#if has_input
+  let input_offset = src.indicesToOffset(coords);
+#endif
+}
+```
+
+Both generators infer `const ShaderIndicesHelper*` for bindings used only
+with `.rank`, `.numComponents`, `.offsetToIndices`, `.indicesToOffset`,
+`.indicesGet` or `.indicesSet`. A regular input or output also satisfies
+this interface. Any storage operation, even in one conditional branch,
+requires `const ShaderVariableHelper*`. Passing standalone indices to such
+a binding fails at C++ compilation.
+
+Standalone indices have no storage type, so `.numComponents` expands to
+the sentinel `-1`. This value is invalid as a WGSL `u32` lane count.
+For the lane count, enable `#use .numComponents` and read the property
+from an input or output storage binding. For example, packed Pad's
+`output.numComponents` expands to `4`.
+
+Guard optional indices with a template `#if`, including metadata reads in
+conditions. A WGSL `if` runs after the template has dereferenced the helper.
+Reading `.rank` marks shape and stride as used, which matters when the shader
+references their uniforms directly.
+
 ### Generator CLI
 
 The build invokes [`tools/python/wgsl_gen.py`](../../../../../tools/python/wgsl_gen.py)

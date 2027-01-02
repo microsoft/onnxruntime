@@ -17,6 +17,7 @@ namespace onnxruntime {
 namespace webgpu {
 
 class ShaderHelper;
+class ShaderIndicesHelper;
 class ShaderVariableHelper;
 
 }  // namespace webgpu
