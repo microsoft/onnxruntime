@@ -30,6 +30,9 @@ class SliceOpBuilder : public BaseOpBuilder {
   bool IsOpSupportedImpl(const Node& node, const OpBuilderInputParams& builder_params,
                          const logging::Logger& logger) const override;
 
+  // starts/ends/axes/steps are read as int64 and normalized against the input shape, so INT64_MAX/INT64_MIN are fine.
+  bool IsInt64InitializerConvertedToInt32(size_t input_idx) const override { return input_idx == 0; }
+
   bool SupportsMLProgram() const override { return true; }
 };
 

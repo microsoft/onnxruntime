@@ -5,10 +5,12 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <vector>
 
 #include "core/common/logging/logging.h"
+#include "core/framework/tensorprotoutils.h"
 #include "core/graph/constants.h"
 #include "core/graph/graph.h"
 #include "core/graph/graph_viewer.h"
@@ -329,6 +331,157 @@ TEST(CoreMLExecutionProviderTest, GatherNDConstantIndicesMLProgram) {
                             feeds,
                             EPVerificationParams{ExpectedEPNodeAssignment::All});
 #endif
+}
+
+// Concat of a runtime value with an int64 constant, used as the `ends` of a Slice. Exported VITS (piper) models build
+// their Slice ends this way with an INT64_MAX 'until the end' marker. CoreML only has int32, so a constant that
+// doesn't fit can't be added to the CoreML model, and the Concat must be left to the CPU EP with its value unchanged.
+// The Slice is never taken by CoreML here because its `ends` input is not a constant.
+static void RunConcatInt64SliceEndsTest(int64_t end1, int64_t step, ExpectedEPNodeAssignment expected_assignment) {
+  for (const bool use_raw_data : {false, true}) {
+    for (const bool ends_is_graph_output : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "end1=" << end1 << " step=" << step << " use_raw_data=" << use_raw_data
+                                        << " ends_is_graph_output=" << ends_is_graph_output);
+      std::unordered_map<std::string, int> domain_to_version{{kOnnxDomain, 17}};
+      onnxruntime::Model model("concat_int64_slice_ends", false, ModelMetaData(), PathString(),
+                               IOnnxRuntimeOpSchemaRegistryList(), domain_to_version, {},
+                               DefaultLoggingManager().DefaultLogger());
+      auto& graph = model.MainGraph();
+
+      const auto make_type = [](int32_t elem_type, std::initializer_list<int64_t> dims) {
+        ONNX_NAMESPACE::TypeProto t;
+        t.mutable_tensor_type()->set_elem_type(elem_type);
+        for (auto d : dims) t.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(d);
+        return t;
+      };
+      const auto make_int64_initializer = [&](const std::string& name, const std::vector<int64_t>& values) {
+        ONNX_NAMESPACE::TensorProto t;
+        t.set_name(name);
+        t.set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+        t.add_dims(static_cast<int64_t>(values.size()));
+        if (use_raw_data) {
+          utils::SetRawDataInTensorProto(t, values.data(), values.size() * sizeof(int64_t));
+        } else {
+          for (auto v : values) t.add_int64_data(v);
+        }
+        graph.AddInitializedTensor(t);
+        return &graph.GetOrCreateNodeArg(name, nullptr);
+      };
+
+      const auto x_t = make_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT, {4, 6});
+      const auto end0_t = make_type(ONNX_NAMESPACE::TensorProto_DataType_INT64, {1});
+      auto& x = graph.GetOrCreateNodeArg("X", &x_t);
+      auto& end0 = graph.GetOrCreateNodeArg("end0", &end0_t);
+      auto& ends = graph.GetOrCreateNodeArg("ends", nullptr);
+      auto& y = graph.GetOrCreateNodeArg("Y", nullptr);
+
+      auto* end1_arg = make_int64_initializer("end1", {end1});
+      auto* starts_arg = make_int64_initializer("starts", {1, step > 0 ? 0 : -1});
+      auto* axes_arg = make_int64_initializer("axes", {0, 1});
+      auto* steps_arg = make_int64_initializer("steps", {1, step});
+
+      graph.AddNode("concat", "Concat", "", {&end0, end1_arg}, {&ends}).AddAttribute("axis", int64_t{0});
+      graph.AddNode("slice", "Slice", "", {&x, starts_arg, &ends, axes_arg, steps_arg}, {&y});
+      if (ends_is_graph_output) {
+        graph.SetOutputs({&y, &ends});
+      }
+      ASSERT_STATUS_OK(graph.Resolve());
+
+      std::string model_data;
+      model.ToProto().SerializeToString(&model_data);
+      gsl::span<const std::byte> span{reinterpret_cast<const std::byte*>(model_data.data()), model_data.size()};
+#if defined(__APPLE__)
+      std::vector<float> x_data(24);
+      for (size_t i = 0; i < x_data.size(); ++i) {
+        x_data[i] = static_cast<float>(i);
+      }
+      OrtValue x_value;
+      OrtValue end0_value;
+      CreateMLValue<float>(CPUAllocator::DefaultInstance(), {4, 6}, x_data, &x_value);
+      CreateMLValue<int64_t>(CPUAllocator::DefaultInstance(), {1}, {3}, &end0_value);
+      NameMLValMap feeds;
+      feeds.insert(std::make_pair("X", x_value));
+      feeds.insert(std::make_pair("end0", end0_value));
+      RunAndVerifyOutputsWithEP(span, CurrentTestName(), MakeCoreMLExecutionProvider("MLProgram"), feeds,
+                                EPVerificationParams{expected_assignment});
+#else
+      ORT_UNUSED_PARAMETER(span);
+      ORT_UNUSED_PARAMETER(expected_assignment);
+#endif
+    }
+  }
+}
+
+TEST(CoreMLExecutionProviderTest, ConcatInt64OutOfInt32RangeFallsBack) {
+  // the int64 limits, used as 'until the end' and 'until the start' markers
+  RunConcatInt64SliceEndsTest(std::numeric_limits<int64_t>::max(), 1, ExpectedEPNodeAssignment::None);
+  RunConcatInt64SliceEndsTest(std::numeric_limits<int64_t>::max(), -1, ExpectedEPNodeAssignment::None);
+  RunConcatInt64SliceEndsTest(std::numeric_limits<int64_t>::min(), -1, ExpectedEPNodeAssignment::None);
+  RunConcatInt64SliceEndsTest(-std::numeric_limits<int64_t>::max(), -1, ExpectedEPNodeAssignment::None);
+  // the first values that don't fit in int32
+  RunConcatInt64SliceEndsTest(int64_t{std::numeric_limits<int32_t>::max()} + 1, -1, ExpectedEPNodeAssignment::None);
+  RunConcatInt64SliceEndsTest(int64_t{std::numeric_limits<int32_t>::min()} - 1, -1, ExpectedEPNodeAssignment::None);
+}
+
+TEST(CoreMLExecutionProviderTest, ConcatInt64InInt32RangeIsSupported) {
+  // the Concat runs on CoreML and the Slice on the CPU EP
+  RunConcatInt64SliceEndsTest(5, 1, ExpectedEPNodeAssignment::Some);
+  RunConcatInt64SliceEndsTest(std::numeric_limits<int32_t>::max(), 1, ExpectedEPNodeAssignment::Some);
+  RunConcatInt64SliceEndsTest(std::numeric_limits<int32_t>::min(), -1, ExpectedEPNodeAssignment::Some);
+}
+
+// The Slice builder reads constant starts/ends itself, so the int64 limits there must not move the Slice to the CPU EP.
+TEST(CoreMLExecutionProviderTest, SliceConstantInt64LimitsAreSupported) {
+  const auto run = [](int64_t start, int64_t end, int64_t step) {
+    std::unordered_map<std::string, int> domain_to_version{{kOnnxDomain, 17}};
+    onnxruntime::Model model("slice_int64_limits", false, ModelMetaData(), PathString(),
+                             IOnnxRuntimeOpSchemaRegistryList(), domain_to_version, {},
+                             DefaultLoggingManager().DefaultLogger());
+    auto& graph = model.MainGraph();
+
+    ONNX_NAMESPACE::TypeProto x_t;
+    x_t.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+    x_t.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(4);
+    x_t.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(6);
+    const auto make_initializer = [&graph](const std::string& name, int64_t value) {
+      ONNX_NAMESPACE::TensorProto t;
+      t.set_name(name);
+      t.set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+      t.add_dims(1);
+      t.add_int64_data(value);
+      graph.AddInitializedTensor(t);
+      return &graph.GetOrCreateNodeArg(name, nullptr);
+    };
+
+    auto& x = graph.GetOrCreateNodeArg("X", &x_t);
+    auto& y = graph.GetOrCreateNodeArg("Y", nullptr);
+    graph.AddNode("slice", "Slice", "",
+                  {&x, make_initializer("starts", start), make_initializer("ends", end), make_initializer("axes", 1),
+                   make_initializer("steps", step)},
+                  {&y});
+    ASSERT_STATUS_OK(graph.Resolve());
+
+    std::string model_data;
+    model.ToProto().SerializeToString(&model_data);
+    gsl::span<const std::byte> span{reinterpret_cast<const std::byte*>(model_data.data()), model_data.size()};
+#if defined(__APPLE__)
+    std::vector<float> x_data(24);
+    for (size_t i = 0; i < x_data.size(); ++i) {
+      x_data[i] = static_cast<float>(i);
+    }
+    OrtValue x_value;
+    CreateMLValue<float>(CPUAllocator::DefaultInstance(), {4, 6}, x_data, &x_value);
+    NameMLValMap feeds;
+    feeds.insert(std::make_pair("X", x_value));
+    RunAndVerifyOutputsWithEP(span, CurrentTestName(), MakeCoreMLExecutionProvider("MLProgram"), feeds,
+                              EPVerificationParams{ExpectedEPNodeAssignment::All});
+#else
+    ORT_UNUSED_PARAMETER(span);
+#endif
+  };
+
+  run(1, std::numeric_limits<int64_t>::max(), 1);
+  run(-1, std::numeric_limits<int64_t>::min(), -1);
 }
 
 #endif  // !(ORT_MINIMAL_BUILD)
