@@ -409,10 +409,10 @@ Status PackedSparseAttentionIndexer<T, TState>::ComputeQsa(OpKernelContext* cont
       psai::kTreeParentIds < context->InputCount() ? context->Input<Tensor>(psai::kTreeParentIds) : nullptr;
   if (tree_parent_ids != nullptr) {
     ORT_RETURN_IF_ERROR(CheckShape(tree_parent_ids, "tree_parent_ids", {total_tokens}));
-    // An eager run rejects a malformed tree (at most 32 rows per tree request, -1 <= parent < row); a replayed graph
-    // skips this check and the tree fixup gives a malformed request the empty selection. An eager call whose requests
-    // are all linear (-2) selects as a linear call at position_ids.
-    bool has_tree_rows = true;
+    // Validate parent values even for long requests: only a sequence whose rows are all -2 is a valid linear request.
+    // Tree requests are limited to 32 rows. During graph replay the host cannot inspect changing parent values, so the
+    // state-update kernel rejects malformed requests before applying their state update.
+    bool has_tree_rows = false;
     ORT_RETURN_IF_ERROR(ValidateTreeParentIdsCuda(Stream(context), "PackedSparseAttentionIndexer",
                                                   tree_parent_ids->Data<int32_t>(),
                                                   cumulative_sequence_lengths->Data<int32_t>(), batch_size,

@@ -47,6 +47,8 @@
 #include "test/util/include/scoped_env_vars.h"
 
 #ifdef USE_CUDA
+#include <cuda_runtime.h>
+
 // Uses std::system, which is unavailable on iOS, so only CUDA builds (Windows/Linux) include it.
 #include "test/contrib_ops/fresh_process_test_util.h"
 #endif
@@ -763,9 +765,12 @@ struct QsaPackedProblem {
   int max_position = 64;
   float epsilon = 1.0e-6f;
   std::optional<float> scale;
+  bool ascending_blocks = false;         // the selected blocks of a row are emitted in block order instead of score order
+  bool ascending_complete_rows = false;  // the same for the rows that keep all of their blocks
   int state_update_capacity = 0;
   std::vector<int32_t> state_update_capture_count;
   std::optional<int32_t> state_update_active;
+  std::vector<int32_t> tree_parent_ids;
   bool report_state_status = false;
   bool report_mid_state = false;
   bool verify = true;  // compare the outputs with the reference, which does not score the blocks otherwise
@@ -944,8 +949,11 @@ void QsaPackedReference(const QsaPackedProblem& p, QsaPackedResult& out) {
         }
         scores[static_cast<size_t>(j)] = score * scale;
       }
-      const std::vector<int> order = RankByScore(scores, visible_block_count);
+      std::vector<int> order = RankByScore(scores, visible_block_count);
       const int emitted_blocks = std::min(selected, visible_block_count);
+      if (p.ascending_blocks || (p.ascending_complete_rows && emitted_blocks == visible_block_count)) {
+        std::sort(order.begin(), order.begin() + emitted_blocks);
+      }
       int32_t* out_row = out.selected_indices.data() + static_cast<size_t>(token) * capacity;
       for (int rank = 0; rank < emitted_blocks; ++rank) {
         for (int t = 0; t < p.compress_ratio; ++t) {
@@ -1085,6 +1093,11 @@ void RunQsaPackedTest(float tolerance, QsaPackedProblem problem = MakeQsaPackedP
     }
   }
 
+  if (!problem.tree_parent_ids.empty() && padding == 0) {
+    if (problem.state_update_capacity == 0) test.AddOptionalInputEdge<int32_t>();
+    if (!problem.state_update_active.has_value()) test.AddOptionalInputEdge<int32_t>();
+    for (int i = 0; i < 4; ++i) test.AddOptionalInputEdge<int32_t>();
+  }
   if (padding > 0) {
     test.AddAttribute("max_output_entries", output_capacity);
     if (problem.state_update_capacity == 0) test.AddOptionalInputEdge<int32_t>();
@@ -1093,6 +1106,9 @@ void RunQsaPackedTest(float tolerance, QsaPackedProblem problem = MakeQsaPackedP
     test.AddInput<int32_t>("merged", {0, output_capacity}, {});
     test.AddInput<int32_t>("merged_counts", {0}, {});
     test.AddInput<int32_t>("merged_status", {0}, {});
+  }
+  if (!problem.tree_parent_ids.empty()) {
+    test.AddInput<int32_t>("tree_parent_ids", {total_tokens}, problem.tree_parent_ids);
   }
   test.AddOutput<int32_t>("selected_indices", {total_tokens, output_capacity}, expected.selected_indices);
   test.AddOutput<int32_t>("selected_counts", {total_tokens}, expected.selected_counts);
@@ -1747,6 +1763,58 @@ TEST(PackedSparseAttentionIndexerTest, QsaMalformedStateLengthsAreClamped) {
   RunQsaPackedTest<float>(1.0e-5f, MakeQsaPackedProblem(std::move(problem)));
 }
 
+TEST(PackedSparseAttentionIndexerTest, QsaLongLinearAndOversizedTreeParents) {
+  if (DefaultCudaExecutionProvider() == nullptr) GTEST_SKIP() << "Requires CUDA";
+  QsaPackedProblem problem;
+  problem.batch_size = 1;
+  problem.cumulative_sequence_lengths = {0, 33};
+  problem.past_sequence_lengths = {0};
+  problem.state_capacity = 64;
+  problem.max_position = 128;
+  problem.position_ids.resize(33);
+  std::iota(problem.position_ids.begin(), problem.position_ids.end(), int64_t{0});
+  problem.tree_parent_ids.assign(33, -2);
+  RunQsaPackedTest<float>(1.0e-5f, MakeQsaPackedProblem(problem));
+
+  problem.tree_parent_ids[0] = -1;
+  for (int i = 1; i < 33; ++i) problem.tree_parent_ids[static_cast<size_t>(i)] = i - 1;
+  RunQsaPackedTest<float>(1.0e-5f, MakeQsaPackedProblem(std::move(problem)), ProviderKind::Cuda, nullptr, false,
+                          nullptr, 0, "exceeding the maximum supported tree width of 32");
+}
+
+#ifdef USE_CUDA
+TEST(PackedSparseAttentionIndexerTest, QsaTreeFixupUsesLowSharedMemoryFallback) {
+  if (DefaultCudaExecutionProvider() == nullptr) GTEST_SKIP() << "Requires CUDA";
+  int device = 0;
+  int max_shared_bytes = 0;
+  ASSERT_EQ(cudaSuccess, cudaGetDevice(&device));
+  ASSERT_EQ(cudaSuccess, cudaDeviceGetAttribute(&max_shared_bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+  constexpr size_t kOptimizedFixupBytes =
+      (128 + 1024 * (2 + 4 + 35 + 8) + 2 * 8 * (64 + 1) + 512) * sizeof(float) + 512 * sizeof(int);
+  if (kOptimizedFixupBytes + 1024 <= static_cast<size_t>(max_shared_bytes)) {
+    GTEST_SKIP() << "The optimized tree fixup fits this device; fallback is only needed on lower shared-memory caps.";
+  }
+
+  QsaPackedProblem problem;
+  problem.batch_size = 1;
+  problem.cumulative_sequence_lengths = {0, 32};
+  problem.past_sequence_lengths = {2048};
+  problem.head_size = 1024;
+  problem.num_heads = 4;
+  problem.rotary_width = 64;
+  problem.compress_ratio = 4;
+  problem.token_budget = 2048;
+  problem.state_capacity = 520;
+  problem.max_position = 4096;
+  problem.position_ids.assign(32, 2047);
+  problem.tree_parent_ids.resize(32);
+  problem.tree_parent_ids[0] = -1;
+  for (int i = 1; i < 32; ++i) problem.tree_parent_ids[static_cast<size_t>(i)] = i - 1;
+  problem.verify = false;
+  RunQsaPackedTest<float>(1.0e-5f, MakeQsaPackedProblem(std::move(problem)));
+}
+#endif
+
 TEST(PackedSparseAttentionIndexerTest, QsaHierarchicalTileBoundariesPreserveStableTies) {
   for (int live_blocks : {0, 31, 32, 33, 511, 512, 513, 1023, 1024, 1025, 2047, 2048, 2049, 2051}) {
     SCOPED_TRACE(live_blocks);
@@ -1793,6 +1861,15 @@ TEST(PackedSparseAttentionIndexerTest, QsaHierarchicalPackedRowsWithLargeCapacit
   }
 }
 
+// The compact radix CUDA path lists complete rows (at most 512 blocks) in block order without scoring them.
+bool HasQsaCompleteRows(int state_capacity) {
+  const int tile_count = (state_capacity + 2047) / 2048;
+  const int chunks = tile_count * 4;
+  return state_capacity >= 2048 && chunks <= 64 &&
+         ParseEnvironmentVariableWithDefault<int>("ORT_PACKED_SPARSE_INDEXER_COMPACT_TOPK", 1) != 0 &&
+         ParseEnvironmentVariableWithDefault<int>("ORT_QSA_COMPACT_RADIX", 1) != 0;
+}
+
 TEST(PackedSparseAttentionIndexerTest, QsaHierarchicalMergeLevelsWithPartialGroups) {
   for (int capacity : {513, 1025, 2051, 4097}) {
     SCOPED_TRACE(capacity);
@@ -1807,6 +1884,7 @@ TEST(PackedSparseAttentionIndexerTest, QsaHierarchicalMergeLevelsWithPartialGrou
     problem.token_budget = 2048;
     problem.state_capacity = capacity;
     problem.max_position = capacity * 4 + 4;
+    problem.ascending_complete_rows = HasQsaCompleteRows(problem.state_capacity);
     problem = MakeQsaPackedProblem(std::move(problem));
     std::fill(problem.query.begin(), problem.query.end(), 1.0f);
     std::fill(problem.query_norm_weight.begin(), problem.query_norm_weight.end(), 1.0f);
@@ -1826,7 +1904,7 @@ TEST(PackedSparseAttentionIndexerTest, QsaHierarchicalMergeLevelsWithPartialGrou
 }
 
 TEST(PackedSparseAttentionIndexerTest, QsaHierarchicalScoringReusesKeysAcrossHeads) {
-  for (int live_blocks : {4095, 4096, 4097, 8191}) {
+  for (int live_blocks : {511, 512, 513, 4095, 4096, 4097, 8191}) {
     SCOPED_TRACE(live_blocks);
     QsaPackedProblem problem;
     problem.batch_size = 2;
@@ -1839,6 +1917,7 @@ TEST(PackedSparseAttentionIndexerTest, QsaHierarchicalScoringReusesKeysAcrossHea
     problem.token_budget = 2048;
     problem.state_capacity = 8193;
     problem.max_position = live_blocks * 4 + 4;
+    problem.ascending_complete_rows = HasQsaCompleteRows(problem.state_capacity);
     problem = MakeQsaPackedProblem(std::move(problem));
     std::fill(problem.query.begin(), problem.query.end(), 1.0f);
     std::fill(problem.query_norm_weight.begin(), problem.query_norm_weight.end(), 1.0f);
