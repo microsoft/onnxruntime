@@ -1907,11 +1907,21 @@ bool HandleResize([[maybe_unused]] HandlerArgs& args) {
 // Not currently registered by default.
 // constexpr HandlerInfo resize_handler = {&FirstInput, &HandleResize};
 
+static bool HandlePadOrSliceWithAxes(HandlerArgs& args, std::string_view axes_input);
+
 static bool HandlePad(HandlerArgs& args) {
   size_t rank = args.perm.size();
   int64_t opset = args.ctx.opset;
 
-  // Pads length is twice perm length (all starts then all ends).
+  if (opset >= 18) {
+    const auto inputs = args.node.Inputs();
+    if (inputs.size() > 3 && !inputs[3].empty()) {
+      // Each half of pads follows the explicit axes, which may cover only part of the input.
+      return HandlePadOrSliceWithAxes(args, inputs[3]);
+    }
+  }
+
+  // Without axes, pads has one start and one end for each input dimension.
   std::vector<int64_t> pads_perm = args.perm_inv;
   pads_perm.reserve(rank * 2);
   for (int64_t p : args.perm_inv) {
@@ -2179,7 +2189,7 @@ static bool HandleArgMinMax(HandlerArgs& args) {
 
 constexpr HandlerInfo arg_min_max_handler = {&FirstInput, &HandleArgMinMax};
 
-// Creates an int32 or int64 initializer and returns the name (Slice supports int64 or int32 axes)
+// Creates an int32 or int64 initializer and returns the name.
 static std::optional<std::string_view> AddIntInitializerMatchingDtype(api::GraphRef& graph,
                                                                       std::vector<int64_t> values,
                                                                       api::DataType dtype) {
@@ -2226,6 +2236,35 @@ static std::optional<std::vector<int64_t>> TensorIntData(api::TensorRef& tensor,
   return DataInt64(tensor);
 }
 
+// Pad and Slice both take axes at input 3. Preserve their order so each axis stays paired
+// with its pads or slice parameters.
+static bool HandlePadOrSliceWithAxes(HandlerArgs& args, std::string_view axes_input) {
+  auto axes_const = args.ctx.graph.GetConstant(axes_input);
+  if (!axes_const) {
+    return false;
+  }
+
+  const auto dtype = axes_const->DType();
+  auto axes = TensorIntData(*axes_const, dtype);
+  if (!axes || !NormalizeAndValidateAxes(*axes, args.perm.size())) {
+    return false;
+  }
+
+  auto new_axes = AddIntInitializerMatchingDtype(args.ctx.graph, AxesForTransposedInput(*axes, args.perm), dtype);
+  if (!new_axes) {
+    return false;
+  }
+
+  args.node.SetInput(3, *new_axes);
+  if (!args.ctx.graph.HasValueConsumers(axes_input)) {
+    args.ctx.graph.RemoveInitializer(axes_input);
+  }
+
+  TransposeFirstInput(args.ctx, args.node, args.perm_inv);
+  TransposeOutputs(args.ctx, args.node, args.perm);
+  return true;
+}
+
 static bool HandleSlice(HandlerArgs& args) {
   size_t rank = args.perm.size();
 
@@ -2255,8 +2294,6 @@ static bool HandleSlice(HandlerArgs& args) {
   }
 
   std::vector<std::string_view> inputs = args.node.Inputs();
-  std::vector<int64_t> new_axes;
-
   // Inputs are: data, starts, ends, [axes, steps]. NOTE: axes can be int64 or int32
   if (inputs.size() < 4 || inputs[3] == "") {
     // Case 1: Axes is missing. Compute using length of starts.
@@ -2271,6 +2308,7 @@ static bool HandleSlice(HandlerArgs& args) {
     }
 
     size_t ndims = gsl::narrow_cast<size_t>((*starts_shape)[0]);
+    std::vector<int64_t> new_axes;
     new_axes.reserve(ndims);
     for (size_t i = 0; i < ndims; ++i) {
       new_axes.push_back(args.perm[i]);
@@ -2283,30 +2321,7 @@ static bool HandleSlice(HandlerArgs& args) {
     args.node.SetInput(3, *new_axes_const);
 
   } else {
-    // Case 2: Axes input provided. Update if constant.
-    std::string_view axes_inp = inputs[3];
-    std::unique_ptr<api::TensorRef> axes_const = args.ctx.graph.GetConstant(axes_inp);
-    if (axes_const == nullptr) {
-      return false;
-    }
-
-    api::DataType int_dtype = axes_const->DType();
-    auto axes = TensorIntData(*axes_const, int_dtype);
-    if (!axes || !NormalizeAndValidateAxes(*axes, rank)) {
-      return false;
-    }
-
-    // Update axes but leave the order unchanged (don't sort them). Need to line up with starts/ends/steps
-    new_axes = AxesForTransposedInput(*axes, args.perm);
-    std::vector<int64_t> axes_shape{gsl::narrow_cast<int64_t>(new_axes.size())};
-    auto new_axes_const = AddIntInitializerMatchingDtype(args.ctx.graph, new_axes, int_dtype);
-    if (!new_axes_const) {
-      return false;
-    }
-    args.node.SetInput(3, *new_axes_const);
-    if (!args.ctx.graph.HasValueConsumers(axes_inp)) {
-      args.ctx.graph.RemoveInitializer(axes_inp);
-    }
+    return HandlePadOrSliceWithAxes(args, inputs[3]);
   }
   TransposeFirstInput(args.ctx, args.node, args.perm_inv);
   TransposeOutputs(args.ctx, args.node, args.perm);
