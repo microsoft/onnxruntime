@@ -6,7 +6,7 @@
 #include <limits>
 #include <memory>
 #include <string>
-#include <unordered_set>
+#include <unordered_map>
 #include <vector>
 #include <algorithm>
 
@@ -176,8 +176,12 @@ std::unique_ptr<ModelBlobWrapper> EPCtxHandler::GetModelBlobStream(
                   "EPCtx blob was exported / is compatible with OpenVINO SDK version " + attrs.at(EP_SDK_VER).s() +
                       ", but OpenVINO SDK version currently in use is " + openvino_sdk_version_);
     }
-    return std::make_unique<ModelBlobWrapper>(shared_context.GetNativeBlobAsStream(partition_name),
-                                              shared_context.GetNativeBlob(partition_name));
+    const auto archive_it = callback_archives_.find(ep_cache_context);
+    ORT_ENFORCE(archive_it != callback_archives_.end() && archive_it->second != nullptr,
+                "OpenVINO EPContext data was not loaded for archive '", ep_cache_context, "'.");
+    SharedContext& archive = *archive_it->second;
+    return std::make_unique<ModelBlobWrapper>(archive.GetNativeBlobAsStream(partition_name),
+                                              archive.GetNativeBlob(partition_name));
   }
 
   std::unique_ptr<std::istream> result;
@@ -272,6 +276,10 @@ bool EPCtxHandler::CheckEPCacheContextAttribute(const GraphViewer& graph_viewer,
     return false;
   }
   const auto& attrs = node->GetAttributes();
+  // Embedded EP_CACHE_CONTEXT holds binary model data, not a filename.
+  if (auto embed_it = attrs.find(EMBED_MODE); embed_it != attrs.end() && embed_it->second().i() != 0) {
+    return false;
+  }
   auto it = attrs.find(EP_CACHE_CONTEXT);
   if (it != attrs.end()) {
     auto context_filename = std::filesystem::path{it->second().s()}.filename().string();
@@ -289,7 +297,33 @@ std::shared_ptr<SharedContext> EPCtxHandler::Initialize(const std::vector<IExecu
   bool has_embed_nodes = false;
   bool has_non_embed_nodes = false;
   bool has_main_context = false;
-  std::unordered_set<std::string> loaded_callback_names;
+
+  // Compare the extension case-insensitively so that ".XML", ".Xml", etc. are also treated as XML.
+  const auto is_ovir_context = [](const std::string& ep_cache_context) {
+    std::string extension = std::filesystem::path{ep_cache_context}.extension().string();
+    std::transform(extension.begin(), extension.end(), extension.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return extension == ".xml";
+  };
+
+  // Recompiling native EPContext input would need the output to reference both the imported archive and the new
+  // one, which the write callback cannot express. Reject it before any backend is created.
+  if (session_context.so_context_enable && !session_context.so_context_embed_mode &&
+      session_context.ep_context_data_write_func != nullptr) {
+    for (const auto& fused_node_graph : fused_nodes) {
+      const GraphViewer& graph_viewer = fused_node_graph.filtered_graph;
+      if (!CheckForOVEPCtxNodeInGraph(graph_viewer)) {
+        continue;
+      }
+      const auto& attrs = graph_viewer.GetNode(*graph_viewer.GetNodesInTopologicalOrder().begin())->GetAttributes();
+      const bool embed_mode = attrs.count(EMBED_MODE) == 1 && attrs.at(EMBED_MODE).i() != 0;
+      if (embed_mode || !is_ovir_context(attrs.at(EP_CACHE_CONTEXT).s())) {
+        ORT_THROW_IF_ERROR(ORT_MAKE_STATUS(ONNXRUNTIME, NOT_IMPLEMENTED,
+                                           "OpenVINO cannot export a model that already contains native OpenVINO "
+                                           "EPContext nodes through an EPContext data write callback."));
+      }
+    }
+  }
 
   std::shared_ptr<SharedContext> shared_context{};
   for (const auto& fused_node_graph : fused_nodes) {
@@ -332,11 +366,7 @@ std::shared_ptr<SharedContext> EPCtxHandler::Initialize(const std::vector<IExecu
       }
     } else {
       const std::filesystem::path cache_context_path{ep_cache_context};
-      // Compare the extension case-insensitively so that ".XML", ".Xml", etc. are also treated as XML.
-      std::string extension = cache_context_path.extension().string();
-      std::transform(extension.begin(), extension.end(), extension.begin(),
-                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-      const bool is_xml = (extension == ".xml");
+      const bool is_xml = is_ovir_context(ep_cache_context);
       const std::filesystem::path& validation_base_path = is_xml
                                                               ? session_context.GetModelPath()
                                                               : session_context.GetOutputModelPath();
@@ -345,14 +375,17 @@ std::shared_ptr<SharedContext> EPCtxHandler::Initialize(const std::vector<IExecu
           if (!shared_context) {
             shared_context = std::make_shared<SharedContext>(std::filesystem::path{});
           }
-          if (loaded_callback_names.insert(ep_cache_context).second) {
+          // Archives are loaded once per EP session; earlier Compile calls' backends still use theirs.
+          if (!callback_archives_.contains(ep_cache_context)) {
             std::unique_ptr<CallbackBufferIStream> stream;
             ORT_THROW_IF_ERROR(ReadEpContextData(session_context.ep_context_data_read_func,
                                                  session_context.ep_context_data_read_state,
                                                  ep_cache_context, stream));
-            shared_context->Deserialize(*stream);
-            ORT_ENFORCE(shared_context->GetMetadataCopy().empty(),
+            auto archive = std::make_shared<SharedContext>(std::filesystem::path{});
+            archive->Deserialize(*stream);
+            ORT_ENFORCE(archive->GetMetadataCopy().empty(),
                         "OpenVINO callback-backed EPContext does not support external shared weights.");
+            callback_archives_.emplace(ep_cache_context, std::move(archive));
           }
         } else {
           ORT_THROW_IF_ERROR(ValidateEpContextDataPath(validation_base_path, cache_context_path));
@@ -378,6 +411,12 @@ std::shared_ptr<SharedContext> EPCtxHandler::Initialize(const std::vector<IExecu
     if (session_context.so_context_enable && session_context.so_share_ep_contexts) {
       // We're creating a shared ep context model get or create the active context.
       shared_context = shared_context_manager_->GetOrCreateActiveSharedContext(session_context.GetOutputBinPath());
+    } else if (session_context.ep_context_data_write_func != nullptr) {
+      // The write callback receives the whole serialized context, so it must not see other compilations' blobs.
+      if (!private_export_context_) {
+        private_export_context_ = std::make_shared<SharedContext>(session_context.GetOutputBinPath());
+      }
+      shared_context = private_export_context_;
     } else {
       shared_context = shared_context_manager_->GetOrCreateSharedContext(session_context.GetOutputBinPath());
     }

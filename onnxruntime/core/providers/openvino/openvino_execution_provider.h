@@ -87,6 +87,8 @@ class OpenVINOExecutionProvider : public IExecutionProvider {
   std::shared_ptr<OVCore> ov_core_;
   std::shared_ptr<SharedContextManager> shared_context_manager_;
   std::shared_ptr<SharedContext> shared_context_;
+  // Backends keep SharedContext references, so every context from earlier Compile calls must outlive them.
+  std::vector<std::shared_ptr<SharedContext>> retained_shared_contexts_;
 
   std::list<BackendManager> backend_managers_;  // EP session owns the backend objects
   EPCtxHandler ep_ctx_handle_;
