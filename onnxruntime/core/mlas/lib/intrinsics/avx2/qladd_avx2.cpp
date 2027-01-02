@@ -113,7 +113,10 @@ MlasQLinearAddKernelAvx2Helper(
     const float ScaleRatio_BC = ScaleB / ScaleC;
     const __m256 VectorScaleRatio_AC = _mm256_set1_ps(ScaleRatio_AC);
     const __m256 VectorScaleRatio_BC = _mm256_set1_ps(ScaleRatio_BC);
-    __m256 VectorFixedPart = _mm256_set1_ps((float)ZeroPointC - (ScaleRatio_AC * ZeroPointA + ScaleRatio_BC * ZeroPointB));
+    const auto VectorZeroPointC = _mm256_set1_epi16(static_cast<int16_t>(ZeroPointC));
+    __m256 VectorFixedPart = _mm256_set1_ps(-(ScaleRatio_AC * ZeroPointA + ScaleRatio_BC * ZeroPointB));
+    const __m256 VectorMinValue = _mm256_set1_ps((float)((int)std::numeric_limits<DataType>::min() - ZeroPointC));
+    const __m256 VectorMaxValue = _mm256_set1_ps((float)((int)std::numeric_limits<DataType>::max() - ZeroPointC));
 
     if (IsScalarB) {
         const auto vb_f32x8 = _mm256_set1_ps((float)(int32_t)*InputB);
@@ -168,9 +171,14 @@ MlasQLinearAddKernelAvx2Helper(
             hihi_f32x8 = _mm256_fmadd_ps(ahihi_8xfp32, VectorScaleRatio_AC, hihi_f32x8);
         }
 
+        lolo_f32x8 = _mm256_min_ps(_mm256_max_ps(lolo_f32x8, VectorMinValue), VectorMaxValue);
+        lohi_f32x8 = _mm256_min_ps(_mm256_max_ps(lohi_f32x8, VectorMinValue), VectorMaxValue);
+        hilo_f32x8 = _mm256_min_ps(_mm256_max_ps(hilo_f32x8, VectorMinValue), VectorMaxValue);
+        hihi_f32x8 = _mm256_min_ps(_mm256_max_ps(hihi_f32x8, VectorMinValue), VectorMaxValue);
         const auto vc02 = _mm256_packs_epi32(_mm256_cvtps_epi32(lolo_f32x8), _mm256_cvtps_epi32(lohi_f32x8));
         const auto vc13 = _mm256_packs_epi32(_mm256_cvtps_epi32(hilo_f32x8), _mm256_cvtps_epi32(hihi_f32x8));
-        vc = MlasPackS16_256<DataType>(vc02, vc13);
+        vc = MlasPackS16_256<DataType>(_mm256_adds_epi16(vc02, VectorZeroPointC),
+                                      _mm256_adds_epi16(vc13, VectorZeroPointC));
 
         n -= 32;
         if (n < 0) break;

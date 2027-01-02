@@ -157,6 +157,44 @@ static auto mul_function = [](float a_dequantized, float b_dequantized) {
   return a_dequantized * b_dequantized;
 };
 
+TEST(QLinearBinaryOpTest, AddU8RoundBeforeOutputZeroPoint) {
+  // Round -117.5 to -118 before adding 255. Rounding 137.5 instead gives 138.
+  RunQLinearMathTestFromFloat<uint8_t>("QLinearAdd", add_function,
+                                       {0.0625f}, {1}, {0.0625f, 0},
+                                       {-14.75f}, {1}, {0.125f, 255},
+                                       {0.125f, 255});
+}
+
+TEST(QLinearBinaryOpTest, AddU8VectorVectorOddZeroPointTie) {
+  // C_scale 0.5f puts the scaled sums on exact .5 ties, and the odd C zero point
+  // separates rounding before adding the zero point from rounding after it.
+  RunQLinearMathTestFromFloat<uint8_t>("QLinearAdd", add_function,
+                                       A4Add, {63}, {8.0f / 256.0f, 128},
+                                       B4Add, {63}, {8.0f / 256.0f, 128},
+                                       {0.5f, 129});
+}
+
+TEST(QLinearBinaryOpTest, AddU8VectorScalarOddZeroPointTie) {
+  RunQLinearMathTestFromFloat<uint8_t>("QLinearAdd", add_function,
+                                       A4Add, {63}, {8.0f / 256.0f, 128},
+                                       {0.25f}, {1}, {8.0f / 256.0f, 96},
+                                       {0.5f, 129});
+}
+
+TEST(QLinearBinaryOpTest, AddS8VectorVectorOddZeroPointTie) {
+  RunQLinearMathTestFromFloat<int8_t>("QLinearAdd", add_function,
+                                      A4Add, {63}, {8.0f / 256.0f, 0},
+                                      B4Add, {63}, {8.0f / 256.0f, 0},
+                                      {0.5f, -15});
+}
+
+TEST(QLinearBinaryOpTest, AddS8VectorScalarOddZeroPointTie) {
+  RunQLinearMathTestFromFloat<int8_t>("QLinearAdd", add_function,
+                                      A4Add, {63}, {8.0f / 256.0f, 0},
+                                      {0.25f}, {1}, {2.0f / 256.0f, 16},
+                                      {0.5f, -15});
+}
+
 TEST(QLinearBinaryOpTest, AddU8VectorVectorFull) {
   const std::vector<float>& A(A4Add);
   float A_scale = 8.0f / 256.0f;

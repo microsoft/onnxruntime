@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include "test_util.h"
+#include "core/mlas/lib/mlasi.h"
 
 class MlasQLinearBinaryOpTest : public MlasTestBase {
  public:
@@ -171,3 +172,24 @@ static bool UNUSED_VARIABLE added_to_main = AddTestRegister([](bool is_short_exe
   }
   return count;
 });
+
+TEST(QLinearAddSaturation, SaturationOverflow) {
+  constexpr size_t kCount = 41;
+  std::vector<int8_t> input_a(kCount, 64);
+  std::vector<int8_t> input_b(kCount, 0);
+  auto check_kernel = [&](MlasQLinearBinaryOpTest::QLinearBinaryOpS8 kernel, const char* name) {
+    for (bool is_scalar_b : {false, true}) {
+      std::vector<int8_t> output_c(kCount, 0);
+      kernel(input_a.data(), 33554432.0f, 0, input_b.data(), 1.0f, 0, 1.0f, -128,
+             output_c.data(), kCount, is_scalar_b);
+      for (size_t i = 0; i < kCount; ++i) {
+        EXPECT_EQ(static_cast<int>(output_c[i]), 127)
+            << name << " is_scalar_b=" << is_scalar_b << " index=" << i;
+      }
+    }
+  };
+  check_kernel(MlasQLinearAdd<int8_t>, "MlasQLinearAdd");
+#if defined(MLAS_TARGET_AMD64)
+  check_kernel(MlasQLinearAddS8Kernel, "MlasQLinearAddS8Kernel");
+#endif
+}
