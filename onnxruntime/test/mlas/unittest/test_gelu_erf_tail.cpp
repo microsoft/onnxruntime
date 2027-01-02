@@ -23,7 +23,7 @@ class MlasGeluErfTailTest : public MlasTestBase {
     return static_cast<float>(0.5 * static_cast<double>(x) * std::erfc(-static_cast<double>(x) / std::sqrt(2.0)));
   }
 
-  void Check(void (*kernel)(const float*, float*, size_t), const char* name) {
+  void Check(MLAS_COMPUTE_UNARY_FLOAT_KERNEL* kernel, const char* name) {
     constexpr size_t N = 1021;
     float* input = input_buffer_.GetBuffer(N);
     float* output = output_buffer_.GetBuffer(N);
@@ -43,11 +43,28 @@ class MlasGeluErfTailTest : public MlasTestBase {
           << ", output=" << output[i]
           << ", expected=" << expected;
     }
+
+    // x = -13.1 is still a normal float (about -2.16e-38). Check it alone and in a batch,
+    // since a kernel may take another path for a single element.
+    constexpr float tail_x = -13.1f;
+    const float tail_expected = Reference(tail_x);
+    for (size_t n : {size_t{1}, size_t{17}}) {
+      for (size_t i = 0; i < n; ++i) {
+        input[i] = tail_x;
+      }
+      kernel(input, output, n);
+      for (size_t i = 0; i < n; ++i) {
+        ASSERT_LE(std::fabs(output[i] - tail_expected), 1e-4f * std::fabs(tail_expected))
+            << name << " GELU(erf) at x = -13.1 with " << n << " element(s), index " << i
+            << ", output=" << output[i]
+            << ", expected=" << tail_expected;
+      }
+    }
   }
 
  public:
   static const char* GetTestSuiteName() {
-    static const std::string suite_name("GeluErfTail");
+    static const std::string suite_name("ActivationGeluErfTail");
     return suite_name.c_str();
   }
 

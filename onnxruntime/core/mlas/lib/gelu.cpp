@@ -82,7 +82,13 @@ MlasGeluErfKernel(
             Q[j] = p - t * t;
         }
 
+#if defined(MLAS_USE_SVE)
+        // The SVE exp kernel returns 0 below -86.64, where GELU is still a normal float (x = -13.1 gives
+        // Q = -86.88), and uses expf for a single element: the generic kernel covers the full range.
+        MlasComputeExpF32Kernel(Q, Q, Count);
+#else
         MlasComputeExp(Q, Q, Count);
+#endif
 
         for (size_t j = 0; j < Count; ++j) {
             Output[Index[j]] = 0.5f * Input[Index[j]] * (U[j] * Q[j]);
