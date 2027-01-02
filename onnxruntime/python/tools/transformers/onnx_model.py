@@ -8,7 +8,7 @@ import itertools
 import logging
 import os
 import sys
-from collections import deque
+from collections import defaultdict, deque
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -1135,8 +1135,40 @@ class OnnxModel:
         return True
 
     @staticmethod
+    def _iter_subgraphs(nodes):
+        for index, node in enumerate(nodes):
+            attributes = node.attribute
+            if not attributes:
+                continue
+            for attr in attributes:
+                attr_type = attr.type
+                if attr_type == AttributeProto.GRAPH:
+                    yield index, attr.g
+                elif attr_type == AttributeProto.GRAPHS:
+                    for subgraph in attr.graphs:
+                        yield index, subgraph
+
+    @staticmethod
+    def _get_subgraph_names(graph: GraphProto) -> tuple[set[str], set[str]]:
+        """Return captures from the enclosing scope and all node outputs defined in this subtree."""
+        local = {value.name for value in graph.input}
+        local.update(t.name for t in graph.initializer)
+        local.update(t.values.name for t in graph.sparse_initializer)
+        used = {value.name for value in graph.output}
+        assigned = set()
+        for node in graph.node:
+            used.update(node.input)
+            local.update(node.output)
+            assigned.update(node.output)
+        for _, subgraph in OnnxModel._iter_subgraphs(graph.node):
+            captured, nested_outputs = OnnxModel._get_subgraph_names(subgraph)
+            used.update(captured)
+            assigned.update(nested_outputs)
+        return used - local, assigned
+
+    @staticmethod
     def graph_topological_sort(graph, is_deterministic=False):
-        deps_set = set()  # dependency set of all node
+        deps_set = {""}  # An empty input name denotes an omitted optional input.
         sorted_node_set = set()  # sorted node set
         sorted_nodes = []  # initialize sorted_nodes
 
@@ -1151,7 +1183,22 @@ class OnnxModel:
             deps_set.add(input_name)
 
         sorted_node_set_len = -1
-        graph_nodes = graph.node if not is_deterministic else sorted(graph.node, key=lambda x: x.name)
+        graph_nodes = list(graph.node)
+        if is_deterministic:
+            graph_nodes.sort(key=lambda x: x.name)
+
+        subgraph_deps = defaultdict(set)
+        producers = None
+        for node_idx, subgraph in OnnxModel._iter_subgraphs(graph_nodes):
+            if producers is None:
+                producers = {name: i for i, n in enumerate(graph_nodes) for name in n.output if name}
+            captured, assigned = OnnxModel._get_subgraph_names(subgraph)
+            for name in captured & producers.keys():
+                subgraph_deps[node_idx].add(producers[name])
+            # A later producer must not make a name visible where the subgraph already defines it.
+            for name in assigned & producers.keys():
+                if producers[name] != node_idx:
+                    subgraph_deps[producers[name]].add(node_idx)
 
         last_node_name = None
         while len(sorted_node_set) != len(graph_nodes):
@@ -1161,32 +1208,23 @@ class OnnxModel:
             for node_idx, node in enumerate(graph_nodes):
                 if node_idx in sorted_node_set:
                     continue
-                input_count = sum(1 for _ in node.input if _)
-                if input_count == 0:
-                    sorted_nodes.append(node)
-                    sorted_node_set.add(node_idx)
-                    for output in node.output:
-                        if output:
-                            deps_set.add(output)
+                if not deps_set.issuperset(node.input) or (
+                    node_idx in subgraph_deps and not subgraph_deps[node_idx].issubset(sorted_node_set)
+                ):
+                    last_node_name = node.name
                     continue
-                failed = False
-                for input_name in node.input:
-                    if input_name and input_name not in deps_set:
-                        failed = True
-                        last_node_name = node.name
-                if not failed:
-                    sorted_nodes.append(node)
-                    sorted_node_set.add(node_idx)
-                    for output in node.output:
-                        if output:
-                            deps_set.add(output)
-                else:
-                    continue
+                sorted_nodes.append(node)
+                sorted_node_set.add(node_idx)
+                deps_set.update(node.output)
 
         if len(sorted_node_set) != len(graph.node):
             raise RuntimeError(
                 f"Graph is not a DAG: len(sorted_node_set)={len(sorted_node_set)}, len(graph.node)={len(graph.node)}, failed at node {last_node_name}"
             )
+
+        # Replacing a protobuf repeated field copies every node, including its subgraphs.
+        if all(original is ordered for original, ordered in zip(graph.node, sorted_nodes, strict=True)):
+            return
 
         graph.ClearField("node")
         graph.node.extend(sorted_nodes)
