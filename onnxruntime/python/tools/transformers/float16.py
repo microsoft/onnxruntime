@@ -118,6 +118,7 @@ DEFAULT_OP_BLOCK_LIST = [
     "CastMap",
     "CategoryMapper",
     "DictVectorizer",
+    "DynamicQuantizeLinear",
     "FeatureVectorizer",
     "Imputer",
     "LabelEncoder",
@@ -314,6 +315,10 @@ def convert_float_to_float16(
             value_info_list.append(new_value_info)
             io_casts.add(node_name)
 
+    # DynamicQuantizeLinear scale outputs. A DequantizeLinear that uses one of them stays in float32: the scale can
+    # underflow in float16, and DequantizeLinear only accepts a float16 scale since opset 19.
+    dynamic_scales: set[str] = set()
+
     fp32_initializers: dict[str, InitializerTracker] = {}
     while queue:
         next_level = []
@@ -340,7 +345,13 @@ def convert_float_to_float16(
                         if n.output[i] in name_mapping:
                             n.output[i] = name_mapping[n.output[i]]
 
-                    is_node_blocked = n.op_type in op_block_list or n.name in node_block_list
+                    is_node_blocked = (
+                        n.op_type in op_block_list
+                        or n.name in node_block_list
+                        or (n.op_type == "DequantizeLinear" and n.input[1] in dynamic_scales)
+                    )
+                    if is_node_blocked and n.op_type == "DynamicQuantizeLinear":
+                        dynamic_scales.add(n.output[1])
                     for i, input_name in enumerate(n.input):
                         if input_name in fp32_initializers:
                             # For Resize/GroupNorm, only the first input can be float16
@@ -459,9 +470,20 @@ def convert_float_to_float16(
                     node.input[i] = cast_output_names[cast_key]
                     break
 
-    accuracy_type = TensorProto.BFLOAT16 if use_bfloat16_as_blocked_nodes_dtype else TensorProto.FLOAT
+    # float32 names of the scales in dynamic_scales, before they are cast to float16
+    fp32_scale_names: dict[str, str] = {}
     # process the nodes in block list that doesn't support tensor(float16)
     for node in node_list:
+        is_dynamic_dequantize = node.op_type == "DequantizeLinear" and node.input[1] in dynamic_scales
+        if is_dynamic_dequantize:
+            node.input[1] = fp32_scale_names.get(node.input[1], node.input[1])
+        # DynamicQuantizeLinear doesn't support bfloat16
+        use_bfloat16 = (
+            use_bfloat16_as_blocked_nodes_dtype
+            and node.op_type != "DynamicQuantizeLinear"
+            and not is_dynamic_dequantize
+        )
+        accuracy_type = TensorProto.BFLOAT16 if use_bfloat16 else TensorProto.FLOAT
         # if input's name is in the value_info_list meaning input is tensor(float16) type,
         # insert a float16 to float Cast node before the node,
         # change current node's input name and create new value_info for the new name
@@ -506,6 +528,8 @@ def convert_float_to_float16(
                     model.graph.node.extend(new_node)
                     # change current node's output name
                     node.output[i] = output_cast_name
+                    if output in dynamic_scales:
+                        fp32_scale_names[output] = output_cast_name
                     break
     return model
 
