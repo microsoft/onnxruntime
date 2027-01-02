@@ -90,7 +90,10 @@ runs:
         [[ -n "$EXTRA_BUILD_FLAGS" ]] && build_py+=" $EXTRA_BUILD_FLAGS"
         build_py+=" $build_py_arg"
 
-        commands="ccache --version && ccache --max-size=20GiB && ccache --zero-stats"
+        # Main adds its new objects to the restored snapshot and saves it again, so without a limit it only grows. The disk
+        # of the runner also has to hold a Debug build and, if a pull request changes a common header, a second set of
+        # objects. All objects of the largest job (arm64 Debug) take about 0.6 GB.
+        commands="ccache --version && ccache --max-size=1.5GiB && ccache --zero-stats"
         if [[ "$EXTRA_BUILD_FLAGS" == *--build_wheel* || "$EXTRA_BUILD_FLAGS" == *--enable_pybind* ]]; then
           commands+=" && python3 -m pip install --user -r tools/ci_build/github/linux/python/requirements.txt"
         fi
