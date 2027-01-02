@@ -509,6 +509,11 @@ static Status PadImpl(OpKernelContext* ctx,
       PadAxisConstant<T>(sink, output, value, total_output_elems);
       return Status::OK();
     }
+    // Cropping can remove every element of an axis. An empty output needs no source
+    // samples, so edge/reflect/wrap succeed without reading the cropped input.
+    if (output_shape.Size() == 0) {
+      return Status::OK();
+    }
     return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
                            "Pad: invalid mode: ", static_cast<int>(mode), " with zero effective input extent");
   }

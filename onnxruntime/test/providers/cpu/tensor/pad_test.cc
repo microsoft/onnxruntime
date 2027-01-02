@@ -1742,5 +1742,27 @@ TEST(PadOpTest, Pad_Reflect_SlicedExtentExceeded) {
   test.RunWithConfig();
 }
 
+// Cropping every element on an axis produces an empty output. No source values
+// are needed, so edge/reflect/wrap must succeed instead of treating the zero
+// effective extent as an error. Runtime pads keep the kernel from being folded.
+TEST(PadOpTest, NonConstantMode_CropToEmptyOutputSucceeds) {
+  const std::vector<int64_t> input_shape = {4};
+  const std::vector<float> input_data = {1.0f, 2.0f, 3.0f, 4.0f};
+  const std::vector<int64_t> pads = {-4, 0};
+  const std::vector<int64_t> expected_shape{0};
+  const std::vector<float> expected_data;
+
+  for (const char* mode : {"edge", "reflect", "wrap"}) {
+    SCOPED_TRACE(MakeString("mode: ", mode));
+    OpTester test("Pad", 19);
+    test.AddInput<float>("data", input_shape, input_data);
+    test.AddInput<int64_t>("pads", {static_cast<int64_t>(pads.size())}, pads, false);
+    test.AddOutput<float>("output", expected_shape, expected_data);
+    test.AddAttribute("mode", mode);
+    test.ConfigExcludeEps({kDmlExecutionProvider, kQnnExecutionProvider, kTensorrtExecutionProvider});
+    test.RunWithConfig();
+  }
+}
+
 }  // namespace test
 }  // namespace onnxruntime
