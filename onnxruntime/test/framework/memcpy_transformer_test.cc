@@ -83,6 +83,22 @@ class MemcpyTestExecutionProvider : public IExecutionProvider {
                            OrtDevice(OrtDevice::GPU, OrtDevice::MemType::DEFAULT, OrtDevice::VendorIds::NONE, 0)) {}
 };
 
+// Registers a Ceil kernel for the test GPU provider.
+// Copy insertion needs kernel metadata, but does not execute the kernel.
+void RegisterTestCeilKernel(KernelRegistryManager& registry_manager, const std::string& provider_type,
+                            int since_version) {
+  auto kernel_registry = std::make_shared<KernelRegistry>();
+  auto kernel_def = KernelDefBuilder()
+                        .SetName("Ceil")
+                        .SetDomain(kOnnxDomain)
+                        .SinceVersion(since_version)
+                        .Provider(provider_type)
+                        .TypeConstraint("T", DataTypeImpl::GetTensorType<float>())
+                        .Build();
+  ASSERT_STATUS_OK(kernel_registry->Register(KernelCreateInfo(std::move(kernel_def), nullptr)));
+  registry_manager.RegisterKernelRegistry(kernel_registry);
+}
+
 }  // namespace
 
 TEST(TransformerTest, MemcpyTransformerRejectsInvalidProviderAssignment) {
@@ -176,17 +192,7 @@ TEST(TransformerTest, MemcpyTransformerReportsInsertedCopies) {
   providers.emplace_back(&gpu_provider);
   providers.emplace_back(cpu_provider.get());
   KernelRegistryManager registry_manager;
-  auto kernel_registry = std::make_shared<KernelRegistry>();
-  auto kernel_def = KernelDefBuilder()
-                        .SetName("Ceil")
-                        .SetDomain(kOnnxDomain)
-                        .SinceVersion(gpu_node.SinceVersion())
-                        .Provider(gpu_provider.Type())
-                        .TypeConstraint("T", DataTypeImpl::GetTensorType<float>())
-                        .Build();
-  // Copy insertion needs kernel metadata, but does not execute the kernel.
-  ASSERT_STATUS_OK(kernel_registry->Register(KernelCreateInfo(std::move(kernel_def), nullptr)));
-  registry_manager.RegisterKernelRegistry(kernel_registry);
+  RegisterTestCeilKernel(registry_manager, gpu_provider.Type(), gpu_node.SinceVersion());
   MemcpyTransformer transformer(std::move(providers), registry_manager);
   bool modified = false;
   ASSERT_STATUS_OK(transformer.Apply(graph, modified, logger));
@@ -197,6 +203,168 @@ TEST(TransformerTest, MemcpyTransformerReportsInsertedCopies) {
   EXPECT_EQ(cpu_node.GetExecutionProviderType(), kCpuExecutionProvider);
   EXPECT_EQ(cpu_output_node.GetExecutionProviderType(), kCpuExecutionProvider);
   EXPECT_EQ(gpu_node.GetExecutionProviderType(), gpu_provider.Type());
+}
+
+TEST(TransformerTest, MemcpyTransformerInitializerConsumedOnMultipleDevices) {
+  // An initializer is consumed by a CPU node and a GPU node, either in the main graph or in the branches of an If node.
+  // A constant initializer is duplicated. One that is also a graph input can be overridden at runtime, so the GPU node
+  // must get a copy of the value that the CPU node uses.
+  const auto& logger = DefaultLoggingManager().DefaultLogger();
+  TypeProto tensor_type;
+  tensor_type.mutable_tensor_type()->set_elem_type(TensorProto_DataType_FLOAT);
+  tensor_type.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(1);
+  TypeProto bool_type;
+  bool_type.mutable_tensor_type()->set_elem_type(TensorProto_DataType_BOOL);
+  bool_type.mutable_tensor_type()->mutable_shape();
+
+  TensorProto value;
+  value.set_name("value");
+  value.set_data_type(TensorProto_DataType_FLOAT);
+  value.add_dims(1);
+  value.add_float_data(1.f);
+
+  MemcpyTestExecutionProvider gpu_provider;
+  auto add_nodes = [&](Graph& graph) {
+    auto& value_arg = graph.GetOrCreateNodeArg("value", &tensor_type);
+    graph.AddNode("cpu_ceil", "Ceil", "", ArgMap{&value_arg},
+                  ArgMap{&graph.GetOrCreateNodeArg("cpu_output", &tensor_type)});
+    graph.AddNode("gpu_ceil", "Ceil", "", ArgMap{&value_arg},
+                  ArgMap{&graph.GetOrCreateNodeArg("gpu_output", &tensor_type)});
+  };
+
+  for (const bool in_subgraph : {false, true}) {
+    for (const bool overridable : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "in_subgraph=" << in_subgraph << " overridable=" << overridable);
+      Model model("shared_initializer", false, logger);
+      auto& main_graph = model.MainGraph();
+      main_graph.AddInitializedTensor(value);
+      std::vector<const NodeArg*> inputs;
+      if (overridable) {
+        inputs.push_back(&main_graph.GetOrCreateNodeArg("value", &tensor_type));
+      }
+
+      Graph* graph = &main_graph;
+      if (in_subgraph) {
+        Model branch_model("branch", false, logger);
+        auto& branch = branch_model.MainGraph();
+        branch.AddOuterScopeNodeArg("value");
+        add_nodes(branch);
+        ASSERT_STATUS_OK(branch.Resolve());
+
+        auto& condition = main_graph.GetOrCreateNodeArg("condition", &bool_type);
+        inputs.push_back(&condition);
+        auto& if_node = main_graph.AddNode("if", "If", "", ArgMap{&condition},
+                                           ArgMap{&main_graph.GetOrCreateNodeArg("if_cpu_output", &tensor_type),
+                                                  &main_graph.GetOrCreateNodeArg("if_gpu_output", &tensor_type)});
+        if_node.AddAttribute("then_branch", branch.ToGraphProto());
+        if_node.AddAttribute("else_branch", branch.ToGraphProto());
+        if_node.SetExecutionProviderType(kCpuExecutionProvider);
+        for (auto& node : if_node.GetMutableGraphAttribute("else_branch")->Nodes()) {
+          node.SetExecutionProviderType(kCpuExecutionProvider);
+        }
+        graph = if_node.GetMutableGraphAttribute("then_branch");
+      } else {
+        add_nodes(main_graph);
+      }
+      main_graph.SetInputs(inputs);
+
+      Node* cpu_node = nullptr;
+      Node* gpu_node = nullptr;
+      for (auto& node : graph->Nodes()) {
+        const bool is_gpu_node = node.Name() == "gpu_ceil";
+        node.SetExecutionProviderType(is_gpu_node ? gpu_provider.Type() : kCpuExecutionProvider);
+        (is_gpu_node ? gpu_node : cpu_node) = &node;
+      }
+      ASSERT_STATUS_OK(main_graph.Resolve());
+
+      auto cpu_provider = DefaultCpuExecutionProvider();
+      InlinedVector<gsl::not_null<const IExecutionProvider*>> providers;
+      providers.emplace_back(&gpu_provider);
+      providers.emplace_back(cpu_provider.get());
+      KernelRegistryManager registry_manager;
+      RegisterTestCeilKernel(registry_manager, gpu_provider.Type(), gpu_node->SinceVersion());
+      MemcpyTransformer transformer(std::move(providers), registry_manager);
+      bool modified = false;
+      ASSERT_STATUS_OK(transformer.Apply(main_graph, modified, logger));
+      EXPECT_TRUE(modified);
+
+      EXPECT_EQ(cpu_node->InputDefs()[0]->Name(), "value");
+      const auto& gpu_input = gpu_node->InputDefs()[0]->Name();
+      EXPECT_NE(gpu_input, "value");
+      if (overridable) {
+        EXPECT_FALSE(graph->IsInitializedTensor(gpu_input));
+        ExpectCopy(*cpu_node->InputDefs()[0], "MemcpyFromHost", *gpu_node, 0);
+      } else {
+        EXPECT_TRUE(graph->IsInitializedTensor(gpu_input));
+      }
+    }
+  }
+}
+
+TEST(TransformerTest, MemcpyTransformerInitializerInGraphInputsIrVersion3) {
+  // Before IR version 4 every initializer is also a graph input, but it can't be overridden.
+  // It is duplicated like any other constant initializer and doesn't need a copy node.
+  const auto& logger = DefaultLoggingManager().DefaultLogger();
+  TypeProto tensor_type;
+  tensor_type.mutable_tensor_type()->set_elem_type(TensorProto_DataType_FLOAT);
+  tensor_type.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(1);
+
+  ModelProto model_proto;
+  model_proto.set_ir_version(3);
+  auto* opset = model_proto.add_opset_import();
+  opset->set_domain(kOnnxDomain);
+  opset->set_version(13);
+  auto& graph_proto = *model_proto.mutable_graph();
+  graph_proto.set_name("ir_version_3");
+  auto* input = graph_proto.add_input();
+  input->set_name("value");
+  *input->mutable_type() = tensor_type;
+  auto* value = graph_proto.add_initializer();
+  value->set_name("value");
+  value->set_data_type(TensorProto_DataType_FLOAT);
+  value->add_dims(1);
+  value->add_float_data(1.f);
+  for (const std::string name : {"cpu", "gpu"}) {
+    auto* node = graph_proto.add_node();
+    node->set_name(name);
+    node->set_op_type("Ceil");
+    node->add_input("value");
+    node->add_output(name + "_output");
+    auto* output = graph_proto.add_output();
+    output->set_name(name + "_output");
+    *output->mutable_type() = tensor_type;
+  }
+
+  std::shared_ptr<Model> model;
+  ASSERT_STATUS_OK(Model::Load(std::move(model_proto), model, nullptr, logger));
+  auto& graph = model->MainGraph();
+  MemcpyTestExecutionProvider gpu_provider;
+  Node* gpu_node = nullptr;
+  for (auto& node : graph.Nodes()) {
+    if (node.Name() == "gpu") {
+      node.SetExecutionProviderType(gpu_provider.Type());
+      gpu_node = &node;
+    } else {
+      node.SetExecutionProviderType(kCpuExecutionProvider);
+    }
+  }
+  ASSERT_NE(gpu_node, nullptr);
+
+  auto cpu_provider = DefaultCpuExecutionProvider();
+  InlinedVector<gsl::not_null<const IExecutionProvider*>> providers;
+  providers.emplace_back(&gpu_provider);
+  providers.emplace_back(cpu_provider.get());
+  KernelRegistryManager registry_manager;
+  RegisterTestCeilKernel(registry_manager, gpu_provider.Type(), gpu_node->SinceVersion());
+  MemcpyTransformer transformer(std::move(providers), registry_manager);
+  bool modified = false;
+  ASSERT_STATUS_OK(transformer.Apply(graph, modified, logger));
+  EXPECT_TRUE(modified);
+
+  const auto& gpu_input = gpu_node->InputDefs()[0]->Name();
+  EXPECT_NE(gpu_input, "value");
+  EXPECT_TRUE(graph.IsInitializedTensor(gpu_input));
+  EXPECT_EQ(graph.NumberOfNodes(), 2);
 }
 
 #if defined(USE_CUDA) || defined(USE_DML)
