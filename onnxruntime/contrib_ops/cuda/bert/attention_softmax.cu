@@ -327,10 +327,7 @@ __global__ void SoftmaxWithRawMaskLargeKernel(const int total_sequence_length,
 
   for (int i = threadIdx.x; i < total_sequence_length; i += TPB) {
     int index = offset + i;
-    float input_data = HAS_BIAS
-                           ? float(input[index]) + float(attn_bias[bias_offset + i])
-                           : float(input[index]);
-    float thread_data = input_data * rsqrt_head_size;
+    float thread_data = float(input[index]) * rsqrt_head_size;
     if (causal) {
       int from_index = (total_sequence_length - sequence_length) + s;  // offset in total sequence length.
       if (i > from_index) {
@@ -357,6 +354,10 @@ __global__ void SoftmaxWithRawMaskLargeKernel(const int total_sequence_length,
       if (mask) {
         thread_data = -CUDART_INF_F;
       }
+    }
+
+    if (HAS_BIAS) {
+      thread_data += float(attn_bias[bias_offset + i]);
     }
 
     if (skip_softmax) {

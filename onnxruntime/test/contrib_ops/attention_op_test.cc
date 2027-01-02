@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <cmath>
 #include <functional>
 #include <limits>
 
@@ -1194,6 +1195,65 @@ TEST(ContribOpAttentionTest, CudnnFlashAttentionWithKeySequenceLengthMask) {
   EXPECT_NE(debug_output.find("SdpaKernel=CUDNN_FLASH_ATTENTION"), std::string::npos)
       << debug_output;
 #endif
+}
+
+TEST(ContribOpAttentionTest, RawMaskAttentionBiasLongSequence) {
+  if (!HasCudaEnvironment(530)) {
+    GTEST_SKIP() << "CUDA is required.";
+  }
+
+  constexpr int64_t head_size = 64;
+  for (int64_t total_length : {1024, 1025}) {
+    const int64_t valid_keys = total_length - 1;
+    const int64_t biased_keys = valid_keys / 2;
+    std::vector<float> input(total_length, 0.0f);
+    std::fill_n(input.begin(), biased_keys, 1.0f);
+    std::vector<float> weights(3 * head_size, 0.0f);
+    weights[head_size] = 4.0f;
+    std::fill_n(weights.begin() + 2 * head_size, head_size, 1.0f);
+    std::vector<float> bias(3 * head_size, 0.0f);
+    bias[0] = 1.0f;
+
+    std::vector<float> attention_bias(total_length * total_length, 0.0f);
+    for (int64_t i = 0; i < total_length; ++i) {
+      std::fill_n(attention_bias.begin() + i * total_length, biased_keys, 2.0f);
+    }
+
+    for (int mask_rank : {2, 3, 4}) {
+      std::vector<int64_t> mask_shape = {1, total_length};
+      if (mask_rank == 3) {
+        mask_shape = {1, total_length, total_length};
+      } else if (mask_rank == 4) {
+        mask_shape = {1, 1, total_length, total_length};
+      }
+      std::vector<int32_t> mask(mask_rank == 2 ? total_length : total_length * total_length, 1);
+      for (size_t i = total_length - 1; i < mask.size(); i += total_length) {
+        mask[i] = 0;
+      }
+      for (bool has_bias : {false, true}) {
+        SCOPED_TRACE(MakeString("total_length=", total_length, " mask_rank=", mask_rank, " bias=", has_bias));
+        const float weight = std::exp(0.5f + (has_bias ? 2.0f : 0.0f));
+        const float expected = biased_keys * weight / (biased_keys * weight + valid_keys - biased_keys);
+
+        OpTester tester("Attention", 1, kMSDomain);
+        tester.AddAttribute<int64_t>("num_heads", 1);
+        tester.AddInput<float>("input", {1, total_length, 1}, input);
+        tester.AddInput<float>("weights", {1, 3 * head_size}, weights);
+        tester.AddInput<float>("bias", {3 * head_size}, bias);
+        tester.AddInput<int32_t>("mask_index", mask_shape, mask);
+        tester.AddOptionalInputEdge<float>();
+        if (has_bias) {
+          tester.AddInput<float>("attention_bias", {1, 1, total_length, total_length}, attention_bias);
+        } else {
+          tester.AddOptionalInputEdge<float>();
+        }
+        // With TF32, the default of the CUDA plugin EP, cuBLAS rounds the attention probabilities to 11 significant bits.
+        tester.AddOutput<float>("output", {1, total_length, head_size},
+                                std::vector<float>(total_length * head_size, expected), false, 0.0f, 0.001f);
+        tester.ConfigEp(DefaultCudaExecutionProvider()).RunWithConfig();
+      }
+    }
+  }
 }
 
 #if USE_MEMORY_EFFICIENT_ATTENTION
