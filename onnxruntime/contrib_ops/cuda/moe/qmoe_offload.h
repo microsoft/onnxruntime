@@ -58,6 +58,11 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   bool CanRunFullGpuFastPath(int64_t rows) const noexcept;
   bool TryGetFullResidentNvfp4View(FullResidentNvfp4View* out) const noexcept;
   bool HasElasticSlab() const noexcept { return vmm_resident_slab_ != nullptr; }
+  // The first slot that a promotion may use, given the slots it wants to protect. With an elastic slab the spare slots
+  // directly follow the permanent core, and a promotion needs one of them.
+  int LimitToPermanentCore(int protected_slots) const noexcept {
+    return vmm_resident_slab_ ? std::min(protected_slots, core_resident_slots_) : protected_slots;
+  }
   Status TryEvictElasticBytes(size_t min_bytes_to_free, size_t& out_freed) const noexcept;
   Status TryRestoreElasticBytes(size_t& out_restored) const noexcept;
   size_t EvictElasticBytes(size_t min_bytes_to_free) const noexcept;
@@ -89,7 +94,8 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
       int device_id, int64_t layer_index, int pass_idx, int num_passes, int runner_num_experts,
       cudaStream_t exec_stream);
   friend void FinalizeQMoEPrefillAndSeedDecode(int device_id, cudaStream_t stream,
-                                               const void* caller_scope);
+                                               const void* caller_scope, bool decode_follows_prompt,
+                                               bool explicit_new_turn);
   friend void UnregisterQMoEDenseLayerHostWeights(int device_id, int64_t layer_index, const uint8_t* fc1_w);
 
  private:
@@ -145,7 +151,7 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   void CopyExpertToResidentSlot(int expert, int slot, cudaStream_t stream) const;
   void BatchCopyExpertsToResidentSlots(const int* experts, const int* slots, int count, cudaStream_t stream) const;
   void RestoreAndSeedResidentSlab(const int* prompt_hist, int total_prompt_routes,
-                                  bool enable_seeding, cudaStream_t stream) const;
+                                  bool enable_seeding, bool preserve_placement, cudaStream_t stream) const;
   void StageExperts(const int* experts, int count) const;
   // Windows, direct file-mapped integer banks: queues an asynchronous read of every expert not resident on the GPU, at
   // the prefill memory priority. Earlier layers call it while they prefill, deduplicating per controller run_id so each
@@ -423,6 +429,8 @@ class QMoEOffload final : public onnxruntime::cuda::CudaKernel, public MoEBase {
   mutable uint64_t resident_total_routes_ = 0;
   mutable uint64_t resident_promoted_ = 0;
   mutable uint64_t placement_epoch_ = 0;
+  mutable std::atomic<bool> elastic_placement_failed_{false};
+  mutable InlinedVector<int> lent_slot_expert_;
   bool resident_log_ = false;
 
   // Parallel Peer GPU (Tier-1..N, up to 7 peer GPUs = 8 GPUs total) resident slabs & decode workspaces

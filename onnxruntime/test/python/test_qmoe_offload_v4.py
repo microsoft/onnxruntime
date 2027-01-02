@@ -1094,6 +1094,21 @@ class TestQMoEOffloadV4(unittest.TestCase):
                 self._assert_parity(ya_ref, ya_off, f"sess_a_isolation(T={num_rows})")
                 self._assert_parity(yb_ref, yb_off, f"sess_b_isolation(T={num_rows})")
 
+            x = rng.standard_normal((2, 128), dtype=np.float32) * 0.5
+            r = rng.standard_normal((2, 16), dtype=np.float32)
+            new_turn = ort.RunOptions()
+            new_turn.add_run_config_entry("ep.cuda.qmoe_prefill_new_turn", "1")
+            self._assert_parity(
+                self._run_bf16(sess_a_ref, x, r),
+                self._run_bf16(sess_a_off, x, r, run_options=new_turn),
+                "new_turn_session_a",
+            )
+            self._assert_parity(
+                self._run_bf16(sess_b_ref, x, r),
+                self._run_bf16(sess_b_off, x, r),
+                "session_b_after_session_a_new_turn",
+            )
+
     def test_v4_cuda_graph_capture_and_replay(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             model_path = _build_canonical_nvfp4_qmoe_model(
@@ -6093,6 +6108,312 @@ with tempfile.TemporaryDirectory() as directory:
             del sess_sub
             del sess_ref
 
+    def test_v4_free_vram_exports_evict_and_restore_elastic_experts(self):
+        # OrtCudaMoeEnsureFreeVram evicts experts only while less than the requested memory is usable, and
+        # OrtCudaMoeRestoreVram brings them back. Outputs must not change.
+        num_experts, hidden_size, inter_size, elastic_slots = 16, 1024, 1024, 8
+        slot_bytes = 2 * hidden_size * inter_size  # a little more: 4-bit FC1 (2 x I x H) and FC2 (H x I), and scales
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model_path = _build_canonical_nvfp4_qmoe_model(
+                tmpdir, num_layers=2, num_experts=num_experts, hidden_size=hidden_size, inter_size=inter_size, seed=91
+            )
+            sess = self._make_session(
+                model_path,
+                {
+                    "session.moe.offload.mode": "required",
+                    "session.moe.offload.placement": "static",
+                    "session.moe.offload.device_expert_bytes": str(2 * 13 * slot_bytes),
+                    "session.moe.offload.elastic_reclaim_bytes": str(2 * elastic_slots * slot_bytes),
+                },
+                prefer_plugin=True,
+            )
+            # The library that runs the session: other tests load further ones of the same name.
+            plugin = self._selected_plugin_device(True)
+            if plugin is not None:
+                lib_path = plugin.ep_metadata["library_path"]
+            else:
+                name = (
+                    "onnxruntime_providers_cuda.dll" if sys.platform == "win32" else "libonnxruntime_providers_cuda.so"
+                )
+                lib_path = os.path.join(os.path.dirname(os.path.abspath(ort.__file__)), "capi", name)
+            lib = ctypes.CDLL(lib_path)
+
+            device_id = self._device_id(plugin)
+
+            def call(name, free_bytes, device_id=device_id):
+                fn = getattr(lib, name)
+                fn.argtypes = [ctypes.c_int, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64)]
+                fn.restype = ctypes.c_int
+                evicted = ctypes.c_uint64(1)
+                return fn(device_id, free_bytes, ctypes.byref(evicted)), evicted.value
+
+            rng = np.random.default_rng(92)
+            x = rng.standard_normal((4, hidden_size), dtype=np.float32) * 0.5
+            router = rng.standard_normal((4, num_experts), dtype=np.float32) * 2.0
+            expected = self._run_bf16(sess, x, router)
+            more_than_the_gpu_has = 1 << 50
+
+            self.assertEqual(call("OrtCudaMoeEnsureFreeVram", 0, device_id=-1), (2, 0))  # ORT_INVALID_ARGUMENT
+            self.assertEqual(call("OrtCudaMoeRestoreVram", 0, device_id=-1), (2, 0))  # ORT_INVALID_ARGUMENT
+            self.assertEqual(call("OrtCudaMoeEnsureFreeVram", 0), (0, 0))
+            status, evicted = call("OrtCudaMoeEnsureFreeVram", more_than_the_gpu_has)
+            self.assertEqual(status, 1)  # ORT_FAIL: the experts cannot free that much
+            self.assertGreaterEqual(evicted, elastic_slots * slot_bytes)
+            self._assert_parity(expected, self._run_bf16(sess, x, router), "evicted")
+            self.assertEqual(call("OrtCudaMoeEnsureFreeVram", 0), (0, evicted))
+            self.assertEqual(call("OrtCudaMoeRestoreVram", more_than_the_gpu_has), (0, evicted))
+            self.assertEqual(call("OrtCudaMoeRestoreVram", 0), (0, 0))
+            self._assert_parity(expected, self._run_bf16(sess, x, router), "restored")
+
+    def test_v4_elastic_tail_does_not_stop_promotions(self):
+        # The free slots that promotions write to follow the permanent core. With an elastic tail of more than a quarter
+        # of the slots they lie below the slots that promotions otherwise leave alone.
+        num_experts, slot_bytes = 32, 13832
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model_path = _build_canonical_nvfp4_qmoe_model(tmpdir, num_layers=1, num_experts=num_experts, top_k=2)
+            reference = self._make_session(model_path, {"session.moe.offload.mode": "disabled"})
+            promotions = {}
+            for elastic_slots in (0, 12):
+                with (
+                    mock.patch.dict(os.environ, {"ORT_QMOE_SHARED_RESIDENT_LOG": "1"}),
+                    _capture_native_stderr() as captured,
+                ):
+                    sess = self._make_session(
+                        model_path,
+                        {
+                            "session.moe.offload.mode": "required",
+                            "session.moe.offload.placement": "adaptive",
+                            "session.moe.offload.device_expert_bytes": str(2 * num_experts * 4 + 24 * slot_bytes),
+                            "session.moe.offload.elastic_reclaim_bytes": str(elastic_slots * slot_bytes),
+                        },
+                    )
+                    rng = np.random.default_rng(93)
+                    for step in range(24):
+                        x = rng.standard_normal((2, 128), dtype=np.float32) * 0.5
+                        router = np.full((2, num_experts), -10.0, dtype=np.float32)
+                        router[:, [28 + step % 2, 30 + step % 2]] = [3.0, 2.0]
+                        self._assert_parity(
+                            self._run_bf16(reference, x, router),
+                            self._run_bf16(sess, x, router),
+                            f"elastic_slots={elastic_slots} step={step}",
+                        )
+                    del sess
+                    gc.collect()
+                promotions[elastic_slots] = _resident_promotions_per_layer(captured[0])[0]
+            self.assertGreater(promotions[0], 0)
+            self.assertGreater(promotions[12], 0)
+
+    def test_v4_elastic_eviction_keeps_the_promoted_experts(self):
+        # Promotions put the experts in use into the elastic tail. Evicting the tail must not send those to the CPU while
+        # experts that nothing uses stay on the GPU.
+        num_experts, slot_bytes, used = 32, 13832, [28, 29]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model_path = _build_canonical_nvfp4_qmoe_model(tmpdir, num_layers=1, num_experts=num_experts, top_k=2)
+            reference = self._make_session(model_path, {"session.moe.offload.mode": "disabled"})
+
+            def cold_routes(steps_after_eviction: int) -> int:
+                evict = ort.RunOptions()
+                evict.add_run_config_entry("ep.cuda.qmoe_elastic_reclaim_bytes", str(1 << 40))
+                with (
+                    mock.patch.dict(
+                        os.environ, {"ORT_QMOE_SHARED_CPU_TIMING": "1", "ORT_QMOE_SHARED_RESIDENT_PHASE_SCORES": "1"}
+                    ),
+                    _capture_native_stderr() as captured,
+                ):
+                    sess = self._make_session(
+                        model_path,
+                        {
+                            "session.moe.offload.mode": "required",
+                            "session.moe.offload.placement": "adaptive",
+                            "session.moe.offload.device_expert_bytes": str(2 * num_experts * 4 + 24 * slot_bytes),
+                            "session.moe.offload.elastic_reclaim_bytes": str(12 * slot_bytes),
+                        },
+                    )
+                    rng = np.random.default_rng(94)
+                    for step in range(200 + steps_after_eviction):
+                        x = rng.standard_normal((2, 128), dtype=np.float32) * 0.5
+                        router = np.full((2, num_experts), -10.0, dtype=np.float32)
+                        router[:, used] = [3.0, 2.0]
+                        actual = self._run_bf16(sess, x, router, run_options=evict if step == 200 else None)
+                        if step >= 200:
+                            self._assert_parity(self._run_bf16(reference, x, router), actual, f"step={step}")
+                    del sess
+                    gc.collect()
+                return _cpu_path_route_rows(captured[0])[0][2]
+
+            before = cold_routes(0)
+            self.assertLess(before, 400, "the experts in use were not promoted")
+            self.assertEqual(cold_routes(20), before)
+
+    def test_v4_a_prompt_keeps_the_promoted_experts(self):
+        # A decode run right after a prompt is the hand-off, also when the application does not announce it with
+        # ep.cuda.qmoe_prefill_handoff_done. It must not reset the placement to the initial experts.
+        num_experts, slot_bytes, used = 32, 13832, [28, 29]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model_path = _build_canonical_nvfp4_qmoe_model(tmpdir, num_layers=1, num_experts=num_experts, top_k=2)
+
+            def cold_routes(steps_after_prompt: int) -> int:
+                with (
+                    mock.patch.dict(os.environ, {"ORT_QMOE_SHARED_CPU_TIMING": "1", "ORT_QMOE_PREFILL_WARM_SEED": "0"}),
+                    _capture_native_stderr() as captured,
+                ):
+                    sess = self._make_session(
+                        model_path,
+                        {
+                            "session.moe.offload.mode": "required",
+                            "session.moe.offload.placement": "adaptive",
+                            "session.moe.offload.device_expert_bytes": str(2 * num_experts * 4 + 24 * slot_bytes),
+                        },
+                    )
+                    rng = np.random.default_rng(95)
+
+                    def run(rows, router, session=sess):
+                        self._run_bf16(session, rng.standard_normal((rows, 128), dtype=np.float32) * 0.5, router)
+
+                    decode_router = np.full((2, num_experts), -10.0, dtype=np.float32)
+                    decode_router[:, used] = [3.0, 2.0]
+                    for _ in range(200):
+                        run(2, decode_router)
+                    if steps_after_prompt:
+                        run(512, rng.standard_normal((512, num_experts), dtype=np.float32))
+                    for _ in range(steps_after_prompt):
+                        run(2, decode_router)
+                    del run, sess
+                    gc.collect()
+                return _cpu_path_route_rows(captured[0])[0][2]
+
+            before = cold_routes(0)
+            self.assertLess(before, 400, "the experts in use were not promoted")
+            self.assertEqual(cold_routes(20), before)
+
+    def test_v4_prompt_handoff_and_new_turn_during_cuda_graph_replay(self):
+        cudart = _load_cudart()
+        if cudart is None:
+            self.skipTest("CUDA runtime library is required to bind graph inputs")
+        experts, slot_bytes, steps = 32, 13832, 200
+        with tempfile.TemporaryDirectory() as directory:
+            model = _build_canonical_nvfp4_qmoe_model(directory, num_layers=1, num_experts=experts, top_k=2)
+            graph_model = _wrap_qmoe_model_with_cast_io(model, os.path.join(directory, "graph.onnx"), 128, experts)
+            reference = self._make_session(model, {"session.moe.offload.mode": "disabled"})
+            device_id = self._device_id(self._selected_plugin_device(prefer_plugin=True))
+            rng = np.random.default_rng(96)
+            hidden = rng.standard_normal((2, 128), dtype=np.float32) * 0.5
+            router = np.full((2, experts), -10.0, dtype=np.float32)
+            router[:, [28, 29]] = [3.0, 2.0]
+            x_ptr = _cuda_malloc(cudart, hidden.nbytes, device_id)
+            self.addCleanup(cudart.cudaFree, x_ptr)
+            r_ptr = _cuda_malloc(cudart, router.nbytes, device_id)
+            self.addCleanup(cudart.cudaFree, r_ptr)
+            _cuda_upload(cudart, x_ptr, hidden)
+            _cuda_upload(cudart, r_ptr, router)
+            expected = self._run_bf16(reference, hidden, router)
+            prompt = np.tile(hidden, (256, 1))
+            prompt_router = np.tile(router, (256, 1))
+            skip_graph = ort.RunOptions()
+            skip_graph.add_run_config_entry("gpu_graph_id", "-1")
+            reset = ort.RunOptions()
+            reset.add_run_config_entry("gpu_graph_id", "-1")
+            reset.add_run_config_entry("ep.cuda.qmoe_prefill_new_turn", "1")
+
+            def cold_routes(tail, *, new_turn=False, deterministic=False):
+                with (
+                    mock.patch.dict(
+                        os.environ,
+                        {
+                            "ORT_QMOE_SHARED_CPU_TIMING": "1",
+                            "ORT_QMOE_PREFILL_WARM_SEED": "0",
+                            "ORT_QMOE_DETERMINISTIC_REPLAY": str(int(deterministic)),
+                        },
+                    ),
+                    _capture_native_stderr() as captured,
+                ):
+                    session = self._make_session(
+                        graph_model,
+                        {
+                            "session.moe.offload.mode": "required",
+                            "session.moe.offload.placement": "adaptive",
+                            "session.moe.offload.device_expert_bytes": str(2 * experts * 4 + 24 * slot_bytes),
+                        },
+                        cuda_options={"enable_cuda_graph": "1", "min_num_runs_before_cuda_graph_capture": "2"},
+                        prefer_plugin=True,
+                    )
+                    binding = session.io_binding()
+                    binding.bind_input("X_f32", "cuda", device_id, np.float32, list(hidden.shape), x_ptr.value)
+                    binding.bind_input("R_f32", "cuda", device_id, np.float32, list(router.shape), r_ptr.value)
+                    binding.bind_output("Y_f32", "cuda", device_id)
+                    for step in range(steps + tail):
+                        if step == steps:
+                            session.run(None, {"X_f32": prompt, "R_f32": prompt_router}, skip_graph)
+                        session.run_with_iobinding(binding, reset if new_turn and step == steps else None)
+                        if step >= steps:
+                            self._assert_parity(expected, binding.copy_outputs_to_cpu()[0], f"graph step={step}")
+                    del binding, session
+                    gc.collect()
+                stats = _cpu_path_route_rows(captured[0])[0]
+                if tail == 0:
+                    # The first Run executes two pre-capture runs and then captures and replays the decode graph.
+                    self.assertEqual(stats[1], (steps + 2) * 4, captured[0])
+                return stats
+
+            _, before_routes, before_cold = cold_routes(0)
+            self.assertLess(before_cold, steps * 2, "the experts in use were not promoted")
+            _, after_routes, after_cold = cold_routes(20)
+            self.assertEqual(after_routes - before_routes, 20 * 4)
+            self.assertEqual(after_cold, before_cold)
+            self.assertGreater(cold_routes(20, new_turn=True)[2], after_cold)
+            _, deterministic_base_routes, deterministic_base_cold = cold_routes(0, deterministic=True)
+            _, deterministic_routes, deterministic_cold = cold_routes(20, deterministic=True)
+            self.assertGreater(deterministic_base_cold, before_cold)
+            self.assertEqual(
+                deterministic_cold * deterministic_base_routes, deterministic_base_cold * deterministic_routes
+            )
+
+    def test_v4_fully_resident_int4_prompt_tile_size_and_overrides(self):
+        self._skip_unless_int4_bf16_runner()
+        rows = 2049
+        with tempfile.TemporaryDirectory() as directory:
+            model = self._build_int_qmoe_model(directory, [(4, 32, 1)])
+            rng = np.random.default_rng(33625)
+            hidden = rng.standard_normal((rows, 256), dtype=np.float32) * 0.5
+            router = rng.standard_normal((rows, 8), dtype=np.float32)
+            reference = self._make_session(model, {"session.moe.offload.mode": "disabled"})
+            expected = self._run_bf16(reference, hidden, router)
+            for label, env_override, working_bytes, tiles in (
+                ("default", "", 0, 2),
+                ("environment", "256", 0, 9),
+                ("budget", "", 3 << 20, None),
+            ):
+                with (
+                    mock.patch.dict(
+                        os.environ,
+                        {
+                            "ORT_QMOE_SHARED_RESIDENT_LOG": "1",
+                            "ORT_QMOE_SHARED_STREAM_ROWS": "0",
+                            "ORT_QMOE_MAX_SYNC_TILE_TOKENS": env_override,
+                        },
+                    ),
+                    _capture_native_stderr() as captured,
+                ):
+                    config = {
+                        "session.moe.offload.mode": "required",
+                        "session.moe.offload.placement": "static",
+                        "session.moe.offload.device_expert_bytes": str(64 + 8 * 55304),
+                    }
+                    if working_bytes:
+                        config["session.moe.offload.device_working_bytes"] = str(working_bytes)
+                    session = self._make_session(model, config)
+                    actual = self._run_bf16(session, hidden, router)
+                    del session
+                    gc.collect()
+                self._assert_int_offload_parity(expected, actual, label)
+                match = re.search(r"sync prompt layer=0 tiles=(\d+) rows=2049\b", captured[0])
+                self.assertIsNotNone(match, captured[0])
+                actual_tiles = int(match[1])
+                if tiles is None:
+                    self.assertGreater(actual_tiles, 2, f"{label}: {captured[0]}")
+                else:
+                    self.assertEqual(actual_tiles, tiles, f"{label}: {captured[0]}")
+
     def test_v4_elastic_reclaim_api_symbols_in_cuda_provider_libraries(self):
         # Verify OrtCudaMoeTrySetDeviceElasticReclaimBytes (OrtErrorCode return) and
         # OrtCudaMoeSetDeviceElasticReclaimBytes (uint64_t return) can be loaded and invoked
@@ -6147,6 +6468,15 @@ with tempfile.TemporaryDirectory() as directory:
                 self.assertEqual(err, 2)
                 self.assertEqual(out_evicted.value, 0)
                 self.assertEqual(best_effort_fn(-1, 0), 0)
+
+                for export_name in ("OrtCudaMoeEnsureFreeVram", "OrtCudaMoeRestoreVram"):
+                    fn = getattr(lib, export_name)
+                    fn.argtypes = [ctypes.c_int, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64)]
+                    fn.restype = ctypes.c_int
+                    out_evicted = ctypes.c_uint64(999)
+                    err = fn(-1, 0, ctypes.byref(out_evicted))
+                    self.assertEqual(err, 2)
+                    self.assertEqual(out_evicted.value, 0)
 
     def test_v4_int4_and_int3_overridable_expert_initializers_are_not_relocated_to_cpu(self):
         # An initializer that is also a graph input can be overridden per run, so it is not constant, and the offload

@@ -408,6 +408,17 @@ TEST_F(QMoESessionControllerRunTest, FailedBeforeReplayRollsBackHooksAndAllowsNe
   EXPECT_EQ(evicted, 0u);
 }
 
+TEST_F(QMoESessionControllerRunTest, ElasticRestoreReportsControllerRetirementSeparately) {
+  controller_.Shutdown();
+  uint64_t evicted = 0;
+  bool retired = false;
+  const common::Status status = controller_.TrySetSessionElasticReclaimBytes(
+      0, evicted, false, nullptr, QMoESessionController::ElasticReclaimMode::kRestoreUntilDeviceFree, nullptr,
+      &retired);
+  EXPECT_FALSE(status.IsOK());
+  EXPECT_TRUE(retired);
+}
+
 TEST(CudaVmmMultiBankBufferTest, RetainsHandleAndBudgetChargeOnMapAndAccessFailureReleaseErrors) {
   struct FakeVmmState {
     size_t granularity = 2u << 20;
@@ -510,6 +521,18 @@ TEST(CudaVmmMultiBankBufferTest, RetainsHandleAndBudgetChargeOnMapAndAccessFailu
     EXPECT_EQ(physical->GetStats().committed, 0u);
     FakeVmmState::Current() = nullptr;
   }
+
+  FakeVmmState retained_page_state{};
+  FakeVmmState::Current() = &retained_page_state;
+  const size_t small_bank_slot_bytes[1] = {kGran / 16};
+  auto retained_page_buf = CudaVmmMultiBankBuffer::TryCreateWithApi(
+      api, /*device_id=*/0, small_bank_slot_bytes, /*num_banks=*/1, /*max_slots=*/16, /*min_slots=*/1,
+      nullptr, /*manage_cuda_device=*/false);
+  ASSERT_NE(retained_page_buf, nullptr);
+  EXPECT_EQ(retained_page_buf->MappedBytes(), kGran);
+  EXPECT_FALSE(retained_page_buf->HasMappedPagesAboveSlots(8));
+  retained_page_buf->ReleaseAll();
+  FakeVmmState::Current() = nullptr;
 }
 
 namespace {
