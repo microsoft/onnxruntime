@@ -464,7 +464,8 @@ if(NOT onnxruntime_DISABLE_CONTRIB_OPS)
     endif()
   endif()
 
-  # The other native SM120 kernels (W8A8 MatMulNBits) take no CUtensorMap, so they do not need the gate above.
+  # The other native SM120 kernels (W8A8 MatMulNBits, NVFP4 QMoE prompts) take no CUtensorMap, so they do not need
+  # the gate above.
   if(_cuda_plugin_sm120_kernel_srcs)
     onnxruntime_filter_cuda_archs(_plugin_sm120_kernel_cuda_architectures MIN_SM 120)
     if(_plugin_sm120_kernel_cuda_architectures)

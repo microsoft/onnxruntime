@@ -1174,8 +1174,44 @@ Blackwell 128×4 swizzled SF atom. The path is enabled when `sm_` is 120 or 121,
 native grouped GEMM while small-decode shapes still take the fused GEMV path; an A16 dense fallback
 runner covers batches routed away from native.
 
-When the native path is unavailable (SM<120, disabled, or shape-unsupported), NVFP4 uses the
-dequant-to-A16 fallback ([§4.3](#43-dequant-to-a16-fallback)) for prefill / GEMV-unsupported shapes,
+#### Fused prompt kernel
+
+The grouped-GEMM path passes full-size tensors between its kernels: quantize, copy to the experts, FC1, SwiGLU +
+quantize, FC2. For the shapes it supports, `moe_nvfp4_prefill`
+([moe_nvfp4_prefill_sm120.cu](onnxruntime/contrib_ops/cuda/llm/moe_gemm/moe_nvfp4_prefill_sm120.cu)) replaces them:
+
+1. `QuantizeRowsNvfp4Kernel` quantizes every token once and keeps a single copy of it for all of its experts.
+2. `PlanTilesKernel` cuts the routes of each expert into tiles of at most 64.
+3. `ExpertTileKernel` computes FC1, SwiGLU and FC2 of a tile in one thread block per SM. The quantized rows and the
+   activation stay in shared memory; the weights stream through registers in 128-byte lines, one line ahead of the MMAs.
+
+The existing finalize kernel then combines the expert rows. The rounding points are those of the grouped path, so both
+give the same bits (`test_nvfp4_fused_prefill_matches_grouped_gemm`), and no tactic is profiled.
+
+It runs when the grouped GEMM would run natively and `hidden_size` is a multiple of 2048 and `inter_size` a multiple of
+512 with the tile fitting into shared memory (2048/512 today), SwiGLU is interleaved with alpha 1, beta 0 and no limit,
+there are no expert biases, and the input is not bound at an element offset. The provider must also have code of the
+kernels for the device, which the operator looks up before it takes this route: `sm_120a` code runs on SM 12.0 only,
+`sm_121a` code on SM 12.1 only, and `sm_120f` code on both. `ORT_ENABLE_NVFP4_FUSED_PREFILL` is 1 by default on SM 12.0
+and 0 on SM 12.1, where the kernel has not been measured; the debug route name is `nvfp4_fused_prefill`. Whole operator
+on an RTX 5090 (one Qwen4-35B-A3B layer, 256 experts, top-8, tuned grouped GEMM, measured when the grouped path still
+quantized every routed copy of a token):
+
+| rows | 64 | 256 | 1024 | 4096 | 8192 |
+|---|---:|---:|---:|---:|---:|
+| grouped GEMM, ms | 0.335 | 0.422 | 0.487 | 0.771 | 1.256 |
+| fused, ms | 0.280 | 0.313 | 0.374 | 0.598 | 0.901 |
+
+The three fused kernels are launched as programmatic dependents: each may start while the kernel before it still runs, and
+reads that kernel's results only after `griddepcontrol.wait`. This only saves launch latency. If the driver rejects the
+launch attribute, `LaunchWithPdl` launches the kernel without it, so that it starts after the kernel before it.
+
+They can be captured in a CUDA graph. The host only uses sizes that follow from the shapes: the grid of `ExpertTileKernel`
+is the largest number of tiles that the routes can need, and `PlanTilesKernel` fills in the tiles of the current routes on
+the device. A replay therefore follows the routes of its own inputs (`test_nvfp4_prefill_cuda_graph`).
+
+When the native path is unavailable (SM<120, disabled, shape-unsupported, or no code for the device in
+this build), NVFP4 uses the dequant-to-A16 fallback ([§4.3](#43-dequant-to-a16-fallback)) for prefill / GEMV-unsupported shapes,
 and the **fused GEMV decode fast path** ([§4](#4-architecture-dispatch--kernel-paths)) for
 small-decode shapes. `enable_fp4_gemv_` is on by default for NVFP4 (opt-out `ORT_ENABLE_FP4_GEMV=0`);
 `enable_fp4_sm80_gemm_` stays off (the SM80 grouped-GEMM FP4 prefill path is MXFP4-only).
@@ -1401,10 +1437,10 @@ Routing between the native and weight-only paths is governed by `ORT_FP4_PREFILL
   dequant fallback (W4A16), keeping the latency-sensitive decode path off the extra activation-quant
   error.
 
-On the native path with a gated activation and `top_k > 1`, row tiles of 64 or more rows quantize every
+On the native grouped-GEMM path with a gated activation and `top_k > 1`, row tiles of 64 or more rows quantize every
 token once (`quantizeRowsNvfp4`) and copy the packed rows to the selected experts
 (`expandPackedNvfp4Rows`); all others quantize each routed copy in `expandInputRowsKernel`. Both give
-the same bits. With `ORT_ENABLE_QMOE_KERNEL_DEBUG_INFO=1` the native path reports
+the same bits. With `ORT_ENABLE_QMOE_KERNEL_DEBUG_INFO=1` the grouped-GEMM path reports
 `QuantizeOnceTiles=<n>/<row tiles>`, the number of row tiles that quantized every token once.
 
 `ORT_ENABLE_NVFP4_CUTLASS_GEMM=0` disables the native path entirely (all shapes route to
