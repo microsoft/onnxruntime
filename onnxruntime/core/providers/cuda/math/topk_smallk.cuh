@@ -8,8 +8,8 @@
 // measures 1.36 ms on H200. This path instead makes ONE pass with a grid-wide split.
 //
 // Elements are compared as 64-bit composite keys `(order_key << 32) | ~index`. The composite makes
-// the comparison total: equal values are broken towards the lower index, which is the tie order
-// RadixTopK's BIGGER/SMALLER produce. The K-th largest of a block's per-thread maxima bounds the
+// the comparison total: equal values are broken towards the lower index, which is the tie order of
+// BitonicTopK. The K-th largest of a block's per-thread maxima bounds the
 // block's K-th element from below, so a second look at the block's elements usually collects only a
 // few more than K candidates in shared memory, which each warp sorts and the block merges once. If
 // fewer than K threads own most of the large elements, the bound is loose; the candidates so far are

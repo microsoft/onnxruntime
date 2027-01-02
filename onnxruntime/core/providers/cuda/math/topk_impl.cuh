@@ -43,12 +43,11 @@ struct KV {
 #define ALIGN(N) static_cast<int64_t>(pow(2, ceil(log2(static_cast<double>(N)))))
 #define FROM(idx) (left_dim + (idx) * mid_dim + right_dim)
 #define TO(idx) (left_dim * K / dimension + (idx) * mid_dim + right_dim)
-#define TRIVIAL (1 == largest ? type_min : type_max)
 #define IS_SMALLER(n, m) (n.key < m.key || !(n.key > m.key) && (1 == largest ? n.val > m.val : n.val < m.val))
 #define LESS(n, m) ((n) <= (m) ? (n) : (m))
 
 template <typename T>
-__global__ void BitonicTopK(const T* X, T* V, int64_t* I, const TArray<int64_t> elem_nums, size_t size, int32_t axis, int64_t K, int64_t aligned_K, int64_t largest, int64_t sorted, int64_t dimension, int64_t aligned_dimension, T type_min, T type_max) {
+__global__ void BitonicTopK(const T* X, T* V, int64_t* I, const TArray<int64_t> elem_nums, size_t size, int32_t axis, int64_t K, int64_t aligned_K, int64_t largest, int64_t sorted, int64_t dimension, int64_t aligned_dimension, T padding) {
   int64_t tid = threadIdx.x;
   int64_t bid = blockIdx.x;
   int64_t bdim = blockDim.x;
@@ -62,7 +61,7 @@ __global__ void BitonicTopK(const T* X, T* V, int64_t* I, const TArray<int64_t> 
   auto left_dim = bid / mid_dim * elem_nums[axis];
   auto right_dim = axis == size - 1 ? 0 : bid % elem_nums[axis + 1];
   for (auto i = tid; i < aligned_dimension; i += bdim) {
-    S_key[i] = i < dimension ? X[FROM(i)] : TRIVIAL;
+    S_key[i] = i < dimension ? X[FROM(i)] : padding;
     S_val[i] = i;
   }
   __syncthreads();
@@ -443,6 +442,18 @@ __global__ void FillOutput(const T* input_v, const int64_t* input_i, T* output_v
   output_i[output_offset] = input_i[id];
 }
 
+// Returns the value that pads an axis. It has to rank behind every input, and for floating-point types that is an
+// infinity, since a finite value would rank ahead of an infinite input.
+template <typename T>
+T PaddingValue(int64_t largest) {
+  if constexpr (std::is_integral_v<T>) {
+    return 1 == largest ? NumericLimits<T>::Lowest() : NumericLimits<T>::Max();
+  } else {
+    constexpr float infinity = std::numeric_limits<float>::infinity();
+    return static_cast<T>(1 == largest ? -infinity : infinity);
+  }
+}
+
 // template is used to avoid linking issue, since __global__ function cannot be inline-ed
 template <typename T>
 __global__ void ExcludeOutput(T* output_i, T K, T dimension) {
@@ -487,7 +498,7 @@ Status TopKImpl(const CudaKernel* kernel, bool use_deterministic_compute,
   if (aligned_dimension <= GridDim::maxThreadsPerBlock) {
     BitonicTopK<CudaT><<<N, GridDim::maxThreadsPerBlock, aligned_dimension * (sizeof(int64_t) + sizeof(CudaT)), stream>>>(
         input_x_ptr, output_v_ptr, output_i, elem_nums, size, axis, K, aligned_K, largest, sorted, dimension,
-        aligned_dimension, NumericLimits<CudaT>::Lowest(), NumericLimits<CudaT>::Max());
+        aligned_dimension, PaddingValue<CudaT>(largest));
   } else if (K <= BT * 16 || 0 == sorted) {
     if (use_deterministic_compute) {
       static std::once_flag log_warning;
