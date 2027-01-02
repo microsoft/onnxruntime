@@ -27,6 +27,60 @@ int64_t GetAxisAttribute(const Node& node) {
   NodeAttrHelper node_attr_helper{node};
   return node_attr_helper.Get("axis", int64_t{0});
 }
+
+// The gathered dimension may vary between invocations. Read just that dimension
+// at runtime when it is not available during model construction.
+std::string_view GetAxisSize(ModelBuilder& model_builder, const Node& node,
+                             gsl::span<const int64_t> data_shape, int64_t axis) {
+  if (data_shape[axis] >= 0) {
+    return model_builder.AddScalarConstant("gather", "axis_size", data_shape[axis]);
+  }
+
+  auto shape = model_builder.CreateOperation(node, "shape");
+  AddOperationInput(*shape, "x", node.InputDefs()[0]->Name());
+  const auto& shape_name = model_builder.GetUniqueName(node, "data_shape");
+  const std::vector<int64_t> shape_dims{static_cast<int64_t>(data_shape.size())};
+  AddIntermediateOperationOutput(*shape, shape_name, ONNX_NAMESPACE::TensorProto_DataType_INT32, shape_dims);
+  model_builder.AddOperation(std::move(shape));
+
+  auto slice = model_builder.CreateOperation(node, "slice_by_size");
+  AddOperationInput(*slice, "x", shape_name);
+  const std::vector<int64_t> begin{axis}, size{1};
+  AddOperationInput(*slice, "begin", model_builder.AddConstant(slice->type(), "begin", begin));
+  AddOperationInput(*slice, "size", model_builder.AddConstant(slice->type(), "size", size));
+  const auto& axis_size = model_builder.GetUniqueName(node, "axis_size");
+  AddIntermediateOperationOutput(*slice, axis_size, ONNX_NAMESPACE::TensorProto_DataType_INT32, size);
+  model_builder.AddOperation(std::move(slice));
+  return axis_size;
+}
+
+// MIL gather does not wrap negative indices. For ONNX indices in [-n, n),
+// select i + n when i < 0 and keep i otherwise.
+std::string_view NormalizeIndices(ModelBuilder& model_builder, const Node& node, std::string_view indices,
+                                  gsl::span<const int64_t> indices_shape, std::string_view axis_size) {
+  auto less = model_builder.CreateOperation(node, "less");
+  AddOperationInput(*less, "x", indices);
+  AddOperationInput(*less, "y", model_builder.AddScalarConstant(less->type(), "zero", int64_t{0}));
+  const auto& negative = model_builder.GetUniqueName(node, "negative");
+  AddIntermediateOperationOutput(*less, negative, ONNX_NAMESPACE::TensorProto_DataType_BOOL, indices_shape);
+  model_builder.AddOperation(std::move(less));
+
+  auto add = model_builder.CreateOperation(node, "add");
+  AddOperationInput(*add, "x", indices);
+  AddOperationInput(*add, "y", axis_size);
+  const auto& shifted = model_builder.GetUniqueName(node, "shifted");
+  AddIntermediateOperationOutput(*add, shifted, ONNX_NAMESPACE::TensorProto_DataType_INT32, indices_shape);
+  model_builder.AddOperation(std::move(add));
+
+  auto select = model_builder.CreateOperation(node, "select");
+  AddOperationInput(*select, "cond", negative);
+  AddOperationInput(*select, "a", shifted);
+  AddOperationInput(*select, "b", indices);
+  const auto& normalized = model_builder.GetUniqueName(node, "normalized_indices");
+  AddIntermediateOperationOutput(*select, normalized, ONNX_NAMESPACE::TensorProto_DataType_INT32, indices_shape);
+  model_builder.AddOperation(std::move(select));
+  return normalized;
+}
 }  // namespace
 
 Status GatherOpBuilder::AddToModelBuilderImpl(ModelBuilder& model_builder, const Node& node,
@@ -57,7 +111,7 @@ Status GatherOpBuilder::AddToModelBuilderImpl(ModelBuilder& model_builder, const
                       "Failed to get 'indices' dtype");
     const int32_t output_dtype = static_cast<int32_t>(output_def.TypeAsProto()->tensor_type().elem_type());
 
-    std::string indices_name = indices_def.Name();
+    std::string_view indices_name = indices_def.Name();
 
     if (scalar_indices) {
       // [] -> [1] via reshape. We use reshape rather than expand_dims because
@@ -65,14 +119,17 @@ Status GatherOpBuilder::AddToModelBuilderImpl(ModelBuilder& model_builder, const
       // push the apparent rank past the rank-5 limit on high-rank `data`.
       auto reshape = model_builder.CreateOperation(node, "reshape", "indices");
       AddOperationInput(*reshape, "x", indices_def.Name());
-      const std::vector<int64_t> indices_1d_shape = {1};
+      indices_shape = {1};
       AddOperationInput(*reshape, "shape",
-                        model_builder.AddConstant(reshape->type(), "shape", indices_1d_shape));
+                        model_builder.AddConstant(reshape->type(), "shape", indices_shape));
 
       indices_name = model_builder.GetUniqueName(node, "indices_1d");
-      AddIntermediateOperationOutput(*reshape, indices_name, indices_dtype, indices_1d_shape);
+      AddIntermediateOperationOutput(*reshape, indices_name, indices_dtype, indices_shape);
       model_builder.AddOperation(std::move(reshape));
     }
+
+    const auto axis_size = GetAxisSize(model_builder, node, data_shape, pos_axis);
+    indices_name = NormalizeIndices(model_builder, node, indices_name, indices_shape, axis_size);
 
     std::unique_ptr<Operation> gather = model_builder.CreateOperation(node, "gather");
     // coreml docs claims validate_indices is optional but in practice it is required

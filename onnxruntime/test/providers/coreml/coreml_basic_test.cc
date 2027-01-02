@@ -3232,6 +3232,51 @@ TEST(CoreMLExecutionProviderTest, AndNeuralNetworkNotSupported) {
   TestModelLoad(model_span, MakeCoreMLExecutionProvider(), ExpectedEPNodeAssignment::None);
 }
 
+TEST(CoreMLExecutionProviderTest, GatherNegativeIndicesMLProgram) {
+  // Mix positive and negative indices, including both ends of the valid range.
+  for (bool constant_indices : {true, false}) {
+    SCOPED_TRACE(constant_indices);
+    onnxruntime::Model model("gather_negative_indices", false, DefaultLoggingManager().DefaultLogger());
+    auto& graph = model.MainGraph();
+    auto data_type = MakeTensorType(ONNX_NAMESPACE::TensorProto_DataType_FLOAT, {2, 3});
+    if (!constant_indices) {
+      data_type.mutable_tensor_type()->mutable_shape()->mutable_dim(1)->set_dim_param("N");
+    }
+    const auto indices_type = MakeTensorType(ONNX_NAMESPACE::TensorProto_DataType_INT32, {4});
+    const auto out_type = MakeTensorType(ONNX_NAMESPACE::TensorProto_DataType_FLOAT, {2, 4});
+    auto& data = graph.GetOrCreateNodeArg("data", &data_type);
+    auto& indices = graph.GetOrCreateNodeArg("indices", &indices_type);
+    auto& out = graph.GetOrCreateNodeArg("out", &out_type);
+    const std::vector<int32_t> index_values{0, 2, -1, -3};
+    if (constant_indices) {
+      ONNX_NAMESPACE::TensorProto init;
+      init.set_name(indices.Name());
+      init.set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT32);
+      init.add_dims(4);
+      for (auto value : index_values) init.add_int32_data(value);
+      graph.AddInitializedTensor(init);
+    }
+    auto& node = graph.AddNode("gather", "Gather", "", {&data, &indices}, {&out});
+    node.AddAttribute("axis", int64_t{-1});
+    ASSERT_STATUS_OK(graph.Resolve());
+    const auto model_data = model.ToProto().SerializeAsString();
+    gsl::span<const std::byte> model_span{reinterpret_cast<const std::byte*>(model_data.data()), model_data.size()};
+
+#if defined(__APPLE__)
+    NameMLValMap feeds;
+    auto allocator = CPUAllocator::DefaultInstance();
+    CreateMLValue<float>(allocator, {2, 3}, {0.f, 1.f, 2.f, 3.f, 4.f, 5.f}, &feeds["data"]);
+    if (!constant_indices) {
+      CreateMLValue<int32_t>(allocator, {4}, index_values, &feeds["indices"]);
+    }
+    RunAndVerifyOutputsWithEP(model_span, CurrentTestName(), MakeCoreMLExecutionProvider("MLProgram"),
+                              feeds, EPVerificationParams{ExpectedEPNodeAssignment::All});
+#else
+    TestModelLoad(model_span, MakeCoreMLExecutionProvider("MLProgram"), ExpectedEPNodeAssignment::All);
+#endif
+  }
+}
+
 TEST(CoreMLExecutionProviderTest, GatherScalarIndicesNegativeAxis) {
   // Scalar Gather with negative axis (-1) — verifies HandleNegativeAxis is
   // applied when computing the squeeze axis.
@@ -3262,7 +3307,7 @@ TEST(CoreMLExecutionProviderTest, GatherScalarIndicesNegativeAxis) {
   ONNX_NAMESPACE::TensorProto idx_init;
   idx_init.set_name("idx");
   idx_init.set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
-  idx_init.add_int64_data(1);
+  idx_init.add_int64_data(-1);
   graph.AddInitializedTensor(idx_init);
   auto& idx_arg = graph.GetOrCreateNodeArg("idx", nullptr);
 
