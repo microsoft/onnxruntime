@@ -107,16 +107,11 @@ def make_matmul_weight_only_node(
         if num_bits == 8:
             packed_zp = zero_point.astype("uint8")
         elif num_bits == 4:
-            # For 4-bit case, the default zeros is 0x8. So it is 0x88 = 136 if we fill lower/higher 4 bits with 0x8.
-            packed_zp = np.full((zero_point.shape[0] + 1) // 2, 136, dtype="uint8")
-            # create an index array
-            idx = np.arange(zero_point.shape[0] // k_blocks * k_blocks).reshape(-1)
-            # separate odd and even indices
-            even_idx = idx[::2]
-            odd_idx = idx[1::2]
-            # vectorized operation for even and odd indices
-            packed_zp[even_idx // 2] = (packed_zp[even_idx // 2] & 0xF0) | zero_point[even_idx].ravel()
-            packed_zp[odd_idx // 2] = (packed_zp[odd_idx // 2] & 0x0F) | (zero_point[odd_idx].ravel() << 4)
+            # Start a new byte for each output channel, padding its unused high nibble with 8.
+            zero_points_by_channel = zero_point.reshape(weight_shape[1], k_blocks).astype(np.uint8)
+            packed_zp = zero_points_by_channel[:, ::2] | np.uint8(0x80)
+            n_pairs = k_blocks // 2
+            packed_zp[:, :n_pairs] = (packed_zp[:, :n_pairs] & 0x0F) | (zero_points_by_channel[:, 1::2] << 4)
         else:
             raise ValueError(f"MatMulNBits does not have kernel support for num_bits = {num_bits}.")
 
