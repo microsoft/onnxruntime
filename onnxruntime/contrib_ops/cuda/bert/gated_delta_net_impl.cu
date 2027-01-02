@@ -370,8 +370,13 @@ __device__ __forceinline__ void RunChunkedStep(
     }
   }
 
-  InclusiveScanBT<BT>(s.gc, tid);
-  __syncthreads();
+  const bool needs_decay = pack.decay != nullptr &&
+                           (p.update_rule == UpdateRule::kGated ||
+                            p.update_rule == UpdateRule::kGatedDelta);
+  const bool any_prefix_inaccurate = InclusiveScanBT<BT>(s.gc, tid);
+  auto relative_decay = [&](int from_t, int to_t) -> float {
+    return LoadChunkRelativeDecay(pack, p, tok_base, chunk0, len, hv, needs_decay, from_t, to_t);
+  };
   const float g_total = s.gc[BT - 1];
 
   SmemGemm<BT, BT, DK, false, true, false>(s.t_f, L::kVf, s.k_h, L::kKh, s.k_h, L::kKh, warp_id,
@@ -380,7 +385,8 @@ __device__ __forceinline__ void RunChunkedStep(
   for (int idx = tid; idx < BT * BT; idx += kChunkedThreads) {
     const int t = idx / BT, sc = idx % BT;
     const float m = (sc < t && needs_retrieval)
-                        ? s.beta[t] * s.t_f[t * L::kVf + sc] * __expf(s.gc[t] - s.gc[sc])
+                        ? s.beta[t] * s.t_f[t * L::kVf + sc] *
+                              (any_prefix_inaccurate ? relative_decay(sc, t) : __expf(s.gc[t] - s.gc[sc]))
                         : 0.0f;
     s.m_h[t * L::kMh + sc] = FloatToElem<MT>(m);
   }
@@ -397,7 +403,10 @@ __device__ __forceinline__ void RunChunkedStep(
       for (int idx = tid; idx < BT * BT; idx += kChunkedThreads) {
         const int t = idx / BT, sc = idx % BT;
         s.m_h[t * L::kMh + sc] = FloatToElem<MT>(
-            (sc <= t && t < len) ? s.t_f[t * L::kVf + sc] * __expf(s.gc[t] - s.gc[sc]) : 0.0f);
+            (sc <= t && t < len)
+                ? s.t_f[t * L::kVf + sc] *
+                      (any_prefix_inaccurate ? relative_decay(sc, t) : __expf(s.gc[t] - s.gc[sc]))
+                : 0.0f);
       }
       for (int pair_idx = tid; pair_idx < (BT * DK) / 2; pair_idx += kChunkedThreads) {
         const int t = pair_idx / (DK / 2), d = (pair_idx % (DK / 2)) * 2;
@@ -419,7 +428,8 @@ __device__ __forceinline__ void RunChunkedStep(
       const float decay_all = __expf(g_total);
       for (int pair_idx = tid; pair_idx < (BT * DK) / 2; pair_idx += kChunkedThreads) {
         const int t = pair_idx / (DK / 2), d = (pair_idx % (DK / 2)) * 2;
-        const float sk = __expf(g_total - s.gc[t]);
+        const float sk = any_prefix_inaccurate ? (t < len ? relative_decay(t, len - 1) : 0.0f)
+                                               : __expf(g_total - s.gc[t]);
         const uint32_t kh2 = *reinterpret_cast<const uint32_t*>(s.k_h + t * L::kKh + d);
         const MT* kh_e = reinterpret_cast<const MT*>(&kh2);
         *reinterpret_cast<uint32_t*>(s.k_h + t * L::kKh + d) =
@@ -466,11 +476,16 @@ __device__ __forceinline__ void RunChunkedStep(
       for (int idx = tid; idx < BT * BT; idx += kChunkedThreads) {
         const int t = idx / BT, sc = idx % BT;
         s.m_h[t * L::kMh + sc] = FloatToElem<MT>(
-            (sc <= t && t < len) ? s.t_f[t * L::kVf + sc] * __expf(s.gc[t] - s.gc[sc]) : 0.0f);
+            (sc <= t && t < len)
+                ? s.t_f[t * L::kVf + sc] *
+                      (any_prefix_inaccurate ? relative_decay(sc, t) : __expf(s.gc[t] - s.gc[sc]))
+                : 0.0f);
       }
       for (int idx = tid; idx < BT * DK; idx += kChunkedThreads) {
         const int t = idx / DK, d = idx % DK;
-        s.k_h[t * L::kKh + d] = ScaleElem(s.k_h[t * L::kKh + d], __expf(g_total - s.gc[t]));
+        const float sk = any_prefix_inaccurate ? (t < len ? relative_decay(t, len - 1) : 0.0f)
+                                               : __expf(g_total - s.gc[t]);
+        s.k_h[t * L::kKh + d] = ScaleElem(s.k_h[t * L::kKh + d], sk);
         s.q_h[t * L::kKh + d] = ScaleElem(s.q_h[t * L::kKh + d], __expf(s.gc[t]));
       }
       __syncthreads();
@@ -522,13 +537,17 @@ __device__ __forceinline__ void RunChunkedStep(
     for (int idx = tid; idx < BT * BT; idx += kChunkedThreads) {
       const int t = idx / BT, sc = idx % BT;
       s.m_h[t * L::kMh + sc] = FloatToElem<MT>(
-          (sc <= t && t < len) ? s.t_f[t * L::kVf + sc] * __expf(s.gc[t] - s.gc[sc]) : 0.0f);
+          (sc <= t && t < len)
+              ? s.t_f[t * L::kVf + sc] *
+                    (any_prefix_inaccurate ? relative_decay(sc, t) : __expf(s.gc[t] - s.gc[sc]))
+              : 0.0f);
     }
     for (int pair_idx = tid; pair_idx < (BT * DK) / 2; pair_idx += kChunkedThreads) {
       const int t = pair_idx / (DK / 2);
       const int d = (pair_idx % (DK / 2)) * 2;
       const float gc_t = s.gc[t];
-      const float sk = __expf(g_total - gc_t);
+      const float sk = any_prefix_inaccurate ? (t < len ? relative_decay(t, len - 1) : 0.0f)
+                                             : __expf(g_total - gc_t);
       const float sq = __expf(gc_t);
       const uint32_t kh2 = *reinterpret_cast<const uint32_t*>(s.k_h + t * L::kKh + d);
       const uint32_t qh2 = *reinterpret_cast<const uint32_t*>(s.q_h + t * L::kKh + d);

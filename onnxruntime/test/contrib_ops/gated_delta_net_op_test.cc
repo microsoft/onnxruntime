@@ -5364,6 +5364,102 @@ TEST(GatedDeltaNetTest, PendingStateUpdateRejectsFinalStateOverlap) {
 }
 
 template <typename T>
+void RunScalarSingleFiniteResetCase(int total_tokens, int reset_token, const char* bf16_precision,
+                                    int hv = 1, bool trigger_k2_recompute = false, float weak_decay = -0.2f) {
+  Geometry g{total_tokens, 1, 1, hv, kDim, kDim};
+  const size_t qk_size = static_cast<size_t>(g.total_tokens) * g.dk;
+  const size_t v_size = static_cast<size_t>(g.total_tokens) * hv * g.dv;
+  const size_t gate_size = static_cast<size_t>(g.total_tokens) * hv;
+  const size_t state_size = static_cast<size_t>(hv) * g.dv * g.dk;
+  std::vector<float> q(qk_size, 0.0f), k(qk_size, 0.0f), v(v_size, 0.0f);
+  std::vector<float> decay(gate_size, weak_decay);
+  std::vector<float> beta(gate_size, 0.5f);
+  std::vector<float> state0(state_size, 0.0f);
+  for (int t = 0; t < g.total_tokens; ++t) {
+    q[static_cast<size_t>(t) * g.dk] = 1.0f;
+    k[static_cast<size_t>(t) * g.dk] = 1.0f;
+    for (int h = 0; h < hv; ++h) {
+      v[(static_cast<size_t>(t) * hv + h) * g.dv] = 1.0f;
+    }
+  }
+  if (trigger_k2_recompute) {
+    // Orthogonal (v=1, k=1) entry exceeds FP16 range to force K2's recompute-from-inputs fallback
+    // without introducing BF16 cancellation into the active (v=0, k=0) channel.
+    state0[static_cast<size_t>(g.dk) + 1] = 1e8f;
+  }
+  // With hv > 1, reset only head 0 so head_bad stays head-scoped inside shared warps in Reg16.
+  decay[static_cast<size_t>(reset_token) * hv] = -std::numeric_limits<float>::max();
+
+  std::vector<float> ref_out(v_size, 0.0f), ref_state(state_size, 0.0f);
+  for (int h = 0; h < hv; ++h) {
+    double state = 0.0;
+    for (int t = 0; t < g.total_tokens; ++t) {
+      const float dec = decay[static_cast<size_t>(t) * hv + h];
+      state = 0.5 + 0.5 * std::exp(static_cast<double>(dec)) * state;
+      ref_out[(static_cast<size_t>(t) * hv + h) * g.dv] = static_cast<float>(state);
+    }
+    ref_state[static_cast<size_t>(h) * g.dv * g.dk] = static_cast<float>(state);
+  }
+
+  OpTester test("GatedDeltaNet", 1, onnxruntime::kMSDomain);
+  test.AddAttribute("update_rule", std::string("gated_delta"));
+  test.AddAttribute("gate_activation", std::string("none"));
+  test.AddAttribute("beta_activation", std::string("none"));
+  test.AddAttribute("qk_l2_norm", static_cast<int64_t>(0));
+  test.AddAttribute("scale", 1.0f);
+  test.AddInput<T>("query", {g.total_tokens, 1, g.dk}, ToTensorType<T>(q));
+  test.AddInput<T>("key", {g.total_tokens, 1, g.dk}, ToTensorType<T>(k));
+  test.AddInput<T>("value", {g.total_tokens, hv, g.dv}, ToTensorType<T>(v));
+  test.AddOptionalInputEdge<int32_t>();
+  test.AddInput<float>("decay", {g.total_tokens, hv}, decay);
+  test.AddInput<float>("beta", {g.total_tokens, hv}, beta);
+  test.AddInput<float>("initial_state", {1, hv, g.dv, g.dk}, state0);
+  const float tolerance = std::is_same_v<T, MLFloat16> ? 2e-3f : 1e-2f;
+  test.AddOutput<T>("output", {g.total_tokens, hv, g.dv}, ToTensorType<T>(ref_out), false, tolerance, tolerance);
+  test.AddOutput<float>("final_state", {1, hv, g.dv, g.dk}, ref_state, false, tolerance, tolerance);
+  SessionOptions session_options;
+  ASSERT_STATUS_OK(session_options.config_options.AddConfigEntry(
+      kOrtSessionOptionsCudaGatedDeltaNetBf16Precision, bf16_precision));
+  std::vector<std::unique_ptr<IExecutionProvider>> eps;
+  eps.push_back(DefaultCudaExecutionProvider());
+  test.Run(session_options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+}
+
+TEST(GatedDeltaNetTest, ScalarResetPreservesWeakDecayAcrossEngines) {
+  if (NeedSkipGatedDeltaNetTest()) return;
+  for (const char* plan : {"chunked", "chunked_split"}) {
+    ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{{"ORT_GDN_PLAN", plan}}};
+    for (int reset_token : {0, 16, 33}) {
+      SCOPED_TRACE(MakeString("plan=", plan, ", reset_token=", reset_token));
+      RunScalarSingleFiniteResetCase<MLFloat16>(65, reset_token, "fp32");
+      for (const char* prec : {"fp32", "fp16", "bf16"}) {
+        SCOPED_TRACE(MakeString("bf16_precision=", prec));
+        // hv = 5 (GQA ratio > 4) bypasses Reg16 so chunked_split always tests RunPrepareStep.
+        const int hv = (std::string(plan) == "chunked_split" && std::string(prec) == "bf16") ? 5 : 1;
+        RunScalarSingleFiniteResetCase<BFloat16>(65, reset_token, prec, hv);
+      }
+    }
+    if (std::string(plan) == "chunked_split") {
+      // Oversized initial state forces K2 to run RunScanStepExactBf16Fallback (recompute-from-inputs path).
+      SCOPED_TRACE("chunked_split K2 recompute fallback");
+      RunScalarSingleFiniteResetCase<BFloat16>(65, 0, "fp16", 1, true);
+      RunScalarSingleFiniteResetCase<BFloat16>(65, 16, "fp16", 1, true);
+    }
+  }
+  if (!NeedSkipGatedDeltaNetSplitTest()) {
+    // Reg16 (CK=16) handles BF16 bf16-precision chunked_split prefill with GQA ratio in [1, 4].
+    // Test both hv=1 (single head in warp) and hv=2 (two heads sharing one warp, only head 0 resets).
+    ScopedEnvironmentVariables scoped_env_vars{EnvVarMap{{"ORT_GDN_PLAN", "chunked_split"}}};
+    for (int hv : {1, 2}) {
+      for (int reset_token : {0, 1, 16, 17}) {
+        SCOPED_TRACE(MakeString("reg16 hv=", hv, ", reset_token=", reset_token));
+        RunScalarSingleFiniteResetCase<BFloat16>(64, reset_token, "bf16", hv);
+      }
+    }
+  }
+}
+
+template <typename T>
 void RunKdaLargeStateWithDecayCase(int total_tokens, float initial_state = 1e8f, int query_start = 7) {
   Geometry g{total_tokens, 1, 1, 1, kDim, kDim};
   const size_t qkv_size = static_cast<size_t>(g.total_tokens) * g.dk;
