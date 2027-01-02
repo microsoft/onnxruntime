@@ -59,6 +59,37 @@ bool HasUeventEntry(std::string_view uevent, std::string_view entry) {
   return false;
 }
 
+// Returns the vendor of a DRM card that is not a PCI device, 0 if the vendor is not known, or nullopt if the card is
+// not a GPU.
+std::optional<uint16_t> GetPlatformGpuVendorId(const fs::path& device_path) {
+  std::string uevent;
+  if (!ReadFileContents(device_path / "uevent", uevent).IsOK()) {
+    return std::nullopt;
+  }
+
+  if (HasUeventEntry(uevent, "DRIVER=nvgpu") ||
+      HasUeventEntry(uevent, "DRIVER=nvidia") ||
+      HasUeventEntry(uevent, "DRIVER=nv_platform")) {
+    return pci_vendor_ids::kNvidia;
+  }
+
+  // Other GPUs come from the device tree. This leaves out virtual devices such as vgem and evdi.
+  if (uevent.find("OF_COMPATIBLE_0=") == std::string::npos) {
+    return std::nullopt;
+  }
+
+  // A GPU has a render node next to its card node. A display controller has only the card node.
+  std::error_code error_code{};
+  for (fs::directory_iterator it{device_path / "drm", error_code}, end{}; !error_code && it != end; it.increment(error_code)) {
+    if (it->path().filename().string().rfind("renderD", 0) == 0) {
+      const bool is_apple = uevent.find("OF_COMPATIBLE_0=apple,") != std::string::npos;
+      return is_apple ? pci_vendor_ids::kApple : 0;
+    }
+  }
+
+  return std::nullopt;
+}
+
 template <typename ValueType>
 Status ReadValueFromFile(const fs::path& file_path, ValueType& value) {
   std::string file_text{};
@@ -150,21 +181,16 @@ Status DetectGpuSysfsPaths(const fs::path& sysfs_class_drm_path,
     const bool vendor_path_exists = fs::exists(vendor_path, error_code);
     ORT_RETURN_IF_ERROR(ErrorCodeToStatus(error_code, vendor_path, "Checking existence of DRM card vendor sysfs attribute"));
 
-    bool is_nvidia_platform_gpu = false;
+    std::optional<uint16_t> platform_gpu_vendor_id{};
     if (!vendor_path_exists) {
-      std::string uevent;
-      const auto status = ReadFileContents(dir_item_path / "device" / "uevent", uevent);
-      is_nvidia_platform_gpu = status.IsOK() &&
-                               (HasUeventEntry(uevent, "DRIVER=nvgpu") ||
-                                HasUeventEntry(uevent, "DRIVER=nvidia") ||
-                                HasUeventEntry(uevent, "DRIVER=nv_platform"));
-      if (!is_nvidia_platform_gpu) {
+      platform_gpu_vendor_id = GetPlatformGpuVendorId(dir_item_path / "device");
+      if (!platform_gpu_vendor_id) {
         LOGS_DEFAULT(VERBOSE) << "Skipping non-PCI DRM card: " << dir_item_path;
         continue;
       }
     }
 
-    gpu_sysfs_paths.push_back({card_idx, dir_item_path, is_nvidia_platform_gpu});
+    gpu_sysfs_paths.push_back({card_idx, dir_item_path, platform_gpu_vendor_id});
   }
 
   gpu_sysfs_paths_out = std::move(gpu_sysfs_paths);
@@ -175,8 +201,10 @@ Status GetGpuDeviceFromSysfs(const GpuSysfsPathInfo& path_info, OrtHardwareDevic
   OrtHardwareDevice gpu_device{};
   const auto& sysfs_path = path_info.path;
 
-  uint16_t vendor_id = pci_vendor_ids::kNvidia;
-  if (!path_info.is_nvidia_platform_gpu) {
+  const bool is_platform_gpu = path_info.platform_gpu_vendor_id.has_value();
+
+  uint16_t vendor_id = path_info.platform_gpu_vendor_id.value_or(0);
+  if (!is_platform_gpu) {
     const auto vendor_id_path = sysfs_path / "device" / "vendor";
     ORT_RETURN_IF_ERROR(ReadValueFromFile(vendor_id_path, vendor_id));
   }
@@ -185,7 +213,7 @@ Status GetGpuDeviceFromSysfs(const GpuSysfsPathInfo& path_info, OrtHardwareDevic
   // TODO vendor name
 
   uint16_t device_id{};
-  if (!path_info.is_nvidia_platform_gpu) {
+  if (!is_platform_gpu) {
     const auto device_id_path = sysfs_path / "device" / "device";
     ORT_RETURN_IF_ERROR(ReadValueFromFile(device_id_path, device_id));
   }
@@ -193,14 +221,14 @@ Status GetGpuDeviceFromSysfs(const GpuSysfsPathInfo& path_info, OrtHardwareDevic
 
   gpu_device.metadata.Add("card_idx", MakeString(path_info.card_idx));
 
-  if (path_info.is_nvidia_platform_gpu) {
+  if (is_platform_gpu) {
     gpu_device.metadata.Add("Discrete", "0");
   } else if (const auto is_gpu_discrete = IsGpuDiscrete(vendor_id, device_id);
              is_gpu_discrete.has_value()) {
     gpu_device.metadata.Add("Discrete", (*is_gpu_discrete ? "1" : "0"));
   }
 
-  if (!path_info.is_nvidia_platform_gpu) {
+  if (!is_platform_gpu) {
     std::optional<std::string> pci_bus_id;
     ORT_RETURN_IF_ERROR(GetPciBusId(sysfs_path, pci_bus_id));
     if (pci_bus_id) {
