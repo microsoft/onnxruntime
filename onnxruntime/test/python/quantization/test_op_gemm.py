@@ -17,6 +17,9 @@ import onnx
 from numpy.testing import assert_allclose
 from onnx import TensorProto, helper
 from onnx.reference import ReferenceEvaluator
+from onnxruntime.capi.onnxruntime_pybind11_state import NotImplemented as OrtNotImplemented
+from onnxruntime.quantization import CalibrationMethod, QuantFormat, QuantType, quantize_dynamic, quantize_static
+from onnxruntime.quantization.onnx_model import ONNXModel
 from op_test_utils import (
     QGemm,
     TestDataFeeds,
@@ -27,9 +30,6 @@ from op_test_utils import (
 )
 
 from onnxruntime import GraphOptimizationLevel, InferenceSession, SessionOptions
-from onnxruntime.capi.onnxruntime_pybind11_state import NotImplemented as OrtNotImplemented
-from onnxruntime.quantization import CalibrationMethod, QuantFormat, QuantType, quantize_dynamic, quantize_static
-from onnxruntime.quantization.onnx_model import ONNXModel
 
 
 class TestOpGemm(unittest.TestCase):
@@ -81,7 +81,7 @@ class TestOpGemm(unittest.TestCase):
                             [helper.make_tensor_value_info("output", tensor_type, [2, 2])],
                             [
                                 onnx.numpy_helper.from_array(weights, "weight"),
-                                onnx.numpy_helper.from_array(bias, "bias"),
+                                onnx.onnx.numpy_helper.from_array(bias, "bias"),
                             ],
                         ),
                         opset_imports=[helper.make_opsetid("", 21)],
@@ -1112,6 +1112,65 @@ class TestOpGemm(unittest.TestCase):
         quantize_dynamic(model_input=model_path, model_output=qpath, use_external_data_format=True, **run_config)
         onx = onnx.load(qpath)
         self.assertIn("DynamicQuantizeLinear", {n.op_type for n in onx.graph.node})
+
+    def test_quantize_gemm_2d_bias_per_channel_dq_axis(self):
+        # Regression test for issue #34512: a 2D [M, N] Gemm bias quantized with per-column [N]
+        # scales (input_scale * weight_scale broadcasts along the last dimension) must emit
+        # DequantizeLinear(axis=1), not the hardcoded axis=0 which binds scales along rows.
+        weight = np.diag([1.0, 2.0, 4.0, 8.0]).astype(np.float32)
+        bias = np.full((4, 4), 2.0, dtype=np.float32)
+        model = helper.make_model(
+            helper.make_graph(
+                [helper.make_node("Gemm", ["input", "weight", "bias"], ["output"], transB=1)],
+                "gemm_2d_bias",
+                [helper.make_tensor_value_info("input", TensorProto.FLOAT, [4, 4])],
+                [helper.make_tensor_value_info("output", TensorProto.FLOAT, [4, 4])],
+                [
+                    onnx.numpy_helper.from_array(weight, "weight"),
+                    onnx.numpy_helper.from_array(bias, "bias"),
+                ],
+            ),
+            opset_imports=[helper.make_opsetid("", 19)],
+            ir_version=9,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            model_fp32_path = str(Path(directory) / "model.onnx")
+            model_qdq_path = str(Path(directory) / "model_qdq.onnx")
+            onnx.save(model, model_fp32_path)
+            data_reader = TestDataFeeds(
+                [{"input": np.eye(4, dtype=np.float32)}, {"input": 2.0 * np.eye(4, dtype=np.float32)}]
+            )
+            quantize_static(
+                model_fp32_path,
+                model_qdq_path,
+                data_reader,
+                quant_format=QuantFormat.QDQ,
+                per_channel=True,
+                activation_type=QuantType.QUInt8,
+                weight_type=QuantType.QUInt8,
+            )
+
+            quantized_model = onnx.load(model_qdq_path)
+            bias_dq = next(
+                n for n in quantized_model.graph.node if n.op_type == "DequantizeLinear" and "bias" in n.input[0]
+            )
+            bias_dq_axis = next((attr.i for attr in bias_dq.attribute if attr.name == "axis"), None)
+            self.assertEqual(bias_dq_axis, 1)
+
+            bias_scale = next(
+                onnx.numpy_helper.to_array(init)
+                for init in quantized_model.graph.initializer
+                if "bias" in init.name and init.name.endswith("scale")
+            )
+            self.assertEqual(bias_scale.size, 4)
+
+            session = InferenceSession(model_qdq_path, providers=["CPUExecutionProvider"])
+            reference = InferenceSession(model_fp32_path, providers=["CPUExecutionProvider"])
+            feeds = [{"input": np.eye(4, dtype=np.float32)}, {"input": 2.0 * np.eye(4, dtype=np.float32)}]
+            for feed in feeds:
+                expected = reference.run(None, feed)[0]
+                actual = session.run(None, feed)[0]
+                assert_allclose(actual, expected, atol=0.1)
 
 
 if __name__ == "__main__":
