@@ -1621,7 +1621,8 @@ class Graph {  // NOLINT(clang-analyzer-optin.performance.Padding): preserve exi
   Status ConvertInitializersIntoOrtValues();
 
   /// <summary>
-  /// Validates that all in-memory external data references are backed by matching OrtValues.
+  /// Validates that all in-memory external data references are backed by matching OrtValues, and that
+  /// file-based external data locations on initializers and node tensor attributes stay within the model directory.
   /// </summary>
   Status ValidateInMemoryInitializers();
 

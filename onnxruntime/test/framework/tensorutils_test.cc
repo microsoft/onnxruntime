@@ -1790,6 +1790,52 @@ TEST_F(PathValidationTest, ValidateExternalDataPathFromDir_SymlinkOutsideRejecte
   ASSERT_FALSE(status.IsOK());
 }
 
+#if !defined(ORT_MINIMAL_BUILD) && !defined(__wasm__)
+TEST_F(PathValidationTest, UnpackExternalDataRejectsLocationOutsideModelDirectory) {
+  const float data[] = {1.0f, 2.0f, 3.0f, 4.0f};
+  auto write_data = [&](const std::filesystem::path& path) {
+    std::ofstream ofs(path, std::ios::binary);
+    ASSERT_TRUE(ofs.is_open()) << "Failed to open " << path;
+    ofs.write(reinterpret_cast<const char*>(data), sizeof(data));
+    ASSERT_TRUE(ofs.good()) << "Failed to write to " << path;
+  };
+  write_data(outside_dir_ / "outside_data.bin");
+  write_data(base_dir_ / "inside_data.bin");
+
+  auto make_tensor = [](const std::string& location) {
+    TensorProto tensor_proto;
+    tensor_proto.set_name("external_tensor");
+    tensor_proto.set_data_type(TensorProto_DataType_FLOAT);
+    tensor_proto.add_dims(4);
+    tensor_proto.set_data_location(TensorProto_DataLocation_EXTERNAL);
+    auto* entry = tensor_proto.add_external_data();
+    entry->set_key("location");
+    entry->set_value(location);
+    return tensor_proto;
+  };
+
+  const std::filesystem::path model_path = base_dir_ / "model.onnx";
+  std::vector<std::string> rejected_locations{"../outside/outside_data.bin",
+                                              ToUTF8String((outside_dir_ / "outside_data.bin").native())};
+  for (const auto& location : rejected_locations) {
+    SCOPED_TRACE(location);
+    const TensorProto tensor_proto = make_tensor(location);
+
+    std::vector<uint8_t> unpacked_tensor;
+    EXPECT_FALSE(utils::UnpackInitializerData(tensor_proto, model_path, unpacked_tensor).IsOK());
+
+    std::vector<float> values(4);
+    EXPECT_FALSE(utils::UnpackTensor(tensor_proto, model_path, values.data(), values.size()).IsOK());
+  }
+
+  const TensorProto inside_tensor = make_tensor("inside_data.bin");
+  std::vector<uint8_t> unpacked_tensor;
+  ASSERT_STATUS_OK(utils::UnpackInitializerData(inside_tensor, model_path, unpacked_tensor));
+  ASSERT_EQ(unpacked_tensor.size(), sizeof(data));
+  EXPECT_EQ(0, std::memcmp(unpacked_tensor.data(), data, sizeof(data)));
+}
+#endif  // !defined(ORT_MINIMAL_BUILD) && !defined(__wasm__)
+
 #if defined(_WIN32)
 // Direct tests for the Windows AppContainer fallback used by
 // WindowsEnv::GetWeaklyCanonicalPath. The AppContainer trigger itself can't be

@@ -4126,9 +4126,35 @@ Status Graph::ValidateInMemoryInitializers() {
   std::vector<Graph*> all_subgraphs;
   FindAllSubgraphs(all_subgraphs);
 
-  auto validate_graph = [](Graph& graph) -> Status {
+  const auto& model_path = GetModel().ModelPath();
+  InlinedHashSet<PathString> validated_external_data_paths;
+
+  // Execution providers may read file-based external data while discovering capabilities, before
+  // ConvertInitializersIntoOrtValues() runs, so the locations are validated here as well.
+  auto validate_external_data_path = [&](const ONNX_NAMESPACE::TensorProto& tensor_proto,
+                                         std::string_view owner) -> Status {
+    std::unique_ptr<onnxruntime::ExternalDataInfo> external_data_info;
+    ORT_RETURN_IF_ERROR(onnxruntime::ExternalDataInfo::Create(tensor_proto.external_data(), external_data_info));
+    const auto& location = external_data_info->GetRelPath();
+    if (validated_external_data_paths.count(location) == 0) {
+      auto status = utils::ValidateExternalDataPath(model_path, location);
+      if (!status.IsOK()) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "External data path validation failed for ", owner,
+                               ". Error: ", status.ErrorMessage());
+      }
+      validated_external_data_paths.insert(location);
+    }
+    return Status::OK();
+  };
+
+  auto validate_graph = [&](Graph& graph) -> Status {
     for (const auto& [name, tensor_proto] : graph.GetAllInitializedTensors()) {
+      if (!utils::HasExternalData(*tensor_proto)) {
+        continue;
+      }
+
       if (!utils::HasExternalDataInMemory(*tensor_proto)) {
+        ORT_RETURN_IF_ERROR(validate_external_data_path(*tensor_proto, MakeString("initializer: ", name)));
         continue;
       }
 
@@ -4138,6 +4164,30 @@ Status Graph::ValidateInMemoryInitializers() {
                         "This is an invalid model.");
       ORT_RETURN_IF_NOT(graph_utils::CheckInMemoryDataMatch(*tensor_proto, ort_value.Get<Tensor>()),
                         "In-memory data mismatch for initializer: ", name, ". This is an invalid model.");
+    }
+
+    auto validate_attribute_tensor = [&](const ONNX_NAMESPACE::TensorProto& tensor_proto, const Node& node,
+                                         const std::string& attr_name) -> Status {
+      if (!utils::HasExternalData(tensor_proto)) {
+        return Status::OK();
+      }
+      ORT_RETURN_IF(utils::HasExternalDataInMemory(tensor_proto),
+                    "Node '", node.Name(), "' attribute '", attr_name,
+                    "' contains an in-memory external data reference, which is not permitted for node attributes.");
+      return validate_external_data_path(tensor_proto,
+                                         MakeString("node '", node.Name(), "' attribute '", attr_name, "'"));
+    };
+
+    for (const auto& node : graph.Nodes()) {
+      for (const auto& [attr_name, attr_proto] : node.GetAttributes()) {
+        if (utils::HasTensor(attr_proto)) {
+          ORT_RETURN_IF_ERROR(validate_attribute_tensor(attr_proto.t(), node, attr_name));
+        } else if (utils::HasTensors(attr_proto)) {
+          for (const auto& tensor_proto : attr_proto.tensors()) {
+            ORT_RETURN_IF_ERROR(validate_attribute_tensor(tensor_proto, node, attr_name));
+          }
+        }
+      }
     }
 
     return Status::OK();
