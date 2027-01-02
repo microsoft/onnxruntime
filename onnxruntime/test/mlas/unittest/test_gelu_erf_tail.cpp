@@ -53,17 +53,15 @@ class MlasGeluErfTailTest : public MlasTestBase {
 
   void ExecuteShort(void) override {
     Check(MlasGeluErfKernel, "generic");
-#if defined(MLAS_TARGET_RISCV64) && defined(MLAS_USE_RVV)
-    // MlasGeluErfKernelRvv still computes 1 + erf with the Abramowitz-Stegun approximation
-    // and is not changed here: check the public entry point only when it does not select it.
-    if (GetMlasPlatform().GeluErfKernelRoutine != MlasGeluErfKernelRvv)
-#endif
-    {
-      Check(MlasComputeGeluErf, "public");
-    }
+    Check(MlasComputeGeluErf, "public");
 #if defined(MLAS_TARGET_AMD64)
     if (GetMlasPlatform().GeluErfKernelRoutine == MlasGeluErfKernelAvx512F) {
       Check(MlasGeluErfKernelAvx512F, "avx512");
+    }
+#endif
+#if defined(MLAS_TARGET_RISCV64) && defined(MLAS_USE_RVV)
+    if (GetMlasPlatform().GeluErfKernelRoutine == MlasGeluErfKernelRvv) {
+      Check(MlasGeluErfKernelRvv, "rvv");
     }
 #endif
   }
