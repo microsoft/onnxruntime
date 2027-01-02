@@ -2879,6 +2879,40 @@ TEST(CoreMLExecutionProviderTest, GatherND_MLProgram) {
 #endif
 }
 
+TEST(CoreMLExecutionProviderTest, ReciprocalSmallInputsMLProgram) {
+  for (auto dtype : {ONNX_NAMESPACE::TensorProto_DataType_FLOAT, ONNX_NAMESPACE::TensorProto_DataType_FLOAT16}) {
+    SCOPED_TRACE(dtype);
+    onnxruntime::Model model("reciprocal", false, DefaultLoggingManager().DefaultLogger());
+    auto& graph = model.MainGraph();
+    const std::vector<int64_t> dims{4};
+    const auto type = MakeTensorType(dtype, dims);
+    auto& x = graph.GetOrCreateNodeArg("X", &type);
+    auto& y = graph.GetOrCreateNodeArg("Y", &type);
+    graph.AddNode("reciprocal", "Reciprocal", "", {&x}, {&y});
+    ASSERT_STATUS_OK(graph.Resolve());
+    const auto model_data = model.ToProto().SerializeAsString();
+    gsl::span<const std::byte> model_span{reinterpret_cast<const std::byte*>(model_data.data()), model_data.size()};
+
+#if defined(__APPLE__)
+    // Both the inputs and their reciprocals are exactly representable in FP16.
+    // A nonzero epsilon in MIL inverse distorts the small values on both sides of zero.
+    const std::vector<float> values{1.f / 8192, -1.f / 8192, 0.5f, -0.5f};
+    NameMLValMap feeds;
+    auto allocator = CPUAllocator::DefaultInstance();
+    if (dtype == ONNX_NAMESPACE::TensorProto_DataType_FLOAT) {
+      CreateMLValue<float>(allocator, dims, values, &feeds["X"]);
+    } else {
+      const std::vector<MLFloat16> half_values(values.begin(), values.end());
+      CreateMLValue<MLFloat16>(allocator, dims, half_values, &feeds["X"]);
+    }
+    RunAndVerifyOutputsWithEP(model_span, CurrentTestName(), MakeCoreMLExecutionProvider("MLProgram"),
+                              feeds, EPVerificationParams{ExpectedEPNodeAssignment::All});
+#else
+    TestModelLoad(model_span, MakeCoreMLExecutionProvider("MLProgram"), ExpectedEPNodeAssignment::All);
+#endif
+  }
+}
+
 // Sin and Cos are lowered to the ML Program 'sin' / 'cos' ops.
 TEST(CoreMLExecutionProviderTest, SinCos_MLProgram) {
   const std::string model_data = MakeSinCosModelData();
