@@ -664,11 +664,13 @@ Status QMoECPU<T>::PrePack(const Tensor& tensor, int input_idx, AllocatorPtr all
 
   if (input_idx == 2 || input_idx == 5) {
     const auto& shape = tensor.Shape();
+    ORT_RETURN_IF_NOT(shape.NumDimensions() == 3,
+                      "QMoE expert weights (input ", input_idx, ") must be a 3D tensor, got shape ", shape, ".");
     const int64_t num_experts = shape[0];
     const int64_t rows = shape[1];
     const int64_t cols_packed = shape[2];
     const int64_t pack_size = 8 / expert_weight_bits_;
-    const int64_t cols = cols_packed * pack_size;
+    const int64_t cols = SafeInt<int64_t>(cols_packed) * pack_size;
 
     if (input_idx == 2) {
       fc1_shape_ = shape;
@@ -696,12 +698,28 @@ Status QMoECPU<T>::PrePack(const Tensor& tensor, int input_idx, AllocatorPtr all
       if (scales_dims[1] != rows || scales_dims[2] != (cols / block_size_)) {
         return Status::OK();
       }
+      ORT_RETURN_IF_NOT(scales_dims[0] == num_experts,
+                        "QMoE scales (input ", scales_idx, ") must have ", num_experts,
+                        " experts in dimension 0, got shape ", scales_tensor->Shape(), ".");
+      ORT_RETURN_IF_NOT(scales_tensor->IsDataType<T>(),
+                        "QMoE scales (input ", scales_idx, ") must have the same type as the input.");
 
       const bool has_zp_input = zp_idx < static_cast<int>(Info().node().InputDefs().size()) &&
                                 Info().node().InputDefs()[zp_idx]->Exists();
       const Tensor* zp_tensor = nullptr;
-      if (has_zp_input && !Info().TryGetConstantInput(zp_idx, &zp_tensor)) {
+      if (has_zp_input && (!Info().TryGetConstantInput(zp_idx, &zp_tensor) || zp_tensor == nullptr)) {
         return Status::OK();
+      }
+      if (zp_tensor != nullptr) {
+        constexpr int64_t kZpPackSize2Bit = 4;
+        const int64_t zp_blocks = (scales_dims[2] + kZpPackSize2Bit - 1) / kZpPackSize2Bit;
+        const auto& zp_dims = zp_tensor->Shape().GetDims();
+        ORT_RETURN_IF_NOT(zp_dims.size() == 3 && zp_dims[0] == num_experts && zp_dims[1] == rows &&
+                              zp_dims[2] == zp_blocks,
+                          "QMoE zero points (input ", zp_idx, ") must have shape [", num_experts, ", ", rows, ", ",
+                          zp_blocks, "], got ", zp_tensor->Shape(), ".");
+        ORT_RETURN_IF_NOT(zp_tensor->IsDataType<uint8_t>(),
+                          "QMoE zero points (input ", zp_idx, ") must be uint8.");
       }
 
       if (!CanUseMlasLutGemm(expert_weight_bits_, block_size_, rows, cols)) {
@@ -731,7 +749,7 @@ Status QMoECPU<T>::PrePack(const Tensor& tensor, int input_idx, AllocatorPtr all
       return Status::OK();
     }
 
-    size_t packed_size = static_cast<size_t>(num_experts * rows * cols);
+    const size_t packed_size = SafeInt<size_t>(num_experts) * rows * cols;
     auto packed_buffer = IAllocator::MakeUniquePtr<void>(alloc, packed_size, true);
     uint8_t* dst_base = static_cast<uint8_t*>(packed_buffer.get());
     const uint8_t* src_base = static_cast<const uint8_t*>(tensor.DataRaw());
@@ -778,6 +796,19 @@ Status QMoECPU<T>::PrePack(const Tensor& tensor, int input_idx, AllocatorPtr all
             CanUseMlasQ4Gemm(expert_weight_bits_, block_size_, rows, cols, qtype)) {
           IAllocatorUniquePtr<void> cache_buffer;
           const auto& scales_dims = scales_tensor->Shape().GetDims();
+          // BuildDirectQ4PackedBCache indexes scales as [num_experts, rows] (per-channel) or
+          // [num_experts, rows, blocks_per_row] (block-wise), so the constant scales must match exactly.
+          const int64_t expected_blocks_per_row = (block_size_ > 0) ? (cols + block_size_ - 1) / block_size_ : 1;
+          const bool scales_shape_ok =
+              (scales_dims.size() == 2 && scales_dims[0] == num_experts && scales_dims[1] == rows) ||
+              (scales_dims.size() == 3 && scales_dims[0] == num_experts && scales_dims[1] == rows &&
+               scales_dims[2] == expected_blocks_per_row);
+          ORT_RETURN_IF_NOT(scales_shape_ok,
+                            "QMoE scales (input ", scales_idx, ") have shape ", scales_tensor->Shape(),
+                            " which does not match expert weights shape ", shape, " with block_size ",
+                            block_size_, ".");
+          ORT_RETURN_IF_NOT(scales_tensor->IsDataType<T>(),
+                            "QMoE scales (input ", scales_idx, ") must have the same type as the input.");
           const T* scales_data = scales_tensor->Data<T>();
           // Use the simple packed buffer we just created (buffer 0) as input
           const uint8_t* simple_packed = dst_base;
