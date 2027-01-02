@@ -1439,8 +1439,9 @@ Status QNNExecutionProvider::Compile(const std::vector<FusedNodeAndGraph>& fused
   // Generate QNN context model if it's QDQ model + context_cache_enabled=true + not exist already
   if (!is_qnn_ctx_model && context_cache_enabled_ && !is_ctx_file_exist) {
     // All partitioned graph share single QNN context, included in the same context binary
-    uint64_t buffer_size(0);
-    auto context_buffer = qnn_backend_manager_->GetContextBinaryBuffer(buffer_size);
+    uint64_t buffer_size = 0;
+    std::unique_ptr<unsigned char[]> context_buffer;
+    ORT_RETURN_IF_ERROR(qnn_backend_manager_->GetContextBinaryBuffer(context_buffer, buffer_size));
     // Get max spill fill buffer size
     uint64_t max_spill_fill_buffer_size = 0;
     if (enable_spill_fill_buffer_) {

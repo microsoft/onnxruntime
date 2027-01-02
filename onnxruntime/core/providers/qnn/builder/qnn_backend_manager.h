@@ -157,7 +157,7 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
 
   ~QnnBackendManager();
 
-  std::unique_ptr<unsigned char[]> GetContextBinaryBuffer(uint64_t& written_buffer_size);
+  Status GetContextBinaryBuffer(std::unique_ptr<unsigned char[]>& buffer, uint64_t& written_buffer_size);
 
   Status LoadCachedQnnContextFromBuffer(char* buffer, uint64_t buffer_length,
                                         const std::string& context_bin_filepath,
