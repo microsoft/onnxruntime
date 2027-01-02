@@ -379,15 +379,14 @@ Status LayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_level,
     }
 
     const Node* p_reduce_mean_input_node = graph_utils::GetInputNode(reduce_mean_node, 0);
-    bool has_leading_cast = false;
+    Node* leading_cast = nullptr;
     if (p_reduce_mean_input_node) {
       Node& reduce_mean_input_node = *graph.GetNode(p_reduce_mean_input_node->Index());
       // If input to the 1st ReduceMean is a Cast, and the Cast has same consumer count as subCnt + 1
       if (graph_utils::IsSupportedOptypeVersionAndDomain(reduce_mean_input_node, "Cast", {9, 13, 19, 21, 23, 24, 25, 28}) &&
           reduce_mean_input_node.GetExecutionProviderType() == reduce_mean_node.GetExecutionProviderType() &&
           optimizer_utils::CheckOutputEdges(graph, reduce_mean_input_node, static_cast<size_t>(subCnt) + 1)) {
-        nodes_to_remove.insert(nodes_to_remove.begin(), reduce_mean_input_node);
-        has_leading_cast = true;
+        leading_cast = &reduce_mean_input_node;
       }
     }
     // Apex O2 pattern specific match ends...
@@ -402,10 +401,6 @@ Status LayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_level,
         p_cast1 = &cast_node;
         nodes_to_remove.push_back(cast_node);
       }
-    }
-
-    if (!optimizer_utils::CheckOutputEdges(graph, sub_node, subCnt == 1 && !p_cast1 ? 2u : 1u)) {
-      continue;
     }
 
     const Node* p_div = nullptr;
@@ -481,18 +476,31 @@ Status LayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_level,
     }
     nodes_to_remove.push_back(reduce_mean2_node);
 
-    // Traceback the reduceMean node to find pow --> reduceMean
-    Node& pow_node = *graph.GetNode(reduce_mean2_node.InputNodesBegin()->Index());
-    if (!graph_utils::IsSupportedOptypeVersionAndDomain(pow_node, "Pow", {7, 12, 13, 15}) ||
-        pow_node.GetExecutionProviderType() != reduce_mean_node.GetExecutionProviderType() ||
-        !optimizer_utils::CheckOutputEdges(graph, pow_node, 1) ||
-        !IsSupportedDataType(pow_node)) {
+    Node& square_node = *graph.GetNode(reduce_mean2_node.InputNodesBegin()->Index());
+    const bool is_mul_square = graph_utils::IsSupportedOptypeVersionAndDomain(square_node, "Mul", {7, 13, 14});
+    if (is_mul_square) {
+      // Mul(z, z) consumes two edges from the same centered value. Div must use the third.
+      const auto* centered = sub_node.OutputDefs()[0];
+      if (p_sub_node_dup || p_cast1 || !optimizer_utils::CheckOutputEdges(graph, sub_node, 3) ||
+          sub_node.InputDefs()[0] != p_reduce_mean_input || div_node.InputDefs()[0] != centered ||
+          square_node.InputDefs()[0] != centered || square_node.InputDefs()[1] != centered ||
+          !KeepsReducedDims(reduce_mean_node) || !KeepsReducedDims(reduce_mean2_node)) {
+        continue;
+      }
+    } else if (!graph_utils::IsSupportedOptypeVersionAndDomain(square_node, "Pow", {7, 12, 13, 15}) ||
+               !optimizer_utils::CheckOutputEdges(graph, sub_node, subCnt == 1 && !p_cast1 ? 2u : 1u)) {
       continue;
     }
-    nodes_to_remove.push_back(pow_node);
+
+    if (square_node.GetExecutionProviderType() != reduce_mean_node.GetExecutionProviderType() ||
+        !optimizer_utils::CheckOutputEdges(graph, square_node, 1) ||
+        !IsSupportedDataType(square_node)) {
+      continue;
+    }
+    nodes_to_remove.push_back(square_node);
 
     // check if Cast node exists: either between sub and pow, or as second input to pow
-    const Node* p_cast2 = graph_utils::FirstParentByType(pow_node, "Cast");
+    const Node* p_cast2 = graph_utils::FirstParentByType(square_node, "Cast");
     if (p_cast2 != nullptr && p_cast2 != p_cast1) {
       Node& cast_node = *graph.GetNode(p_cast2->Index());
       if (!graph_utils::IsSupportedOptypeVersionAndDomain(cast_node, "Cast", {9, 13, 19, 21, 23, 24, 25, 28}) ||
@@ -502,7 +510,7 @@ Status LayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_level,
       }
       nodes_to_remove.push_back(cast_node);
     } else if (!p_cast2) {
-      const Node* p_sub2_node = graph_utils::FirstParentByType(pow_node, "Sub");
+      const Node* p_sub2_node = graph_utils::FirstParentByType(square_node, "Sub");
       if (!p_sub2_node || (p_sub2_node != p_sub_node && p_sub2_node != p_sub_node_dup)) {
         continue;
       }
@@ -512,10 +520,13 @@ Status LayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_level,
     // Logically since we support input and scale/bias in different data types, those Cast Ops in sub-graph
     // can be removed. This is one possible place a Cast Op can exist, that is between Div and Mul nodes.
     // div --> mul or div --> cast --> mul
+    const NodeArg* normalized = div_node.OutputDefs()[0];
     Node* next_node = graph.GetNode(div_node.OutputNodesBegin()->Index());
-    if (graph_utils::IsSupportedOptypeVersionAndDomain(*next_node, "Cast", {9, 13, 19, 21, 23, 24, 25, 28}) &&
+    if (!is_mul_square &&
+        graph_utils::IsSupportedOptypeVersionAndDomain(*next_node, "Cast", {9, 13, 19, 21, 23, 24, 25, 28}) &&
         optimizer_utils::CheckOutputEdges(graph, *next_node, 1)) {
       nodes_to_remove.push_back(*next_node);
+      normalized = next_node->OutputDefs()[0];
       next_node = graph.GetNode(next_node->OutputNodesBegin()->Index());
     }
     // Apex O2 pattern specific match ends...
@@ -578,10 +589,11 @@ Status LayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_level,
     // Get the inputs for the new LayerNormalization node.
     // scale and bias could be multi-dims; we only support it for training at the moment
     // because SkipLayerNorm kernel, for example, has dependency on single dim size
+    // For rank-one input the normalized values have the same rank as scale and bias.
     NodeArg* scale = nullptr;
     NodeArg* bias = nullptr;
     for (size_t i = 0; i < mul_node.MutableInputDefs().size(); i++) {
-      if (mul_node.MutableInputDefs()[i]->Shape() == nullptr) {
+      if (mul_node.InputDefs()[i] == normalized || mul_node.InputDefs()[i]->Shape() == nullptr) {
         continue;
       }
       if (mul_node.MutableInputDefs()[i]->Shape()->dim_size() == static_cast<int>(axes_values.size())) {
@@ -590,7 +602,8 @@ Status LayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_level,
     }
 
     for (size_t i = 0; i < last_add_node.MutableInputDefs().size(); i++) {
-      if (last_add_node.MutableInputDefs()[i]->Shape() == nullptr) {
+      if (last_add_node.InputDefs()[i] == mul_node.OutputDefs()[0] ||
+          last_add_node.InputDefs()[i]->Shape() == nullptr) {
         continue;
       }
       if (last_add_node.MutableInputDefs()[i]->Shape()->dim_size() == static_cast<int>(axes_values.size())) {
@@ -601,19 +614,33 @@ Status LayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_level,
       continue;
     }
 
-    // Scale and bias must have the same shape.
+    // The fused op preserves X's shape. The affine inputs must not expand a normalized dimension.
     bool same_dim = true;
     for (int i = 0; i < scale->Shape()->dim_size(); i++) {
-      if (scale->Shape()->dim(i).dim_value() != bias->Shape()->dim(i).dim_value()) {
+      const auto& scale_dim = scale->Shape()->dim(i);
+      const auto& bias_dim = bias->Shape()->dim(i);
+      if (scale_dim.dim_value() != bias_dim.dim_value()) {
         same_dim = false;
         break;
+      }
+      if (input_shape != nullptr) {
+        const auto& x_dim = input_shape->dim(static_cast<int>(rank + axes_values[i]));
+        if (x_dim.has_dim_value() && (scale_dim.has_dim_value() || x_dim.dim_value() == 1) &&
+            x_dim.dim_value() != scale_dim.dim_value()) {
+          same_dim = false;
+          break;
+        }
       }
     }
     if (!same_dim)
       continue;
 
-    NodeArg* x_input = has_leading_cast ? graph.GetNode(p_reduce_mean_input_node->Index())->MutableInputDefs()[0]
-                                        : reduce_mean_node.MutableInputDefs()[0];
+    // Only fold casts for the existing Pow patterns. Mul may square values cast from integers.
+    NodeArg* x_input = reduce_mean_node.MutableInputDefs()[0];
+    if (leading_cast && !is_mul_square) {
+      nodes_to_remove.insert(nodes_to_remove.begin(), *leading_cast);
+      x_input = leading_cast->MutableInputDefs()[0];
+    }
 
     // CPU doesn't support fp16
     if (reduce_mean_node.GetExecutionProviderType() == kCpuExecutionProvider &&
@@ -623,7 +650,7 @@ Status LayerNormFusion::ApplyImpl(Graph& graph, bool& modified, int graph_level,
 
     const NodeArg* epsilon_input = GetOtherAddInput(add2_node, *reduce_mean2_node.MutableOutputDefs()[0]);
     double epsilon = 0.0;
-    if (epsilon_input == nullptr ||
+    if (epsilon_input == nullptr || !PreservesRank(graph, *epsilon_input, *x_input) ||
         !TryGetScalarInitializerOrFloatCastAsDouble(graph, *epsilon_input, epsilon) ||
         static_cast<double>(static_cast<float>(epsilon)) != epsilon) {
       continue;
