@@ -429,8 +429,7 @@ class KernelTestFixture : public ::testing::Test {
   // Fills what the dispatcher reads from Params: the reported device and the opt-in wave-aware mode.
   using ParamsHook = std::function<void(wo::Params&)>;
 
-  // Launches the zero-point-free GEMV once with debug logging and returns the CtaN column tile it reports.
-  int LaunchCtaN(const ParamsHook& configure) {
+  std::string LaunchWithDebugLog(const ParamsHook& configure) {
     static_assert(QuantOp == cutlass::WeightOnlyQuantOp::FINEGRAINED_SCALE_ONLY);
     wo::Params params(d_act_->data(), nullptr, d_weight_->data(), d_scales_->data(), nullptr, nullptr,
                       d_out_->data(), 1.f, m_, n_, k_, block_size_, KT);
@@ -446,7 +445,12 @@ class KernelTestFixture : public ::testing::Test {
       testing::internal::GetCapturedStdout();
       throw;
     }
-    const std::string log = testing::internal::GetCapturedStdout();
+    return testing::internal::GetCapturedStdout();
+  }
+
+  // Launches the zero-point-free GEMV once and returns the CtaN column tile it reports.
+  int LaunchCtaN(const ParamsHook& configure) {
+    const std::string log = LaunchWithDebugLog(configure);
     const size_t pos = log.find("CtaN=");
     return pos == std::string::npos ? 0 : std::atoi(log.c_str() + pos + 5);
   }
@@ -1513,6 +1517,27 @@ TEST_F(Bf16Int4SymmetricGroupwiseTest, Int4Group32SymmetricM1Decode) {
         EXPECT_TRUE(BenchmarkAndVerifyKernel(false, variant));
       }
     }
+  }
+}
+
+TEST_F(Bf16Int4SymmetricGroupwiseTest, Sm89ExplicitDecodeVariantsUseScalarKernel) {
+  if (onnxruntime::llm::common::getSMVersion() != 89) {
+    GTEST_SKIP() << "This dispatch regression requires SM 8.9";
+  }
+
+  InitBuffers(1, 1536, 1536, 32);
+  const auto launch = [&](int variant) {
+    return LaunchWithDebugLog([&](wo::Params& params) {
+      ReportDevice(params);
+      params.tensor_core = true;
+      params.decode_variant = variant;
+    });
+  };
+  EXPECT_NE(launch(0).find("int4 tensor_core=1"), std::string::npos);
+  for (int variant : {2, 4, 6}) {
+    SCOPED_TRACE(variant);
+    const int tile = wo::GetInt4DecodeGeometry(variant).first;
+    EXPECT_NE(launch(variant).find("CtaN=" + std::to_string(tile) + " "), std::string::npos);
   }
 }
 

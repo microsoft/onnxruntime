@@ -299,19 +299,22 @@ class Int8TensorCoreGemvTest : public ::testing::Test {
   }
 
   // One-hot activation rows at every K position (8 per launch): compare each launch configuration to the scalar
-  // kernel. N = 480 covers the single-column-tile variants; N = 512 with one reported SM selects two column tiles.
+  // kernel. N = 480 covers the single-column-tile variants (including SM 8.9's depth-1 launch); N = 512 with one
+  // reported SM selects two column tiles.
   void ExpectOneHotMatchesScalarKernel(Problem& p) {
     struct Expected {
       int n;
       int sm_count;
+      int reported_sm;
       const char* config;
     };
-    const Expected expected[] = {{480, 16, "KWarps=8 Depth=4 BlocksPerSm=2"},
-                                 {480, 11, "KWarps=8 Depth=2 BlocksPerSm=3"},
-                                 {480, 8, "KWarps=8 Depth=2 BlocksPerSm=4"},
-                                 {480, 5, "KWarps=4 Depth=2 BlocksPerSm=7"},
-                                 {480, 2, "KWarps=4 Depth=2 BlocksPerSm=8"},
-                                 {512, 1, "KWarps=4 Depth=2 BlocksPerSm=5"}};
+    const Expected expected[] = {{480, 16, 89, "KWarps=8 Depth=1 BlocksPerSm=2"},
+                                 {480, 16, 90, "KWarps=8 Depth=4 BlocksPerSm=2"},
+                                 {480, 11, 90, "KWarps=8 Depth=2 BlocksPerSm=3"},
+                                 {480, 8, 90, "KWarps=8 Depth=2 BlocksPerSm=4"},
+                                 {480, 5, 90, "KWarps=4 Depth=2 BlocksPerSm=7"},
+                                 {480, 2, 90, "KWarps=4 Depth=2 BlocksPerSm=8"},
+                                 {512, 1, 90, "KWarps=4 Depth=2 BlocksPerSm=5"}};
     ASSERT_TRUE(p.n == 480 || p.n == 512);
     for (int first = 0; first < p.k; first += 8) {
       p.SetOneHotActivations(first);
@@ -320,7 +323,7 @@ class Int8TensorCoreGemvTest : public ::testing::Test {
         if (p.n != e.n) continue;
         // Capturing stdout is slow, so only the first launch of a configuration reports it.
         std::string log;
-        const std::vector<bf16> tc = Run(p, 8, 0, true, e.sm_count, first == 0 ? &log : nullptr);
+        const std::vector<bf16> tc = Run(p, 8, 0, true, e.sm_count, first == 0 ? &log : nullptr, e.reported_sm);
         if (first == 0) {
           ASSERT_NE(log.find("tensor_core=1"), std::string::npos) << log;
           ASSERT_NE(log.find(e.config), std::string::npos) << log;
@@ -517,9 +520,11 @@ TEST_F(Int8TensorCoreGemvTest, RowResultsDoNotDependOnRowCount) {
   }
 }
 
-// The launch configuration follows the grid size (N / 16 blocks) against the SM count.
+// The launch configuration follows the grid size (N / 16 blocks) against the SM count, and SM 8.9 keeps one K step in
+// flight up to 2 blocks/SM.
 TEST_F(Int8TensorCoreGemvTest, LaunchConfigurationFollowsGridSize) {
   constexpr int kSms = 132;
+  constexpr const char* kD89 = "KWarps=8 Depth=1 BlocksPerSm=2";
   constexpr const char* kD = "KWarps=8 Depth=4 BlocksPerSm=2";
   constexpr const char* kC = "KWarps=8 Depth=2 BlocksPerSm=3";
   constexpr const char* kC4 = "KWarps=8 Depth=2 BlocksPerSm=4";
@@ -529,11 +534,16 @@ TEST_F(Int8TensorCoreGemvTest, LaunchConfigurationFollowsGridSize) {
   struct Case {
     int n;
     const char* config;
+    int reported_sm = 90;
   };
   // Single-column-tile cutoffs are 2, 3, 4 and 7 blocks/SM. Beyond that the two-column-tile kernel needs both
   // N % 32 == 0 and at least 32 * 132 = 4224 blocks; all other launches use the 8-block/SM configuration.
   const Case cases[] = {
-      {2560, kD}, {4224, kD},  // Up to 2 blocks/SM
+      {2560, kD89, 89},
+      {4224, kD89, 89},
+      {4240, kC, 89},
+      {2560, kD},
+      {4224, kD},  // Up to 2 blocks/SM
       {4240, kC},
       {6336, kC},  // Up to 3
       {6352, kC4},
@@ -562,9 +572,10 @@ TEST_F(Int8TensorCoreGemvTest, LaunchConfigurationFollowsGridSize) {
   for (const Case& c : cases) {
     Problem p(8, c.n, 64, 32, 4);
     std::string log;
-    Run(p, 8, 0, true, kSms, &log);
-    EXPECT_NE(log.find("tensor_core=1"), std::string::npos) << "n=" << c.n << " got " << log;
-    EXPECT_NE(log.find(c.config), std::string::npos) << "n=" << c.n << " expected " << c.config << ", got " << log;
+    Run(p, 8, 0, true, kSms, &log, c.reported_sm);
+    EXPECT_NE(log.find("tensor_core=1"), std::string::npos) << "sm=" << c.reported_sm << " n=" << c.n << " got " << log;
+    EXPECT_NE(log.find(c.config), std::string::npos)
+        << "sm=" << c.reported_sm << " n=" << c.n << " expected " << c.config << ", got " << log;
   }
 }
 

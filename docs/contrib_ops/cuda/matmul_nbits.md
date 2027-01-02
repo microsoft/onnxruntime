@@ -1062,11 +1062,12 @@ profiled CUTLASS tactics use 16-row tiles at a fraction of the DRAM bandwidth.
 For BF16 or FP16 activations and symmetric group-32 INT4 weights in the SM80
 interleaved layout, `LaunchBf16Int4TcGemv` / `LaunchFp16Int4TcGemv` (kernel in
 [int4_tc_gemv.cuh](../../../onnxruntime/contrib_ops/cuda/llm/fpA_intB_gemv/int4_tc_gemv.cuh))
-serve `2 <= M <= 16` rows on SM 9.x when `Params::tensor_core` is set; the
-dispatcher calls them ahead of the scalar kernel, so the tactic profiler (§6.3)
+serve `2 <= M <= 16` rows on SM 9.x and `1 <= M <= 8` rows on SM 8.9 when `Params::tensor_core`
+is set; the dispatcher calls them ahead of the scalar kernel, so the tactic profiler (§6.3)
 compares them with CUTLASS for the `M` buckets up to 16 (the CUDA-kernel tactic serves
-`M = 16` only where this kernel applies, `canUseInt4TensorCoreGemv`). Single-row decode
-keeps the scalar kernel's tuned variants.
+`M = 16` only where this kernel applies, `canUseInt4TensorCoreGemv`). On SM 9.x single-row decode
+keeps the scalar kernel's tuned variants; on SM 8.9 (RTX 4090) the tensor-core kernel (`8` warps,
+`1` tile of 16 columns, `1` step in flight) is faster at `M = 1` as well and sums in FP32.
 
 - **Mapping.** The weights are the A operand of `mma.sync.m16n8k16` (BF16 or
   FP16, FP32 accumulation) and one or two 8-row tiles of activations the B
@@ -1232,14 +1233,15 @@ columns with a maximum below `2^-64` are multiplied by `2^64` before
 `127 / maximum` is computed.
 
 **Eligibility.** Symmetric weights in the SM80 layout, no bias, `N % 16 == 0`,
-`K % 64 == 0`, `M >= 512` (`ORT_FPA_INTB_W8A8_MIN_M`; the default is off on SM 12.1
-and other devices). INT8 activations have to be allowed: `accuracy_level = 4`, or
-`accuracy_level = 0` with `ep.cuda.matmul_nbits_w8a8_prefill = 1`. INT4 weights take
-the route on SM 12.x with the value `2` only, and not with `activation = "swiglu"`
-(§6.8). Deterministic compute and CUDA graph capture keep CUTLASS. The alignment of
-`A` and `Y` decides per call: the fused kernel needs 32 bytes for both, the cuBLAS
-route 16 bytes for `A` and 8 for `Y`. INT8 weights take the first of the two that
-fits and INT4 weights the fused kernel only; other tensors keep CUTLASS.
+`K % 64 == 0`, `M >= 512` (`M >= 1024` for 4-bit weights on SM 8.9; configurable via
+`ORT_FPA_INTB_W8A8_MIN_M`, default off on SM 12.1 and other devices). INT8 activations have to be
+allowed: `accuracy_level = 4`, or `accuracy_level = 0` with `ep.cuda.matmul_nbits_w8a8_prefill = 1`.
+INT4 weights take the route on SM 12.x (fused kernel) and SM 8.9 (cuBLAS route) with the value `2`
+only, and not with `activation = "swiglu"` (§6.8). Deterministic compute and CUDA graph capture
+keep CUTLASS. The alignment of `A` and `Y` decides per call: the fused kernel needs 32 bytes for
+both, the cuBLAS route 16 bytes for `A` and 8 for `Y`. INT8 weights take the first of the two that
+fits; INT4 weights take the fused kernel on SM 12.x and the cuBLAS route on SM 8.9; other tensors
+keep CUTLASS.
 
 **Fused kernel (SM 12.x).** `w8a8_prefill_sm120.cu` keeps the sums of a 256 x 128
 tile in the registers of one thread block per SM and writes `Y` directly. The

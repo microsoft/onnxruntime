@@ -147,10 +147,13 @@ inline int ComputeFpAIntBDequantGemmMinM(
 // SM12x/SM89 W8A8 INT8 Tensor Core prefill: quantize activation rows and weight columns to INT8 with one scale each.
 // The option kOrtSessionOptionsCudaMatMulNBitsW8A8Prefill (else this env var) opts accuracy_level 0 nodes in;
 // accuracy_level 4 nodes are always eligible, but 4-bit weights need the option value "2". kW8A8MinMEnvVar overrides
-// the minimum M (512 on SM 12.0 and SM 8.9, else disabled).
+// the minimum M (512 on SM 12.0 and SM 8.9, 1024 for 4-bit weights on SM 8.9, else disabled).
 constexpr const char* kW8A8PrefillEnvVar = "ORT_MATMUL_NBITS_W8A8_PREFILL";
 constexpr const char* kW8A8MinMEnvVar = "ORT_FPA_INTB_W8A8_MIN_M";
 constexpr int kW8A8DefaultMinM = 512;
+// 4-bit weights on SM 8.9: smaller prompt chunks mean that the memory of a 24 GB card is short, and the CUTLASS route
+// needs no scratch.
+constexpr int kW8A8Int4Sm89MinM = 1024;
 constexpr int64_t kW8A8MaxCBytes = 128 * 1024 * 1024;
 
 inline bool IsValidW8A8PrefillOption(const std::string& option) {
@@ -158,7 +161,8 @@ inline bool IsValidW8A8PrefillOption(const std::string& option) {
 }
 
 // On SM 12.x the products and the scaling run as one kernel that keeps the INT32 sums in registers (w8a8_prefill.h),
-// with the result bits of the cuBLAS INT8 GEMM that "0" restores. 4-bit weights have no other W8A8 route.
+// with the result bits of the cuBLAS INT8 GEMM that "0" restores. 4-bit weights have no other W8A8 route there; SM 8.9
+// runs them through the cuBLAS route as well.
 constexpr const char* kW8A8FusedEnvVar = "ORT_FPA_INTB_W8A8_FUSED";
 // Not inline: the kernel only exists in builds with ORT_ENABLE_SM120_KERNELS, which not every target that includes this
 // header defines. Both answer for the CUDA device device_id with the compute capability device_sm, whatever device is
@@ -171,12 +175,13 @@ bool UseFusedW8A8(int device_id, int device_sm, int64_t n, int64_t k, int64_t bl
 inline int ComputeMatMulNBitsW8A8MinM(int min_m_env, int device_sm, int packing_sm, int64_t n, int64_t k,
                                       int64_t nbits, int64_t accuracy_level, const std::string& w8a8_prefill,
                                       bool fused, bool has_zero_points, bool has_bias, bool swiglu) {
-  const int min_m = min_m_env >= 0 ? min_m_env : ((device_sm == 120 || device_sm == 89) ? kW8A8DefaultMinM : 0);
+  const int default_min_m = device_sm == 120 || device_sm == 89 ? kW8A8DefaultMinM : 0;
+  const int min_m = min_m_env >= 0 ? min_m_env : (device_sm == 89 && nbits == 4 ? kW8A8Int4Sm89MinM : default_min_m);
   // With |a|, |w| <= 127 the INT32 accumulator cannot overflow while K <= (2^31 - 1) / 127^2.
   constexpr int64_t kMaxK = std::numeric_limits<int32_t>::max() / (127 * 127);
   const bool accuracy_ok =
       accuracy_level == 4 || (accuracy_level == 0 && (w8a8_prefill == "1" || w8a8_prefill == "2"));
-  const bool bits_ok = nbits == 8 || (nbits == 4 && fused && w8a8_prefill == "2");
+  const bool bits_ok = nbits == 8 || (nbits == 4 && (fused || device_sm == 89) && w8a8_prefill == "2");
   // activation="swiglu" has no W8A8 epilogue: the route writes all N columns, the output has N / 2.
   const bool supported = bits_ok && accuracy_ok && k <= kMaxK && !has_zero_points && !has_bias && !swiglu &&
                          packing_sm == 80 && n % 16 == 0 && k % 64 == 0 && n * k <= 128LL * 1024 * 1024;
@@ -185,7 +190,7 @@ inline int ComputeMatMulNBitsW8A8MinM(int min_m_env, int device_sm, int packing_
 
 // Rows of A per INT8 GEMM launch of the W8A8 route; the INT32 output chunk stays within kW8A8MaxCBytes.
 inline int64_t MatMulNBitsW8A8ChunkRows(int64_t m, int64_t n) {
-  const int64_t max_c_rows = std::max<int64_t>(256, kW8A8MaxCBytes / (n * static_cast<int64_t>(sizeof(int32_t))));
+  const int64_t max_c_rows = kW8A8MaxCBytes / (n * static_cast<int64_t>(sizeof(int32_t)));
   return std::min(m, max_c_rows);
 }
 
@@ -210,21 +215,25 @@ enum class W8A8Kernel {
 
 // The W8A8 kernel for one call, by the alignment of its tensors. fused is the result of UseFusedW8A8 for the node. The
 // cuBLAS route reads A in 16-byte and writes Y in 8-byte vectors, while the fused kernel uses 32-byte vectors for both.
+// On SM 12.x (fused == true), 4-bit weights take the fused kernel only; on SM 8.9 (fused == false), they take the
+// cuBLAS route.
 inline W8A8Kernel SelectW8A8Kernel(bool fused, int64_t nbits, const void* a, const void* y) {
   const auto aligned = [](const void* p, size_t alignment) { return reinterpret_cast<uintptr_t>(p) % alignment == 0; };
   constexpr size_t kFusedAlignment = onnxruntime::llm::kernels::w8a8_prefill::kAlignment;
   if (fused && aligned(a, kFusedAlignment) && aligned(y, kFusedAlignment)) {
     return W8A8Kernel::kFused;
   }
-  return nbits == 8 && aligned(a, 16) && aligned(y, 8) ? W8A8Kernel::kCublas : W8A8Kernel::kNone;
+  const bool cublas_ok = nbits == 8 || (nbits == 4 && !fused);
+  return cublas_ok && aligned(a, 16) && aligned(y, 8) ? W8A8Kernel::kCublas : W8A8Kernel::kNone;
 }
 
 // Scratch that covers every kernel SelectW8A8Kernel can return for a node, for both workspace estimates: they do not
 // know the alignment of the tensors.
 inline size_t MatMulNBitsW8A8ScratchBytes(int64_t m, int64_t n, int64_t k, int64_t nbits, bool fused,
                                           const cudaDeviceProp& device_prop) {
+  const bool cublas_ok = nbits == 8 || (nbits == 4 && !fused);
   return std::max(fused ? MatMulNBitsW8A8FusedScratchBytes(m, n, k, device_prop) : 0,
-                  nbits == 8 ? MatMulNBitsW8A8CublasScratchBytes(m, n, k) : 0);
+                  cublas_ok ? MatMulNBitsW8A8CublasScratchBytes(m, n, k) : 0);
 }
 
 // Opt-in FP8 prefill for INT4 nodes on SM 9.0 (kOrtSessionOptionsCudaMatMulNBitsFp8Prefill, else this env var): the
