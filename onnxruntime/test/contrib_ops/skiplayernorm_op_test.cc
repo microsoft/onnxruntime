@@ -3,6 +3,7 @@
 
 #include "gtest/gtest.h"
 #include <cmath>
+#include <limits>
 #include <type_traits>
 #include "core/session/onnxruntime_cxx_api.h"
 #include "test/common/tensor_op_test_utils.h"
@@ -146,6 +147,82 @@ TEST(SkipLayerNormTest, CudaFloat16HighOffsetVariance) {
 TEST(SkipLayerNormTest, CudaBFloat16HighOffsetVariance) {
   if (!CudaHasBF16Support()) GTEST_SKIP() << "CUDA BF16 unavailable";
   CheckCudaHighOffsetVariance<BFloat16>();
+}
+
+TEST(SkipLayerNormTest, CudaBFloat16SimplifiedLargeAndSmallRows) {
+  if (!HasCudaEnvironment(0) || !CudaHasBF16Support()) GTEST_SKIP() << "CUDA BF16 unavailable";
+
+  constexpr float kLargest = 255.0f * 0x1p120f;
+  constexpr float kLarge = 0x1p100f;
+  constexpr float kSmall = 0x1p-100f;
+  constexpr float kSmallest = 0x1p-133f;
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  constexpr float kNan = std::numeric_limits<float>::quiet_NaN();
+
+  // Cover SkipLayerNormKernelSmall (aligned vectorized) and SkipLayerNormKernel (unaligned / oversized).
+  for (int64_t hidden : {65LL, 2048LL, 8193LL}) {
+    for (float epsilon : {1e-5f, 0.0f}) {
+      SCOPED_TRACE(MakeString("hidden=", hidden, ", epsilon=", epsilon));
+      std::vector<std::vector<float>> rows;
+      auto make_row = [&](float fill) { return std::vector<float>(static_cast<size_t>(hidden), fill); };
+      auto single = [&](float special) {
+        std::vector<float> r(static_cast<size_t>(hidden), 1.0f);
+        r[5] = special;
+        return r;
+      };
+      rows.push_back(make_row(1.0f));
+      rows.push_back(make_row(0.0f));
+      rows.push_back(make_row(kLarge));
+      rows.push_back(make_row(kLargest));
+      rows.push_back(single(kLargest));
+      rows.push_back(single(kInf));
+      rows.push_back(single(kNan));
+      rows.push_back(make_row(kSmall));
+      rows.push_back(make_row(kSmallest));
+      auto one_small = make_row(0.0f);
+      one_small[5] = kSmallest;
+      rows.push_back(one_small);
+
+      const int64_t num_rows = static_cast<int64_t>(rows.size());
+      std::vector<BFloat16> input(static_cast<size_t>(num_rows * hidden));
+      std::vector<BFloat16> skip(static_cast<size_t>(num_rows * hidden), BFloat16(0.0f));
+      std::vector<BFloat16> gamma(static_cast<size_t>(hidden));
+      std::vector<BFloat16> expected(static_cast<size_t>(num_rows * hidden));
+      for (int64_t j = 0; j < hidden; ++j) {
+        gamma[static_cast<size_t>(j)] = BFloat16((j % 2 == 0) ? 1.5f : -0.75f);
+      }
+      for (int64_t r = 0; r < num_rows; ++r) {
+        double sum_sq = 0.0;
+        for (int64_t j = 0; j < hidden; ++j) {
+          const BFloat16 xv(rows[static_cast<size_t>(r)][static_cast<size_t>(j)]);
+          input[static_cast<size_t>(r * hidden + j)] = xv;
+          const double xd = static_cast<double>(xv.ToFloat());
+          sum_sq += xd * xd;
+        }
+        const double inv_std = 1.0 / std::sqrt(sum_sq / static_cast<double>(hidden) + static_cast<double>(epsilon));
+        for (int64_t j = 0; j < hidden; ++j) {
+          const double xd = static_cast<double>(input[static_cast<size_t>(r * hidden + j)].ToFloat());
+          const double gd = static_cast<double>(gamma[static_cast<size_t>(j)].ToFloat());
+          expected[static_cast<size_t>(r * hidden + j)] =
+              BFloat16(static_cast<float>(gd * (xd * inv_std)));
+        }
+      }
+
+      OpTester test("SkipSimplifiedLayerNormalization", 1, kMSDomain);
+      test.AddAttribute("epsilon", epsilon);
+      test.AddInput<BFloat16>("input", {1, num_rows, hidden}, input);
+      test.AddInput<BFloat16>("skip", {1, num_rows, hidden}, skip);
+      test.AddInput<BFloat16>("gamma", {hidden}, gamma);
+      test.AddOutput<BFloat16>("output", {1, num_rows, hidden}, expected);
+      test.SetOutputRelErr("output", 1.0f / 128.0f);
+      test.SetOutputAbsErr("output", kSmallest);
+      SessionOptions options;
+      ORT_THROW_IF_ERROR(options.config_options.AddConfigEntry("session.disable_cpu_ep_fallback", "1"));
+      std::vector<std::unique_ptr<IExecutionProvider>> eps;
+      eps.push_back(DefaultCudaExecutionProvider());
+      test.Run(options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+    }
+  }
 }
 #endif
 
