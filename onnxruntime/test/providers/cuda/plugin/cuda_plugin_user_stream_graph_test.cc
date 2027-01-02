@@ -28,6 +28,7 @@
 
 #include "core/graph/onnx_protobuf.h"
 #include "core/session/onnxruntime_cxx_api.h"
+#include "core/session/onnxruntime_run_options_config_keys.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/util/include/file_util.h"
 
@@ -480,6 +481,158 @@ TEST_F(CudaPluginUserStreamGraphTest, GraphAnnotationIdSwitchingWithUserStream) 
   }
 
   ASSERT_EQ(cudaSuccess, cudaStreamDestroy(user_stream));
+}
+
+// Verify ep.cuda.defer_graph_submission accepts only "0" and "1" (via session config or provider options)
+// and rejects invalid values with ORT_INVALID_ARGUMENT.
+TEST_F(CudaPluginUserStreamGraphTest, DeferGraphSubmissionOptionValidation) {
+  for (const char* valid_value : {"0", "1"}) {
+    Ort::SessionOptions so;
+    so.AddConfigEntry(kOrtSessionOptionsCudaDeferGraphSubmission, valid_value);
+    std::unordered_map<std::string, std::string> provider_options = {
+        {"enable_cuda_graph", "1"},
+    };
+    so.AppendExecutionProvider_V2(*ort_env, {cuda_device_}, provider_options);
+    ASSERT_NO_THROW({
+      Ort::Session session(*ort_env, ORT_TSTR("testdata/mul_1.onnx"), so);
+      (void)session;
+    }) << "valid value: "
+       << valid_value;
+  }
+
+  // Also accepted/validated via provider options (prefixed to ep.cuda.defer_graph_submission).
+  {
+    Ort::SessionOptions so;
+    std::unordered_map<std::string, std::string> provider_options = {
+        {"enable_cuda_graph", "1"},
+        {"defer_graph_submission", "1"},
+    };
+    so.AppendExecutionProvider_V2(*ort_env, {cuda_device_}, provider_options);
+    ASSERT_NO_THROW({
+      Ort::Session session(*ort_env, ORT_TSTR("testdata/mul_1.onnx"), so);
+      (void)session;
+    });
+  }
+
+  for (const char* invalid_value : {"", "2", "true", "false", "yes"}) {
+    Ort::SessionOptions so;
+    so.AddConfigEntry(kOrtSessionOptionsCudaDeferGraphSubmission, invalid_value);
+    std::unordered_map<std::string, std::string> provider_options = {
+        {"enable_cuda_graph", "1"},
+    };
+    so.AppendExecutionProvider_V2(*ort_env, {cuda_device_}, provider_options);
+    try {
+      Ort::Session session(*ort_env, ORT_TSTR("testdata/mul_1.onnx"), so);
+      FAIL() << "Expected ORT_INVALID_ARGUMENT for defer_graph_submission=\"" << invalid_value << "\"";
+    } catch (const Ort::Exception& ex) {
+      EXPECT_EQ(ex.GetOrtErrorCode(), ORT_INVALID_ARGUMENT) << "invalid value: " << invalid_value;
+    }
+  }
+}
+
+// Verify asynchronous CUDA graph replays (disable_synchronize_execution_providers="1") work with both
+// ep.cuda.defer_graph_submission="0" (immediate submit) and "1" (caller submits via cudaStreamQuery/sync).
+TEST_F(CudaPluginUserStreamGraphTest, DeferGraphSubmissionAsyncReplayOnUserStream) {
+  for (const char* defer_value : {"0", "1"}) {
+    SCOPED_TRACE(std::string("defer_graph_submission=") + defer_value);
+    cudaStream_t user_stream = nullptr;
+    ASSERT_EQ(cudaSuccess, cudaStreamCreate(&user_stream));
+
+    {
+      Ort::SessionOptions so;
+      so.AddConfigEntry(kOrtSessionOptionsCudaDeferGraphSubmission, defer_value);
+      std::unordered_map<std::string, std::string> provider_options = {
+          {"enable_cuda_graph", "1"},
+          {"user_compute_stream", std::to_string(reinterpret_cast<uintptr_t>(user_stream))},
+      };
+      so.AppendExecutionProvider_V2(*ort_env, {cuda_device_}, provider_options);
+      Ort::Session session(*ort_env, ORT_TSTR("testdata/mul_1.onnx"), so);
+
+      auto device_memory_info = cuda_device_.GetMemoryInfo(OrtDeviceMemoryType_DEFAULT);
+      auto allocator = ort_env->GetSharedAllocator(device_memory_info);
+      ASSERT_NE(allocator, nullptr);
+
+      constexpr size_t kNumElements = 6;
+      constexpr size_t kBytes = kNumElements * sizeof(float);
+      const std::array<int64_t, 2> shape = {3, 2};
+      const std::array<float, kNumElements> w_values = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+      const std::array<float, kNumElements> x0 = {2.0f, 3.0f, 5.0f, 7.0f, 11.0f, 13.0f};
+      const std::array<float, kNumElements> x1 = {10.0f, 20.0f, 30.0f, 40.0f, 50.0f, 60.0f};
+
+      void* input_gpu = allocator.Alloc(kBytes);
+      void* output_gpu = allocator.Alloc(kBytes);
+      ASSERT_NE(input_gpu, nullptr);
+      ASSERT_NE(output_gpu, nullptr);
+
+      ASSERT_EQ(cudaSuccess,
+                cudaMemcpyAsync(input_gpu, x0.data(), kBytes, cudaMemcpyHostToDevice, user_stream));
+      ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(user_stream));
+
+      Ort::Value input_tensor = Ort::Value::CreateTensor(
+          device_memory_info, reinterpret_cast<float*>(input_gpu), kNumElements,
+          shape.data(), shape.size());
+      Ort::Value output_tensor = Ort::Value::CreateTensor(
+          device_memory_info, reinterpret_cast<float*>(output_gpu), kNumElements,
+          shape.data(), shape.size());
+
+      Ort::IoBinding binding(session);
+      binding.BindInput("X", input_tensor);
+      binding.BindOutput("Y", output_tensor);
+
+      auto verify_output = [&](const std::array<float, kNumElements>& expected_x, const char* stage) {
+        std::array<float, kNumElements> y{};
+        ASSERT_EQ(cudaSuccess, cudaMemcpy(y.data(), output_gpu, kBytes, cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < kNumElements; ++i) {
+          EXPECT_FLOAT_EQ(y[i], expected_x[i] * w_values[i]) << stage << " mismatch at " << i;
+        }
+      };
+
+      // Warmup (default 2 runs) + capture run so subsequent runs hit ReplayGraph.
+      for (int i = 0; i < 3; ++i) {
+        session.Run(Ort::RunOptions{}, binding);
+        ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(user_stream));
+        verify_output(x0, "warmup/capture");
+      }
+
+      // Asynchronous replay: clear output on user_stream first to prove the replay writes fresh results.
+      // When defer_graph_submission="1", the caller submits via cudaStreamQuery/sync.
+      Ort::RunOptions async_run_options;
+      async_run_options.AddConfigEntry(kOrtRunOptionsConfigDisableSynchronizeExecutionProviders, "1");
+      ASSERT_EQ(cudaSuccess, cudaMemsetAsync(output_gpu, 0, kBytes, user_stream));
+      session.Run(async_run_options, binding);
+      const cudaError_t query_err = cudaStreamQuery(user_stream);
+      EXPECT_TRUE(query_err == cudaSuccess || query_err == cudaErrorNotReady)
+          << "Unexpected cudaStreamQuery error: " << cudaGetErrorString(query_err);
+      ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(user_stream));
+      verify_output(x0, "async replay");
+
+      // Queue an in-place input update followed by two back-to-back async replays, then submit once and sync.
+      ASSERT_EQ(cudaSuccess, cudaMemsetAsync(output_gpu, 0, kBytes, user_stream));
+      ASSERT_EQ(cudaSuccess,
+                cudaMemcpyAsync(input_gpu, x1.data(), kBytes, cudaMemcpyHostToDevice, user_stream));
+      session.Run(async_run_options, binding);
+      session.Run(async_run_options, binding);
+      const cudaError_t batch_query_err = cudaStreamQuery(user_stream);
+      EXPECT_TRUE(batch_query_err == cudaSuccess || batch_query_err == cudaErrorNotReady)
+          << "Unexpected cudaStreamQuery error: " << cudaGetErrorString(batch_query_err);
+      ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(user_stream));
+      verify_output(x1, "batched async replay");
+
+      // Synchronous replay must still synchronize and produce fresh results regardless of defer_graph_submission.
+      ASSERT_EQ(cudaSuccess, cudaMemsetAsync(output_gpu, 0, kBytes, user_stream));
+      ASSERT_EQ(cudaSuccess,
+                cudaMemcpyAsync(input_gpu, x0.data(), kBytes, cudaMemcpyHostToDevice, user_stream));
+      session.Run(Ort::RunOptions{}, binding);
+      verify_output(x0, "sync replay");
+
+      binding.ClearBoundInputs();
+      binding.ClearBoundOutputs();
+      allocator.Free(input_gpu);
+      allocator.Free(output_gpu);
+    }
+
+    ASSERT_EQ(cudaSuccess, cudaStreamDestroy(user_stream));
+  }
 }
 
 }  // namespace test

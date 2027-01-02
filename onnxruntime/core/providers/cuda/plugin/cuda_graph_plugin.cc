@@ -117,7 +117,7 @@ void CudaGraphManager::DiscardCapture() noexcept {
   }
 }
 
-OrtStatus* CudaGraphManager::Replay(CudaGraphAnnotation_t id, bool sync) {
+OrtStatus* CudaGraphManager::Replay(CudaGraphAnnotation_t id, bool sync, bool submit) {
   if (!cuda_graph_set_.Contains(id)) {
     return Ort::GetApi().CreateStatus(
         ORT_INVALID_ARGUMENT,
@@ -146,7 +146,7 @@ OrtStatus* CudaGraphManager::Replay(CudaGraphAnnotation_t id, bool sync) {
            ": " + cudaGetErrorString(err))
               .c_str());
     }
-  } else {
+  } else if (submit) {
     // Flush WDDM command queue so cudaGraphLaunch is submitted to the GPU hardware immediately.
     err = cudaStreamQuery(stream_);
     if (err != cudaSuccess && err != cudaErrorNotReady) {
