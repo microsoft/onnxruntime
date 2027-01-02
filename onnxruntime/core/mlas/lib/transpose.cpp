@@ -1089,6 +1089,39 @@ MlasTransposeThreaded<uint8_t>(
     }
 }
 
+#if defined(MLAS_SSE2_INTRINSICS)
+static void
+MlasTransposePageStrided32(
+    void* Context,
+    ptrdiff_t ThreadId
+    )
+{
+    const auto* WorkBlock = static_cast<const MLAS_TRANPOSE_WORK_BLOCK<uint32_t>*>(Context);
+    const size_t M = WorkBlock->M;
+    const size_t N = WorkBlock->N;
+    size_t IndexM, CountM;
+    MlasPartitionWork(ThreadId, WorkBlock->ThreadCountM, M, &IndexM, &CountM);
+
+    // Sixteen consecutive output elements fill one aligned cache line.
+    // Consume the rest of each input line before moving to the next row tile.
+    constexpr size_t RowsPerTile = 16;
+    for (size_t first = 0; first < CountM; first += RowsPerTile) {
+        const size_t rows = std::min(RowsPerTile, CountM - first);
+        const uint32_t* input = WorkBlock->Input + (IndexM + first) * N;
+        uint32_t* output = WorkBlock->Output + IndexM + first;
+        for (size_t col = 0; col < N; col += 4) {
+            size_t row = 0;
+            for (; row + 4 <= rows; row += 4) {
+                MlasTranspose4x4Block(input + row * N + col, N, output + col * M + row, M);
+            }
+            for (; row < rows; ++row) {
+                MlasTranspose4xNVector(input + row * N + col, 1, output + col * M + row, M);
+            }
+        }
+    }
+}
+#endif
+
 template<typename DataType>
 void
 MLASCALL
@@ -1153,7 +1186,22 @@ Return Value:
 
     WorkBlock.ThreadCountM = ThreadCountM;
 
-    MlasExecuteThreaded(MlasTransposeThreaded<DataType>, &WorkBlock, ThreadCountM, ThreadPool);
+    auto* routine = MlasTransposeThreaded<DataType>;
+#if defined(MLAS_SSE2_INTRINSICS)
+    if constexpr (std::is_same_v<DataType, uint32_t>) {
+        // Page-multiple row strides can map successive input rows to the
+        // same cache set. Only tile when each worker has a large row partition.
+        constexpr size_t ElementsPer4K = 4096 / sizeof(uint32_t);
+        constexpr size_t MinRowsPerThread = 128;
+        static_assert(ElementsPer4K % 4 == 0,
+                      "MlasTransposePageStrided32 requires N to be a multiple of 4.");
+        if (N != 0 && N % ElementsPer4K == 0 && ThreadCountM > 0 &&
+            M / MinRowsPerThread >= size_t(ThreadCountM)) {
+            routine = MlasTransposePageStrided32;
+        }
+    }
+#endif
+    MlasExecuteThreaded(routine, &WorkBlock, ThreadCountM, ThreadPool);
 }
 
 template

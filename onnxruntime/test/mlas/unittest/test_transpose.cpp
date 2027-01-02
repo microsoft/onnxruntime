@@ -55,6 +55,12 @@ class MlasTransposeTest : public MlasTestBase {
         Test(m, n);
       }
     }
+
+    if constexpr (sizeof(ElementType) == sizeof(uint32_t)) {
+      Test(256, 1024);
+      Test(257, 1024);  // Uneven row partitions and a partial tile.
+      Test(257, 1025);
+    }
   }
 };
 
