@@ -11,7 +11,7 @@
 import unittest
 
 from model_loader import get_fusion_test_model, get_test_data_path
-from onnx import TensorProto, load_model
+from onnx import TensorProto, checker, helper, load_model
 from parity_utilities import find_transformers_source
 
 if find_transformers_source():
@@ -153,6 +153,32 @@ class TestModelOptimization(unittest.TestCase):
                 "ReduceSum": 0,
             }
             self.verify_node_count(model, expected_node_count, file)
+
+    def test_topological_sort_with_subgraph_dependencies(self):
+        def value(name):
+            return helper.make_tensor_value_info(name, TensorProto.FLOAT, [1])
+
+        def branch(source, output):
+            node = helper.make_node("Identity", [source], [output])
+            return helper.make_graph([node], output, [], [value(output)])
+
+        cond = helper.make_tensor_value_info("cond", TensorProto.BOOL, [])
+        producer = helper.make_node("Neg", ["x"], ["hidden"], name="producer")
+        fallback = branch("x", "other")
+        inner = helper.make_node("If", ["cond"], ["inner"], then_branch=branch("hidden", "local"), else_branch=fallback)
+        then_branch = helper.make_graph([inner], "nested", [], [value("inner")])
+        consumer = helper.make_node(
+            "If", ["cond"], ["y"], name="consumer", then_branch=then_branch, else_branch=fallback
+        )
+        # The branch defines "local", so the outer "local" must stay after the If.
+        later = helper.make_node("Identity", ["x"], ["local"], name="later")
+
+        for deterministic in (False, True):
+            with self.subTest(deterministic=deterministic):
+                nodes = [producer, consumer, later] if deterministic else [consumer, producer, later]
+                graph = helper.make_graph(nodes, "outer", [value("x"), cond], [value("y"), value("local")])
+                OnnxModel.graph_topological_sort(graph, is_deterministic=deterministic)
+                checker.check_model(helper.make_model(graph))
 
 
 if __name__ == "__main__":
