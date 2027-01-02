@@ -852,17 +852,22 @@ std::vector<float> GroupNormReference(const std::vector<float>& x, const std::ve
   for (int64_t n = 0; n < batch; ++n) {
     for (int64_t g = 0; g < groups; ++g) {
       double sum = 0.0;
-      double squared_sum = 0.0;
       for (int64_t p = 0; p < hw; ++p) {
         for (int64_t k = 0; k < channels_per_group; ++k) {
-          const double v = x[(n * hw + p) * channels + g * channels_per_group + k];
-          sum += v;
-          squared_sum += v * v;
+          sum += x[(n * hw + p) * channels + g * channels_per_group + k];
         }
       }
       const double count = static_cast<double>(hw * channels_per_group);
       const double mean = sum / count;
-      const double inv_std = 1.0 / std::sqrt(squared_sum / count - mean * mean + epsilon);
+      // Centered second moment: E[x^2] - mean^2 loses the variance in double as well once |mean| >> std.
+      double centered_squared_sum = 0.0;
+      for (int64_t p = 0; p < hw; ++p) {
+        for (int64_t k = 0; k < channels_per_group; ++k) {
+          const double d = x[(n * hw + p) * channels + g * channels_per_group + k] - mean;
+          centered_squared_sum += d * d;
+        }
+      }
+      const double inv_std = 1.0 / std::sqrt(centered_squared_sum / count + epsilon);
       for (int64_t p = 0; p < hw; ++p) {
         for (int64_t k = 0; k < channels_per_group; ++k) {
           const int64_t c = g * channels_per_group + k;
@@ -945,6 +950,293 @@ TEST(GroupNormTest, GroupNorm_WebGpu_SmallChannelsPerGroup) {
       RunGroupNormWebGpu<MLFloat16, float>(channels, groups, silu);
       RunGroupNormWebGpu<MLFloat16, MLFloat16>(channels, groups, silu);
     }
+  }
+}
+
+namespace {
+
+struct GroupNormCudaShape {
+  int64_t batch;
+  int64_t height;
+  int64_t width;
+  int64_t channels;
+  int64_t groups;
+};
+
+// Values are offset + uniform(-amplitude, amplitude). A non-zero first_element_delta moves the first element of each
+// (instance, group) away from the rest of the group.
+std::vector<float> MakeOffsetGroupNormInput(const GroupNormCudaShape& shape, float offset, float amplitude,
+                                            float first_element_delta, uint32_t seed) {
+  const int64_t hw = shape.height * shape.width;
+  const int64_t channels_per_group = shape.channels / shape.groups;
+  std::vector<float> x(static_cast<size_t>(shape.batch * hw * shape.channels), offset);
+  if (amplitude != 0.0f) {
+    std::mt19937 generator(seed);
+    std::uniform_real_distribution<float> distribution(-amplitude, amplitude);
+    for (float& v : x) {
+      v += distribution(generator);
+    }
+  }
+  if (first_element_delta != 0.0f) {
+    for (int64_t n = 0; n < shape.batch; ++n) {
+      for (int64_t g = 0; g < shape.groups; ++g) {
+        x[(n * hw) * shape.channels + g * channels_per_group] += first_element_delta;
+      }
+    }
+  }
+  return x;
+}
+
+// Runs on the CUDA EP only, so a CPU fallback cannot hide a wrong or NaN result.
+template <typename TX>
+void RunGroupNormCuda(const GroupNormCudaShape& shape, const std::vector<float>& x, bool silu, float abs_error) {
+  constexpr float epsilon = 1e-5f;
+  const std::vector<int64_t> dims{shape.batch, shape.height, shape.width, shape.channels};
+  const std::vector<int64_t> channel_dims{shape.channels};
+
+  RandomValueGenerator random{1234};
+  const auto x_stored = RoundTripThrough<TX>(x);
+  const auto gamma = random.Uniform<float>(channel_dims, 0.5f, 1.5f);
+  const auto beta = random.Uniform<float>(channel_dims, -0.5f, 0.5f);
+  const auto y = GroupNormReference(x_stored, gamma, beta, shape.batch, shape.height * shape.width, shape.channels,
+                                    shape.groups, epsilon, silu);
+
+  OpTester test("GroupNorm", 1, onnxruntime::kMSDomain);
+  test.AddAttribute<float>("epsilon", epsilon);
+  test.AddAttribute<int64_t>("groups", shape.groups);
+  test.AddAttribute<int64_t>("activation", silu ? 1 : 0);
+  test.AddAttribute<int64_t>("channels_last", 1);
+  test.AddInput<TX>("X", dims, GetTypedArray<TX>(x_stored));
+  test.AddInput<float>("gamma", channel_dims, gamma);
+  test.AddInput<float>("beta", channel_dims, beta);
+  test.AddOutput<TX>("Y", dims, GetTypedArray<TX>(y), false, 0.0f, abs_error);
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCudaExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
+// Several hw blocks per group and several channel blocks per instance, plus the edge cases of the block layout: hw = 1,
+// a prime hw above 1024 (one hw block), hw = 1023 (1023 hw blocks, so two levels of merging), and a channel count that
+// does not fill the last channel block. hw = 2062 is split into two blocks of 1031 rows with two channels per group,
+// which takes the chunked path of the sum kernel and then the finalize kernel.
+const std::vector<GroupNormCudaShape> kGroupNormCudaShapes = {
+    {1, 64, 64, 320, 32},
+    {2, 32, 32, 640, 32},
+    {1, 16, 16, 1280, 32},
+    {1, 3, 2, 64, 32},
+    {3, 1, 1, 128, 32},
+    {1, 1, 1, 64, 32},
+    {1, 1, 1031, 64, 32},
+    {2, 31, 33, 192, 32},
+    {1, 3, 5, 192, 32},
+    {1, 2, 1031, 64, 32},
+};
+
+}  // namespace
+
+// The variance of a constant group is zero, so the output has to be exactly beta.
+TEST(GroupNormTest, GroupNorm_Cuda_ConstantRows) {
+  if (DefaultCudaExecutionProvider().get() == nullptr) {
+    GTEST_SKIP() << "CUDA EP is not available";
+  }
+
+  for (const auto& shape : kGroupNormCudaShapes) {
+    for (const float value : {83.0f, 7.0f, -300.0f, 1024.0f}) {
+      const auto x = MakeOffsetGroupNormInput(shape, value, 0.0f, 0.0f, 0);
+      RunGroupNormCuda<float>(shape, x, false, 1e-4f);
+      RunGroupNormCuda<MLFloat16>(shape, x, false, 1e-3f);
+    }
+  }
+  RunGroupNormCuda<float>({1, 64, 64, 320, 32}, MakeOffsetGroupNormInput({1, 64, 64, 320, 32}, 83.0f, 0.0f, 0.0f, 0),
+                          true, 1e-4f);
+}
+
+// A mean that is several thousand times the standard deviation: E[x^2] - E[x]^2 has no significant bits left in FP32.
+TEST(GroupNormTest, GroupNorm_Cuda_HighOffsetTinyVariance) {
+  if (DefaultCudaExecutionProvider().get() == nullptr) {
+    GTEST_SKIP() << "CUDA EP is not available";
+  }
+
+  for (const auto& shape : kGroupNormCudaShapes) {
+    for (const float offset : {1000.0f, -5000.0f}) {
+      const auto x = MakeOffsetGroupNormInput(shape, offset, 0.05f, 0.0f, 7);
+      RunGroupNormCuda<float>(shape, x, false, 1e-3f);
+    }
+    const auto x_half = MakeOffsetGroupNormInput(shape, 16.0f, 0.25f, 0.0f, 11);
+    RunGroupNormCuda<MLFloat16>(shape, x_half, false, 0.02f);
+  }
+  RunGroupNormCuda<float>({2, 32, 32, 640, 32}, MakeOffsetGroupNormInput({2, 32, 32, 640, 32}, 1000.0f, 0.05f, 0.0f, 7),
+                          true, 1e-3f);
+}
+
+// The first element of every group is about 34 standard deviations away from the rest of the group.
+TEST(GroupNormTest, GroupNorm_Cuda_FirstElementOutlier) {
+  if (DefaultCudaExecutionProvider().get() == nullptr) {
+    GTEST_SKIP() << "CUDA EP is not available";
+  }
+
+  for (const auto& shape : kGroupNormCudaShapes) {
+    const auto x = MakeOffsetGroupNormInput(shape, 1000.0f, 0.05f, 1.0f, 13);
+    RunGroupNormCuda<float>(shape, x, false, 1e-3f);
+  }
+}
+
+// A zero-centered tensor whose first element in each group is huge. The mean of such a group is far from most of the
+// values, so any scheme that subtracts one element of the group before accumulating would lose the variance.
+TEST(GroupNormTest, GroupNorm_Cuda_ZeroCenteredCornerOutlier) {
+  if (DefaultCudaExecutionProvider().get() == nullptr) {
+    GTEST_SKIP() << "CUDA EP is not available";
+  }
+
+  for (const auto& shape : kGroupNormCudaShapes) {
+    const auto x = MakeOffsetGroupNormInput(shape, 0.0f, 0.01f, 1000.0f, 17);
+    RunGroupNormCuda<float>(shape, x, false, 1e-3f);
+    RunGroupNormCuda<MLFloat16>(shape, x, false, 0.02f);
+  }
+}
+
+// [A, -A, 0, 0] per group with A = 2^63: the sum of squares is 2^127 and the variance 2^125, both finite in FP32. The
+// anchor is A, so the differences to it reach 2A and their squares are not finite unless they are scaled down.
+TEST(GroupNormTest, GroupNorm_Cuda_ExtremeMagnitudes) {
+  if (DefaultCudaExecutionProvider().get() == nullptr) {
+    GTEST_SKIP() << "CUDA EP is not available";
+  }
+
+  const GroupNormCudaShape shape{1, 1, 1, 64, 16};
+  const float magnitude = std::ldexp(1.0f, 63);
+  std::vector<float> x(static_cast<size_t>(shape.channels), 0.0f);
+  for (size_t c = 0; c < x.size(); c += 4) {
+    x[c] = magnitude;
+    x[c + 1] = -magnitude;
+  }
+  RunGroupNormCuda<float>(shape, x, false, 1e-3f);
+}
+
+namespace {
+
+// One instance, hw = 1, 64 channels in 16 groups of four, the same four values in every group, gamma 1, beta 0 and no
+// activation, with an epsilon that is explicit because the cases below need it to be tiny.
+void RunGroupNormCudaChannels(const std::vector<float>& x, float epsilon, float abs_error) {
+  constexpr int64_t channels = 64;
+  constexpr int64_t groups = 16;
+  const std::vector<int64_t> dims{1, 1, 1, channels};
+  const std::vector<int64_t> channel_dims{channels};
+
+  const std::vector<float> gamma(channels, 1.0f);
+  const std::vector<float> beta(channels, 0.0f);
+  const auto y = GroupNormReference(x, gamma, beta, 1, 1, channels, groups, epsilon, false);
+
+  OpTester test("GroupNorm", 1, onnxruntime::kMSDomain);
+  test.AddAttribute<float>("epsilon", epsilon);
+  test.AddAttribute<int64_t>("groups", groups);
+  test.AddAttribute<int64_t>("activation", 0);
+  test.AddAttribute<int64_t>("channels_last", 1);
+  test.AddInput<float>("X", dims, x);
+  test.AddInput<float>("gamma", channel_dims, gamma);
+  test.AddInput<float>("beta", channel_dims, beta);
+  test.AddOutput<float>("Y", dims, y, false, 0.0f, abs_error);
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCudaExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
+void RunGroupNormCudaGroupPattern(const std::vector<float>& pattern, float epsilon, float abs_error) {
+  std::vector<float> x;
+  for (int group = 0; group < 16; ++group) {
+    x.insert(x.end(), pattern.begin(), pattern.end());
+  }
+  RunGroupNormCudaChannels(x, epsilon, abs_error);
+}
+
+}  // namespace
+
+// Squares of the differences are about 2^-118, far below anything a fixed scale-down of the differences could keep: the
+// variance is 2^-121, epsilon is 2^-120 and the output is +-1/sqrt(1.5) = +-0.8164966.
+TEST(GroupNormTest, GroupNorm_Cuda_TinyVariance) {
+  if (DefaultCudaExecutionProvider().get() == nullptr) {
+    GTEST_SKIP() << "CUDA EP is not available";
+  }
+
+  const float tiny = std::ldexp(1.0f, -60);
+  RunGroupNormCudaGroupPattern({tiny, -tiny, 0.0f, 0.0f}, std::ldexp(1.0f, -120), 1e-4f);
+}
+
+// The anchor is zero, so a scale picked from the anchor would not see the large values next to it. The differences are
+// +-2^63 and their squares and sum of squares are finite without any scaling.
+TEST(GroupNormTest, GroupNorm_Cuda_ExtremeMagnitudesZeroAnchor) {
+  if (DefaultCudaExecutionProvider().get() == nullptr) {
+    GTEST_SKIP() << "CUDA EP is not available";
+  }
+
+  const float magnitude = std::ldexp(1.0f, 63);
+  RunGroupNormCudaGroupPattern({0.0f, magnitude, -magnitude, 0.0f}, 1e-5f, 1e-3f);
+}
+
+// All 16 groups are in one block. Group 0 overflows when its differences are squared unscaled and group 1 holds tiny
+// values, so the retry of group 0 must not rescale group 1: its squares would flush to zero and its output would be +-1
+// instead of +-0.8164966.
+TEST(GroupNormTest, GroupNorm_Cuda_MixedGroupsInOneBlock) {
+  if (DefaultCudaExecutionProvider().get() == nullptr) {
+    GTEST_SKIP() << "CUDA EP is not available";
+  }
+
+  const float huge = std::ldexp(1.0f, 63);
+  const float tiny = std::ldexp(1.0f, -60);
+  std::vector<float> x(64, 0.0f);
+  x[0] = huge;
+  x[1] = -huge;
+  x[4] = tiny;
+  x[5] = -tiny;
+  RunGroupNormCudaChannels(x, std::ldexp(1.0f, -120), 1e-3f);
+}
+
+// 1023 hw blocks of two values per group, all zero except one row of 2^63. Merging the partials of eight zero rows with
+// the partial of that row gives M2 = 1.4e38, which is finite, but only if the merge does not multiply delta * delta by
+// the count before the weight.
+TEST(GroupNormTest, GroupNorm_Cuda_LargeDeltaFinalizeMerge) {
+  if (DefaultCudaExecutionProvider().get() == nullptr) {
+    GTEST_SKIP() << "CUDA EP is not available";
+  }
+
+  const GroupNormCudaShape shape{1, 1023, 1, 64, 32};
+  const int64_t spike_row = 512;
+  std::vector<float> x(static_cast<size_t>(shape.height * shape.channels), 0.0f);
+  for (int64_t c = 0; c < shape.channels; ++c) {
+    x[static_cast<size_t>(spike_row * shape.channels + c)] = std::ldexp(1.0f, 63);
+  }
+  RunGroupNormCuda<float>(shape, x, false, 5e-3f);
+}
+
+// hw = 1031 is one block of 2062 values per group, so it takes the chunked path of the sum kernel, where an overflowing
+// chunk is accumulated again by the thread itself. Row 0 starts the first chunk of 128 rows, and its first channel of
+// each group is the anchor of that chunk: +2^63 next to -2^63 makes the shifted square 2^128, which is not finite. M2 of
+// the group is 2^127, which is. The other chunks are all zero and keep their unscaled result.
+TEST(GroupNormTest, GroupNorm_Cuda_ChunkedOverflowRetry) {
+  if (DefaultCudaExecutionProvider().get() == nullptr) {
+    GTEST_SKIP() << "CUDA EP is not available";
+  }
+
+  const GroupNormCudaShape shape{1, 1031, 1, 64, 32};
+  const float magnitude = std::ldexp(1.0f, 63);
+  std::vector<float> x(static_cast<size_t>(shape.height * shape.channels), 0.0f);
+  for (int64_t c = 0; c < shape.channels; c += 2) {
+    x[static_cast<size_t>(c)] = magnitude;
+    x[static_cast<size_t>(c + 1)] = -magnitude;
+  }
+  RunGroupNormCuda<float>(shape, x, false, 1e-3f);
+}
+
+// An empty height or width has no values to normalize. The launch used to divide by an hw block size of zero.
+TEST(GroupNormTest, GroupNorm_Cuda_EmptySpatialInput) {
+  if (DefaultCudaExecutionProvider().get() == nullptr) {
+    GTEST_SKIP() << "CUDA EP is not available";
+  }
+
+  for (const GroupNormCudaShape& shape : {GroupNormCudaShape{1, 0, 1, 64, 32}, GroupNormCudaShape{1, 1, 0, 64, 32}}) {
+    RunGroupNormCuda<float>(shape, {}, false, 1e-3f);
+    RunGroupNormCuda<MLFloat16>(shape, {}, false, 1e-3f);
   }
 }
 

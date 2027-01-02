@@ -211,13 +211,6 @@ Status GroupNorm::ComputeInternal(OpKernelContext* context) const {
                            "Number of channels in beta and input does not match");
   }
 
-  if (context->GetUseDeterministicCompute()) {
-    static std::once_flag log_warning;
-    std::call_once(log_warning, []() {
-      LOGS_DEFAULT(WARNING) << "GroupNorm has no deterministic CUDA kernel, its outputs may still be nondeterministic.";
-    });
-  }
-
   const Tensor* skip = nullptr;
   const Tensor* bias = nullptr;
   Tensor* add_out = nullptr;
@@ -256,7 +249,14 @@ Status GroupNorm::ComputeInternal(OpKernelContext* context) const {
     }
   }
 
-  auto workspace = GetScratchBuffer<void>(GetGroupNormWorkspaceSizeInBytes(batch_size, num_groups_),
+  // Nothing to normalize. Both outputs, including the optional add_out, are already allocated with the input shape, and
+  // the launch below would divide by an hw block size of zero.
+  if (input->Shape().Size() == 0) {
+    return Status::OK();
+  }
+
+  auto workspace = GetScratchBuffer<void>(GetGroupNormWorkspaceSizeInBytes(batch_size, num_groups_,
+                                                                           static_cast<size_t>(height) * width),
                                           GetComputeStream(context));
 
   utils::MLTypeCallDispatcher<GROUP_NORM_TYPES> dispatcher(input->GetElementType());
