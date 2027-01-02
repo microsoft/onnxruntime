@@ -111,10 +111,9 @@ VariadicElementwiseOp<VariadicElementwiseOpTag, SupportedElementTypes...>::Gener
     }
   }
 
-  BinaryElementwisePreparation prepare;
-
   // No input has same shape of output, memset the output, and add the 1st input as initialization.
   if (index_of_same_shape == inputs.size()) {
+    BinaryElementwisePreparation prepare;
     CUDA_RETURN_IF_ERROR(cudaMemsetAsync(output.MutableDataRaw(), 0, output.SizeInBytes(), stream));
     ORT_RETURN_IF_ERROR(BinaryElementwiseBroadcastPrepare(&output, &inputs[0].get(), &output, &prepare));
     Impl_Add(stream, prepare.output_rank_or_simple_broadcast, &prepare.lhs_padded_strides,
@@ -125,6 +124,7 @@ VariadicElementwiseOp<VariadicElementwiseOpTag, SupportedElementTypes...>::Gener
   } else {
     // First operation is between input[0] and input[index_of_same_shape] if index_of_same_shape is not 0.
     size_t index = index_of_same_shape == 0 ? 1 : 0;
+    BinaryElementwisePreparation prepare;
     ORT_RETURN_IF_ERROR(
         BinaryElementwiseBroadcastPrepare(&inputs[index_of_same_shape].get(), &inputs[index].get(), &output, &prepare));
     Impl_General<CudaT, VariadicElementwiseOpTag>(
@@ -141,6 +141,8 @@ VariadicElementwiseOp<VariadicElementwiseOpTag, SupportedElementTypes...>::Gener
       continue;
     }
 
+    // Each input needs fresh strides: broadcast dimensions rely on zero initialization.
+    BinaryElementwisePreparation prepare;
     ORT_RETURN_IF_ERROR(BinaryElementwiseBroadcastPrepare(&output, &inputs[index].get(), &output, &prepare));
     Impl_General<CudaT, VariadicElementwiseOpTag>(
         stream, prepare.output_rank_or_simple_broadcast, &prepare.lhs_padded_strides,
