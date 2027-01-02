@@ -176,16 +176,19 @@ template <typename T>
 inline bool IsGQAMemoryEfficientEligibleSeqFree(int32_t sm,
                                                 bool disable_memory_efficient_attention,
                                                 bool is_inputs_quantized,
-                                                bool has_attention_bias,
                                                 int64_t head_size) {
   return !disable_memory_efficient_attention &&
          !is_inputs_quantized &&
-         !has_attention_bias &&
          has_memory_efficient_attention(sm,
                                         std::is_same<T, MLFloat16>::value,
                                         std::is_same<T, BFloat16>::value,
                                         static_cast<int>(head_size),
                                         static_cast<int>(head_size));
+}
+
+// CUTLASS needs a 16-byte aligned bias whose rows hold a multiple of 4 elements. MEA copies any other bias.
+inline bool IsGQABiasCopyNeeded(const void* attention_bias, int total_sequence_length) {
+  return reinterpret_cast<uintptr_t>(attention_bias) % 16 != 0 || total_sequence_length % 4 != 0;
 }
 
 template <typename T>
@@ -194,13 +197,33 @@ inline bool IsGQAMemoryEfficientEligible(const GroupQueryAttentionParameters& pa
                                          bool disable_memory_efficient_attention,
                                          bool is_inputs_quantized,
                                          bool has_attention_bias,
-                                         bool has_head_sink) {
+                                         bool has_head_sink,
+                                         bool is_bias_copy_needed = false) {
+  if (has_attention_bias) {
+    // With a borrowed KV cache, the first queries can have no key to attend to. MEA does not zero their outputs.
+    if (parameters.sequence_length > parameters.total_sequence_length) {
+      return false;
+    }
+
+    // MEA expands grouped K/V heads and copies an unaligned bias for the whole sequence. With past
+    // tokens that costs more than the unfused path, which needs neither.
+    if ((is_bias_copy_needed || parameters.num_heads != parameters.kv_num_heads) &&
+        parameters.sequence_length < parameters.total_sequence_length) {
+      return false;
+    }
+
+    // The K/V expansion grows with the number of heads per group. For large heads, which also use a slower
+    // MEA kernel, it can cost more than MEA saves.
+    if (parameters.head_size > 128 && parameters.num_heads >= 8 * parameters.kv_num_heads) {
+      return false;
+    }
+  }
+
   // CUTLASS supports zero-logit smooth softmax, not an arbitrary per-head sink.
   return !has_head_sink &&
          !PreferNativeGqa(parameters, sm / 10, is_inputs_quantized, has_head_sink) &&
          IsGQAMemoryEfficientEligibleSeqFree<T>(sm, disable_memory_efficient_attention,
-                                                is_inputs_quantized, has_attention_bias,
-                                                parameters.head_size);
+                                                is_inputs_quantized, parameters.head_size);
 }
 #endif
 

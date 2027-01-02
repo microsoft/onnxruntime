@@ -1249,9 +1249,8 @@ struct AttentionKernel {
     static_assert(kQueriesPerBlock < kNumWarpsPerBlock * kWarpSize, "");
     if (p.logsumexp_ptr && thread_id() < kQueriesPerBlock) {
       auto lse_dim = ceil_div((int32_t)p.num_queries, kAlignLSE) * kAlignLSE;
-      constexpr float kLog2e = 1.4426950408889634074;  // log_2(e) = M_LOG2E
       if (thread_id() < p.num_queries) {
-        p.logsumexp_ptr[thread_id()] = accum_t(mi[thread_id()] / kLog2e) +
+        p.logsumexp_ptr[thread_id()] = accum_t(mi[thread_id()]) +
                                        cutlass::fast_log(accum_t(s_prime[thread_id()]));
       } else if (thread_id() < lse_dim) {
         p.logsumexp_ptr[thread_id()] =
@@ -1300,7 +1299,9 @@ struct AttentionKernel {
     static_assert(kQueriesPerBlock % kNumWarpsPerBlock == 0, "");
     static constexpr int kLinesPerWarp = kQueriesPerBlock / kNumWarpsPerBlock;
 
-    frag = cutlass::multiplies<Fragment>()(scaling * kLog2e, frag);
+    // Multiply by log2(e) only after subtracting the max below. Doing it here would overflow the
+    // lowest finite bfloat16 or float attention bias to `-inf`.
+    frag = cutlass::multiplies<Fragment>()(scaling, frag);
 
     auto lane_offset =
         LambdaIterator::get_lane_offset(lane_id, warp_id, tile_offset);
@@ -1337,7 +1338,7 @@ struct AttentionKernel {
       auto mi_id = mi[id];
       bool changed = m_prime_id < mi_id;  // `false` if both are -inf
       if (changed) {
-        auto m_prime_exp = exp2f(m_prime_id - mi_id);
+        auto m_prime_exp = exp2f((m_prime_id - mi_id) * kLog2e);
         out_rescale[id] = m_prime_exp;
         s_prime[id] *= m_prime_exp;
       } else {
@@ -1371,7 +1372,7 @@ struct AttentionKernel {
           [&](int accum_m) { mi_row = mi[accum_m]; },
           [&](int accum_m, int accum_n, int idx) {
             frag[idx] =
-                (accum_n < max_col) ? exp2f(frag[idx] - mi_row) : accum_t(0.0);
+                (accum_n < max_col) ? exp2f((frag[idx] - mi_row) * kLog2e) : accum_t(0.0);
           },
           [&](int accum_m) {});
       LambdaIterator::iterateRows(
@@ -1405,7 +1406,12 @@ struct AttentionKernel {
       for (int i = 0; i < MM0::MmaCore::WarpCount::kN; ++i) {
         total_row += addition_storage[id + kQueriesPerBlock * i];
       }
-      s_prime[id] = (use_smooth_softmax && (max_col <= kKeysPerBlock)) ? total_row + exp2f(-mi[id]) : total_row;
+      s_prime[id] = (use_smooth_softmax && (max_col <= kKeysPerBlock)) ? total_row + exp2f(-mi[id] * kLog2e) : total_row;
+      // If the bias is `-inf` for every key, the row has no weight. Normalize by 1 in the last
+      // iteration so that it outputs 0 instead of `nan = 0 / 0`.
+      if (kSupportsBias && max_col <= kKeysPerBlock && s_prime[id] == accum_t(0)) {
+        s_prime[id] = accum_t(1);
+      }
     }
   }
 

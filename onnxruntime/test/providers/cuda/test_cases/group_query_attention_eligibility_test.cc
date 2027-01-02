@@ -306,7 +306,7 @@ TYPED_TEST(GroupQueryAttentionFp16Bf16EligibilityTest, H512PrefillSelectsMemoryE
     ASSERT_TRUE(use_memory_efficient_attention);
     EXPECT_FALSE(contrib::cuda::IsGQAMemoryEfficientEligible<TypeParam>(
         parameters, 80, true, false, false, false));
-    EXPECT_FALSE(contrib::cuda::IsGQAMemoryEfficientEligible<TypeParam>(
+    EXPECT_TRUE(contrib::cuda::IsGQAMemoryEfficientEligible<TypeParam>(
         parameters, 80, false, false, true, false));
 
     contrib::cuda::GQAWorkspaceProblem problem;
@@ -347,6 +347,44 @@ TYPED_TEST(GroupQueryAttentionFp16Bf16EligibilityTest, H512PrefillSelectsMemoryE
   }
 }
 
+TYPED_TEST(GroupQueryAttentionFp16Bf16EligibilityTest, MemoryEfficientChecksBias) {
+  contrib::GroupQueryAttentionParameters parameters{};
+  parameters.num_heads = 8;
+  parameters.head_size = 128;
+  parameters.total_sequence_length = 64;
+  for (int kv_num_heads : {2, 8}) {
+    for (int sequence_length : {1, 64, 65}) {
+      for (bool is_copy_needed : {false, true}) {
+        SCOPED_TRACE(testing::Message() << kv_num_heads << " " << sequence_length << " " << is_copy_needed);
+        parameters.kv_num_heads = kv_num_heads;
+        parameters.sequence_length = sequence_length;
+        EXPECT_EQ(contrib::cuda::IsGQAMemoryEfficientEligible<TypeParam>(
+                      parameters, 80, false, false, /*has_attention_bias=*/true, false, is_copy_needed),
+                  sequence_length == 64 || (sequence_length == 1 && kv_num_heads == 8 && !is_copy_needed));
+      }
+    }
+  }
+}
+
+TYPED_TEST(GroupQueryAttentionFp16Bf16EligibilityTest, MemoryEfficientRejectsBiasWithLargeGroupsAndHeads) {
+  contrib::GroupQueryAttentionParameters parameters{};
+  parameters.num_heads = 8;
+  parameters.sequence_length = 64;
+  parameters.total_sequence_length = 64;
+  for (int kv_num_heads : {1, 2}) {
+    for (int head_size : {128, 256}) {
+      for (bool has_attention_bias : {false, true}) {
+        SCOPED_TRACE(testing::Message() << kv_num_heads << " " << head_size << " " << has_attention_bias);
+        parameters.kv_num_heads = kv_num_heads;
+        parameters.head_size = head_size;
+        EXPECT_EQ(contrib::cuda::IsGQAMemoryEfficientEligible<TypeParam>(
+                      parameters, 80, false, false, has_attention_bias, false),
+                  !has_attention_bias || kv_num_heads == 2 || head_size == 128);
+      }
+    }
+  }
+}
+
 TYPED_TEST(GroupQueryAttentionFp16Bf16EligibilityTest, MemoryEfficientChecksEachGate) {
   constexpr bool is_half = std::is_same_v<TypeParam, MLFloat16>;
   const struct {
@@ -354,28 +392,26 @@ TYPED_TEST(GroupQueryAttentionFp16Bf16EligibilityTest, MemoryEfficientChecksEach
     int32_t sm;
     bool disabled;
     bool is_inputs_quantized;
-    bool has_attention_bias;
     int64_t head_size;
     bool expected;
   } cases[] = {
-      {"Supported", 80, false, false, false, 128, true},
-      {"Disabled", 80, true, false, false, 128, false},
-      {"QuantizedInputs", 80, false, true, false, 128, false},
-      {"AttentionBias", 80, false, false, true, 128, false},
-      {"PreMaxwell", 49, false, false, false, 128, false},
-      {"PreFp16", 52, false, false, false, 128, false},
-      {"Fp16Minimum", 53, false, false, false, 128, is_half},
-      {"PreBf16", 75, false, false, false, 128, is_half},
-      {"Hopper", 90, false, false, false, 128, true},
-      {"HeadAlignment", 80, false, false, false, 129, false},
-      {"MaximumHeadSize", 80, false, false, false, 1024, true},
-      {"HeadSizeLimit", 80, false, false, false, 1032, false},
+      {"Supported", 80, false, false, 128, true},
+      {"Disabled", 80, true, false, 128, false},
+      {"QuantizedInputs", 80, false, true, 128, false},
+      {"PreMaxwell", 49, false, false, 128, false},
+      {"PreFp16", 52, false, false, 128, false},
+      {"Fp16Minimum", 53, false, false, 128, is_half},
+      {"PreBf16", 75, false, false, 128, is_half},
+      {"Hopper", 90, false, false, 128, true},
+      {"HeadAlignment", 80, false, false, 129, false},
+      {"MaximumHeadSize", 80, false, false, 1024, true},
+      {"HeadSizeLimit", 80, false, false, 1032, false},
   };
   for (const auto& test_case : cases) {
     SCOPED_TRACE(test_case.name);
     EXPECT_EQ(contrib::cuda::IsGQAMemoryEfficientEligibleSeqFree<TypeParam>(
                   test_case.sm, test_case.disabled, test_case.is_inputs_quantized,
-                  test_case.has_attention_bias, test_case.head_size),
+                  test_case.head_size),
               test_case.expected);
   }
 }

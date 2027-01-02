@@ -121,7 +121,7 @@ struct GroupQueryAttentionData {
 
   // Optional additive attention bias, shape (batch_size or 1, num_heads or 1, sequence_length,
   // total_sequence_length). Broadcast on dims 0/1 is carried by
-  // parameters.broadcast_attn_bias_dim_0/1. Only consumed by the unfused fallback path.
+  // parameters.broadcast_attn_bias_dim_0/1. Only consumed by the MEA and unfused paths.
   const T* attention_bias = nullptr;
 
   // Optional per-head Q/K RMSNorm (QK-Norm) weights, shape (head_size,), shared across heads.
@@ -170,6 +170,7 @@ struct GroupQueryAttentionData {
 
   // Memory Efficient buffers
   T* fmha_buffer = nullptr;
+  T* bias_buffer = nullptr;  // attention_bias with aligned rows for CUTLASS, or nullptr to use attention_bias
   T* qkv_buffer = nullptr;
 
   T* k = nullptr;

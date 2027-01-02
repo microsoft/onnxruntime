@@ -70,6 +70,8 @@ bool IsDefault(const GQAMemoryEfficientWorkspaceRecipe& recipe) noexcept {
          recipe.expanded_value_bytes == 0 &&
          recipe.output_accumulator_offset_bytes == 0 &&
          recipe.output_accumulator_bytes == 0 &&
+         recipe.aligned_bias_offset_bytes == 0 &&
+         recipe.aligned_bias_bytes == 0 &&
          recipe.total_backend_bytes == 0;
 }
 
