@@ -236,6 +236,26 @@ TEST(LongformerAttentionTest, LongformerAttention_Format1_GlobalStart) {
   RunTinyLongformerBatch1(mask_data, global_data, output_data, false);
 }
 
+TEST(LongformerAttentionTest, CompactGlobalTokenWithMaskedLocalKey) {
+  ScopedEnvironmentVariables scoped_env_vars{
+      EnvVarMap{{onnxruntime::contrib::longformer::kUseCompactMemory, "1"}}};
+
+  // With V = 1, each unmasked row returns the sum of its attention probabilities.
+  const std::vector<float> input(8 * 4, 0.0f);
+  const std::vector<float> weights(4 * 12, 0.0f);
+  const std::vector<float> bias = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1};
+  const std::vector<float> mask = {0, 0, -10000, 0, 0, 0, 0, 0};
+  const std::vector<int> global = {1, 0, 0, 0, 0, 0, 0, 0};
+  std::vector<float> expected(8 * 4, 1.0f);
+  for (int i = 0; i < 4; ++i) {
+    expected[2 * 4 + i] = 0.0f;
+  }
+
+  RunAttentionTest(input, weights, bias, mask, weights, bias, global, expected,
+                   /*batch_size=*/1, /*sequence_length=*/8, /*hidden_size=*/4,
+                   /*number_of_heads=*/1, /*window=*/2);
+}
+
 TEST(LongformerAttentionTest, LongformerAttention_Format1_NoCompactMemory) {
   std::vector<float> mask_data = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, -10000.0f, -10000.0f, -10000.0f};
 

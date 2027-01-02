@@ -289,9 +289,9 @@ __launch_bounds__(blockSize)
     }
 
     if (input_global != nullptr) {
-      for (int i = tid, j = col_start + tid; i < local_global; i += blockSize, j += blockSize) {
+      for (int i = tid; i < local_global; i += blockSize) {
         float x = input_global[global_index_block[i]];
-        x = expf((x)*scaler + (float)mask_block[j] - max_shared);
+        x = expf((x)*scaler + (float)mask_block[global_index_block[i]] - max_shared);
         sum_input += x;
       }
     }
