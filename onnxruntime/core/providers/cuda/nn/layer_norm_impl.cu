@@ -183,6 +183,8 @@ __device__ void cuWelfordMuSigma2(
       __syncthreads();
       mu = ubuf[0];
       sigma2 = ubuf[1] / U(n2);
+      // Protect these reads before the next row reuses shared memory.
+      __syncthreads();
       // don't care about final value of count, we know count == n2
     } else {
       mu = WARP_SHFL(mu, 0);
