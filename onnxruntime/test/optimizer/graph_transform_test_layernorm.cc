@@ -247,7 +247,7 @@ TEST_F(GraphTransformationTests, LayerNormWithSubDupFusionTest) {
 
 void BuildLayerNorm(ModelTestBuilder& builder, std::vector<int64_t> reduce1_axes = {-1},
                     std::vector<int64_t> reduce2_axes = {-1}, bool epsilon_input_first = false,
-                    float epsilon = 1e-5f) {
+                    float epsilon = 1e-5f, bool subtract_x_from_mean = false) {
   std::vector<int64_t> input_shape = {2, 3, 3, 3};
   auto* data_arg = builder.MakeInput<MLFloat16>(input_shape);
   auto* pow_initializer = builder.MakeInitializer<float>({}, {2.0f});
@@ -288,7 +288,11 @@ void BuildLayerNorm(ModelTestBuilder& builder, std::vector<int64_t> reduce1_axes
   } else {
     builder.AddNode("ReduceMean", {data_arg}, {reduce_mean_out_1}).AddAttribute("axes", reduce1_axes);
   }
-  builder.AddNode("Sub", {data_arg, reduce_mean_out_1}, {sub_out});
+  if (subtract_x_from_mean) {
+    builder.AddNode("Sub", {reduce_mean_out_1, data_arg}, {sub_out});
+  } else {
+    builder.AddNode("Sub", {data_arg, reduce_mean_out_1}, {sub_out});
+  }
   builder.AddNode("Cast", {sub_out}, {cast_out_1})
       .AddAttribute("to", static_cast<int64_t>(ONNX_NAMESPACE::TensorProto_DataType_FLOAT));
   builder.AddNode("Pow", {cast_out_1, pow_initializer}, {pow_out});
@@ -375,6 +379,21 @@ TEST_F(GraphTransformationTests, LayerNormFusionAddEpsilonInput0) {
       build_test_case, 14, *logger_,
       std::make_unique<LayerNormFusion>(compatible_execution_providers, TransformerLevel::Level2),
       TransformerLevel::Level2, 1, nullptr, post_graph_checker));
+}
+
+TEST_F(GraphTransformationTests, LayerNormFusionRejectsMeanMinusX) {
+  auto build_test_case = [](ModelTestBuilder& builder) {
+    BuildLayerNorm(builder, {-1}, {-1}, false, 1e-5f, true);
+  };
+
+  auto post_graph_checker = [](Graph& graph) {
+    TEST_RETURN_IF_NOT(CountOpsInGraph(graph)["LayerNormalization"] == 0);
+    TEST_RETURN_IF_NOT(CountOpsInGraph(graph)["Sub"] == 1);
+    return Status::OK();
+  };
+
+  ASSERT_STATUS_OK(TestGraphTransformer(build_test_case, 18, *logger_, std::make_unique<LayerNormFusion>(),
+                                        TransformerLevel::Level1, 1, nullptr, post_graph_checker));
 }
 
 TEST_F(GraphTransformationTests, LayerNormWithCastFusionTest_6) {
