@@ -539,6 +539,110 @@ TEST(TransposeOptimizerTests, TestResize) {
                     /*opset_version*/ {10, 18, 21, 23});
 }
 
+TEST(TransposeOptimizerTests, TestResizeSelectedAxes) {
+  // Use distinct values for each axis to catch accidental reordering, including when the
+  // original or remapped axes are unsorted. Exercise both constant and runtime inputs.
+  for (const bool use_sizes : {false, true}) {
+    for (const bool dynamic : {false, true}) {
+      for (const bool reverse_layout : {false, true}) {
+        SCOPED_TRACE(MakeString("use_sizes=", use_sizes, ", dynamic=", dynamic, ", reverse_layout=", reverse_layout));
+        const std::vector<int64_t> perm = reverse_layout ? std::vector<int64_t>{0, 3, 1, 2}
+                                                         : std::vector<int64_t>{0, 2, 3, 1};
+        const std::vector<int64_t> inv_perm = reverse_layout ? std::vector<int64_t>{0, 2, 3, 1}
+                                                             : std::vector<int64_t>{0, 3, 1, 2};
+        const std::vector<int64_t> axes = reverse_layout ? std::vector<int64_t>{-1, 2}
+                                                         : std::vector<int64_t>{1, 2};
+        const std::vector<int64_t> expected_axes = reverse_layout ? std::vector<int64_t>{2, 1}
+                                                                  : std::vector<int64_t>{2, 3};
+        auto build_test_case = [&](ModelTestBuilder& builder) {
+          auto* input = builder.MakeInput<float>({1, 2, 3, 4}, 0.0f, 1.0f);
+          auto* transposed = builder.MakeIntermediate();
+          auto* resized = builder.MakeIntermediate();
+          auto* output = builder.MakeOutput();
+          auto empty_arg = NodeArg("", nullptr);
+
+          auto& transpose = builder.AddNode("Transpose", {input}, {transposed});
+          transpose.AddAttribute("perm", perm);
+          Node* resize;
+          if (use_sizes) {
+            const std::vector<float> roi_vals{0.2f, 0.1f, 0.9f, 0.7f};
+            const std::vector<int64_t> sizes_vals{5, 7};
+            auto* roi = dynamic ? builder.MakeInput<float>({4}, roi_vals)
+                                : builder.MakeInitializer<float>({4}, roi_vals);
+            auto* sizes = dynamic ? builder.MakeInput<int64_t>({2}, sizes_vals)
+                                  : builder.MakeInitializer<int64_t>({2}, sizes_vals);
+            resize = &builder.AddNode("Resize", {transposed, roi, &empty_arg, sizes}, {resized});
+            resize->AddAttribute("coordinate_transformation_mode", "tf_crop_and_resize");
+          } else {
+            const std::vector<float> scales_vals{2.0f, 1.5f};
+            auto* scales = dynamic ? builder.MakeInput<float>({2}, scales_vals)
+                                   : builder.MakeInitializer<float>({2}, scales_vals);
+            resize = &builder.AddNode("Resize", {transposed, &empty_arg, scales}, {resized});
+          }
+          resize->AddAttribute("axes", axes);
+          resize->AddAttribute("mode", "nearest");
+          auto& transpose_back = builder.AddNode("Transpose", {resized}, {output});
+          transpose_back.AddAttribute("perm", inv_perm);
+        };
+
+        auto check_optimized_graph = [&](InferenceSessionWrapper& session) {
+          auto counts = CountOpsInGraph(session.GetGraph());
+          EXPECT_EQ(counts["Transpose"], 0);
+          EXPECT_EQ(counts["Gather"], 0);
+          EXPECT_EQ(counts["Resize"], 1);
+          for (const auto& node : session.GetGraph().Nodes()) {
+            if (node.OpType() == "Resize") {
+              const auto& actual_axes = node.GetAttributes().at("axes").ints();
+              EXPECT_EQ(std::vector<int64_t>(actual_axes.begin(), actual_axes.end()), expected_axes);
+            }
+          }
+        };
+
+        TransformerTester(build_test_case,
+                          check_optimized_graph,
+                          TransformerLevel::Default,
+                          TransformerLevel::Level2,
+                          /*opset_version*/ {18, 23});
+      }
+    }
+  }
+}
+
+TEST(TransposeOptimizerTests, TestResizeSelectedAxesUnknownRoiLength) {
+  auto build_test_case = [&](ModelTestBuilder& builder) {
+    auto* input = builder.MakeInput<float>({1, 2, 3, 4}, 0.0f, 1.0f);
+    auto* roi = MakeInput<float>(builder, {{-1}}, {4}, {0.2f, 0.1f, 0.9f, 0.7f});
+    auto* sizes = builder.MakeInitializer<int64_t>({2}, {5, 7});
+    auto* transposed = builder.MakeIntermediate();
+    auto* resized = builder.MakeIntermediate();
+    auto* output = builder.MakeOutput();
+    auto empty_arg = NodeArg("", nullptr);
+
+    auto& transpose = builder.AddNode("Transpose", {input}, {transposed});
+    transpose.AddAttribute("perm", std::vector<int64_t>{0, 2, 3, 1});
+    auto& resize = builder.AddNode("Resize", {transposed, roi, &empty_arg, sizes}, {resized});
+    resize.AddAttribute("axes", std::vector<int64_t>{1, 2});
+    resize.AddAttribute("coordinate_transformation_mode", "tf_crop_and_resize");
+    resize.AddAttribute("mode", "nearest");
+    auto& transpose_back = builder.AddNode("Transpose", {resized}, {output});
+    transpose_back.AddAttribute("perm", std::vector<int64_t>{0, 3, 1, 2});
+  };
+
+  auto check_optimized_graph = [&](InferenceSessionWrapper& session) {
+    // The ROI length is unknown, so it is not safe to decide whether the ROI is per-axis or full-rank.
+    auto counts = CountOpsInGraph(session.GetGraph());
+    EXPECT_EQ(counts["Transpose"], 2);
+    EXPECT_EQ(counts["Gather"], 0);
+    EXPECT_EQ(counts["Resize"], 1);
+  };
+
+  TransformerTester(build_test_case,
+                    check_optimized_graph,
+                    TransformerLevel::Default,
+                    TransformerLevel::Level2,
+                    /*opset_version*/ {18, 23});
+}
+
 TEST(TransposeOptimizerTests, TestResizeOpset11) {
   auto build_test_case_1 = [&](ModelTestBuilder& builder) {
     auto* input0_arg = MakeInput<float>(builder, {{4, -1, 2, -1}}, {4, 6, 2, 10}, 0.0, 1.0);

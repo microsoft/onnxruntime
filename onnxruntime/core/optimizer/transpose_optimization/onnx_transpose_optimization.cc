@@ -1878,7 +1878,41 @@ static void PermuteInput(api::GraphRef& graph, api::NodeRef& node, size_t i, con
 
 bool HandleResize([[maybe_unused]] HandlerArgs& args) {
   auto inputs = args.node.Inputs();
-  int64_t rank_int = gsl::narrow_cast<int64_t>(args.perm.size());
+  size_t rank = args.perm.size();
+  int64_t rank_int = gsl::narrow_cast<int64_t>(rank);
+
+  // Since opset 18, scales, sizes and ROI can refer to just the dimensions in axes.
+  // Remap the axes in their original order instead of permuting these inputs by the full tensor rank.
+  if (args.ctx.opset >= 18) {
+    auto axes = args.node.GetAttributeInts("axes");
+    if (axes && !axes->empty()) {
+      // The CPU kernel also accepts a full-rank ROI. With a subset of axes and an unknown or
+      // full-rank ROI, leave the original layout unchanged rather than misinterpreting the ROI.
+      if (axes->size() < rank && !inputs[1].empty()) {
+        auto roi_shape = args.ctx.graph.GetValueInfo(inputs[1])->Shape();
+        if (!roi_shape || roi_shape->size() != 1 ||
+            ((*roi_shape)[0] != 0 && (*roi_shape)[0] != gsl::narrow_cast<int64_t>(2 * axes->size()))) {
+          return false;
+        }
+      }
+
+      // The CPU aspect ratio policy currently uses the original (not normalized) axes.
+      // Avoid changing its behavior for negative axes.
+      if (args.node.GetAttributeString("keep_aspect_ratio_policy").value_or("stretch") != "stretch" &&
+          std::any_of(axes->begin(), axes->end(), [](int64_t axis) { return axis < 0; })) {
+        return false;
+      }
+
+      if (!NormalizeAndValidateAxes(*axes, rank)) {
+        return false;
+      }
+
+      args.node.SetAttributeInts("axes", AxesForTransposedInput(*axes, args.perm));
+      TransposeFirstInput(args.ctx, args.node, args.perm_inv);
+      TransposeOutputs(args.ctx, args.node, args.perm);
+      return true;
+    }
+  }
 
   if (args.ctx.opset < 11) {
     PermuteInput(args.ctx.graph, args.node, 1, args.perm_inv);
