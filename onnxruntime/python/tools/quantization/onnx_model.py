@@ -615,7 +615,7 @@ class ONNXModel:
         This function checks that DequantizeLinear is not used to
         dequantize from float 16.
         """
-        if node.op_type == "DequantizeLinear":
+        if node.op_type == "DequantizeLinear" and len(node.input) > 2 and node.input[2]:
             zero_point = node.input[2]
             init = self.get_initializer(zero_point)
             dtype = init.data_type
