@@ -2022,9 +2022,23 @@ void WebGpuContextFactory::RetainContext(int context_id) {
 void WebGpuContextFactory::ReleaseContext(int context_id) {
   std::lock_guard<std::mutex> lock(mutex_);
 
-  ORT_ENFORCE(contexts_ != nullptr, "WebGPU contexts have not been initialized or have been cleaned up.");
+  // This is called from destructors and release callbacks, where throwing terminates the process, so report
+  // unexpected state instead of throwing.
+  if (contexts_ == nullptr) {
+    if (logging::LoggingManager::HasDefaultLogger()) {
+      LOGS_DEFAULT(WARNING) << "WebGPU EP context ID " << context_id
+                            << " was released after WebGPU contexts were cleaned up.";
+    }
+    return;
+  }
+
   auto it = contexts_->find(context_id);
-  ORT_ENFORCE(it != contexts_->end(), "WebGPU EP context ID ", context_id, " is not found.");
+  if (it == contexts_->end()) {
+    if (logging::LoggingManager::HasDefaultLogger()) {
+      LOGS_DEFAULT(ERROR) << "WebGPU EP context ID " << context_id << " is not found.";
+    }
+    return;
+  }
 
   if (--it->second.ref_count == 0 && !it->second.context->preserve_device_) {
     contexts_->erase(it);

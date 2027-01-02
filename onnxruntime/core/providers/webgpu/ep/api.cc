@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 
 #include <gsl/gsl>
 
@@ -52,6 +53,19 @@ void ShutdownProtobufLibrary();
 namespace {
 // Set to "1" to allow WebGPU to be advertised against a CPU hardware device when no GPU hardware device is available.
 constexpr const char* kAllowSoftwareAdapterEnvironmentVariable = "ORT_WEBGPU_EP_ALLOW_SOFTWARE_ADAPTER";
+
+// The same library can be registered under multiple names, and ORT creates a factory for each registration. All of
+// them share this module's global state (default logger, kernel registries, WebGPU contexts), so that state is set up
+// with the first factory and cleaned up only when the last one is released.
+//
+// The mutex is intentionally leaked so that it is still usable if a factory is released during static destruction,
+// e.g. from a static OrtEnv's destructor when this EP is statically linked into the host binary.
+std::mutex& FactoryLifetimeMutex() {
+  static std::mutex* mutex = new std::mutex();
+  return *mutex;
+}
+
+size_t g_num_factories = 0;  // Guarded by FactoryLifetimeMutex().
 }  // namespace
 
 extern "C" {
@@ -112,14 +126,19 @@ EXPORT_SYMBOL OrtStatus* ORT_PLUGIN_EP_ENTRY_POINT(CreateEpFactories)(
   factory_config.allow_software_adapter =
       onnxruntime::detail::GetEnvironmentVar(kAllowSoftwareAdapterEnvironmentVariable) == "1";
 
+  std::lock_guard<std::mutex> factory_lifetime_lock(FactoryLifetimeMutex());
+  const bool is_first_factory = g_num_factories == 0;
+
   // Initialize the global default logger
-  ::onnxruntime::ep::adapter::LoggingManager::CreateDefaultLogger(default_logger);
+  if (is_first_factory) {
+    ::onnxruntime::ep::adapter::LoggingManager::CreateDefaultLogger(default_logger);
+  }
 
   // ReleaseEpFactory destroys the logger, but ORT only calls it for a factory returned by this function. If anything
-  // fails before the factory is returned, destroy the logger here instead so that it is not leaked.
+  // fails before the first factory is returned, destroy the logger here instead so that it is not leaked.
   bool factory_returned = false;
-  auto destroy_logger_on_failure = gsl::finally([&factory_returned]() {
-    if (!factory_returned) {
+  auto destroy_logger_on_failure = gsl::finally([is_first_factory, &factory_returned]() {
+    if (is_first_factory && !factory_returned) {
       ::onnxruntime::ep::adapter::LoggingManager::DestroyDefaultLogger();
     }
   });
@@ -141,6 +160,7 @@ EXPORT_SYMBOL OrtStatus* ORT_PLUGIN_EP_ENTRY_POINT(CreateEpFactories)(
 
   factories[0] = factory.release();
   *num_factories = 1;
+  ++g_num_factories;
   factory_returned = true;
 
   return nullptr;
@@ -150,8 +170,19 @@ EXPORT_SYMBOL OrtStatus* ORT_PLUGIN_EP_ENTRY_POINT(CreateEpFactories)(
 
 EXPORT_SYMBOL OrtStatus* ORT_PLUGIN_EP_ENTRY_POINT(ReleaseEpFactory)(OrtEpFactory* factory) noexcept {
   EXCEPTION_TO_RETURNED_STATUS_BEGIN
+  std::lock_guard<std::mutex> factory_lifetime_lock(FactoryLifetimeMutex());
+
   // STEP.1 - Release the factory
   delete static_cast<onnxruntime::webgpu::ep::Factory*>(factory);
+
+  if (g_num_factories > 0) {
+    --g_num_factories;
+  }
+
+  // Factories from other registrations of this library still use the global state below.
+  if (g_num_factories > 0) {
+    return nullptr;
+  }
 
   // STEP.2 - Clean up cached kernel registries
   onnxruntime::webgpu::CleanupKernelRegistries();
