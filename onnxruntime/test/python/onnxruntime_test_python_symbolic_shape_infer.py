@@ -268,6 +268,27 @@ class TestSymbolicShapeInference(unittest.TestCase):
                 guess_output_rank=True,
             )
 
+    def test_scan_repeated_dimensions(self):
+        for axis, dim in [(2, 2), (-1, "seq")]:
+            with self.subTest(axis=axis, dim=dim):
+                body = helper.make_graph(
+                    [helper.make_node("Identity", ["slice_in"], ["slice_out"])],
+                    "body",
+                    [helper.make_tensor_value_info("slice_in", TensorProto.FLOAT, [None, None])],
+                    [helper.make_tensor_value_info("slice_out", TensorProto.FLOAT, [None, None])],
+                )
+                scan = helper.make_node("Scan", ["x"], ["y"], body=body, num_scan_inputs=1, scan_input_axes=[axis])
+                graph = helper.make_graph(
+                    [scan],
+                    "scan_repeated_dimensions",
+                    [helper.make_tensor_value_info("x", TensorProto.FLOAT, [dim, 3, dim])],
+                    [helper.make_tensor_value_info("y", TensorProto.FLOAT, [None] * 3)],
+                )
+                model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+                inferred = SymbolicShapeInference.infer_shapes(model)
+                expected = helper.make_tensor_value_info("y", TensorProto.FLOAT, [dim, dim, 3])
+                self.assertEqual(inferred.graph.output[0].type, expected.type)
+
     def test_mismatched_types(self):
         graph = helper.make_graph(
             [
