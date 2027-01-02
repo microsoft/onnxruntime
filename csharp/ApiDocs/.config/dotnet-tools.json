@@ -7,7 +7,7 @@
       "commands": [
         "docfx"
       ],
-      "rollForward": false
+      "rollForward": true
     }
   }
 }
