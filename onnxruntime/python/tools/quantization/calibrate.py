@@ -1079,7 +1079,9 @@ class HistogramCollector(CalibrationDataCollector):
                 )
             else:
                 percent_to_cut_one_side = (100.0 - percentile) / 200.0
-                idx_right = np.searchsorted(cdf, 1.0 - percent_to_cut_one_side)
+                # The CDF selects a bin. Include its upper edge, even when both cutoffs
+                # fall in that bin. At 100%, rounding can put the search past the last bin.
+                idx_right = min(np.searchsorted(cdf, 1.0 - percent_to_cut_one_side) + 1, len(hist))
                 idx_left = np.searchsorted(cdf, percent_to_cut_one_side)
                 thresholds_dict[tensor] = (
                     np.array(hist_edges[idx_left], dtype=hist_edges.dtype),
