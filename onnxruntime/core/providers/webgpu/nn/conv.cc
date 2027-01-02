@@ -360,8 +360,10 @@ Status Conv<is_channels_last, is_fused>::ComputeInternal(ComputeContext& context
     return context.RunProgram(program);
   }
 
+  // A dilated kernel of the same size skips input elements, so it is not a full dot product.
   const auto same_size = is_channels_last && input_height == kernel_height && input_width == kernel_width &&
-                         output_height == 1 && output_width == 1 && pads[0] == 0 && pads[1] == 0;
+                         output_height == 1 && output_width == 1 && pads[0] == 0 && pads[1] == 0 &&
+                         dilations[0] == 1 && dilations[1] == 1;
   // Tail-only padding leaves the head pads at zero but grows the output, which a MatMul cannot produce.
   const auto is_pointwise = kernel_height == 1 && kernel_width == 1 && pads[0] == 0 && pads[1] == 0 &&
                             strides[0] == 1 && strides[1] == 1 &&

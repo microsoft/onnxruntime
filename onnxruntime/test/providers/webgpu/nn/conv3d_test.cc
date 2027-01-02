@@ -140,6 +140,13 @@ TEST_P(Conv3DWebGpuTest, DepthOnlyKernelCoversInputDepth) {
   Run({2, 4, 3, 2, 3}, {8, 4, 3, 1, 1}, {2, 8, 1, 2, 3}, {}, true, IsInitializer() ? 1 : 0);
 }
 
+// The kernel matches the input size and the output is 1x1, but dilation skips input elements.
+TEST_P(Conv3DWebGpuTest, DilatedKernelMatchesInputSize) {
+  const size_t prepacked = IsInitializer() ? 1 : 0;
+  Run({2, 4, 3, 1, 1}, {8, 4, 3, 1, 1}, {2, 8, 1, 1, 1}, {{3, 1, 1}, {2, 1, 1}, {0, 0, 0, 2, 0, 0}}, true, prepacked);
+  Run({2, 4, 3, 3}, {8, 4, 3, 3}, {2, 8, 1, 1}, {{}, {2, 2}, {0, 0, 2, 2}}, true, prepacked);
+}
+
 TEST_P(Conv3DWebGpuTest, DepthOnlyKernelAutoPad) {
   // Prepacking is skipped because automatic padding is resolved at run time.
   for (const char* auto_pad : {"SAME_UPPER", "SAME_LOWER"}) {
