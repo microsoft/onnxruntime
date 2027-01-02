@@ -18,6 +18,8 @@ from onnx import TensorProto, helper, numpy_helper
 from parameterized import parameterized
 from parity_utilities import find_transformers_source
 
+import onnxruntime as ort
+
 if find_transformers_source():
     from float16 import convert_float_to_float16
 else:
@@ -349,6 +351,109 @@ class TestFloat16Conversion(unittest.TestCase):
         self.assertIsNotNone(value)
         self.assertEqual(value.data_type, TensorProto.FLOAT16)
         np.testing.assert_array_equal(numpy_helper.to_array(value), np.array([0], dtype=np.float16))
+
+    @parameterized.expand([(False,), (True,)])
+    def test_resize_scales_from_constant_node_keep_output_shape(self, disable_shape_infer):
+        """Scales from a Constant node should stay in float32, so that the output shape does not change."""
+        scales = numpy_helper.from_array(np.array([1.0, 1.0, 1.1, 1.1], dtype=np.float32))
+        graph = helper.make_graph(
+            [
+                helper.make_node("Constant", [], ["scales"], value=scales),
+                helper.make_node("Resize", ["input", "", "scales"], ["output"], mode="nearest"),
+            ],
+            "resize_constant_scales_test",
+            [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 1, 10, 10])],
+            [helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 1, None, None])],
+        )
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)], ir_version=8)
+        converted = convert_float_to_float16(model, disable_shape_infer=disable_shape_infer)
+
+        session = ort.InferenceSession(converted.SerializeToString(), providers=["CPUExecutionProvider"])
+        output = session.run(None, {"input": np.ones((1, 1, 10, 10), dtype=np.float16)})[0]
+        self.assertEqual(output.dtype, np.float16)
+        self.assertEqual(output.shape, (1, 1, 11, 11))
+
+    @parameterized.expand([(False,), (True,)])
+    def test_sibling_subgraphs_reuse_constant_name(self, resize_in_else_branch):
+        """Resize scales should stay in float32 when the other branch uses the same name for another Constant."""
+        scales = numpy_helper.from_array(np.array([1.0, 1.0, 1.1, 1.1], dtype=np.float32))
+        offset = numpy_helper.from_array(np.array([0.5], dtype=np.float32))
+        resize_branch = helper.make_graph(
+            [
+                helper.make_node("Constant", [], ["value"], value=scales),
+                helper.make_node("Resize", ["input", "", "value"], ["resized"], mode="nearest"),
+            ],
+            "resize_branch",
+            [],
+            [helper.make_tensor_value_info("resized", TensorProto.FLOAT, None)],
+        )
+        add_branch = helper.make_graph(
+            [
+                helper.make_node("Constant", [], ["value"], value=offset),
+                helper.make_node("Add", ["input", "value"], ["sum"]),
+            ],
+            "add_branch",
+            [],
+            [helper.make_tensor_value_info("sum", TensorProto.FLOAT, None)],
+        )
+        branches = [add_branch, resize_branch] if resize_in_else_branch else [resize_branch, add_branch]
+        graph = helper.make_graph(
+            [helper.make_node("If", ["condition"], ["output"], then_branch=branches[0], else_branch=branches[1])],
+            "sibling_constant_name_test",
+            [
+                helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 1, 10, 10]),
+                helper.make_tensor_value_info("condition", TensorProto.BOOL, []),
+            ],
+            [helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 1, None, None])],
+        )
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)], ir_version=8)
+        converted = convert_float_to_float16(model, disable_shape_infer=True)
+
+        session = ort.InferenceSession(converted.SerializeToString(), providers=["CPUExecutionProvider"])
+        data = np.ones((1, 1, 10, 10), dtype=np.float16)
+        for condition in (True, False):
+            output = session.run(None, {"input": data, "condition": np.array(condition)})[0]
+            expected_shape = (1, 1, 11, 11) if condition != resize_in_else_branch else (1, 1, 10, 10)
+            self.assertEqual(output.dtype, np.float16)
+            self.assertEqual(output.shape, expected_shape)
+
+    def test_blocked_if_captures_constant_and_float16_value(self):
+        """A blocked If gets no Cast nodes in its branches, so both captured inputs of Max should be float16."""
+        branches = [
+            helper.make_graph(
+                [
+                    helper.make_node("Max", ["relu", "value"], [f"{name}_max"]),
+                    helper.make_node("Greater", [f"{name}_max", "relu"], [name]),
+                ],
+                name,
+                [],
+                [helper.make_tensor_value_info(name, TensorProto.BOOL, None)],
+            )
+            for name in ("then_output", "else_output")
+        ]
+        graph = helper.make_graph(
+            [
+                helper.make_node(
+                    "Constant", [], ["value"], value=numpy_helper.from_array(np.array([0.5], dtype=np.float32))
+                ),
+                helper.make_node("Relu", ["input"], ["relu"]),
+                helper.make_node(
+                    "If", ["condition"], ["output"], "blocked_if", then_branch=branches[0], else_branch=branches[1]
+                ),
+            ],
+            "blocked_if_test",
+            [
+                helper.make_tensor_value_info("input", TensorProto.FLOAT, [2]),
+                helper.make_tensor_value_info("condition", TensorProto.BOOL, []),
+            ],
+            [helper.make_tensor_value_info("output", TensorProto.BOOL, [2])],
+        )
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)], ir_version=8)
+        converted = convert_float_to_float16(model, disable_shape_infer=True, node_block_list=["blocked_if"])
+
+        session = ort.InferenceSession(converted.SerializeToString(), providers=["CPUExecutionProvider"])
+        output = session.run(None, {"input": np.array([0, 1], dtype=np.float16), "condition": np.array(True)})[0]
+        np.testing.assert_array_equal(output, [True, False])
 
 
 class TestFloat16ModelPathConversion(unittest.TestCase):
