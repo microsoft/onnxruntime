@@ -4,9 +4,11 @@
 #include "gtest/gtest.h"
 #include <array>
 #include <cmath>
+#include <limits>
 #include <type_traits>
 #include "core/mlas/inc/mlas.h"
 #include "core/framework/run_options.h"
+#include "core/providers/cpu/math/gemm.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/common/cuda_op_test_utils.h"
 #include "test/providers/provider_test_utils.h"
@@ -472,6 +474,68 @@ TEST(GemmOpTest, GemmTransB_f16) {
     test.ConfigExcludeEps({kTensorrtExecutionProvider})  // TensorRT: fp16 is not supported
         .Config(run_with_tunable_op)
         .RunWithConfig();
+  }
+}
+
+TEST(GemmOpTest, GemmTransB_f16_AlphaBetaAndBias) {
+  // N and K leave a remainder in the kernels' 8 and 4 wide loops.
+  constexpr int64_t N = 23;
+  constexpr int64_t K = 15;
+
+  auto run_test = [](int64_t M, float alpha, float beta, BiasType bias_type) {
+    SCOPED_TRACE(::testing::Message() << "M=" << M << " alpha=" << alpha << " beta=" << beta
+                                      << " bias_type=" << static_cast<int>(bias_type));
+    const std::vector<float> a = initialize_matrix(M, K);
+    const std::vector<float> b = initialize_matrix(N, K);
+    const auto [c, c_shape] = initialize_bias(bias_type, M, N);
+
+    std::vector<float> y(static_cast<size_t>(M * N));
+    for (int64_t i = 0; i < M; ++i) {
+      for (int64_t j = 0; j < N; ++j) {
+        float sum = 0.0f;
+        for (int64_t k = 0; k < K; ++k) {
+          sum += a[i * K + k] * b[j * K + k];
+        }
+        y[i * N + j] = alpha * sum + beta * get_bias_value(c, bias_type, i, j, N);
+      }
+    }
+
+    OpTester test("Gemm", 13);
+    test.AddAttribute("transB", static_cast<int64_t>(1));
+    test.AddAttribute("alpha", alpha);
+    test.AddAttribute("beta", beta);
+    test.AddInput<MLFloat16>("A", {M, K}, FloatsToMLFloat16s(a));
+    test.AddInput<MLFloat16>("B", {N, K}, FloatsToMLFloat16s(b), true);
+    if (bias_type != BiasType::noBias) {
+      test.AddInput<MLFloat16>("C", c_shape, FloatsToMLFloat16s(c), true);
+    }
+    test.AddOutput<MLFloat16>("Y", {M, N}, FloatsToMLFloat16s(y));
+    test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+  };
+
+  for (int64_t M : {1, 2, 5}) {
+    for (float alpha : {1.0f, 0.5f}) {
+      for (float beta : {0.0f, 1.0f, 2.0f}) {
+        for (BiasType bias_type : {BiasType::noBias, BiasType::ScalarBias, BiasType::MBias,
+                                   BiasType::NBias, BiasType::MNBias}) {
+          run_test(M, alpha, beta, bias_type);
+        }
+      }
+    }
+  }
+}
+
+TEST(GemmOpTest, GemmTransB_f16_NegativeZeroBetaIgnoresOutputBuffer) {
+  const std::vector<MLFloat16> a(2 * 3, MLFloat16(1.0f));
+  const std::vector<MLFloat16> b(5 * 3, MLFloat16(2.0f));
+  const MLFloat16 c(1.0f);
+  const TensorShape c_shape({1});
+  // OpTester can't set the initial output, so call the kernel directly with NaN in the buffer.
+  std::vector<MLFloat16> y(2 * 5, std::numeric_limits<MLFloat16>::quiet_NaN());
+  Gemm_MLFloat16(CblasNoTrans, CblasTrans, 2, 5, 3, MLFloat16(0.5f), a.data(), b.data(), MLFloat16(-0.0f),
+                 &c, &c_shape, y.data(), nullptr, nullptr);
+  for (const MLFloat16& value : y) {
+    EXPECT_EQ(value.ToFloat(), 3.0f);
   }
 }
 

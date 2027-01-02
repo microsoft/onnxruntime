@@ -213,7 +213,8 @@ void Gemm_MLFloat16(CBLAS_TRANSPOSE trans_a, CBLAS_TRANSPOSE trans_b,
     return;
   }
 
-  if (c_data == nullptr)
+  // A beta of -0 also means no bias, but the MLAS checks compare its bits with +0.
+  if (c_data == nullptr || beta == 0)
     beta = onnxruntime::MLFloat16::Zero;
 
   const bool has_accelerated_half_gemm =
@@ -252,9 +253,17 @@ void Gemm_MLFloat16(CBLAS_TRANSPOSE trans_a, CBLAS_TRANSPOSE trans_b,
     MlasHalfGemmBatch(M, N, K, 1, &data, thread_pool);
     return;
   }
-  // Fallback to Eigen
+
   // Broadcast the bias as needed if bias is given
   GemmBroadcastBias(M, N, beta, c_data, c_shape, y_data);
+
+  // Without a backend override HalfGemm can't take a transposed B, but the HGemm kernels can.
+  if (trans_b == CblasTrans && MlasHGemmSupported(trans_a, trans_b)) {
+    MlasGemm(trans_a, trans_b, M, N, K, a_data, K, b_data, K, y_data, N, alpha.val, beta.val, thread_pool);
+    return;
+  }
+
+  // Fallback to Eigen
 #if defined(__GNUC__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wstrict-aliasing"
