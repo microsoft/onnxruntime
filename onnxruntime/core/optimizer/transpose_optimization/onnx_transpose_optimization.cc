@@ -3364,7 +3364,7 @@ static bool TryFixTransposeMissingDQ(OptimizerCtx& ctx, api::NodeRef& transpose_
   }
 
   auto transpose_input_consumers = ctx.graph.GetValueConsumers(transpose_input_name);
-  if (transpose_input_consumers->nodes.size() != 1) {
+  if (!transpose_input_consumers->comprehensive || transpose_input_consumers->nodes.size() != 1) {
     // The transpose node should be the only consumer of its own input.
     return false;
   }
