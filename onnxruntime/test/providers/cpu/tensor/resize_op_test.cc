@@ -2694,6 +2694,23 @@ TEST(ResizeOpTest, Antialias_Bilinear_dtype) {
   }
 }
 
+TEST(ResizeOpTest, Antialias_Bilinear_Integer_BatchedDownsampleRegression) {
+  {
+    std::vector<uint8_t> X(64 * 64, uint8_t(17));
+    X.insert(X.end(), 64 * 64, uint8_t(213));
+    std::vector<uint8_t> Y(8 * 8, uint8_t(17));
+    Y.insert(Y.end(), 8 * 8, uint8_t(213));
+    TestAntialiasing({{"mode", "linear"}, {"exclude_outside", "1"}}, {2, 1, 64, 64}, X, {2, 1, 8, 8}, Y);
+  }
+  {
+    std::vector<int32_t> X(64 * 64, 1234);
+    X.insert(X.end(), 64 * 64, 5678);
+    std::vector<int32_t> Y(8 * 8, 1234);
+    Y.insert(Y.end(), 8 * 8, 5678);
+    TestAntialiasing({{"mode", "linear"}, {"exclude_outside", "1"}}, {2, 1, 64, 64}, X, {2, 1, 8, 8}, Y);
+  }
+}
+
 TEST(ResizeOpTest, Antialias_NhwcBilinear) {
   std::vector<float> X(3 * 5 * 8);
   std::vector<float> X1(3 * 5 * 8);
@@ -2780,6 +2797,25 @@ TEST(ResizeOpTest, Antialias_Trilinear_ExcludeOutside) {
                           27.9f, 30.3f, 31.5f, 32.7f, 35.1f, 36.3f, 37.5f, 44.7f, 45.9f, 47.1f, 49.5f,
                           50.7f, 51.9f, 54.3f, 55.5f, 56.7f};
   TestAntialiasing({{"mode", "linear"}, {"exclude_outside", "1"}}, {4, 4, 4}, X, {3, 3, 3}, Y);
+}
+
+TEST(ResizeOpTest, Antialias_Trilinear_BatchedDownsampleRegression) {
+  if (DefaultDmlExecutionProvider().get() != nullptr) {
+    GTEST_SKIP() << "Skipping because dml implementation of antialias "
+                 << "is slightly different and doesn't match in all cases.";
+  }
+
+  constexpr int64_t N = 2, C = 1, D = 16, H = 16, W = 16;
+  constexpr int64_t output_D = 8, output_H = 8, output_W = 8;
+  const auto input_batch_size = static_cast<size_t>(D * H * W);
+  const auto output_batch_size = static_cast<size_t>(output_D * output_H * output_W);
+  std::vector<float> X(input_batch_size, 2.0f);
+  X.insert(X.end(), input_batch_size, 5.0f);
+  std::vector<float> Y(output_batch_size, 2.0f);
+  Y.insert(Y.end(), output_batch_size, 5.0f);
+
+  TestAntialiasing({{"mode", "linear"}, {"exclude_outside", "1"}},
+                   {N, C, D, H, W}, X, {N, C, output_D, output_H, output_W}, Y);
 }
 
 TEST(ResizeOpTest, Antialias_Trilinear_Scale_Is_11s_and_1s1) {
