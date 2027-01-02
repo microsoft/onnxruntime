@@ -1075,13 +1075,11 @@ class OnnxModel:
     def update_graph(self, verbose=False, allow_remove_graph_inputs=False):
         graph = self.model.graph
 
+        # Nodes added since the last traversal may introduce new subgraphs. Even deeply nested
+        # branches can read an outer initializer without listing it on the enclosing node.
+        self.all_graphs = None
         remaining_input_names = set()
-        for node in graph.node:
-            if node.op_type in ["Loop", "Scan", "If"]:
-                # Add input names of nodes in subgraphs
-                subgraph_inputs_of_node = self._get_subgraph_inputs_of_node(node)
-                remaining_input_names.update(subgraph_inputs_of_node)
-
+        for node in self.nodes():
             if node.op_type != "Constant":
                 remaining_input_names.update(node.input)
         if verbose:
