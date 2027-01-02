@@ -44,6 +44,17 @@ struct GeluAvx512Constants {
     static constexpr float ErfBIG_P6_Minus_One = 1.28717512e-1f;
     static constexpr float ErfOne = 1.0f;
     static constexpr float ExpLowerRange = -88.3762626647949f;
+    // erfc(t) = u * exp(P(2u - 1) - t * t) with u = 1 / (1 + t / 2), fitted for t in [0.92, 10]
+    static constexpr float ErfcTailP7 = -1.338173286e-03f;
+    static constexpr float ErfcTailP6 = 2.021177206e-03f;
+    static constexpr float ErfcTailP5 = 8.604870178e-03f;
+    static constexpr float ErfcTailP4 = -9.936149232e-03f;
+    static constexpr float ErfcTailP3 = -4.687948897e-02f;
+    static constexpr float ErfcTailP2 = 4.734685272e-02f;
+    static constexpr float ErfcTailP1 = 6.726428866e-01f;
+    static constexpr float ErfcTailP0 = -6.717941165e-01f;
+    static constexpr float ErfcTailExpLowerRange = -104.0f;
+    static constexpr float Two = 2.0f;
     static constexpr float ExpLog2Reciprocal = 1.44269504088896341f;
     static constexpr float ExpLog2Hi = -6.93145752e-1f;
     static constexpr float ExpLog2Lo = -1.42860677e-6f;
@@ -91,6 +102,16 @@ struct GeluAvx512BroadcastConstants {
     const __m512 ExpP5 = _mm512_set1_ps(GeluAvx512Constants::ExpP5);
     const __m512 ExpP6 = _mm512_set1_ps(GeluAvx512Constants::ExpP6);
     const __m512 ExpC = _mm512_set1_ps(GeluAvx512Constants::ExpC);
+    const __m512 ErfcTailP7 = _mm512_set1_ps(GeluAvx512Constants::ErfcTailP7);
+    const __m512 ErfcTailP6 = _mm512_set1_ps(GeluAvx512Constants::ErfcTailP6);
+    const __m512 ErfcTailP5 = _mm512_set1_ps(GeluAvx512Constants::ErfcTailP5);
+    const __m512 ErfcTailP4 = _mm512_set1_ps(GeluAvx512Constants::ErfcTailP4);
+    const __m512 ErfcTailP3 = _mm512_set1_ps(GeluAvx512Constants::ErfcTailP3);
+    const __m512 ErfcTailP2 = _mm512_set1_ps(GeluAvx512Constants::ErfcTailP2);
+    const __m512 ErfcTailP1 = _mm512_set1_ps(GeluAvx512Constants::ErfcTailP1);
+    const __m512 ErfcTailP0 = _mm512_set1_ps(GeluAvx512Constants::ErfcTailP0);
+    const __m512 ErfcTailExpLowerRange = _mm512_set1_ps(GeluAvx512Constants::ErfcTailExpLowerRange);
+    const __m512 Two = _mm512_set1_ps(GeluAvx512Constants::Two);
 };
 
 MLAS_FORCEINLINE __m512
@@ -159,14 +180,61 @@ MlasGeluErfAvx512(
 }
 
 MLAS_FORCEINLINE __m512
+MlasGeluOnePlusErfAvx512(
+    __m512 Value,
+    const GeluAvx512BroadcastConstants& Constants
+    )
+{
+    //
+    // Computes 1 + erf(Value). For Value < 0, 1 + erf(Value) cancels, so the large
+    // argument branch evaluates it as erfc(|Value|) = u * exp(P(2u - 1) - Value^2)
+    // with u = 1 / (1 + |Value| / 2), and 2 - erfc(|Value|) for Value > 0.
+    //
+
+    const __m512 AbsValue = _mm512_castsi512_ps(
+        _mm512_andnot_si512(_mm512_castps_si512(Constants.NegZero), _mm512_castps_si512(Value))
+    );
+    const __m512 SquareValue = _mm512_mul_ps(AbsValue, AbsValue);
+
+    __m512 SmallResult = Constants.ErfSmallP0;
+    SmallResult = _mm512_fmadd_ps(SmallResult, SquareValue, Constants.ErfSmallP1);
+    SmallResult = _mm512_fmadd_ps(SmallResult, SquareValue, Constants.ErfSmallP2);
+    SmallResult = _mm512_fmadd_ps(SmallResult, SquareValue, Constants.ErfSmallP3);
+    SmallResult = _mm512_fmadd_ps(SmallResult, SquareValue, Constants.ErfSmallP4);
+    SmallResult = _mm512_fmadd_ps(SmallResult, SquareValue, Constants.ErfSmallP5MinusOne);
+    SmallResult = _mm512_fmadd_ps(SmallResult, Value, Value);
+    SmallResult = _mm512_add_ps(SmallResult, Constants.One);
+
+    const __m512 U = _mm512_div_ps(Constants.One, _mm512_fmadd_ps(AbsValue, Constants.Half, Constants.One));
+    const __m512 W = _mm512_sub_ps(_mm512_add_ps(U, U), Constants.One);
+    __m512 Tail = Constants.ErfcTailP7;
+    Tail = _mm512_fmadd_ps(Tail, W, Constants.ErfcTailP6);
+    Tail = _mm512_fmadd_ps(Tail, W, Constants.ErfcTailP5);
+    Tail = _mm512_fmadd_ps(Tail, W, Constants.ErfcTailP4);
+    Tail = _mm512_fmadd_ps(Tail, W, Constants.ErfcTailP3);
+    Tail = _mm512_fmadd_ps(Tail, W, Constants.ErfcTailP2);
+    Tail = _mm512_fmadd_ps(Tail, W, Constants.ErfcTailP1);
+    Tail = _mm512_fmadd_ps(Tail, W, Constants.ErfcTailP0);
+    Tail = _mm512_fnmadd_ps(AbsValue, AbsValue, Tail);
+    Tail = _mm512_max_ps(Constants.ErfcTailExpLowerRange, Tail);
+    Tail = _mm512_mul_ps(U, MlasGeluErfExpVectorAvx512(Tail, Constants));
+
+    const __mmask16 PositiveMask = _mm512_cmp_ps_mask(Value, Constants.Zero, _CMP_GT_OQ);
+    const __m512 BigResult = _mm512_mask_sub_ps(Tail, PositiveMask, Constants.Two, Tail);
+
+    const __mmask16 SplitMask = _mm512_cmp_ps_mask(AbsValue, Constants.ErfSplitBoundary, _CMP_GT_OQ);
+    return _mm512_mask_blend_ps(SplitMask, SmallResult, BigResult);
+}
+
+MLAS_FORCEINLINE __m512
 MlasComputeGeluVectorExactAvx512(
     __m512 X,
     const GeluAvx512BroadcastConstants& Constants
     )
 {
     const __m512 ErfInput = _mm512_mul_ps(X, Constants.InvSqrt2);
-    const __m512 ErfValue = MlasGeluErfAvx512(ErfInput, Constants);
-    __m512 Result = _mm512_mul_ps(_mm512_mul_ps(Constants.Half, X), _mm512_add_ps(ErfValue, Constants.One));
+    const __m512 OnePlusErf = MlasGeluOnePlusErfAvx512(ErfInput, Constants);
+    __m512 Result = _mm512_mul_ps(_mm512_mul_ps(Constants.Half, X), OnePlusErf);
 
     // Preserve NaN payload/sign behavior explicitly because the erf
     // approximation uses min/max style range limiting that is not guaranteed to

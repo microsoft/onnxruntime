@@ -105,6 +105,13 @@ constexpr float ERF_A3 =  1.421413741f;
 constexpr float ERF_A4 = -1.453152027f;
 constexpr float ERF_A5 =  1.061405429f;
 
+// For x < -1.31, 1 + erf(x / sqrt(2)) cancels. GELU takes erfc(t), t = -x / sqrt(2), as
+// u * exp(P(2u - 1) - t * t) with u = 1 / (1 + t / 2) and the coefficients of MlasGeluErfKernel
+// (highest degree first).
+constexpr float GELU_TAIL_X = -1.31f;
+constexpr float ERFC_TAIL_P[] = {-1.338173286e-03f, 2.021177206e-03f, 8.604870178e-03f, -9.936149232e-03f,
+                                 -4.687948897e-02f, 4.734685272e-02f, 6.726428866e-01f, -6.717941165e-01f};
+
 }  // namespace
 
 extern "C"
@@ -296,8 +303,27 @@ MlasGeluErfKernelRvv(const float* Input, float* Output, size_t N)
         // multiply by x cannot become the NaN-producing (+/-inf) * 0.
         vfloat32m4_t one_plus_erf = __riscv_vfadd_vf_f32m4(erf_val, 1.0f, vl);
         one_plus_erf = __riscv_vfmax_vf_f32m4(one_plus_erf, SMALLEST_NORMAL_F32, vl);
-        vfloat32m4_t out = __riscv_vfmul_vv_f32m4(x, one_plus_erf, vl);
-        out = __riscv_vfmul_vf_f32m4(out, 0.5f, vl);
+        // 0.5 * x first: x * (1 + erf) overflows to inf for x > FLT_MAX / 2.
+        vfloat32m4_t out = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(x, 0.5f, vl), one_plus_erf, vl);
+
+        // Finite x < -1.31: 0.5 * x * erfc(t) instead, as in MlasGeluErfKernel. -inf keeps the floor above.
+        const vbool8_t tail_mask = __riscv_vmand_mm_b8(
+            __riscv_vmflt_vf_f32m4_b8(x, GELU_TAIL_X, vl),
+            __riscv_vmfge_vf_f32m4_b8(x, std::numeric_limits<float>::lowest(), vl), vl);
+        if (__riscv_vfirst_m_b8(tail_mask, vl) >= 0) {
+            const vfloat32m4_t u = __riscv_vfrdiv_vf_f32m4(
+                __riscv_vfmacc_vf_f32m4(__riscv_vfmv_v_f_f32m4(1.0f, vl), 0.5f, abs_sx, vl), 1.0f, vl);
+            const vfloat32m4_t w = __riscv_vfsub_vf_f32m4(__riscv_vfadd_vv_f32m4(u, u, vl), 1.0f, vl);
+            vfloat32m4_t q = __riscv_vfmv_v_f_f32m4(ERFC_TAIL_P[0], vl);
+            for (size_t k = 1; k < std::size(ERFC_TAIL_P); ++k) {
+                q = __riscv_vfmacc_vv_f32m4(__riscv_vfmv_v_f_f32m4(ERFC_TAIL_P[k], vl), w, q, vl);
+            }
+            q = __riscv_vfnmsac_vv_f32m4(q, abs_sx, abs_sx, vl);
+            const vfloat32m4_t erfc_t = __riscv_vfmul_vv_f32m4(u, exp_f32m4(q, vl), vl);
+            const vfloat32m4_t tail = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(x, 0.5f, vl), erfc_t, vl);
+            out = __riscv_vmerge_vvm_f32m4(out, tail, tail_mask, vl);
+        }
+
         out = __riscv_vmerge_vvm_f32m4(out, x, nan_mask, vl);
 
         __riscv_vse32_v_f32m4(Output, out, vl);
