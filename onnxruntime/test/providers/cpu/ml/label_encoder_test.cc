@@ -261,6 +261,16 @@ TEST(LabelEncoder, Int64toInt64Opset4) {
   test.Run();
 }
 
+TEST(LabelEncoder, DuplicateKeysUseLastValueOpset4) {
+  OpTester test("LabelEncoder", 4, onnxruntime::kMLDomain);
+  test.AddAttribute("keys_int64s", std::vector<int64_t>{2, 2});
+  test.AddAttribute("values_int64s", std::vector<int64_t>{10, 20});
+  test.AddInput<int64_t>("X", {1}, {2});
+  test.AddOutput<int64_t>("Y", {1}, {20});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "",
+           {kCudaExecutionProvider, kCudaNHWCExecutionProvider});
+}
+
 TEST(LabelEncoder, StringtoInt16Opset4) {
   std::vector<std::int64_t> dims{1, 5};
 
@@ -494,6 +504,46 @@ TEST(LabelEncoder, Int64ToInt64TensorRawDataOpset4) {
   test.AddOutput<int64_t>("Y", dims, output);
 
   test.Run();
+}
+
+TEST(LabelEncoder, DuplicateKeysTensorRawDataLastWinsOpset4) {
+  std::vector<std::int64_t> dims{1, 3};
+
+  std::vector<int64_t> input{1, 2, 9};
+  std::vector<int64_t> output{99, 20, 42};
+  std::vector<int64_t> key_data{1, 2, 1};
+  std::vector<int64_t> value_data{10, 20, 99};
+
+  OpTester test("LabelEncoder", 4, onnxruntime::kMLDomain);
+
+  ONNX_NAMESPACE::TensorProto keys_proto;
+  keys_proto.set_name("keys_tensor");
+  keys_proto.set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+  keys_proto.add_dims(static_cast<int64_t>(key_data.size()));
+  onnxruntime::utils::SetRawDataInTensorProto(keys_proto, key_data.data(),
+                                              key_data.size() * sizeof(int64_t));
+  test.AddAttribute("keys_tensor", keys_proto);
+
+  ONNX_NAMESPACE::TensorProto values_proto;
+  values_proto.set_name("values_tensor");
+  values_proto.set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+  values_proto.add_dims(static_cast<int64_t>(value_data.size()));
+  onnxruntime::utils::SetRawDataInTensorProto(values_proto, value_data.data(),
+                                              value_data.size() * sizeof(int64_t));
+  test.AddAttribute("values_tensor", values_proto);
+
+  ONNX_NAMESPACE::TensorProto default_proto;
+  default_proto.set_name("default_tensor");
+  default_proto.set_data_type(ONNX_NAMESPACE::TensorProto_DataType_INT64);
+  default_proto.add_dims(1);
+  default_proto.add_int64_data(42);
+  test.AddAttribute("default_tensor", default_proto);
+
+  test.AddInput<int64_t>("X", dims, input);
+  test.AddOutput<int64_t>("Y", dims, output);
+
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "",
+           {kCudaExecutionProvider, kCudaNHWCExecutionProvider});
 }
 
 TEST(LabelEncoder, NaNsMappedTogetherOpset4) {
@@ -884,13 +934,13 @@ TEST(LabelEncoder, RejectsInMemoryExternalDataInKeysTensorOpset4) {
 
 #endif  // !defined(ORT_NO_EXCEPTIONS)
 
-// Duplicate keys: emplace() keeps the first occurrence. Verify this behavior.
-TEST(LabelEncoder, DuplicateKeysFirstWinsOpset4) {
+// Duplicate keys: insert_or_assign() keeps the last occurrence on CPU.
+TEST(LabelEncoder, DuplicateKeysLastWinsOpset4) {
   std::vector<std::int64_t> dims{1, 3};
 
   std::vector<int64_t> input{1, 2, 3};
-  // key 1 maps to 10 (first), not 99 (second duplicate)
-  std::vector<int64_t> output{10, 20, 42};
+  // key 1 maps to 99 (last), not 10 (first duplicate)
+  std::vector<int64_t> output{99, 20, 42};
   std::vector<int64_t> key_data{1, 2, 1};  // duplicate key 1
   std::vector<int64_t> value_data{10, 20, 99};
 
@@ -909,7 +959,8 @@ TEST(LabelEncoder, DuplicateKeysFirstWinsOpset4) {
   test.AddInput<int64_t>("X", dims, input);
   test.AddOutput<int64_t>("Y", dims, output);
 
-  test.Run();
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "",
+           {kCudaExecutionProvider, kCudaNHWCExecutionProvider});
 }
 
 // Singleton 1D default_tensor (dims=[1]) — the ONNX spec requires this shape
