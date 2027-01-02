@@ -603,6 +603,87 @@ TEST(GroupQueryAttentionTest, CausalMaskDefaultsToEnabled_CPU) {
   RunGQACausalMaskTest<float>(GqaTargetEp::kCpu, std::nullopt, expected_output);
 }
 
+template <typename CacheT>
+static void RunEmptyBatchGqaTest(int sequence_length, int bit_width, bool causal, bool windowed,
+                                 bool output_qk = false, int rotary = 0) {
+  constexpr int num_heads = 2;
+  constexpr int kv_num_heads = 1;
+  const int head_size = rotary != 0 ? 16 : 8;
+  constexpr int cache_capacity = 4;
+  const int packed_head_size = bit_width == 4 ? head_size / 2 : head_size;
+
+  OpTester tester("GroupQueryAttention", 1, onnxruntime::kMSDomain);
+  tester.AddAttribute<int64_t>("num_heads", num_heads);
+  tester.AddAttribute<int64_t>("kv_num_heads", kv_num_heads);
+  tester.AddAttribute<int64_t>("causal", causal ? 1 : 0);
+  if (bit_width != 0) {
+    tester.AddAttribute<std::string>("k_quant_type", "PER_TENSOR");
+    tester.AddAttribute<std::string>("v_quant_type", "PER_TENSOR");
+    tester.AddAttribute<int64_t>("kv_cache_bit_width", bit_width);
+  }
+  if (windowed) {
+    tester.AddAttribute<int64_t>("local_window_size", 2);
+    tester.AddAttribute<int64_t>("sliding_window_cache", 1);
+  }
+  if (output_qk) {
+    tester.AddAttribute<int64_t>("qk_output", 1);
+  }
+  if (rotary != 0) {
+    tester.AddAttribute<int64_t>("do_rotary", 1);
+  }
+
+  tester.AddInput<float>("query", {0, sequence_length, num_heads * head_size}, {});
+  tester.AddInput<float>("key", {0, sequence_length, kv_num_heads * head_size}, {});
+  tester.AddInput<float>("value", {0, sequence_length, kv_num_heads * head_size}, {});
+  tester.AddInput<CacheT>("past_key", {0, kv_num_heads, cache_capacity, packed_head_size}, {});
+  tester.AddInput<CacheT>("past_value", {0, kv_num_heads, cache_capacity, packed_head_size}, {});
+  tester.AddInput<int32_t>("seqlens_k", {0}, {});
+  tester.AddInput<int32_t>("total_sequence_length", {}, {2}, /*is_initializer=*/true);
+  if (bit_width != 0 || rotary > 0) {
+    if (rotary > 0) {
+      tester.AddInput<float>("cos_cache", {2, head_size / 2}, std::vector<float>(head_size, 1.0f));
+      tester.AddInput<float>("sin_cache", {2, head_size / 2}, std::vector<float>(head_size, 0.0f));
+    } else {
+      tester.AddOptionalInputEdge<float>();  // cos_cache
+      tester.AddOptionalInputEdge<float>();  // sin_cache
+    }
+  }
+  if (bit_width != 0) {
+    tester.AddOptionalInputEdge<int64_t>();  // position_ids
+    tester.AddOptionalInputEdge<float>();    // attention_bias
+    tester.AddOptionalInputEdge<float>();    // head_sink
+    tester.AddInput<float>("k_scale", {1}, {0.01f});
+    tester.AddInput<float>("v_scale", {1}, {0.01f});
+  }
+  tester.AddOutput<float>("output", {0, sequence_length, num_heads * head_size}, {});
+  tester.AddOutput<CacheT>("present_key", {0, kv_num_heads, cache_capacity, packed_head_size}, {});
+  tester.AddOutput<CacheT>("present_value", {0, kv_num_heads, cache_capacity, packed_head_size}, {});
+  if (output_qk) {
+    tester.AddOutput<float>("output_qk", {0, num_heads, sequence_length, 2}, {});
+  }
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  const auto expected = rotary < 0 ? OpTester::ExpectResult::kExpectFailure : OpTester::ExpectResult::kExpectSuccess;
+  const char* message = rotary < 0 ? "cos_cache and sin_cache must be provided" : "";
+  tester.Run(expected, message, {}, nullptr, &execution_providers);
+}
+
+TEST(GroupQueryAttentionTest, EmptyBatch_CPU) {
+  RunEmptyBatchGqaTest<float>(2, 0, true, false);
+  RunEmptyBatchGqaTest<float>(1, 0, true, false);
+  RunEmptyBatchGqaTest<float>(2, 0, false, false);
+  RunEmptyBatchGqaTest<float>(2, 0, true, true);
+  RunEmptyBatchGqaTest<float>(2, 0, true, false, true);
+  RunEmptyBatchGqaTest<float>(2, 0, true, false, false, 1);
+  RunEmptyBatchGqaTest<float>(2, 0, true, false, false, -1);
+}
+
+TEST(GroupQueryAttentionTest, EmptyBatchQuantizedCache_CPU) {
+  RunEmptyBatchGqaTest<int8_t>(2, 8, true, false);
+  RunEmptyBatchGqaTest<uint8_t>(1, 4, true, false);
+}
+
 TEST(GroupQueryAttentionTest, WindowedCacheAttentionBiasWithPositionIds_CPU) {
   constexpr int batch_size = 1;
   constexpr int sequence_length = 1;
