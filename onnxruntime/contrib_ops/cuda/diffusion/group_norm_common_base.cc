@@ -64,7 +64,12 @@ int32_t FindMaxDivisor(int32_t n, int32_t max_allowed_divisor) {
 
 int32_t GetGroupNormBlocksPerHw(int32_t hw) {
   constexpr int32_t max_blocks_per_hw = 1024;
-  return std::max(1, FindMaxDivisor(hw, max_blocks_per_hw));
+  // Require at least 4 spatial elements per block so small hw (e.g. 8x8, 16x16) does not launch
+  // 1-pixel blocks and bloat the per-block partials workspace.
+  constexpr int32_t min_hw_per_block = 4;
+  // FindMaxDivisor returns the largest divisor strictly less than its second argument.
+  const int32_t max_allowed_blocks = std::min(max_blocks_per_hw, std::max(2, hw / min_hw_per_block + 1));
+  return std::max(1, FindMaxDivisor(hw, max_allowed_blocks));
 }
 
 size_t GetGroupNormWorkspaceSizeInBytes(size_t batch_size, size_t num_groups, size_t hw) {
