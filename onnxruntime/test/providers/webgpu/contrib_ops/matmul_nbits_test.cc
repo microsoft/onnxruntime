@@ -363,6 +363,82 @@ bool IsIntelWebGpuAdapter() {
 
 }  // namespace
 
+TEST(WebGpuMatMulNBitsTest, Float16_AdrenoDirectDP4ATails) {
+  ConfigOptions config;
+  ASSERT_STATUS_OK(config.AddConfigEntry(webgpu::options::kEnableMatmulFp32Accumulation, "1"));
+  auto provider = WebGpuExecutionProviderWithOptions(config);
+  if (!provider) {
+    GTEST_SKIP() << "WebGPU execution provider is unavailable.";
+  }
+  const auto& context = webgpu::WebGpuContextFactory::GetContext(provider->GetDeviceId());
+  const auto& adapter = context.AdapterInfo();
+  if (adapter.vendor != std::string_view{"qualcomm"} || adapter.backendType != wgpu::BackendType::D3D12 ||
+      !context.DeviceHasFeature(wgpu::FeatureName::ShaderF16) ||
+      !context.DeviceHasFeature(wgpu::FeatureName::SubgroupSizeControl) ||
+      adapter.subgroupMinSize > 128 || adapter.subgroupMaxSize < 128) {
+    GTEST_SKIP() << "Requires an FP16 Adreno D3D12 adapter with wave128 support.";
+  }
+
+  constexpr int64_t rows = 257, cols = 1040, k = 2048, blocks = k / block_size;
+  InlinedVector<MLFloat16> a(rows * k, MLFloat16(0.0f));
+  InlinedVector<uint8_t> weights(cols * k / 2);
+  InlinedVector<uint8_t> zeros(cols * blocks / 2, 0);
+  InlinedVector<MLFloat16> scales(cols * blocks);
+  InlinedVector<MLFloat16> expected(rows * cols);
+  for (int64_t row = 0; row < rows; ++row) {
+    for (int64_t block = 0; block < blocks; ++block) {
+      // One exact int8 peak per block exposes row and K layout errors.
+      const auto lane = (row + 3 * block) % block_size;
+      a[row * k + block * block_size + lane] = MLFloat16(row % 2 == 0 ? 127.0f : -127.0f);
+    }
+  }
+  for (int64_t col = 0; col < cols; ++col) {
+    for (int64_t block = 0; block < blocks; ++block) {
+      const auto zero = static_cast<uint8_t>(3 + (col + block) % 10);
+      zeros[(col * blocks + block) / 2] |= static_cast<uint8_t>(zero << (4 * (block % 2)));
+      scales[col * blocks + block] = MLFloat16(std::ldexp(1.0f, -7 - static_cast<int>((col + block) % 3)));
+      for (int64_t i = 0; i < block_size; i += 2) {
+        const auto lo = static_cast<uint8_t>((col + block + i * 5) % 16);
+        const auto hi = static_cast<uint8_t>((lo + 5) % 16);
+        weights[(col * k + block * block_size + i) / 2] = static_cast<uint8_t>(lo | (hi << 4));
+      }
+    }
+    for (int64_t row = 0; row < rows; ++row) {
+      float sum = 0;
+      for (int64_t block = 0; block < blocks; ++block) {
+        const auto lane = (row + 3 * block) % block_size;
+        const auto byte = weights[(col * k + block * block_size + lane) / 2];
+        const int weight = ((byte >> (4 * (lane % 2))) & 15) - static_cast<int>(3 + (col + block) % 10);
+        sum += a[row * k + block * block_size + lane].ToFloat() * weight * scales[col * blocks + block].ToFloat();
+      }
+      expected[row * cols + col] = MLFloat16(sum);
+    }
+  }
+
+  OpTester test("MatMulNBits", 1, kMSDomain);
+  test.AddAttribute<int64_t>("K", k);
+  test.AddAttribute<int64_t>("N", cols);
+  test.AddAttribute<int64_t>("bits", 4);
+  test.AddAttribute<int64_t>("block_size", block_size);
+  test.AddAttribute<int64_t>("accuracy_level", 4);
+  test.AddInput<MLFloat16>("A", {rows, k}, a.data(), a.size());
+  test.AddInput<uint8_t>("B", {cols, blocks, block_size / 2}, weights.data(), weights.size(), true);
+  test.AddInput<MLFloat16>("scales", {cols, blocks}, scales.data(), scales.size(), true);
+  test.AddInput<uint8_t>("zero_points", {cols, blocks / 2}, zeros.data(), zeros.size(), true);
+  test.AddOutput<MLFloat16>("Y", {rows, cols}, expected.data(), expected.size());
+  test.SetOutputAbsErr("Y", 0.0f);
+  test.SetOutputRelErr("Y", 0.0f);
+
+  SessionOptions options;
+  options.use_per_session_threads = false;
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  FlashAttentionProgramTrace trace{*provider};
+  test.Config(options).Config(trace.Options()).ConfigEp(std::move(provider)).RunWithConfig();
+  if (!testing::Test::IsSkipped()) {
+    trace.Check({"DP4AMatMulNBitsAdreno"});
+  }
+}
+
 TEST(WebGpuMatMulNBitsTest, Float16_Int2_NarrowDP4AAccumulation) {
   RunFloat16NarrowDP4AAccumulationTest(2);
 }

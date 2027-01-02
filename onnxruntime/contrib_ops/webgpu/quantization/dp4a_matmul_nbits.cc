@@ -5,6 +5,7 @@
 #include "contrib_ops/webgpu/quantization/matmul_nbits_common.h"
 #include "contrib_ops/webgpu/quantization/matmul_nbits_qlora.h"
 #include "core/providers/webgpu/shader_helper.h"
+#include "core/providers/webgpu/tensor/transpose.h"
 #include "core/providers/webgpu/webgpu_utils.h"
 
 namespace onnxruntime {
@@ -165,6 +166,7 @@ Status DP4AMatMulNBitsProgram::GenerateShaderCode(ShaderHelper& shader) const {
   const auto& output = shader.AddOutput("output", ShaderUsage::UseUniform | ShaderUsage::UseElementTypeAlias);
   return WGSL_TEMPLATE_APPLY(
       shader, "quantization/dp4a_matmul.wgsl.template", WGSL_TEMPLATE_PARAMETER(acc_f32, acc_f32_),
+      WGSL_TEMPLATE_PARAMETER(adreno_direct, adreno_direct_),
       WGSL_TEMPLATE_PARAMETER(block_size, block_size_), WGSL_TEMPLATE_PARAMETER(has_bias, has_bias_),
       WGSL_TEMPLATE_PARAMETER(has_qlora_up, has_qlora_up_), WGSL_TEMPLATE_PARAMETER(has_weight_idx, has_weight_idx_),
       WGSL_TEMPLATE_PARAMETER(has_weight_idx_indirect, has_weight_idx_indirect_),
@@ -352,6 +354,11 @@ Status ApplyDP4AMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Tensor
                           nbits == 4 && block_size == 32 && M >= 128;
   const uint32_t tile_m = qc_wave128 ? 128 : 64;
   const uint32_t tile_n = qc_wave128 ? 32 : 64;
+  // Amortize the activation transpose over large FP16 projections. Bias, indexed
+  // weights and the fused QLoRA up projection use the existing shared-memory tile.
+  const bool adreno_direct = qc_wave128 && context.AdapterInfo().backendType == wgpu::BackendType::D3D12 &&
+                             M >= 256 && N >= 1024 && K >= 2048 && y->IsDataType<MLFloat16>() &&
+                             !has_bias && !has_weight_idx && !has_qlora_up;
   TensorShape reshaped_y_shape{batch_count, M, N / kVec4Components};
   uint32_t num_M_tile = (M + tile_m - 1) / tile_m;
   uint32_t num_N_tile = (N + tile_n - 1) / tile_n;
@@ -366,14 +373,25 @@ Status ApplyDP4AMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Tensor
   DP4AMatMulNBitsProgram mul_program{
       block_size, nbits, has_zero_points,
       has_bias, has_weight_idx, has_weight_idx_indirect, is_qualcomm, acc_f32, per_channel, has_qlora_up,
-      per_vec4_qlora_up, shared_a_qlora_up};
+      per_vec4_qlora_up, shared_a_qlora_up, adreno_direct};
   mul_program.SetWorkgroupSize(256);
   if (qc_wave128) {
     mul_program.SetSubgroupSize(128);
   }
+  const Tensor* packed_a = &a_quant;
+  Tensor transposed_a;
+  if (adreno_direct) {
+    // Transpose 16-byte vectors so adjacent lanes load adjacent activation rows.
+    const Tensor a_view(a_quant.DataType(), TensorShape{batch_count, M, K / 16, 4},
+                        const_cast<void*>(a_quant.DataRaw()), a_quant.Location());
+    transposed_a = context.CreateGPUTensor(a_quant.DataType(), TensorShape{batch_count, K / 16, M, 4});
+    constexpr size_t permutation[] = {0, 2, 1, 3};
+    ORT_RETURN_IF_ERROR(onnxruntime::webgpu::Transpose::DoTranspose(context, permutation, a_view, transposed_a));
+    packed_a = &transposed_a;
+  }
   mul_program.SetDispatchGroupSize(batch_count * num_M_tile * num_N_tile);
   mul_program
-      .AddInputs({{&a_quant, ProgramTensorMetadataDependency::TypeAndRank, static_cast<int>(kVec4Components)},
+      .AddInputs({{packed_a, ProgramTensorMetadataDependency::TypeAndRank, static_cast<int>(kVec4Components)},
                   {&a_scale, ProgramTensorMetadataDependency::TypeAndRank, 1},
                   {b, ProgramTensorMetadataDependency::TypeAndRank, static_cast<int>((nbits / 2) * kU32Components)},
                   {scales, ProgramTensorMetadataDependency::TypeAndRank, 1}})
@@ -392,7 +410,7 @@ Status ApplyDP4AMatrixMatMulNBits(const Tensor* a, const Tensor* b, const Tensor
       // The per-channel shader does not depend on block_size.
       .CacheHint(per_channel ? std::string{"PerChannel"} : "Block" + std::to_string(block_size), nbits,
                  has_zero_points, is_qualcomm, has_bias, has_weight_idx, has_weight_idx_indirect, acc_f32,
-                 has_qlora_up, per_vec4_qlora_up, shared_a_qlora_up);
+                 has_qlora_up, per_vec4_qlora_up, shared_a_qlora_up, adreno_direct);
   if (has_zero_points) {
     mul_program.AddInput(
         {zero_points, ProgramTensorMetadataDependency::None, {(zero_points->Shape().Size() + 3) / 4}, 4});

@@ -93,8 +93,9 @@ class DP4AMatMulNBitsProgram final : public Program<DP4AMatMulNBitsProgram> {
  public:
   DP4AMatMulNBitsProgram(uint32_t block_size, uint32_t nbits, bool has_zero_points, bool has_bias, bool has_weight_idx,
                          bool has_weight_idx_indirect, bool is_qualcomm, bool acc_f32, bool per_channel, bool has_qlora_up,
-                         bool per_vec4_qlora_up, bool shared_a_qlora_up)
-      : Program{has_qlora_up ? "DP4AMatMulNBitsQLoRAUp" : "DP4AMatMulNBits"},
+                         bool per_vec4_qlora_up, bool shared_a_qlora_up, bool adreno_direct)
+      : Program{has_qlora_up ? "DP4AMatMulNBitsQLoRAUp" : adreno_direct ? "DP4AMatMulNBitsAdreno"
+                                                                        : "DP4AMatMulNBits"},
         block_size_(block_size),
         nbits_(nbits),
         has_bias_(has_bias),
@@ -106,7 +107,8 @@ class DP4AMatMulNBitsProgram final : public Program<DP4AMatMulNBitsProgram> {
         per_channel_(per_channel),
         has_qlora_up_(has_qlora_up),
         per_vec4_qlora_up_(per_vec4_qlora_up),
-        shared_a_qlora_up_(shared_a_qlora_up) {}
+        shared_a_qlora_up_(shared_a_qlora_up),
+        adreno_direct_(adreno_direct) {}
   Status GenerateShaderCode(ShaderHelper& sh) const override;
   WEBGPU_PROGRAM_DEFINE_UNIFORM_VARIABLES(
       {"batch_count", ProgramUniformVariableDataType::Uint32}, {"M", ProgramUniformVariableDataType::Uint32},
@@ -131,6 +133,7 @@ class DP4AMatMulNBitsProgram final : public Program<DP4AMatMulNBitsProgram> {
   bool has_qlora_up_;
   bool per_vec4_qlora_up_;
   bool shared_a_qlora_up_;
+  bool adreno_direct_;
 };
 
 class DP4AMatMulNBitsKParallelProgram final : public Program<DP4AMatMulNBitsKParallelProgram> {

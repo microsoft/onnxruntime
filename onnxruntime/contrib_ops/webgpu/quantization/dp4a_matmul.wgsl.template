@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #param acc_f32
+#param adreno_direct
 #param block_size
 #param n_bits
 #param has_bias
@@ -15,7 +16,7 @@
 #param has_weight_idx_indirect
 #param per_channel
 
-#use .getByOffset .setByOffset
+#use loop .getByOffset .setByOffset
 
 #if !per_vec4_qlora_up
 fn write_qlora_outputs(offset: u32, tile_row: u32, value0: vec4<output_element_t>, value1: vec4<output_element_t>,
@@ -266,7 +267,66 @@ alias acc_element_t = f32;
 alias acc_element_t = output_element_t;
 #endif
 
+#if adreno_direct
+fn expand_i4(weight: vec2<u32>, zero: i32) -> vec4<u32> {
+    var nibbles = vec4<u32>(weight.x & 0xFFFFu, weight.x >> 16u, weight.y & 0xFFFFu, weight.y >> 16u);
+    nibbles = (nibbles | (nibbles << vec4<u32>(8u))) & vec4<u32>(0x00FF00FFu);
+    nibbles = (nibbles | (nibbles << vec4<u32>(4u))) & vec4<u32>(0x0F0F0F0Fu);
+    // The high bit of each byte prevents borrows between packed weights.
+    return ((nibbles | vec4<u32>(0x80808080u)) - vec4<u32>(u32(zero) * 0x01010101u)) ^ vec4<u32>(0x80808080u);
+}
+#endif
+
 $MAIN {
+#if adreno_direct
+    let batch = workgroup_idx / (uniforms.num_M_tile * uniforms.num_N_tile);
+    if (batch >= uniforms.batch_count) { return; }
+    let row = ((workgroup_idx / uniforms.num_N_tile) % uniforms.num_M_tile) * 128u + sg_id;
+    let col = (workgroup_idx % uniforms.num_N_tile) * 32u + local_idx / 128u * 16u;
+    let own_col = col + sg_id;
+    let a_scale_base = (batch * uniforms.M + row) * (uniforms.K / 128u);
+    let b_base = own_col * uniforms.b_k16;
+    let b_scale_base = own_col * (uniforms.K / 32u);
+    var accumulators: array<acc_element_t, 16>;
+    var a_scale = dp4a_scale_a_t(0);
+    for (var kidx_v = 0u; kidx_v < uniforms.K16; kidx_v += 2u) {
+        var a0 = vec4<u32>(0);
+        var a1 = vec4<u32>(0);
+        if (row < uniforms.M) {
+            let a_offset = (batch * uniforms.K16 + kidx_v) * uniforms.M + row;
+            a0 = a.getByOffset(a_offset);
+            a1 = a.getByOffset(a_offset + uniforms.M);
+            if (kidx_v % 8u == 0u) {
+                a_scale = dp4a_scale_a_t(scales_a.getByOffset(a_scale_base + kidx_v / 8u));
+            }
+        }
+        var b0 = vec4<u32>(0);
+        var b1 = vec4<u32>(0);
+        var b_scale = output_element_t(0);
+        if (sg_id < 16u && own_col < uniforms.N) {
+            let block = kidx_v / 2u;
+            let zero = mm_read_zero(0u, own_col, block, uniforms.N, uniforms.zero_blocks_per_col);
+            b0 = expand_i4(b.getByOffset(b_base + kidx_v), zero);
+            b1 = expand_i4(b.getByOffset(b_base + kidx_v + 1u), zero);
+            b_scale = scales_b.getByOffset(b_scale_base + block);
+        }
+        loop(i, 0, 16) {
+            accumulators[i] += SDP8AI(a0, subgroupShuffle(b0, u32(i)), a1,
+                                      subgroupShuffle(b1, u32(i)), a_scale, subgroupShuffle(b_scale, u32(i)));
+        }
+    }
+    // DP4A accepts N in multiples of 16, so each active subgroup writes a full slice.
+    if (row < uniforms.M && col < uniforms.N) {
+        let output_idx = ((batch * uniforms.M + row) * uniforms.N + col) / 4u;
+        loop(i, 0, 4) {
+            {
+                let result = vec4<acc_element_t>(accumulators[i * 4], accumulators[i * 4 + 1],
+                                                 accumulators[i * 4 + 2], accumulators[i * 4 + 3]);
+                output.setByOffset(output_idx + u32(i), vec4<output_element_t>(result));
+            }
+        }
+    }
+#else
 #if n_bits == 2
     LoadDequantizationTable(local_idx);
 #if has_zero_points
@@ -756,4 +816,5 @@ $MAIN {
  #endif
 #endif
     }
+#endif
 }  // MAIN
