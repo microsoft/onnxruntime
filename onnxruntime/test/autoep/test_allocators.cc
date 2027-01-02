@@ -131,6 +131,11 @@ TEST(SharedAllocators, CustomAllocatorRemainsActiveDuringEpRegistration) {
   auto allocation = allocator.GetAllocation(256);
   ASSERT_NE(allocation.get(), nullptr);
   EXPECT_EQ(custom_allocator.NumAllocations(), 1u);
+
+  // Unregistering the EP must only remove allocators created by the EP.
+  example_ep.reset();
+  allocator = env.GetSharedAllocator(custom_memory_info);
+  ASSERT_EQ(static_cast<OrtAllocator*>(allocator), &custom_allocator);
 }
 
 // The same EP library can be registered under more than one name. Only the first registration creates the shared

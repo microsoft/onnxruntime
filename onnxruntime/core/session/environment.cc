@@ -152,6 +152,7 @@ Status Environment::RegisterAllocator(OrtAllocator* allocator) {
   if (status.IsOK()) {
     if (auto it = FindExistingAllocator(shared_ort_allocators_, *allocator->Info(allocator), /*match_name*/ true);
         it != shared_ort_allocators_.end()) {
+      shared_ep_allocator_factories_.erase(*it);
       shared_ort_allocators_.erase(it);
     }
 
@@ -193,6 +194,7 @@ Status Environment::UnregisterAllocatorImpl(const OrtMemoryInfo& mem_info, bool 
 
   // shared_ort_allocators_ are internal only so never an error if there's no match
   if (auto it2 = FindExistingAllocator(shared_ort_allocators_, mem_info); it2 != shared_ort_allocators_.end()) {
+    shared_ep_allocator_factories_.erase(*it2);
     shared_ort_allocators_.erase(it2);
   }
 
@@ -487,6 +489,7 @@ Environment::~Environment() {
   // and as any OrtAllocator instances in shared_ort_allocators_ were owned by values in shared_allocators_ and have
   // now been released we need to clear that too before calling UnregisterExecutionProviderLibrary().
   shared_ort_allocators_.clear();
+  shared_ep_allocator_factories_.clear();
 
 #if !defined(ORT_MINIMAL_BUILD)
   // unregister any remaining EP libraries so they're cleaned up in a determistic way.
@@ -840,18 +843,29 @@ Status Environment::UnregisterExecutionProviderLibrary(const std::string& regist
         execution_devices_.erase(it);
       }
 
-      // unregister any shared allocators.
-      // match only the OrtEpDevice allocator in case the user registered a custom allocator with matching info.
+      // unregister the shared allocators created by this library's factories. leave others, e.g. a custom allocator
+      // the user registered for the same memory, in place.
       for (const OrtMemoryInfo* memory_info : {ed->device_memory_info, ed->host_accessible_memory_info}) {
         if (memory_info == nullptr) {
           continue;
         }
 
-        if (FindExistingAllocator(shared_allocators_, *memory_info) != shared_allocators_.end()) {
-          removed_allocator_memory_infos.push_back(memory_info);
+        auto allocator_it = FindExistingAllocator(shared_ort_allocators_, *memory_info, /*match_name*/ false);
+        if (allocator_it == shared_ort_allocators_.end()) {
+          continue;
         }
 
-        ORT_RETURN_IF_ERROR(UnregisterAllocatorImpl(*memory_info, /*error_if_not_found*/ false));
+        auto factory_it = shared_ep_allocator_factories_.find(*allocator_it);
+        if (factory_it == shared_ep_allocator_factories_.end() ||
+            std::find(ep_info->factories.begin(), ep_info->factories.end(), factory_it->second) ==
+                ep_info->factories.end()) {
+          continue;
+        }
+
+        // copy as the allocator owns its OrtMemoryInfo.
+        const OrtMemoryInfo allocator_memory_info = *(*allocator_it)->Info(*allocator_it);
+        ORT_RETURN_IF_ERROR(UnregisterAllocatorImpl(allocator_memory_info, /*error_if_not_found*/ false));
+        removed_allocator_memory_infos.push_back(memory_info);
       }
     }
 
@@ -862,7 +876,10 @@ Status Environment::UnregisterExecutionProviderLibrary(const std::string& regist
     for (const OrtMemoryInfo* removed_memory_info : removed_allocator_memory_infos) {
       for (const OrtEpDevice* ed : execution_devices_) {
         for (const OrtMemoryInfo* memory_info : {ed->device_memory_info, ed->host_accessible_memory_info}) {
-          if (memory_info == nullptr || !AreOrtMemoryInfosEquivalent(*memory_info, *removed_memory_info)) {
+          // ignore the name, as creating a shared allocator does, as another library may name the same memory
+          // differently.
+          if (memory_info == nullptr ||
+              !AreOrtMemoryInfosEquivalent(*memory_info, *removed_memory_info, /*match_name*/ false)) {
             continue;
           }
 
@@ -1019,6 +1036,7 @@ Status Environment::CreateSharedAllocatorImpl(const OrtEpDevice& ep_device,
   // we need to remove from shared_ort_allocators_ first in case the entry in shared_allocators_ owns the pointer in
   // shared_ort_allocators_.
   if (existing_ort_allocator != shared_ort_allocators_.end()) {
+    shared_ep_allocator_factories_.erase(*existing_ort_allocator);
     shared_ort_allocators_.erase(existing_ort_allocator);
   }
 
@@ -1039,6 +1057,7 @@ Status Environment::CreateSharedAllocatorImpl(const OrtEpDevice& ep_device,
   const auto [_, inserted] = shared_ort_allocators_.insert(raw_ort_allocator);
   ORT_RETURN_IF_NOT(inserted, "OrtEpFactory returned an allocator that is already registered.");
   shared_allocators_.push_back(std::move(shared_allocator));
+  shared_ep_allocator_factories_[raw_ort_allocator] = ep_factory;
 
   if (allocator_out != nullptr) {
     *allocator_out = raw_ort_allocator;

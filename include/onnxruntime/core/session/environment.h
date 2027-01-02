@@ -10,6 +10,8 @@
 #include <vector>
 #include <shared_mutex>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "core/common/common.h"
 #include "core/common/basic_types.h"
@@ -271,6 +273,10 @@ class Environment {
   // RegisterAllocator and CreateSharedAllocator pointers. Used for GetSharedAllocator.
   // Every instance here is also in shared_allocators_.
   std::unordered_set<OrtAllocator*> shared_ort_allocators_;
+
+  // OrtEpFactory that created each shared allocator in shared_ort_allocators_ from an OrtEpDevice. Allocators the user
+  // registered are not in here. Used to remove and replace only a library's own allocators when it is unregistered.
+  std::unordered_map<const OrtAllocator*, const OrtEpFactory*> shared_ep_allocator_factories_;
 
   // OrtAllocator wrapped CPUAllocator::DefaultInstance that is returned by GetSharedAllocator when no plugin EP is
   // providing a CPU allocator.
