@@ -275,6 +275,22 @@ class Output0TypedRegistrationProcessor(DefaultTypeUsageProcessor):
         return self.is_output_type_enabled(type_in_registration, 0, globally_allowed_types)
 
 
+class GatherBlockQuantizedProcessor(DefaultTypeUsageProcessor):
+    """Tracks quantized data and indices, with data/index pairs in typed registrations."""
+
+    def __init__(self):
+        super().__init__("com.microsoft", "GatherBlockQuantized", inputs=[0, 1])
+
+    def is_typed_registration_needed(self, type_in_registration: str, globally_allowed_types: set[str] | None):
+        reg_types = [reg_type.strip() for reg_type in type_in_registration.split(",")]
+        if len(reg_types) != 2:
+            raise ValueError(f"Expected GatherBlockQuantized data/index type pair, got {type_in_registration!r}")
+        data_type, index_type = reg_types
+        return self.is_input_type_enabled(data_type, 0, globally_allowed_types) and self.is_input_type_enabled(
+            index_type, 1, globally_allowed_types
+        )
+
+
 class GatherPackedProcessor(DefaultTypeUsageProcessor):
     """Tracks packed storage, indices and output, with output/index pairs in typed registrations."""
 
@@ -468,6 +484,7 @@ def _create_operator_type_usage_processors():
     # Operators that switch on the type of input 0 and 1
     add(DefaultTypeUsageProcessor("ai.onnx", "Gather", inputs=[0, 1]))
     add(DefaultTypeUsageProcessor("ai.onnx", "GatherElements", inputs=[0, 1]))
+    add(GatherBlockQuantizedProcessor())
     add(GatherPackedProcessor())
     add(DefaultTypeUsageProcessor("ai.onnx", "Pow", inputs=[0, 1]))
     add(DefaultTypeUsageProcessor("ai.onnx", "Slice", inputs=[0, 1]))
@@ -638,7 +655,7 @@ class GloballyAllowedTypesOpTypeImplFilter(OpTypeImplFilterInterface):
     Operator implementation filter which uses globally allowed types.
     """
 
-    _valid_allowed_types = set(FbsTypeInfo.tensordatatype_to_string.values())  # noqa: RUF012
+    _valid_allowed_types = frozenset(FbsTypeInfo.tensordatatype_to_string.values())
 
     def __init__(self, globally_allowed_types: set[str]):
         self._operator_processors = _create_operator_type_usage_processors()
@@ -657,7 +674,8 @@ class GloballyAllowedTypesOpTypeImplFilter(OpTypeImplFilterInterface):
                 type_in_registration=type_registration_str, globally_allowed_types=self._globally_allowed_types
             )
         else:
-            needed = _reg_type_to_cpp_type(type_registration_str) in self._globally_allowed_types
+            reg_types = [reg_type.strip() for reg_type in type_registration_str.split(",")]
+            needed = all(_reg_type_to_cpp_type(reg_type) in self._globally_allowed_types for reg_type in reg_types)
 
         return needed
 
