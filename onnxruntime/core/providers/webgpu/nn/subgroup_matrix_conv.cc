@@ -180,6 +180,12 @@ class SubgroupMatrixConvImpl final : public Conv<is_channels_last, is_fused>::Co
     if (input == nullptr || weight == nullptr) {
       return Status::OK();
     }
+    // Only a rank-4 NHWC activation is served. Check before reading the weight shape: a prepacked
+    // Conv3D weight is rank 5.
+    const TensorShape& input_shape = input->Shape();  // NHWC: [batch, input_h, input_w, Cin]
+    if (input_shape.NumDimensions() != 4) {
+      return Status::OK();
+    }
     TensorShape weight_shape = weight->Shape();
     switch (kernel_layout) {
       case KernelLayout::OIHW:
@@ -198,12 +204,6 @@ class SubgroupMatrixConvImpl final : public Conv<is_channels_last, is_fused>::Co
       return Status::OK();
     }
 
-    // Only a rank-4 NHWC activation is served (reshaped Conv1D's 1xW kernel is
-    // already rejected by CanApplySubgroupMatrixConv).
-    const TensorShape& input_shape = input->Shape();  // NHWC: [batch, input_h, input_w, Cin]
-    if (input_shape.NumDimensions() != 4) {
-      return Status::OK();
-    }
     std::vector<uint32_t> pads;
     std::vector<uint32_t> strides;
     std::vector<uint32_t> dilations;
