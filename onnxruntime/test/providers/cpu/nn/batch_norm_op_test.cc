@@ -151,6 +151,33 @@ TEST(BatchNormTest, ContiguousChannelsTrainingDouble) {
 }
 #endif
 
+template <typename T>
+void TestBatchNormOmittedOptionalOutputs() {
+  for (int opset : {7, 9, 13}) {
+    SCOPED_TRACE(opset);
+    OpTester test("BatchNormalization", opset);
+    test.AddAttribute("epsilon", 0.25f);
+    test.AddInput<T>("X", {1, 2, 2}, {1, 2, 3, 4});
+    test.AddInput<T>("scale", {2}, {2, 4});
+    test.AddInput<T>("B", {2}, {1, -1});
+    test.AddInput<T>("mean", {2}, {1, 3});
+    test.AddInput<T>("var", {2}, {static_cast<T>(3.75), static_cast<T>(15.75)});
+    test.AddOutput<T>("Y", {1, 2, 2}, {1, 2, -1, 0});
+    for (int i = 0; i < 4; ++i) {
+      test.AddOptionalOutputEdge<T>();
+    }
+    test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+  }
+}
+
+TEST(BatchNormTest, OmittedOptionalOutputsInferenceFloat) {
+  TestBatchNormOmittedOptionalOutputs<float>();
+}
+
+TEST(BatchNormTest, OmittedOptionalOutputsInferenceDouble) {
+  TestBatchNormOmittedOptionalOutputs<double>();
+}
+
 TEST(BatchNormTest, PositiveTestCase) {
   // This input was taken from the SpatialBN_1.pb, SpatialBN_1_input.pb and SpatialBN_1_output.pb files.
   vector<float> X{0.329876f, -0.287158f, -0.411425f, 0.473621f, 0.18156f, -0.170596f, -0.329516f, -0.170733f, -0.121664f, 0.4372f,

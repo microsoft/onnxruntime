@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <algorithm>
+
 #include "core/common/common.h"
 #include "core/common/exceptions.h"
 #include "core/common/narrow.h"
@@ -47,7 +49,9 @@ class BatchNorm : public OpKernel {
     if (op_kernel_info.node().SinceVersion() >= 14) {
       is_train_ = op_kernel_info.GetAttrOrDefault<int64_t>("training_mode", 0) == 1;
     } else {
-      is_train_ = op_kernel_info.GetOutputCount() > 1;
+      const auto outputs = op_kernel_info.node().OutputDefs();
+      is_train_ = std::count_if(outputs.begin(), outputs.end(),
+                                [](const NodeArg* output) { return output->Exists(); }) > 1;
     }
 
     if (is_train_) {
