@@ -52,9 +52,12 @@ TEST(MlasPool1D, LargeOverlappingWindows) {
 
     for (int64_t c = 0; c < 6; c++) {
       for (int64_t p = 0; p < s.output; p++) {
-        float expected = std::numeric_limits<float>::lowest();
         const int64_t start = p * s.stride - s.left;
-        for (int64_t i = std::max(int64_t(0), start); i < std::min(s.width, start + s.kernel); i++) {
+        const int64_t clamped_start = std::max(int64_t(0), start);
+        const int64_t end = std::min(s.width, start + s.kernel);
+        float expected = clamped_start >= end ? std::numeric_limits<float>::lowest()
+                                              : -std::numeric_limits<float>::infinity();
+        for (int64_t i = clamped_start; i < end; i++) {
           expected = std::max(expected, input[static_cast<size_t>(c * s.width + i)]);
         }
         // Include the sign of zero in the comparison.
@@ -62,5 +65,58 @@ TEST(MlasPool1D, LargeOverlappingWindows) {
             << "channel=" << c << " output=" << p;
       }
     }
+  }
+}
+
+TEST(MlasPool1D, AllNegativeInfinityAndEmptyWindows) {
+  const float neg_inf = -std::numeric_limits<float>::infinity();
+  const float lowest = std::numeric_limits<float>::lowest();
+
+  // Global 1x1 path.
+  {
+    const int64_t input_shape[] = {1, 1, 1};
+    const int64_t output_shape[] = {1, 1, 1};
+    const int64_t kernel[] = {1};
+    const int64_t pads[] = {0, 0};
+    const int64_t stride[] = {1};
+    float input[] = {neg_inf};
+    float output[] = {0.0f};
+    MlasPool(MlasMaximumPooling, 1, input_shape, kernel, pads, stride,
+             output_shape, input, output, nullptr);
+    EXPECT_EQ(0, std::memcmp(&neg_inf, output, sizeof(float)));
+  }
+
+  // Generic 1D path with empty left/right windows and non-empty all--inf windows.
+  {
+    const int64_t input_shape[] = {1, 1, 2};
+    const int64_t output_shape[] = {1, 1, 4};
+    const int64_t kernel[] = {1};
+    const int64_t pads[] = {1, 1};
+    const int64_t stride[] = {1};
+    std::vector<float> input(2, neg_inf);
+    std::vector<float> output(4, 0.0f);
+    MlasPool(MlasMaximumPooling, 1, input_shape, kernel, pads, stride,
+             output_shape, input.data(), output.data(), nullptr);
+    EXPECT_EQ(0, std::memcmp(&lowest, &output[0], sizeof(float)));
+    EXPECT_EQ(0, std::memcmp(&neg_inf, &output[1], sizeof(float)));
+    EXPECT_EQ(0, std::memcmp(&neg_inf, &output[2], sizeof(float)));
+    EXPECT_EQ(0, std::memcmp(&lowest, &output[3], sizeof(float)));
+  }
+
+  // Sliding 1D path with empty left-pad and right-pad windows.
+  {
+    const int64_t input_shape[] = {1, 1, 35};
+    const int64_t output_shape[] = {1, 1, 68};
+    const int64_t kernel[] = {32};
+    const int64_t pads[] = {32, 32};
+    const int64_t stride[] = {1};
+    std::vector<float> input(35, neg_inf);
+    std::vector<float> output(68, 0.0f);
+    MlasPool(MlasMaximumPooling, 1, input_shape, kernel, pads, stride,
+             output_shape, input.data(), output.data(), nullptr);
+    EXPECT_EQ(0, std::memcmp(&lowest, &output[0], sizeof(float)));
+    EXPECT_EQ(0, std::memcmp(&neg_inf, &output[1], sizeof(float)));
+    EXPECT_EQ(0, std::memcmp(&neg_inf, &output[66], sizeof(float)));
+    EXPECT_EQ(0, std::memcmp(&lowest, &output[67], sizeof(float)));
   }
 }

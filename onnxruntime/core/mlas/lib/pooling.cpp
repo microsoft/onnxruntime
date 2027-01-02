@@ -68,6 +68,11 @@ struct MLAS_MAXIMUM_POOLING
 {
     static constexpr float InitialValue()
     {
+        return -std::numeric_limits<float>::infinity();
+    }
+
+    static constexpr float EmptyValue()
+    {
         return std::numeric_limits<float>::lowest();
     }
 
@@ -294,6 +299,11 @@ Return Value:
             const size_t iwStart = size_t(std::max(iwStart64, int64_t(0)));
             const size_t iwEnd = size_t(std::min(iwEnd64, int64_t(InputWidth)));
 
+            if (PoolingKind == MlasMaximumPooling && iwEnd <= iwStart) {
+                *Output++ = MLAS_MAXIMUM_POOLING::EmptyValue();
+                continue;
+            }
+
             float m = PoolingType::InitialValue();
 
             for (size_t iw = size_t(iwStart); iw < size_t(iwEnd); iw++) {
@@ -340,12 +350,12 @@ MlasMaximumPool1DSlidingKernel(
             for (; Next < End; Next++) {
                 Maximum = std::max(Maximum, Input[Next]);
             }
-            Output[pw++] = Maximum;
+            Output[pw++] = End == 0 ? MLAS_MAXIMUM_POOLING::EmptyValue() : Maximum;
         }
         while (pw < OutputWidth) {
             const size_t Begin = size_t(int64_t(pw) * Stride - Padding);
             if (Begin >= InputWidth) {
-                Output[pw++] = Initial;
+                Output[pw++] = MLAS_MAXIMUM_POOLING::EmptyValue();
                 continue;
             }
             const size_t TileStart = Begin / size_t(KernelWidth) * size_t(KernelWidth);
@@ -445,6 +455,11 @@ Return Value:
 
                 const size_t iwStart = size_t(std::max(iwStart64, int64_t(0)));
                 const size_t iwEnd = size_t(std::min(iwEnd64, int64_t(InputWidth)));
+
+                if (PoolingKind == MlasMaximumPooling && (ihEnd <= ihStart || iwEnd <= iwStart)) {
+                    *Output++ = MLAS_MAXIMUM_POOLING::EmptyValue();
+                    continue;
+                }
 
                 float m = PoolingType::InitialValue();
 
@@ -769,6 +784,12 @@ Return Value:
 
                     const size_t iwStart = size_t(std::max(iwStart64, int64_t(0)));
                     const size_t iwEnd = size_t(std::min(iwEnd64, int64_t(InputWidth)));
+
+                    if (PoolingKind == MlasMaximumPooling &&
+                        (idEnd <= idStart || ihEnd <= ihStart || iwEnd <= iwStart)) {
+                        *Output++ = MLAS_MAXIMUM_POOLING::EmptyValue();
+                        continue;
+                    }
 
                     float m = PoolingType::InitialValue();
 

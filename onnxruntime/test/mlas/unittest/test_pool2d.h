@@ -128,7 +128,8 @@ class MlasPool2DTest : public MlasTestBase {
           iwStart = (std::max)(iwStart, int64_t(0));
           iwEnd = (std::min)(iwEnd, InputWidth);
 
-          float m = std::numeric_limits<float>::lowest();
+          float m = (ihStart >= ihEnd || iwStart >= iwEnd) ? std::numeric_limits<float>::lowest()
+                                                           : -std::numeric_limits<float>::infinity();
 
           for (int64_t ih = ihStart; ih < ihEnd; ih++) {
             for (int64_t iw = iwStart; iw < iwEnd; iw++) {

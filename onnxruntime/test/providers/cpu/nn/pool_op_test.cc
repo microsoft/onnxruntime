@@ -806,6 +806,21 @@ TEST(PoolTest, MaxPool_DilationPadding_1d_EmptyWindow) {
             kWebGpuExecutionProvider});
 }
 
+// Regression test for #34701: non-empty all--inf windows must return -inf instead of lowest().
+TEST(PoolTest, MaxPool_AllNegativeInfinity_2d) {
+  const float neg_inf = -std::numeric_limits<float>::infinity();
+  for (int64_t k : {int64_t(1), int64_t(2)}) {
+    OpTester test("MaxPool", 14);
+    test.AddAttribute("kernel_shape", std::vector<int64_t>{k, k});
+    std::vector<float> x_vals(static_cast<size_t>(k * k), neg_inf);
+    test.AddInput<float>("X", {1, 1, k, k}, x_vals);
+    test.AddOutput<float>("Y", {1, 1, 1, 1}, {neg_inf});
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "",
+             {kTensorrtExecutionProvider, kDmlExecutionProvider, kOpenVINOExecutionProvider,
+              kWebGpuExecutionProvider});
+  }
+}
+
 TEST(PoolTest, MaxPool_10_Dilation_Ceil0_2d) {
   OpTester test("MaxPool", 10);
 
