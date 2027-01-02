@@ -4187,6 +4187,80 @@ TEST(QDQTransformerTests, WhereDummyDqTest_DqWithMissingZeroPointPlaceholder) {
   ASSERT_FALSE(modified);
 }
 
+// The scalar input of a Where in an If branch can be an initializer of the outer graph.
+TEST(QDQTransformerTests, WhereDummyDqTest_OuterScopeScalarInitializer) {
+  static constexpr int opset_version = 21;
+  auto test_case = [](bool scalar_is_x) {
+    SCOPED_TRACE(scalar_is_x ? "scalar is X" : "scalar is Y");
+
+    auto build_test_case = [scalar_is_x](ModelTestBuilder& builder) {
+      const std::vector<int64_t> shape{2, 3};
+      const std::string scalar_name = builder.MakeScalarInitializer<float>(0.5f)->Name();
+      const NodeArg* cond_input = builder.MakeInputBool(shape);
+      const NodeArg* xq_input = builder.MakeInput<uint8_t>(shape, 0, 255);
+
+      auto make_branch = [&](bool is_then) {
+        Model model("If branch", false, ModelMetaData(), PathString(), IOnnxRuntimeOpSchemaRegistryList(),
+                    {{kOnnxDomain, opset_version}}, {}, DefaultLoggingManager().DefaultLogger());
+        Graph& graph = model.MainGraph();
+        ModelTestBuilder branch_builder(graph);
+
+        auto outer_scope_arg = [&graph](const std::string& name, int32_t elem_type, const std::vector<int64_t>& dims) {
+          ONNX_NAMESPACE::TypeProto type_proto;
+          type_proto.mutable_tensor_type()->set_elem_type(elem_type);
+          type_proto.mutable_tensor_type()->mutable_shape();
+          for (int64_t dim : dims) {
+            type_proto.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(dim);
+          }
+          graph.AddOuterScopeNodeArg(name);
+          return &graph.GetOrCreateNodeArg(name, &type_proto);
+        };
+
+        NodeArg* xq = outer_scope_arg(xq_input->Name(), ONNX_NAMESPACE::TensorProto_DataType_UINT8, shape);
+        NodeArg* output = branch_builder.MakeOutput<uint8_t>(shape);
+        if (is_then) {
+          NodeArg* cond = outer_scope_arg(cond_input->Name(), ONNX_NAMESPACE::TensorProto_DataType_BOOL, shape);
+          NodeArg* scalar = outer_scope_arg(scalar_name, ONNX_NAMESPACE::TensorProto_DataType_FLOAT, {});
+          NodeArg* dq_output = branch_builder.MakeIntermediate();
+          NodeArg* where_output = branch_builder.MakeIntermediate();
+          branch_builder.AddDequantizeLinearNode<uint8_t>(xq, 0.25f, 1, dq_output);
+          branch_builder.AddNode("Where",
+                                 {cond, scalar_is_x ? scalar : dq_output, scalar_is_x ? dq_output : scalar},
+                                 {where_output});
+          branch_builder.AddQuantizeLinearNode<uint8_t>(where_output, 0.5f, 0, output);
+        } else {
+          branch_builder.AddNode("Identity", {xq}, {output});
+        }
+
+        graph.SetOutputs({output});
+        ORT_THROW_IF_ERROR(graph.Resolve());
+        return graph.ToGraphProto();
+      };
+
+      // Use a graph input as the condition so that constant folding doesn't remove the If.
+      auto* if_cond = builder.MakeInput<bool>({1}, {true});
+      Node& if_node = builder.AddNode("If", {if_cond}, {builder.MakeOutput()});
+      if_node.AddAttribute("then_branch", make_branch(true));
+      if_node.AddAttribute("else_branch", make_branch(false));
+
+      // cond and xq are only used by the branches, so they are not inferred as graph inputs.
+      builder.graph_.SetInputs({cond_input, xq_input, if_cond});
+    };
+
+    auto check_graph = [](InferenceSessionWrapper& session) {
+      const auto op_to_count = CountOpsInGraph(session.GetGraph());
+      EXPECT_EQ(OpCount(op_to_count, "com.microsoft.QLinearWhere"), 1);
+      EXPECT_EQ(OpCount(op_to_count, "Where"), 0);
+    };
+
+    TransformerTester(build_test_case, check_graph, TransformerLevel::Default, TransformerLevel::Level2,
+                      opset_version);
+  };
+
+  test_case(/*scalar_is_x*/ true);
+  test_case(/*scalar_is_x*/ false);
+}
+
 // Tests WhereDummyDq with non-QuantizeLinear consumers.
 // The optimizer should NOT add dummy DQ nodes when the Where output is not consumed by a QuantizeLinear.
 template <typename ScaleType, typename ZpTypeDq>
