@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 
 #include "core/session/onnxruntime_cxx_api.h"
+#include "core/session/onnxruntime_session_options_config_keys.h"
 
 #include "core/graph/constants.h"
 #include "test/util/include/api_asserts.h"
@@ -22,7 +23,8 @@ extern std::unique_ptr<Ort::Env> ort_env;
 namespace onnxruntime {
 namespace test {
 
-#if defined(USE_WEBGPU) && defined(ORT_USE_EP_API_ADAPTERS)
+// Requires path-based registration, so static-plugin builds, which link the EP into ORT, are excluded.
+#if defined(USE_WEBGPU) && defined(ORT_USE_EP_API_ADAPTERS) && !defined(ORT_WEBGPU_STATIC_PLUGIN)
 
 namespace {
 
@@ -96,6 +98,8 @@ TEST(PluginEpLifetime, WebGpuLibraryRegisteredTwice) {
 
   {
     Ort::SessionOptions session_options;
+    // Without CPU fallback, session creation fails unless the WebGPU EP takes the whole model.
+    session_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
     session_options.AppendExecutionProvider_V2(*ort_env, {second_device}, std::unordered_map<std::string, std::string>{});
     Ort::Session session(*ort_env, ORT_TSTR("testdata/mul_1.onnx"), session_options);
     ASSERT_NO_FATAL_FAILURE(RunMul1(session));
@@ -110,6 +114,7 @@ TEST(PluginEpLifetime, WebGpuLibraryRegisteredTwice) {
   {
     // A new session through the remaining registration must also work.
     Ort::SessionOptions session_options;
+    session_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
     session_options.AppendExecutionProvider_V2(*ort_env, {second_device}, std::unordered_map<std::string, std::string>{});
     Ort::Session session(*ort_env, ORT_TSTR("testdata/mul_1.onnx"), session_options);
     ASSERT_NO_FATAL_FAILURE(RunMul1(session));
@@ -119,7 +124,7 @@ TEST(PluginEpLifetime, WebGpuLibraryRegisteredTwice) {
   registrations.second = false;
 }
 
-#endif  // defined(USE_WEBGPU) && defined(ORT_USE_EP_API_ADAPTERS)
+#endif  // defined(USE_WEBGPU) && defined(ORT_USE_EP_API_ADAPTERS) && !defined(ORT_WEBGPU_STATIC_PLUGIN)
 
 }  // namespace test
 }  // namespace onnxruntime

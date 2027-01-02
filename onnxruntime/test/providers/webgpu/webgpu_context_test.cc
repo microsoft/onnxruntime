@@ -351,6 +351,33 @@ TEST(WebGpuContextTest, DawnCacheInterfaceSharedContextIdentity) {
                              true);
 }
 
+// ReleaseContext runs from destructors and release callbacks, so releasing an unknown context ID or releasing after
+// Cleanup() (e.g. a provider factory that outlives the plugin EP's global state) must return instead of throwing.
+TEST(WebGpuContextTest, ReleaseContextToleratesUnknownIdAndReleaseAfterCleanup) {
+#if GTEST_HAS_DEATH_TEST
+  RunWithFreshDefaultContext([]() {
+    ConfigOptions options;
+    ASSERT_STATUS_OK(options.AddConfigEntry(kOrtSessionOptionCompileOnly, "1"));
+    auto factory = WebGpuProviderFactoryCreator::Create(options);
+    ASSERT_NE(factory, nullptr);
+    auto* context = &webgpu::WebGpuContextFactory::GetContext(0);
+
+    constexpr int kUnknownContextId = 12345;
+    webgpu::WebGpuContextFactory::ReleaseContext(kUnknownContextId);
+    EXPECT_EQ(&webgpu::WebGpuContextFactory::GetContext(0), context);
+
+    webgpu::WebGpuContextFactory::Cleanup();
+    webgpu::WebGpuContextFactory::ReleaseContext(kUnknownContextId);
+
+    // Destroying the factory releases context 0 after Cleanup() has deleted it.
+    factory.reset();
+  },
+                             true);
+#else
+  GTEST_SKIP() << "Cleanup() destroys process-wide WebGPU state, so this test requires death-test isolation.";
+#endif
+}
+
 TEST(WebGpuContextTest, DawnCacheInterfaceRejectsConflictingConfiguration) {
   ExpectDawnCacheConfigurationFailure([]() {
     OrtDawnCacheInterface cache{};
