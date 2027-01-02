@@ -538,6 +538,46 @@ class TestCalibrateMinMaxCalibrator(unittest.TestCase):
         for output_name, min_max in output_min_max_dict.items():
             np.testing.assert_equal(min_max, tensors_range[output_name].range_value)
 
+    def test_compute_data_merges_multiple_collections(self):
+        test_model_path = Path(self._tmp_model_dir.name) / "test_merge_collections.onnx"
+        shape = [1, 3, 1, 3]
+        graph = helper.make_graph(
+            [helper.make_node("Relu", ["input"], ["output"])],
+            "merge_collections",
+            [helper.make_tensor_value_info("input", TensorProto.FLOAT, shape)],
+            [helper.make_tensor_value_info("output", TensorProto.FLOAT, shape)],
+        )
+        onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)]), test_model_path)
+        samples = [
+            np.array([-10, -1, 0, 2, 3, 1, -4, 8, 0], dtype=np.float32).reshape(shape),
+            np.array([-2, 5, 0, -20, 1, 0, -1, 4, 0], dtype=np.float32).reshape(shape),
+            np.array([-3, 2, 0, -2, 30, 0, -40, 6, 0], dtype=np.float32).reshape(shape),
+        ]
+        combined = np.concatenate(samples, axis=0)
+        for per_channel in (False, True):
+            for symmetric in (False, True):
+                with self.subTest(per_channel=per_channel, symmetric=symmetric):
+                    calibrater = create_calibrator(
+                        test_model_path,
+                        augmented_model_path=Path(self._tmp_model_dir.name) / "augmented_merge_collections.onnx",
+                        extra_options={"per_channel": per_channel, "symmetric": symmetric},
+                    )
+                    for sample in samples:
+                        reader = TestDataReader()
+                        reader.input_data_list = [sample]
+                        calibrater.collect_data(reader)
+                    tensors_range = calibrater.compute_data()
+                    axes = (0, 2, 3) if per_channel else None
+                    for name, values in (("input", combined), ("output", np.maximum(combined, 0))):
+                        expected_min = np.asarray(np.min(values, axis=axes)).reshape(-1)
+                        expected_max = np.asarray(np.max(values, axis=axes)).reshape(-1)
+                        if symmetric:
+                            magnitude = np.maximum(np.abs(expected_min), np.abs(expected_max))
+                            expected_min, expected_max = -magnitude, magnitude
+                        actual_min, actual_max = tensors_range[name].range_value
+                        np.testing.assert_array_equal(actual_min, expected_min)
+                        np.testing.assert_array_equal(actual_max, expected_max)
+
 
 class TestCalibrationCache(unittest.TestCase):
     @classmethod
