@@ -24,7 +24,9 @@ inline Status CheckSkipShape(const TensorShape& input_shape, const TensorShape& 
                            "skip is expected to have 3 or 2 dimensions, got ", skip_dims_size_check);
   }
 
-  if ((input_shape != skip_shape) && ((skip_dims_check[0] != 1 || skip_dims_size_check != 2) && input_dims_size_check != 3)) {
+  if (input_shape != skip_shape &&
+      !(input_dims_size_check == 3 && (skip_dims_size_check == 2 || skip_dims_check[0] == 1)) &&
+      !(input_dims_size_check == 2 && skip_dims_size_check == 2 && skip_dims_check[0] == 1)) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                            "skip is expected to have same shape as input or, a batch size of 1 or no batch size when input has 3 dimensions");
   }
