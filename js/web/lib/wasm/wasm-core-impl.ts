@@ -395,6 +395,8 @@ const createSessionInternal = async (
   let sessionHandle = 0;
   let sessionOptionsHandle = 0;
   let ioBindingHandle = 0;
+  // Set while this call owns the shared WebNN setup state, so concurrent calls do not register or reset another's.
+  let ownsWebnnSetup = false;
   let allocs: number[] = [];
   const inputNamesUTF8Encoded = [];
   const outputNamesUTF8Encoded = [];
@@ -426,6 +428,7 @@ const createSessionInternal = async (
       const providerName = typeof provider === 'string' ? provider : provider.name;
       if (providerName === 'webnn') {
         wasm.shouldTransferToMLTensor = false;
+        ownsWebnnSetup = true;
         if (typeof provider !== 'string') {
           const webnnOptions = provider as InferenceSession.WebNNExecutionProviderOption;
           const context = (webnnOptions as InferenceSession.WebNNOptionsWithMLContext)?.context;
@@ -455,10 +458,11 @@ const createSessionInternal = async (
     wasm.jsepOnCreateSession?.();
 
     // clear current MLContext after session creation
-    if (wasm.currentContext) {
-      wasm.webnnRegisterMLContext!(sessionHandle, wasm.currentContext);
+    if (ownsWebnnSetup) {
+      wasm.webnnRegisterMLContext!(sessionHandle, wasm.currentContext!);
       wasm.currentContext = undefined;
       wasm.shouldTransferToMLTensor = true;
+      ownsWebnnSetup = false;
     }
 
     const [inputCount, outputCount] = getSessionInputOutputCount(sessionHandle);
@@ -558,6 +562,13 @@ const createSessionInternal = async (
   } catch (e) {
     inputNamesUTF8Encoded.forEach((buf) => wasm._OrtFree(buf));
     outputNamesUTF8Encoded.forEach((buf) => wasm._OrtFree(buf));
+
+    // Restore the shared WebNN state and drop this session's graph input/output names so later sessions are unaffected.
+    if (ownsWebnnSetup) {
+      wasm.webnnOnCreateSessionFailed?.();
+      wasm.currentContext = undefined;
+      wasm.shouldTransferToMLTensor = true;
+    }
 
     if (ioBindingHandle !== 0) {
       if (wasm._OrtReleaseBinding(ioBindingHandle) !== 0) {

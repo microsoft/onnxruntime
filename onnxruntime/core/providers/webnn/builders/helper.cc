@@ -25,6 +25,22 @@ WebnnDeviceType DeviceTypeFromString(const std::string_view& device_type) {
   ORT_THROW("Unknown WebNN deviceType.");
 }
 
+Status AwaitPromise(const emscripten::val& promise, std::string_view error_message, emscripten::val* result) {
+  // Promise.allSettled() never rejects, so it is safe to await.
+  emscripten::val promises = emscripten::val::array();
+  promises.call<void>("push", promise);
+  emscripten::val outcome =
+      emscripten::val::global("Promise").call<emscripten::val>("allSettled", promises).await()[0];
+  if (outcome["status"].as<std::string>() == "rejected") {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, error_message, ": ",
+                           emscripten::val::global("String")(outcome["reason"]).as<std::string>());
+  }
+  if (result != nullptr) {
+    *result = outcome["value"];
+  }
+  return Status::OK();
+}
+
 InitializedTensorSet CollectAllInitializedTensors(const GraphViewer& graph_viewer) {
   InitializedTensorSet all_initializers;
   if (graph_viewer.IsSubgraph()) {

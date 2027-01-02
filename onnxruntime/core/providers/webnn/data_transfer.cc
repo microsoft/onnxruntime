@@ -5,6 +5,7 @@
 
 #include <emscripten.h>
 #include "core/framework/tensor.h"
+#include "core/providers/webnn/builders/helper.h"
 
 namespace onnxruntime {
 namespace webnn {
@@ -38,7 +39,8 @@ common::Status DataTransfer::CopyTensor(const Tensor& src, Tensor& dst) const {
     } else {
       auto webnnDownloadTensor = emscripten::val::module_property("webnnDownloadTensor");
       auto subarray = emscripten::typed_memory_view(bytes, static_cast<char*>(dst_data));
-      webnnDownloadTensor(reinterpret_cast<intptr_t>(src_data), subarray).await();
+      ORT_RETURN_IF_ERROR(AwaitPromise(webnnDownloadTensor(reinterpret_cast<intptr_t>(src_data), subarray),
+                                       "Failed to download MLTensor data"));
     }
   }
 

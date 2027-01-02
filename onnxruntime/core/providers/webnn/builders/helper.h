@@ -35,6 +35,13 @@ enum class WebnnDeviceType {
 
 WebnnDeviceType DeviceTypeFromString(const std::string_view& device_type);
 
+// Awaits a JavaScript promise and stores its fulfilled value in `*result` if `result` is not null. A rejection returns
+// a FAIL status with `error_message` and the rejection reason. Use this instead of emscripten::val::await() on promises
+// that may reject: with Asyncify a rejection never resumes the Wasm stack, so the caller hangs, and in the JSPI build it
+// aborts the Wasm module.
+Status AwaitPromise(const emscripten::val& promise, std::string_view error_message,
+                    emscripten::val* result = nullptr);
+
 // Collects all the initializer tensors in the subGraph and its ancestor graphs.
 InitializedTensorSet CollectAllInitializedTensors(const GraphViewer& graph_viewer);
 

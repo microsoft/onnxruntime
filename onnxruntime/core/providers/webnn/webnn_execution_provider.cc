@@ -282,11 +282,11 @@ class WebNNMemcpy : public OpKernel {
       shape.call<void>("push", SafeInt<uint32_t>(dim).Ref());
     }
 
-    webnnEnsureTensor(emscripten::val::undefined(),
-                      reinterpret_cast<intptr_t>(Y->MutableDataRaw()),
-                      Y->GetElementType(),
-                      shape, false)
-        .await();
+    ORT_RETURN_IF_ERROR(webnn::AwaitPromise(webnnEnsureTensor(emscripten::val::undefined(),
+                                                              reinterpret_cast<intptr_t>(Y->MutableDataRaw()),
+                                                              Y->GetElementType(),
+                                                              shape, false),
+                                            "Failed to create MLTensor for Memcpy output"));
 
     const auto* data_transfer = Info().GetDataTransferManager().GetDataTransfer(X->Location().device, Y->Location().device);
 
