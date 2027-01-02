@@ -198,7 +198,7 @@ struct Sigmoid : public ElementWiseRangedTransform<T> {
     T* output_ptr = this->output + first;
     ConstEigenVectorArrayMap<T> xm(this->input + first, len);
     EigenVectorArrayMap<T> ym(output_ptr, len);
-    ym = (xm >= 0).select(1 / (1. + (-xm.abs()).exp()), 1 - 1 / (1. + (-xm.abs()).exp()));
+    ym = (xm >= 0).select(1 / (1. + (-xm.abs()).exp()), (-xm.abs()).exp() / (1. + (-xm.abs()).exp()));
   }
 };
 

@@ -83,9 +83,8 @@ TEST_F(ActivationOpTest, Sigmoid) {
     return y;
   };
   auto sigmoid_f64 = [](double x) {
-    auto y = 1. / (1. + std::exp(-std::abs(x)));  // safe sigmoid
-    y = x > 0 ? y : 1 - y;
-    return y;
+    const double e = std::exp(-std::abs(x));
+    return x >= 0 ? 1. / (1. + e) : e / (1. + e);
   };
   // Test sigmoid using the default validator
   TestActivationOp<float>("Sigmoid", input_values, sigmoid_f32);
@@ -113,6 +112,27 @@ TEST_F(ActivationOpTest, Sigmoid) {
                                    << "Output value out of range: " << output_data[i];
                              }
                            });
+}
+
+TEST_F(ActivationOpTest, CpuSigmoidDoubleNegativeTail) {
+  const std::vector<double> input{-700., -100., -40., -37., -36., -30., -20., -5., -1.,
+                                  -0., 0., 1., 5., 20., 37., 100., 700.};
+  std::vector<double> expected;
+  for (double x : input) {
+    const double e = std::exp(-std::abs(x));
+    expected.push_back(x >= 0 ? 1. / (1. + e) : e / (1. + e));
+  }
+
+  OpTester tester("Sigmoid", 13);
+  const std::vector<int64_t> dims{static_cast<int64_t>(input.size())};
+  tester.AddInput<double>("X", dims, input);
+  tester.AddOutput<double>("Y", dims, expected);
+  tester.SetOutputAbsErr("Y", 0.0f);
+  tester.SetOutputRelErr("Y", 2e-13f);
+  std::vector<std::unique_ptr<IExecutionProvider>> providers;
+  providers.push_back(DefaultCpuExecutionProvider());
+  SessionOptions options;
+  tester.Run(options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &providers);
 }
 
 TEST_F(ActivationOpTest, HardSigmoid) {
