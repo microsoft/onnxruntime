@@ -561,6 +561,7 @@ class QDQQuantizer(BaseQuantizer):
         self.model.remove_nodes(self.nodes_to_remove)
 
     def quantize_model(self):
+        self.original_input_consumers = self.model.input_name_to_nodes()
         for node in self.model.nodes():
             if self.should_quantize_node(node):
                 op_quantizer = CreateQDQQuantizer(self, node)
