@@ -3474,6 +3474,10 @@ common::Status DenseTensorToSparseTensorProto(const ONNX_NAMESPACE::TensorProto&
 
   std::vector<uint8_t> dense_raw_data;
   ORT_RETURN_IF_ERROR(UnpackInitializerData(dense_proto, model_path, dense_raw_data));
+  const size_t expected_dense_bytes = SafeInt<size_t>(n_dense_elements) * element_size;
+  ORT_RETURN_IF_NOT(dense_raw_data.size() == expected_dense_bytes, "Dense tensor '", dense_proto.name(),
+                    "' unpacked to ", dense_raw_data.size(), " bytes but its shape requires ",
+                    expected_dense_bytes, " bytes");
 
   size_t nnz = 0;
   void* dense_data = dense_raw_data.data();
@@ -3551,7 +3555,7 @@ Status UnpackComplexInitializerData(const ONNX_NAMESPACE::TensorProto& initializ
       element_count = tensor_byte_size / sizeof(ELEMENT_TYPE);                                                       \
     } else {                                                                                                         \
       element_count = initializer.DATA_SIZE();                                                                       \
-      tensor_byte_size = element_count * sizeof(ELEMENT_TYPE);                                                       \
+      tensor_byte_size = SafeInt<size_t>(element_count) * sizeof(ELEMENT_TYPE);                                      \
     }                                                                                                                \
     unpacked_tensor.resize(tensor_byte_size);                                                                        \
     return onnxruntime::utils::UnpackTensor(initializer,                                                             \
@@ -3597,9 +3601,9 @@ Status UnpackInitializerData(const onnx::TensorProto& initializer,
     return Status::OK();
   }
 
-  if (HasRawData(initializer)) {
-    ORT_RETURN_IF_ERROR(ValidateEmbeddedTensorProtoDataSizeAndShape(initializer));
-  }
+  // Check the declared shape against the embedded data (raw or typed fields) so callers can rely on the
+  // unpacked buffer holding every element described by initializer.dims().
+  ORT_RETURN_IF_ERROR(ValidateEmbeddedTensorProtoDataSizeAndShape(initializer));
 
   switch (initializer.data_type()) {
     CASE_UNPACK(FLOAT, float, float_data_size);
