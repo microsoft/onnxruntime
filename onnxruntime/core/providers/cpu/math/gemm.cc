@@ -223,8 +223,7 @@ void Gemm_MLFloat16(CBLAS_TRANSPOSE trans_a, CBLAS_TRANSPOSE trans_b,
     support_mlas_bias = true;
   } else if (c_shape->NumDimensions() == 1 && (*c_shape)[0] == N) {
     support_mlas_bias = true;
-  } else if (c_shape->NumDimensions() == 2 &&
-             (((*c_shape)[0] == 1 && (*c_shape)[1] == N) || ((*c_shape)[0] == N && (*c_shape)[1] == 1))) {
+  } else if (c_shape->NumDimensions() == 2 && (*c_shape)[0] == 1 && (*c_shape)[1] == N) {
     support_mlas_bias = true;
   }
   const bool use_mlas_no_bias = beta == onnxruntime::MLFloat16::Zero;
