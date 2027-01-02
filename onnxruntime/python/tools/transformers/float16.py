@@ -152,8 +152,9 @@ ALWAYS_FLOAT_INPUTS = {"Resize": [2], "GroupNorm": [1, 2], "SkipGroupNorm": [1, 
 class InitializerTracker:
     """Class for keeping track of initializer."""
 
-    def __init__(self, initializer: TensorProto):
+    def __init__(self, initializer: TensorProto, scope=None):
         self.initializer = initializer
+        self.scope = scope
         self.fp32_nodes = []
         self.fp16_nodes = []
 
@@ -162,6 +163,52 @@ class InitializerTracker:
             self.fp32_nodes.append(node)
         else:
             self.fp16_nodes.append(node)
+
+
+class _GraphScope:
+    """A graph visited during conversion, with the graph it is nested in (None for the main graph)."""
+
+    def __init__(self, graph: GraphProto, parent=None):
+        self.graph = graph
+        self.parent = parent
+        self.float16_value_infos = {}
+        self.defined_names = {v.name for v in itertools.chain(graph.input, graph.initializer)}
+        self.defined_names.update(output for node in graph.node for output in node.output)
+        self.node_names = {node.name for node in graph.node}
+        self.casts_after = {}
+
+    def defining_scope(self, name):
+        scope = self
+        while scope.parent is not None and name not in scope.defined_names:
+            scope = scope.parent
+        return scope
+
+    def add_float16_value_info(self, value_info):
+        """Record a value_info written in this graph under the graph that defines its name. The first one wins."""
+        self.defining_scope(value_info.name).float16_value_infos.setdefault(value_info.name, value_info)
+
+    def find_float16_value_info(self, name):
+        """Return the graph that defines `name` as seen from this graph, and its float16 value_info or None."""
+        scope = self.defining_scope(name)
+        return scope, scope.float16_value_infos.get(name)
+
+    def add_cast(self, cast_nodes, after):
+        if self.parent is None:
+            self.graph.node.extend(cast_nodes)
+        else:
+            self.casts_after.setdefault(after, []).extend(cast_nodes)
+
+    def insert_casts(self):
+        """Place each collected Cast right after the producer of `after`, or first, keeping the subgraph sorted."""
+        nodes = list(self.graph.node)
+        produced = {o for n in itertools.chain(nodes, *self.casts_after.values()) for o in n.output}
+        stack = [c for after, casts in self.casts_after.items() if after not in produced for c in casts] + nodes
+        stack.reverse()
+        del self.graph.node[:]
+        while stack:
+            node = stack.pop()
+            self.graph.node.append(node)
+            stack.extend(reversed([c for o in node.output for c in self.casts_after.get(o, ())]))
 
 
 def convert_float_to_float16(
@@ -255,7 +302,7 @@ def convert_float_to_float16(
 
     # create a queue for BFS
     queue = []
-    value_info_list = []
+    scopes = []
     node_list = []
 
     # Some operators (Like Resize or GroupNorm) have data type fixed as float for some input.
@@ -266,7 +313,8 @@ def convert_float_to_float16(
     # type inference on input model
     if func_infer_shape is not None:
         model = func_infer_shape(model)
-    queue.append(model)
+    queue.append((model, None))
+    main_scope = _GraphScope(model.graph)
     name_mapping = {}
     graph_io_to_skip = set()
     io_casts = set()
@@ -294,7 +342,7 @@ def convert_float_to_float16(
             # add Cast node (from tensor(float) to tensor(float16) after graph input
             new_node = [helper.make_node("Cast", [n.name], [output_name], to=TensorProto.FLOAT16, name=node_name)]
             model.graph.node.extend(new_node)
-            value_info_list.append(new_value_info)
+            main_scope.add_float16_value_info(new_value_info)
             io_casts.add(node_name)
 
     for i, n in enumerate(model.graph.output):
@@ -311,22 +359,24 @@ def convert_float_to_float16(
             new_value_info.type.tensor_type.elem_type = TensorProto.FLOAT16
             new_node = [helper.make_node("Cast", [input_name], [n.name], to=1, name=node_name)]
             model.graph.node.extend(new_node)
-            value_info_list.append(new_value_info)
+            main_scope.add_float16_value_info(new_value_info)
             io_casts.add(node_name)
 
     fp32_initializers: dict[str, InitializerTracker] = {}
     while queue:
         next_level = []
-        for q in queue:
+        # scope is the graph's own scope for a GraphProto, and the scope of the graph owning the node for an attribute
+        for q, scope in queue:
             # if q is model, push q.graph (GraphProto)
             if isinstance(q, ModelProto):
-                next_level.append(q.graph)
+                next_level.append((q.graph, main_scope))
             # if q is model.graph, push q.node.attribute (AttributeProto)
             if isinstance(q, GraphProto):
+                scopes.append(scope)
                 for n in q.initializer:  # TensorProto type
                     if n.data_type == TensorProto.FLOAT:
                         assert n.name not in fp32_initializers
-                        fp32_initializers[n.name] = InitializerTracker(n)
+                        fp32_initializers[n.name] = InitializerTracker(n, scope)
 
                 for n in q.node:
                     # if n is in the block list (doesn't support float16), no conversion for the node,
@@ -334,10 +384,10 @@ def convert_float_to_float16(
                     if n.name in io_casts:
                         continue
                     for i in range(len(n.input)):
-                        if n.input[i] in name_mapping:
+                        if n.input[i] in name_mapping and scope.defining_scope(n.input[i]) is main_scope:
                             n.input[i] = name_mapping[n.input[i]]
                     for i in range(len(n.output)):
-                        if n.output[i] in name_mapping:
+                        if n.output[i] in name_mapping and scope is main_scope:
                             n.output[i] = name_mapping[n.output[i]]
 
                     is_node_blocked = n.op_type in op_block_list or n.name in node_block_list
@@ -351,7 +401,7 @@ def convert_float_to_float16(
                             fp32_initializers[input_name].add_node(n, use_fp32_weight)
 
                     if is_node_blocked:
-                        node_list.append(n)
+                        node_list.append((n, scope))
                     else:
                         if n.op_type == "Cast":
                             for attr in n.attribute:
@@ -392,16 +442,16 @@ def convert_float_to_float16(
                         # For Resize/GroupNorm, attribute data type cannot be changed
                         if n.op_type not in always_float_inputs or n.op_type in force_fp16_inputs_dict:
                             for attr in n.attribute:
-                                next_level.append(attr)  # noqa: PERF402
+                                next_level.append((attr, scope))
                         else:
-                            mixed_float_type_node_list.append(n)
+                            mixed_float_type_node_list.append((n, scope))
 
             # if q is model.graph.node.attribute, push q.g and q.graphs (GraphProto)
             # and process node.attribute.t and node.attribute.tensors (TensorProto)
             if isinstance(q, AttributeProto):
-                next_level.append(q.g)
+                next_level.append((q.g, _GraphScope(q.g, scope)))
                 for n in q.graphs:
-                    next_level.append(n)  # noqa: PERF402
+                    next_level.append((n, _GraphScope(n, scope)))
                 q.t.CopyFrom(convert_tensor_float_to_float16(q.t, min_positive_val, max_finite_val))
                 for n in q.tensors:
                     n = convert_tensor_float_to_float16(n, min_positive_val, max_finite_val)  # noqa: PLW2901
@@ -409,17 +459,19 @@ def convert_float_to_float16(
             if isinstance(q, GraphProto):
                 # Note that float initializers tracked by fp32_initializers will be processed later.
                 # for all ValueInfoProto with tensor(float) type in input, output and value_info, convert them to
-                # tensor(float16) except map and seq(map). And save them in value_info_list for further processing
+                # tensor(float16) except map and seq(map). And record them for further processing
                 for n in itertools.chain(q.input, q.output, q.value_info):
+                    # a subgraph may use the name of a main graph input or output for a value of its own
+                    keep_type = n.name in graph_io_to_skip and scope.defining_scope(n.name) is main_scope
                     if n.type.tensor_type.elem_type == TensorProto.FLOAT:
-                        if n.name not in graph_io_to_skip:
+                        if not keep_type:
                             n.type.tensor_type.elem_type = TensorProto.FLOAT16
-                            value_info_list.append(n)
+                            scope.add_float16_value_info(n)
                     if n.type.HasField("sequence_type"):
                         if n.type.sequence_type.elem_type.tensor_type.elem_type == TensorProto.FLOAT:
-                            if n.name not in graph_io_to_skip:
+                            if not keep_type:
                                 n.type.sequence_type.elem_type.tensor_type.elem_type = TensorProto.FLOAT16
-                                value_info_list.append(n)
+                                scope.add_float16_value_info(n)
 
         queue = next_level
 
@@ -427,86 +479,84 @@ def convert_float_to_float16(
         # By default, to avoid precision loss, do not convert an initializer to fp16 when it is used only by fp32 nodes.
         if force_fp16_initializers or value.fp16_nodes:
             value.initializer = convert_tensor_float_to_float16(value.initializer, min_positive_val, max_finite_val)
-            value_info_list.append(make_value_info_from_tensor(value.initializer))
+            value.scope.add_float16_value_info(make_value_info_from_tensor(value.initializer))
             if value.fp32_nodes and not force_fp16_initializers:
                 logger.info(
                     f"initializer is used by both fp32 and fp16 nodes. Consider add these nodes to block list:{value.fp16_nodes}"
                 )
 
-    cast_output_names: dict[tuple[str, int], str] = {}
+    cast_output_names: dict[tuple[_GraphScope, str, int], str] = {}
+    # ONNX forbids shadowing outer names, so a generated name is renamed when any graph already uses it.
+    used_names = {name for s in scopes for n in s.graph.node for name in itertools.chain(n.input, n.output)}
+    used_names.update(v.name for s in scopes for v in itertools.chain(s.graph.input, s.graph.initializer))
+
+    def unique_name(name, names):
+        unique, suffix = name, 0
+        while unique in names:
+            suffix += 1
+            unique = f"{name}_{suffix}"
+        names.add(unique)
+        return unique
+
+    def cast_input(node, i, input_name, scope, to_type, type_name):
+        # The Cast goes into the graph that defines the value, so all graphs that see the value can share it.
+        scope, value_info = scope.find_float16_value_info(input_name)
+        if value_info is None:
+            return
+        cast_key = (scope, input_name, to_type)
+        if cast_key not in cast_output_names:
+            new_value_info = scope.graph.value_info.add()
+            new_value_info.CopyFrom(value_info)
+            output_name = unique_name(input_name + f"_cast_to_{type_name}", used_names)
+            new_value_info.name = output_name
+            new_value_info.type.tensor_type.elem_type = to_type
+            node_name = unique_name(output_name + "_node", scope.node_names)
+            new_node = [helper.make_node("Cast", [input_name], [output_name], to=to_type, name=node_name)]
+            scope.add_cast(new_node, input_name)
+            cast_output_names[cast_key] = output_name
+        node.input[i] = cast_output_names[cast_key]
 
     # Some operators have data type fixed as float for some input. Add a float16 to float cast for those inputs.
-    for node in mixed_float_type_node_list:
+    for node, scope in mixed_float_type_node_list:
         for i, input_name in enumerate(node.input):
             if i not in always_float_inputs[node.op_type] or i in force_fp16_inputs_dict.get(node.op_type, []):
                 continue
-            for value_info in value_info_list:
-                if input_name == value_info.name:
-                    cast_key = (input_name, TensorProto.FLOAT)
-                    if cast_key not in cast_output_names:
-                        # create new value_info for the shared Cast output
-                        new_value_info = model.graph.value_info.add()
-                        new_value_info.CopyFrom(value_info)
-                        output_name = input_name + "_cast_to_fp32"
-                        new_value_info.name = output_name
-                        new_value_info.type.tensor_type.elem_type = TensorProto.FLOAT
-                        # add Cast node (from tensor(float16) to tensor(float) before current node
-                        node_name = input_name + "_cast_to_fp32_node"
-                        new_node = [helper.make_node("Cast", [input_name], [output_name], to=1, name=node_name)]
-                        model.graph.node.extend(new_node)
-                        cast_output_names[cast_key] = output_name
-                    # change current node's input name
-                    node.input[i] = cast_output_names[cast_key]
-                    break
+            cast_input(node, i, input_name, scope, TensorProto.FLOAT, "fp32")
 
     accuracy_type = TensorProto.BFLOAT16 if use_bfloat16_as_blocked_nodes_dtype else TensorProto.FLOAT
     # process the nodes in block list that doesn't support tensor(float16)
-    for node in node_list:
-        # if input's name is in the value_info_list meaning input is tensor(float16) type,
+    for node, scope in node_list:
+        # if the input has a float16 value_info, it is tensor(float16) type,
         # insert a float16 to float Cast node before the node,
         # change current node's input name and create new value_info for the new name
         for i in range(len(node.input)):
             input_name = node.input[i]
-            for value_info in value_info_list:
-                if input_name == value_info.name:
-                    cast_key = (input_name, accuracy_type)
-                    if cast_key not in cast_output_names:
-                        # create new value_info for the shared Cast output
-                        new_value_info = model.graph.value_info.add()
-                        new_value_info.CopyFrom(value_info)
-                        cast_type_name = "fp32" if accuracy_type == TensorProto.FLOAT else "bfloat16"
-                        output_name = input_name + f"_cast_to_{cast_type_name}"
-                        new_value_info.name = output_name
-                        new_value_info.type.tensor_type.elem_type = accuracy_type
-                        # add Cast node (from tensor(float16) to tensor(float) before current node
-                        node_name = input_name + f"_cast_to_{cast_type_name}_node"
-                        new_node = [
-                            helper.make_node("Cast", [input_name], [output_name], to=accuracy_type, name=node_name)
-                        ]
-                        model.graph.node.extend(new_node)
-                        cast_output_names[cast_key] = output_name
-                    # change current node's input name
-                    node.input[i] = cast_output_names[cast_key]
-                    break
-        # if output's name is in the value_info_list meaning output is tensor(float16) type, insert a float to
+            cast_input(
+                node, i, input_name, scope, accuracy_type, "fp32" if accuracy_type == TensorProto.FLOAT else "bfloat16"
+            )
+        # if the output has a float16 value_info, it is tensor(float16) type, insert a float to
         # float16 Cast node after the node, change current node's output name and create new value_info for the new name
         for i in range(len(node.output)):
             output = node.output[i]
-            for value_info in value_info_list:
-                if output == value_info.name:
-                    # create new value_info for current node's new output
-                    new_value_info = model.graph.value_info.add()
-                    new_value_info.CopyFrom(value_info)
-                    output_cast_name = output + "_cast_to_fp16"
-                    new_value_info.name = output_cast_name
-                    new_value_info.type.tensor_type.elem_type = accuracy_type
-                    # add Cast node (from tensor(float) to tensor(float16) after current node
-                    node_name = output + "_cast_to_fp16_node"
-                    new_node = [helper.make_node("Cast", [output_cast_name], [output], to=10, name=node_name)]
-                    model.graph.node.extend(new_node)
-                    # change current node's output name
-                    node.output[i] = output_cast_name
-                    break
+            _, value_info = scope.find_float16_value_info(output)
+            if value_info is not None:
+                # create new value_info for current node's new output
+                new_value_info = scope.graph.value_info.add()
+                new_value_info.CopyFrom(value_info)
+                output_cast_name = unique_name(output + "_cast_to_fp16", used_names)
+                new_value_info.name = output_cast_name
+                new_value_info.type.tensor_type.elem_type = accuracy_type
+                # add Cast node (from tensor(float) to tensor(float16) after current node
+                node_name = unique_name(output_cast_name + "_node", scope.node_names)
+                new_node = [helper.make_node("Cast", [output_cast_name], [output], to=10, name=node_name)]
+                scope.add_cast(new_node, output_cast_name)
+                # change current node's output name
+                node.output[i] = output_cast_name
+
+    # Inner graphs first: rebuilding a graph copies the subgraphs of its nodes.
+    for scope in reversed(scopes):
+        if scope.casts_after:
+            scope.insert_casts()
     return model
 
 
