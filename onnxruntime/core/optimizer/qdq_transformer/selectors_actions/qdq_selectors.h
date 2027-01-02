@@ -165,8 +165,14 @@ class SplitNodeGroupSelector : public NodeGroupSelector {
 class ConvNodeGroupSelector : public NodeGroupSelector {
  public:
   // default to 'true'
-  ConvNodeGroupSelector(bool int8_allowed = true, bool allow_16bit = true, bool allow_4bit_weight = true)
-      : int8_allowed_(int8_allowed), allow_16bit_(allow_16bit), allow_4bit_weight_(allow_4bit_weight) {}
+  // check_qlinear_conv_params: require a weight that QLinearConv supports. An EP that reads the axis of the weight's
+  // DQ node, or uses the selector for ConvTranspose, doesn't need this.
+  ConvNodeGroupSelector(bool int8_allowed = true, bool allow_16bit = true, bool allow_4bit_weight = true,
+                        bool check_qlinear_conv_params = false)
+      : int8_allowed_(int8_allowed),
+        allow_16bit_(allow_16bit),
+        allow_4bit_weight_(allow_4bit_weight),
+        check_qlinear_conv_params_(check_qlinear_conv_params) {}
 
  private:
   bool Check(const GraphViewer& graph_viewer, const Node& node, const Node* redundant_clip_node,
@@ -176,6 +182,7 @@ class ConvNodeGroupSelector : public NodeGroupSelector {
   bool int8_allowed_;
   bool allow_16bit_;
   bool allow_4bit_weight_;
+  bool check_qlinear_conv_params_;
 };
 
 class WhereNodeGroupSelector : public NodeGroupSelector {
@@ -449,7 +456,8 @@ class ConvSelector : public BaseSelector {
  public:
   ConvSelector(bool int8_allowed = false, bool allow_16bit = false, bool allow_4bit_weight = false,
                gsl::span<const char*> compatible_providers = {})
-      : BaseSelector(std::make_unique<ConvNodeGroupSelector>(int8_allowed, allow_16bit, allow_4bit_weight),
+      : BaseSelector(std::make_unique<ConvNodeGroupSelector>(int8_allowed, allow_16bit, allow_4bit_weight,
+                                                             /*check_qlinear_conv_params*/ true),
                      compatible_providers) {}
 
   void UpdateBuilder(NodesToOptimizeIndicesBuilder&) const override;

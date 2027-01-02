@@ -113,6 +113,32 @@ bool HasPerTensorQuantizationParams(const Node* node, bool allow_1d) {
          (inputs.size() < 3 || !inputs[2]->Exists() || is_supported(*inputs[2]));
 }
 
+// Returns true if the DQ/Q node is per-tensor, or if it is per-axis along `expected_axis`. The replacement ops don't get
+// the axis of the DQ/Q node, so a different axis would silently apply the parameters along the wrong dimension.
+bool IsPerTensorOrQuantizedAlongAxis(const Node& node, int64_t expected_axis) {
+  if (HasPerTensorQuantizationParams(&node, true)) {
+    return true;
+  }
+
+  const auto& inputs = node.InputDefs();
+  const auto* scale_shape = inputs[1]->Shape();
+  if (!scale_shape || scale_shape->dim_size() != 1) {  // unknown or blocked quantization
+    return false;
+  }
+
+  const auto* axis_attr = graph_utils::GetNodeAttribute(node, "axis");
+  int64_t axis = axis_attr ? axis_attr->i() : 1;
+  if (axis < 0) {
+    const auto* input_shape = inputs[0]->Shape();
+    if (!input_shape) {
+      return false;
+    }
+    axis += input_shape->dim_size();
+  }
+
+  return axis == expected_axis;
+}
+
 bool HasSupportedQLinearMatMulBParams(const Node* node) {
   if (HasPerTensorQuantizationParams(node, true)) {
     return true;
@@ -709,6 +735,11 @@ bool ConvNodeGroupSelector::Check(const GraphViewer& graph_viewer, const Node& n
     }
   }
 
+  // QLinearConv applies per-channel weight parameters along the output channels.
+  if (check_qlinear_conv_params_ && !IsPerTensorOrQuantizedAlongAxis(*dq_nodes[1], 0)) {
+    return false;
+  }
+
   if (dq_nodes.size() == 3) {  // has bias
     int32_t dt_bias = dq_nodes[2]->InputDefs()[0]->TypeAsProto()->tensor_type().elem_type();
     if (dt_bias != ONNX_NAMESPACE::TensorProto_DataType::TensorProto_DataType_INT32) {
@@ -852,6 +883,12 @@ bool MatMulNodeGroupSelector::Check(const GraphViewer& graph_viewer, const Node&
   } else {
     // can be converted to MatMulIntegerToFloat if EP supports that.
     if (!matmulintegertofloat_allowed_ || !Is8BitIntType(dt_input) || !Is8BitIntType(dt_weight)) {
+      return false;
+    }
+
+    // MatMulIntegerToFloat has the same limits as QLinearMatMul: A is per-tensor, and B may be per-column.
+    if (!HasPerTensorQuantizationParams(dq_nodes[0], true) ||
+        !HasSupportedQLinearMatMulBParams(dq_nodes[1])) {
       return false;
     }
 
@@ -1208,11 +1245,11 @@ bool GemmNodeGroupSelector::Check(const GraphViewer& graph_viewer, const Node& n
   // Try to get N for validating per-column scale/zero_point size.
   // N depends on transB: if transB=1, N=B.shape[0]; otherwise N=B.shape[1].
   int64_t expected_n = -1;
+  const auto* trans_b_attr = graph_utils::GetNodeAttribute(node, "transB");
+  const bool trans_b = trans_b_attr && trans_b_attr->i() != 0;
+  const int n_dim = trans_b ? 0 : 1;
   const auto* b_weight_shape = b_defs[0]->Shape();
   if (b_weight_shape && b_weight_shape->dim_size() == 2) {
-    const auto* trans_b_attr = graph_utils::GetNodeAttribute(node, "transB");
-    bool trans_b = trans_b_attr && trans_b_attr->i() != 0;
-    int n_dim = trans_b ? 0 : 1;
     if (b_weight_shape->dim(n_dim).has_dim_value()) {
       expected_n = b_weight_shape->dim(n_dim).dim_value();
     }
@@ -1220,6 +1257,11 @@ bool GemmNodeGroupSelector::Check(const GraphViewer& graph_viewer, const Node& n
 
   if (!IsScalarOr1DWithSizeOneOrN(b_defs[1], expected_n) ||
       !IsScalarOr1DWithSizeOneOrN(b_defs[2], expected_n)) {
+    return false;
+  }
+
+  // A square B has as many rows as columns, so the size doesn't tell which of them the parameters are for.
+  if (!IsPerTensorOrQuantizedAlongAxis(*dq_nodes[1], n_dim)) {
     return false;
   }
 
@@ -1282,6 +1324,13 @@ bool GemmNodeGroupSelector::Check(const GraphViewer& graph_viewer, const Node& n
   }
 
   if (node.GetAttributes().at("beta").f() != 1.0) {  // beta needs to be 1.0
+    return false;
+  }
+
+  // Per-channel bias parameters must be per-column, like B's.
+  const auto* bias_shape = dq_nodes[2]->InputDefs()[0]->Shape();
+  const int64_t bias_column_axis = bias_shape && bias_shape->dim_size() == 2 ? 1 : 0;
+  if (!IsPerTensorOrQuantizedAlongAxis(*dq_nodes[2], bias_column_axis)) {
     return false;
   }
 
