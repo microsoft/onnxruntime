@@ -1611,6 +1611,7 @@ extern const MLAS_GEMM_QUANT_DISPATCH MlasGemmS8S8DispatchSmmlaSve;
 extern const MLAS_GEMM_QUANT_DISPATCH MlasGemmU8X8DispatchUmmlaSve;
 #endif
 extern const MLAS_GEMM_QUANT_DISPATCH MlasGemmU8X8DispatchWasmSimd;
+extern const MLAS_GEMM_QUANT_DISPATCH MlasGemmU8X8DispatchWasmSimdArm;
 extern const MLAS_GEMM_QUANT_DISPATCH MlasGemmU8X8DispatchWasmRelaxedSimd;
 extern const MLAS_GEMM_QUANT_DISPATCH MlasGemmQuantDispatchRvv;
 extern const MLAS_GEMM_QUANT_DISPATCH MlasGemmQuantDispatchDefault;
@@ -1802,6 +1803,9 @@ struct MLAS_PLATFORM {
     bool Avx512Supported_ = false;
     bool KVQuantGemmFp16Supported_ = false;
     bool ArmNeonIsQuantActivationsUnsigned = false;
+#if defined(MLAS_TARGET_WASM_SIMD)
+    bool WasmHostIsX86 = false;
+#endif
 
     // MLAS SGemm overrides
     MLAS_SGEMM_BATCH_OVERRIDE* MlasSGemmBatchOverride = nullptr;

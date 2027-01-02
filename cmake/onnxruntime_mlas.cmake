@@ -606,6 +606,7 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     set(mlas_platform_srcs
       ${mlas_platform_srcs}
       ${MLAS_SRC_DIR}/qgemm_kernel_wasmsimd.cpp
+      ${MLAS_SRC_DIR}/qgemm_kernel_wasmsimd_arm.cpp
     )
     if (onnxruntime_ENABLE_WEBASSEMBLY_RELAXED_SIMD)
       set(mlas_platform_srcs
