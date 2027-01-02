@@ -478,6 +478,41 @@ TEST(QDQTransformerTests, AveragePool_U8S8) {
   QDQTransformerAveragePoolTests<uint8_t, int8_t>();
 }
 
+TEST(QDQTransformerTests, AveragePoolCeilModeWithIncludedPadding) {
+  const auto test_case = [](size_t rank, int64_t length, int64_t window_size, int64_t tail_pad) {
+    std::vector<int64_t> shape(rank + 2, length);
+    shape[0] = shape[1] = 1;
+    const std::vector<int64_t> window(rank, window_size);
+    std::vector<int64_t> pads(rank * 2, 0);
+    std::fill(pads.begin() + rank, pads.end(), tail_pad);
+    const auto values = std::vector<uint8_t>(static_cast<size_t>(TensorShape(shape).Size()), 96);
+    auto build_test_case = [&](ModelTestBuilder& builder) {
+      auto* input = builder.MakeInput<uint8_t>(shape, values);
+      auto* dequantized = builder.MakeIntermediate();
+      auto* pooled = builder.MakeIntermediate();
+      builder.AddDequantizeLinearNode<uint8_t>(input, 0.125f, 16, dequantized);
+      auto& pool = builder.AddNode("AveragePool", {dequantized}, {pooled});
+      pool.AddAttribute("kernel_shape", window);
+      pool.AddAttribute("strides", window);
+      pool.AddAttribute("pads", pads);
+      pool.AddAttribute("ceil_mode", int64_t{1});
+      pool.AddAttribute("count_include_pad", int64_t{1});
+      builder.AddQuantizeLinearNode<uint8_t>(pooled, 0.125f, 16, builder.MakeOutput());
+    };
+    auto check_graph = [](InferenceSessionWrapper& session) {
+      EXPECT_EQ(CountOpsInGraph(session.GetGraph())["com.microsoft.QLinearAveragePool"], 1);
+    };
+    TransformerTester(build_test_case, check_graph, TransformerLevel::Level1, TransformerLevel::Level2,
+                      21 /*opset_version*/);
+  };
+
+  for (const size_t rank : {1u, 2u, 3u}) {
+    test_case(rank, 3, 2, 0);
+    // The last window on each axis contains one input, one explicit pad, and one overhang.
+    test_case(rank, 4, 3, 1);
+  }
+}
+
 template <typename InputType, typename OutputType>
 void QDQTransformerGlobalAveragePoolTests() {
   auto test_case = [&](const std::vector<int64_t>& input_shape, bool use_contrib_qdq = false) {
