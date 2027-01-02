@@ -16,7 +16,7 @@ import onnx
 from onnx import TensorProto, helper, numpy_helper
 
 import onnxruntime
-from onnxruntime.quantization import quantize_static
+from onnxruntime.quantization import get_qdq_config, quantize_static
 from onnxruntime.quantization.calibrate import (
     CalibrationDataReader,
     CalibrationMethod,
@@ -57,6 +57,18 @@ class TestDataReader(CalibrationDataReader):
 
     def rewind(self):
         self.preprocess_flag = True
+
+
+class HeavyTailDataReader(CalibrationDataReader):
+    def __init__(self):
+        rng = np.random.default_rng(0)
+        self.enum_data = iter(
+            {"X": (rng.laplace(0, 1, (1, 256)) * (1 + 20 * (rng.random((1, 256)) < 0.002))).astype(np.float32)}
+            for _ in range(32)
+        )
+
+    def get_next(self):
+        return next(self.enum_data, None)
 
 
 class TestCalibrateMinMaxCalibrator(unittest.TestCase):
@@ -537,6 +549,59 @@ class TestCalibrateMinMaxCalibrator(unittest.TestCase):
         output_min_max_dict = dict(zip(output_names, min_max_pairs, strict=False))
         for output_name, min_max in output_min_max_dict.items():
             np.testing.assert_equal(min_max, tensors_range[output_name].range_value)
+
+
+class TestEntropyCalibrationBins(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp_dir = tempfile.TemporaryDirectory(prefix="test_entropy_bins.")
+        cls._model_path = (Path(cls._tmp_dir.name) / "tiny_model.onnx").as_posix()
+        x = helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 256])
+        y = helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 256])
+        nodes = [helper.make_node("Mul", ["X", "one"], ["T"]), helper.make_node("Relu", ["T"], ["Y"])]
+        graph = helper.make_graph(nodes, "g", [x], [y], [helper.make_tensor("one", TensorProto.FLOAT, [1], [1.0])])
+        onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)]), cls._model_path)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp_dir.cleanup()
+
+    def _calibrate_x_range(self, method, extra_options=None):
+        aug_path = (Path(self._tmp_dir.name) / "augmented_model.onnx").as_posix()
+        cal = create_calibrator(
+            self._model_path, calibrate_method=method, augmented_model_path=aug_path, extra_options=extra_options or {}
+        )
+        cal.collect_data(HeavyTailDataReader())
+        return tuple(float(np.asarray(v).reshape(-1)[0]) for v in cal.compute_data().data["X"].range_value)
+
+    def test_entropy_default_warns_about_degenerate_bins(self):
+        with self.assertLogs(level="WARNING") as logs:
+            self._calibrate_x_range(CalibrationMethod.Entropy)
+        self.assertTrue(any("single candidate" in message and "Softmax" in message for message in logs.output))
+
+    def test_entropy_with_more_bins_clips_range_without_warning(self):
+        with self.assertNoLogs(level="WARNING"):
+            entropy_lo, entropy_hi = self._calibrate_x_range(CalibrationMethod.Entropy, {"num_bins": 2048})
+        minmax_lo, minmax_hi = self._calibrate_x_range(CalibrationMethod.MinMax)
+        self.assertGreater(entropy_lo, minmax_lo)
+        self.assertLess(entropy_hi, minmax_hi)
+
+    def test_quantize_static_entropy_calib_num_bins(self):
+        args = {"num_bins": 512, "num_quantized_bins": 256}
+        cfg = get_qdq_config(self._model_path, HeavyTailDataReader(), CalibrationMethod.Entropy, args)
+        self.assertEqual((cfg.extra_options["CalibNumBins"], cfg.extra_options["CalibNumQuantizedBins"]), (512, 256))
+        cache = Path(self._tmp_dir.name) / "entropy_cache.json"
+        out = (Path(self._tmp_dir.name) / "entropy_qdq.onnx").as_posix()
+        quantize_static(
+            self._model_path,
+            out,
+            HeavyTailDataReader(),
+            calibrate_method=CalibrationMethod.Entropy,
+            extra_options=cfg.extra_options,
+            calibration_cache_path=cache,
+        )
+        cached = tuple(float(np.asarray(v).reshape(-1)[0]) for v in load_tensors_data(cache)["X"].range_value)
+        np.testing.assert_allclose(cached, self._calibrate_x_range(CalibrationMethod.Entropy, args), rtol=1e-5)
 
 
 class TestCalibrationCache(unittest.TestCase):
