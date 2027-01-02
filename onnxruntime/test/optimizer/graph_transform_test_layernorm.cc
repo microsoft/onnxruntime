@@ -247,10 +247,10 @@ TEST_F(GraphTransformationTests, LayerNormWithSubDupFusionTest) {
 
 void BuildLayerNorm(ModelTestBuilder& builder, std::vector<int64_t> reduce1_axes = {-1},
                     std::vector<int64_t> reduce2_axes = {-1}, bool epsilon_input_first = false,
-                    float epsilon = 1e-5f) {
+                    float epsilon = 1e-5f, float pow_exponent = 2.0f) {
   std::vector<int64_t> input_shape = {2, 3, 3, 3};
   auto* data_arg = builder.MakeInput<MLFloat16>(input_shape);
-  auto* pow_initializer = builder.MakeInitializer<float>({}, {2.0f});
+  auto* pow_initializer = builder.MakeInitializer<float>({}, {pow_exponent});
   auto* add_initializer = builder.MakeInitializer<float>({}, {epsilon});
   std::vector<int64_t> normalized_shape = {};
   int64_t normalized_shape_size = 1;
@@ -375,6 +375,27 @@ TEST_F(GraphTransformationTests, LayerNormFusionAddEpsilonInput0) {
       build_test_case, 14, *logger_,
       std::make_unique<LayerNormFusion>(compatible_execution_providers, TransformerLevel::Level2),
       TransformerLevel::Level2, 1, nullptr, post_graph_checker));
+}
+
+// Pow(x - mean, e) with e != 2 is not a variance, so the subgraph must not become LayerNormalization.
+TEST_F(GraphTransformationTests, LayerNormFusionPowExponentNotTwo) {
+  for (const float exponent : {0.0f, 1.0f, 3.0f}) {
+    auto build_test_case = [exponent](ModelTestBuilder& builder) {
+      BuildLayerNorm(builder, {-1}, {-1}, false, 1e-5f, exponent);
+    };
+
+    auto post_graph_checker = [](Graph& graph) {
+      TEST_RETURN_IF_NOT(CountOpsInGraph(graph)["LayerNormalization"] == 0);
+      TEST_RETURN_IF_NOT(CountOpsInGraph(graph)["Pow"] == 1);
+      return Status::OK();
+    };
+
+    const InlinedHashSet<std::string_view> compatible_execution_providers;
+    ASSERT_STATUS_OK(TestGraphTransformer(
+        build_test_case, 14, *logger_,
+        std::make_unique<LayerNormFusion>(compatible_execution_providers, TransformerLevel::Level2),
+        TransformerLevel::Level2, 1, nullptr, post_graph_checker));
+  }
 }
 
 TEST_F(GraphTransformationTests, LayerNormWithCastFusionTest_6) {
