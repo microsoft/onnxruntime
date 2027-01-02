@@ -5638,8 +5638,11 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
             const int last_kernel_dim = weight_shape.dim_size() - 1;
             TensorShapeProto::Dimension state_length;
             if (weight_shape.dim(last_kernel_dim).has_dim_value()) {
-              state_length.set_dim_value((weight_shape.dim(last_kernel_dim).dim_value() - 1) *
-                                         dilation);
+              // An invalid receptive field leaves the dim unset; the kernel reports the error as a status.
+              const int64_t kernel = weight_shape.dim(last_kernel_dim).dim_value();
+              if (kernel > 0 && kernel - 1 <= std::numeric_limits<int>::max() / dilation) {
+                state_length.set_dim_value((kernel - 1) * dilation);
+              }
             }
 
             if (channels_last == 1) {

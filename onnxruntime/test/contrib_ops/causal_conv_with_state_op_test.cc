@@ -559,6 +559,49 @@ TEST(CausalConvWithStateTest, PackedChannelsRejectsUnsupportedCpu) {
   }
 }
 
+TEST(CausalConvWithStateTest, CpuRejectsStateLengthAboveIntMax) {
+  // (4 - 1) * 1431655766 exceeds INT_MAX and would wrap to 2 if narrowed to int.
+  OpTester test("CausalConvWithState", 1, kMSDomain);
+  test.AddShapeToTensorData(false);
+  test.AddAttribute<int64_t>("dilation", 1431655766);
+  test.AddInput<float>("input", {1, 1, 1}, {1.0f});
+  test.AddInput<float>("weight", {1, 1, 4}, {1.0f, 1.0f, 1.0f, 1.0f});
+  test.AddOutput<float>("output", {1, 1, 1}, {0.0f});
+  test.AddOutput<float>("present", {1, 1, 2}, {0.0f, 0.0f});
+  std::vector<std::unique_ptr<IExecutionProvider>> providers;
+  providers.push_back(DefaultCpuExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectFailure, "state length must be <= INT_MAX", {}, nullptr, &providers);
+}
+
+TEST(CausalConvWithStateTest, StaticShapesRejectStateLengthAboveIntMax) {
+  // Same overflow as above, but with static shapes. Shape inference leaves the state length unset,
+  // so the kernel returns an error status instead of aborting in builds without exceptions.
+  OpTester test("CausalConvWithState", 1, kMSDomain);
+  test.AddAttribute<int64_t>("dilation", 1431655766);
+  test.AddInput<float>("input", {1, 1, 1}, {1.0f});
+  test.AddInput<float>("weight", {1, 1, 4}, {1.0f, 1.0f, 1.0f, 1.0f});
+  test.AddOutput<float>("output", {1, 1, 1}, {0.0f});
+  test.AddOutput<float>("present", {1, 1, 2}, {0.0f, 0.0f});
+  std::vector<std::unique_ptr<IExecutionProvider>> providers;
+  providers.push_back(DefaultCpuExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectFailure, "state length must be <= INT_MAX", {}, nullptr, &providers);
+}
+
+TEST(CausalConvWithStateTest, CpuRejectsBatchSizeAboveIntMax) {
+  // A batch of 2^32 + 1 would wrap to 1 if narrowed to int; L = 0 keeps the input empty.
+  constexpr int64_t batch_size = (int64_t{1} << 32) + 1;
+  OpTester test("CausalConvWithState", 1, kMSDomain);
+  test.AddShapeToTensorData(false);
+  test.AddInput<float>("input", {batch_size, 1, 0}, {});
+  test.AddInput<float>("weight", {1, 1, 2}, {1.0f, 1.0f});
+  test.AddOutput<float>("output", {batch_size, 1, 0}, {});
+  test.AddOutput<float>("present", {1, 1, 1}, {0.0f});
+  std::vector<std::unique_ptr<IExecutionProvider>> providers;
+  providers.push_back(DefaultCpuExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectFailure, "batch size and channels must be <= INT_MAX", {}, nullptr,
+           &providers);
+}
+
 TEST(CausalConvWithStateTest, EmptyTrailingStateUpdateOutputIsOmitted) {
   OpTester test("CausalConvWithState", 1, kMSDomain);
   test.AddAttribute<std::string>("activation", "none");
