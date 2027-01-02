@@ -931,6 +931,10 @@ QMoECPU<T>::QMoECPU(const OpKernelInfo& op_kernel_info)
   const std::string routing_type = op_kernel_info.GetAttrOrDefault<std::string>("routing_type", "softmax");
   ORT_ENFORCE(routing_type == "softmax",
               "CPU QMoE only supports routing_type='softmax', got '", routing_type, "'.");
+  const auto& node_inputs = op_kernel_info.node().InputDefs();
+  for (size_t index = 21; index < node_inputs.size(); ++index) {
+    ORT_ENFORCE(!node_inputs[index]->Exists(), "CPU QMoE does not support the shared expert inputs.");
+  }
   const float routed_scaling_factor = op_kernel_info.GetAttrOrDefault<float>("routed_scaling_factor", 1.0f);
   ORT_ENFORCE(std::isfinite(routed_scaling_factor) && routed_scaling_factor == 1.0f,
               "CPU QMoE only supports routed_scaling_factor=1.0, got ", routed_scaling_factor, ".");

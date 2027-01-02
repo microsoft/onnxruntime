@@ -138,6 +138,10 @@ to the selected `quant_type` are simply omitted (most are `Optional`).
 | 18 | `fc2_act_scale` | T4 (Opt) | `(1,)` or `(num_experts,)` | wfp4afp8 (Variant A) |
 | 19 | `fc1_act_block_scale` | T2 (Opt, float8e8m0) | `(E, M_pad, K/32)` | wfp4afp8 (Variant B) |
 | 20 | `fc2_act_block_scale` | T2 (Opt, float8e8m0) | `(E, M_pad, inter/32)` | wfp4afp8 (Variant B) |
+| 21 | `shared_expert_activation` | T (Opt) | like `input`, with `shared_inter` as last dimension | all, see [§2.5](#25-shared-expert-inputs-21-to-24) |
+| 22 | `shared_expert_weight` | uint8 (Opt) | `(hidden, shared_inter/32, 32)` | all |
+| 23 | `shared_expert_scales` | T (Opt) | `(hidden, shared_inter/32)` or flattened | all |
+| 24 | `shared_expert_gate_weight` | T (Opt) | `(hidden, 1)` | all |
 
 `E = num_experts`. `pack = 8 / expert_weight_bits` for INT/MXFP4 weights; `pack = 1`
 for FP8 weights. `fusion = 2` for fused SwiGLU or GEGLU with
@@ -173,6 +177,26 @@ is used for both (backward compatible).
 
 Inputs 11/12/13 (`fc*_zero_points`) are valid only for `"int"`. FP8 e4m3 and
 FP4 e2m1 (both MXFP4 and NVFP4) are symmetric formats with no zero-point.
+
+### 2.5 Shared expert (inputs 21 to 24)
+
+With these inputs the CUDA kernel adds a gated shared expert to the routed output. It supports BF16
+with INT8 weights of block size 32 and `shared_expert_weight_prepacked=1`. The constructor checks the
+shapes of the constant inputs, transposes the scales, and copies a weight that does not start at a multiple
+of 16 bytes (possible if the caller supplies it as a CUDA buffer). So the node does not need `PrePack` and
+also runs with `session.disable_prepacking=1`. There are two ways to compute the shared expert:
+
+| Way | When |
+|-----|------|
+| Fused: in the kernel that merges the routed experts ([qmoe_shared_expert.cu](onnxruntime/contrib_ops/cuda/moe/qmoe_shared_expert.cu)) | 1 to 8 rows on SM90+ with a kernel image for SM90+. Applies to two decode paths: (1) `nvfp4` routed experts with `weights_prepacked=1` taking the fused decode routing (`ORT_FP4_GEMV_FUSED_ROUTE`, `ORT_FP4_GEMV_PDL`) and running FC2 in a decode kernel (for fewer than 16 expanded rows, such as one row with `k = 8`, that is `MoeGemvFp4DecodeKernel`, which by default needs SM90 and small global scales ([§9b.2](#9b2-fused-gemv-decode-group-16))), and (2) `int` 4-bit block-wise (`block_size=32`) routed experts with `swiglu_fusion=1`, `routing_type=0`, no zero points or biases, no offload, and `rows * k >= moe_tc_min_rows` (default 33, configurable via `ORT_MOE_GEMV_TC_MIN_ROWS` / `ep.cuda.moe_gemv_tc_min_rows`), where FC2 also overlaps FC1 via programmatic dependent launch (`ORT_QMOE_INT4_FUSED_DECODE=0` disables this path and restores the generic runner). Both require `k <= 8`, `hidden % 32 == 0`, `shared_inter % 64 == 0`, `shared_inter <= 512`, and an input, activation, gate weight and output that start at a multiple of 16 bytes. |
+| Separate: after the routed experts | Everything else. On SM89+ up to 32 rows use the INT8 tensor core kernels of `MatMulNBits`; on SM12x long prompts can opt in to its fused W8A8 INT8 kernel via `ep.cuda.matmul_nbits_w8a8_prefill` (`ORT_MATMUL_NBITS_W8A8_PREFILL`). More rows, older devices, and an activation that does not start at a multiple of 16 bytes dequantize the weights to scratch memory and call cuBLAS. |
+
+The kernels of the routed experts have requirements of their own, with or without a shared expert. For example,
+the NVFP4 decode kernels need an `input` that starts at a multiple of 16 bytes and an `output` at a multiple of 4.
+
+`ORT_ENABLE_QMOE_KERNEL_DEBUG_INFO=1` prints `QMoE SharedExpert=fused` or `QMoE SharedExpert=separate` for
+each run. `ORT_QMOE_INT4_FUSED_DECODE=0` disables the INT4 fused shared-expert decode path (read at QMoE
+kernel construction).
 
 ---
 
@@ -1242,7 +1266,7 @@ By default (`ORT_FP4_GEMV_DECODE_KERNEL=1`), dispatch is restricted to the H200-
 - FP16 or BF16, at most 64 expanded rows, `K % 32 == 0`, `K <= 3072`, even `N <= 3072`, and 16/2/16-byte aligned
   weight/scale/activation pointers,
 - Per-projection table-free scale eligibility (`|global_scale| * 448 < 3.98` for every expert in the projection),
-  recorded independently for FC1 and FC2 during `PrePack`. Projections whose scales exceed this bound stay on
+  checked independently for FC1 and FC2 when the kernel is created. Projections whose scales exceed this bound stay on
   `MoeGemvFp4RawKPackedKernel` by default rather than taking the slower generic `Fp4I2FConverter` branch.
 - When `ORT_NVFP4_GEMV_NATIVE_SCALE=1` is also enabled on `SM90` (see [§9b.3](#9b3-fast-e2m1--halfbf16-decode)),
   FP16 projections with `K <= 1024` (such as Qwen3.8 FC2, `K=640`) and any projection that stays on

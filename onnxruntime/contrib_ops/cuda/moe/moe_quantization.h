@@ -42,6 +42,21 @@ class QMoE final : public CudaKernel, public MoEBase, public onnxruntime::moe_of
   explicit QMoE(const OpKernelInfo& op_kernel_info);
   ~QMoE() override;
   Status ComputeInternal(OpKernelContext* ctx) const override;
+  // The routed experts. Sets *shared_expert_done when the shared expert of inputs 21 to 24 was added as well.
+  Status ComputeExperts(OpKernelContext* ctx, bool* shared_expert_done) const;
+  // Adds the gated shared expert to the routed output.
+  Status AddSharedExpert(OpKernelContext* ctx) const;
+  // Computes the output from the FC2 outputs of a decode chain and the shared expert, in one kernel that has to directly
+  // follow the FC2 kernel. Returns false, launching nothing, when the kernel does not serve the node or the shape.
+  bool TryLaunchSharedExpertTail(OpKernelContext* ctx, const void* fc2_output,
+                                 const int* unpermuted_row_to_permuted_row, const int* expert_indices,
+                                 const float* expert_scales, int num_experts) const;
+  // Fills shared_expert_scales_ from the initializer [hidden, blocks], and shared_expert_weight_ if needed. The
+  // constructor does this, not PrePack, which a session can disable. Then Run only reads them, also when it is captured
+  // or shared by several threads.
+  void PackSharedExpert(const Tensor& weight, const Tensor& scales, int hidden, int blocks);
+  // shared_expert_weight at an address that is a multiple of 16.
+  const void* SharedExpertWeight(OpKernelContext* ctx) const;
   Status ComputeInt3(OpKernelContext* ctx) const;
   Status PrePack(const Tensor& tensor, int input_idx, AllocatorPtr alloc,
                  bool& is_packed, PrePackedWeights* prepacked_weights) override;
@@ -337,6 +352,13 @@ class QMoE final : public CudaKernel, public MoEBase, public onnxruntime::moe_of
 
   mutable onnxruntime::llm::kernels::cutlass_kernels::MoeGemmProfiler mGemmProfiler;
   mutable std::mutex mGemmProfilerMutex;
+  bool has_shared_expert_ = false;
+  IAllocatorUniquePtr<void> shared_expert_scales_;  // [shared_inter_size / 32, hidden_size]
+  // Copy of a weight that does not start at a multiple of 16 bytes, which a caller can supply as a CUDA buffer. Else null.
+  IAllocatorUniquePtr<void> shared_expert_weight_;
+  // Rows from which the shared expert rounds activations to INT8; 0 = never.
+  int shared_expert_w8a8_min_rows_ = 0;
+  bool int4_fused_decode_enabled_ = true;
 
   struct Fp4GemvTuneKey {
     bool is_fp16 = false;

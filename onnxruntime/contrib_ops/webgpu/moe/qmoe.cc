@@ -459,6 +459,9 @@ Status QMoE::ComputeInternal(ComputeContext& context) const {
   const Tensor* fc2_act_scale = context.Input<Tensor>(18);
   const Tensor* fc1_act_block_scale = context.Input<Tensor>(19);
   const Tensor* fc2_act_block_scale = context.Input<Tensor>(20);
+  for (int index = 21; index < 25; ++index) {
+    ORT_RETURN_IF(context.Input<Tensor>(index) != nullptr, "WebGPU QMoE does not support the shared expert inputs.");
+  }
 
   MoEParameters moe_params;
 
