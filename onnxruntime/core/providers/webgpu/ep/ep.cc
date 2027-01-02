@@ -83,13 +83,11 @@ OrtStatus* ORT_API_CALL Ep::GetCapabilityImpl(OrtEp* this_ptr, const OrtGraph* g
   for (const auto& node : all_nodes) {
     std::string ep_name = node.GetEpName();
 
-    if (ep_name == kWebGpuExecutionProvider) {
-      candidate_nodes.push_back(node);
-      continue;
-    }
-
-    // Reject nodes already assigned to a different (non-CPU) EP
-    if (!ep_name.empty() && ep_name != kCpuExecutionProvider) {
+    if (!ep_name.empty()) {
+      // If the node was added by layout transformer, do not move it to CPU.
+      if (ep_name == kWebGpuExecutionProvider) {
+        candidate_nodes.push_back(node);
+      }
       continue;
     }
 
