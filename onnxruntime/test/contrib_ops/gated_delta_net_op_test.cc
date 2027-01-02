@@ -1293,6 +1293,31 @@ TEST(GatedDeltaNetWebGpuTest, ChunkwiseQwenPrefillSaturatedGates) {
   }
 }
 
+TEST(GatedDeltaNetWebGpuTest, ChunkwiseQwenPrefillSingleFiniteReset) {
+  if (NeedSkipGatedDeltaNetWebGpuTest()) {
+    GTEST_SKIP() << "WebGPU execution provider is not available";
+  }
+  Geometry geometry{32, 1, 1, 2, 16, 7};
+  Options options;
+  options.chunk_size = 16;
+  options.gate_activation = "softplus";
+  options.beta_activation = "sigmoid";
+  options.qk_l2_norm = 1;
+  for (int reset_token : {0, 1, 16}) {
+    SCOPED_TRACE(reset_token);
+    Inputs inputs = MakeInputs(geometry, 236);
+    inputs.a_log[0] = 0.0f;
+    inputs.dt_bias[0] = 0.0f;
+    for (int token = 0; token < geometry.total_tokens; ++token) {
+      inputs.decay[static_cast<size_t>(token) * geometry.hv] = -1.5f;
+    }
+    // Single large finite reset keeps subsequent f32 prefixes finite and equal, losing weak decays if subtracted.
+    inputs.decay[static_cast<size_t>(reset_token) * geometry.hv] = 1e30f;
+    RunTypedCase<float>(geometry, options, inputs, 5e-4f, 5e-4f,
+                        /*rank4=*/false, /*fetches=*/nullptr, /*use_webgpu=*/true);
+  }
+}
+
 TEST(GatedDeltaNetWebGpuTest, ChunkwiseQwenPrefillRaggedAndEmptySequence) {
   if (NeedSkipGatedDeltaNetWebGpuTest()) {
     GTEST_SKIP() << "WebGPU execution provider is not available";
