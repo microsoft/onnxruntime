@@ -229,6 +229,58 @@ TEST(BeamSearchTest, ExpandBufferRejectsSequenceLengthExceedingMaximum) {
   EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("Input sequence length (5) exceeds max sequence length (4)"));
 }
 
+TEST(GenerationDeviceHelperTest, ProcessLogitsRejectsInvalidLogitsShape) {
+  contrib::transformers::BeamSearchParameters parameters{};
+  parameters.batch_size = 1;
+  parameters.num_beams = 2;
+  parameters.vocab_size = 4;
+  AllocatorPtr allocator = CPUAllocator::DefaultInstance();
+
+  struct TestCase {
+    TensorShape logits_shape;
+    const char* expected_error;
+  };
+  const std::vector<TestCase> test_cases{
+      {TensorShape({2, 0, 4}), "BeamSearch: decoder logits sequence length (0) must be positive"},
+      {TensorShape({3, 1, 4}), "BeamSearch: decoder logits batch size (3) must be batch_size (1)"},
+  };
+  for (const auto& test_case : test_cases) {
+    SCOPED_TRACE(test_case.logits_shape.ToString());
+    OrtValue logits;
+    Tensor::InitOrtValue(DataTypeImpl::GetType<float>(), test_case.logits_shape, allocator, logits);
+    const Status status = contrib::GenerationCpuDeviceHelper::ProcessLogits<float>(
+        logits, nullptr, nullptr, allocator, nullptr, nullptr, nullptr, &parameters, 0, nullptr, nullptr);
+    ASSERT_FALSE(status.IsOK());
+    EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr(test_case.expected_error));
+  }
+}
+
+TEST(GenerationDeviceHelperTest, GreedySearchProcessLogitsRejectsInvalidLogitsShape) {
+  contrib::transformers::BeamSearchParameters parameters{};
+  parameters.batch_size = 2;
+  parameters.num_beams = 1;
+  parameters.vocab_size = 4;
+  AllocatorPtr allocator = CPUAllocator::DefaultInstance();
+
+  struct TestCase {
+    TensorShape logits_shape;
+    const char* expected_error;
+  };
+  const std::vector<TestCase> test_cases{
+      {TensorShape({2, 0, 4}), "GreedySearch: decoder logits sequence length (0) must be positive"},
+      {TensorShape({1, 1, 4}), "GreedySearch: decoder logits batch size (1) must be at least batch_size (2)"},
+  };
+  for (const auto& test_case : test_cases) {
+    SCOPED_TRACE(test_case.logits_shape.ToString());
+    OrtValue logits;
+    Tensor::InitOrtValue(DataTypeImpl::GetType<float>(), test_case.logits_shape, allocator, logits);
+    const Status status = contrib::GenerationCpuDeviceHelper::GreedySearchProcessLogits<float>(
+        logits, nullptr, nullptr, nullptr, allocator, nullptr, nullptr, &parameters, false, 0, nullptr, nullptr);
+    ASSERT_FALSE(status.IsOK());
+    EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr(test_case.expected_error));
+  }
+}
+
 namespace {
 
 class TestSubgraph final : public contrib::transformers::Subgraph {

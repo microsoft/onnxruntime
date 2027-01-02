@@ -313,6 +313,11 @@ Status ProcessLogits(const OrtValue& logits,                                 // 
                     ") must be positive and not exceed decoder logits width (", logits_vocab_size, ")");
   auto input_length = logits_shape[1];
   auto logits_batch_size = logits_shape[0];
+  ORT_RETURN_IF_NOT(input_length > 0, "BeamSearch: decoder logits sequence length (", input_length,
+                    ") must be positive");
+  ORT_RETURN_IF_NOT(logits_batch_size == batch_size || logits_batch_size == batch_beam_size,
+                    "BeamSearch: decoder logits batch size (", logits_batch_size, ") must be batch_size (",
+                    batch_size, ") or batch_size * num_beams (", batch_beam_size, ")");
 
   // Get logits for the last token:
   //    next_token_logits = logits[:, -1, :], and the result shape is (batch_size * num_beams, vocab_size)
@@ -483,6 +488,10 @@ Status GreedySearchProcessLogits(
                     "GreedySearch: vocab_size attribute (", vocab_size,
                     ") must be positive and not exceed decoder logits width (", logits_vocab_size, ")");
   auto input_length = logits_shape[1];
+  ORT_RETURN_IF_NOT(input_length > 0, "GreedySearch: decoder logits sequence length (", input_length,
+                    ") must be positive");
+  ORT_RETURN_IF_NOT(logits_shape[0] >= batch_size, "GreedySearch: decoder logits batch size (", logits_shape[0],
+                    ") must be at least batch_size (", batch_size, ")");
 
   // Get logits for the last token:
   //    next_token_logits = logits[:, -1, :], and the result shape is (batch_size, vocab_size)
