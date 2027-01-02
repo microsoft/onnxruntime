@@ -45,12 +45,18 @@ class BaseOpBuilder : public IOpBuilder {
   virtual bool HasSupportedInputsImpl(const Node& node, const OpBuilderInputParams& input_params,
                                       const logging::Logger& logger) const;
 
+  // Whether a constant int64 input is added to an ML Program as an int32 constant. Builders that read the values of an
+  // initializer themselves and can handle any int64 value return false for that input.
+  virtual bool IsInt64InitializerConvertedToInt32(size_t /*input_idx*/) const { return true; }
+
   virtual int GetMinSupportedOpSet(const Node& /*node*/) const { return 1; }
   virtual int GetMaxSupportedOpSet(const Node& /*node*/) const { return 28; }
 
   bool HasSupportedOpSet(const Node& node, const logging::Logger& logger) const;
   bool HasSupportedInputs(const Node& node, const OpBuilderInputParams& input_params,
                           const logging::Logger& logger) const;
+  bool HasInt64InitializersInInt32Range(const Node& node, const OpBuilderInputParams& input_params,
+                                        const logging::Logger& logger) const;
 
   virtual Status AddToModelBuilderImpl(ModelBuilder& model_builder, const Node& node,
                                        const logging::Logger& logger) const = 0;
