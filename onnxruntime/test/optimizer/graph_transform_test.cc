@@ -3869,6 +3869,62 @@ TEST_F(GraphTransformationTests, FusePadWithNoPadsConv) {
   }
 }
 
+TEST_F(GraphTransformationTests, PadConvFusionOptionalConstantValue) {
+  enum class Fill { Omitted,
+                    EmptyName,
+                    Zero,
+                    NonZero,
+                    Dynamic };
+  for (const auto fill : {Fill::Omitted, Fill::EmptyName, Fill::Zero, Fill::NonZero, Fill::Dynamic}) {
+    SCOPED_TRACE(static_cast<int>(fill));
+    const bool expect_fusion = fill == Fill::Omitted || fill == Fill::EmptyName || fill == Fill::Zero;
+    auto build_test_case = [fill](ModelTestBuilder& builder) {
+      auto* input = builder.MakeInput<float>({1, 1, 4}, {1.0f, -2.0f, 3.0f, -4.0f});
+      auto* pads = builder.Make1DInitializer<int64_t>({0, 0, 1, 0, 0, 1});
+      auto* pad_output = builder.MakeIntermediate<float>(std::nullopt);
+      std::vector<NodeArg*> inputs{input, pads};
+      if (fill == Fill::EmptyName) {
+        inputs.push_back(builder.MakeEmptyInput());
+      } else if (fill == Fill::Zero || fill == Fill::NonZero) {
+        inputs.push_back(builder.MakeScalarInitializer<float>(fill == Fill::Zero ? 0.0f : 2.0f));
+      } else if (fill == Fill::Dynamic) {
+        inputs.push_back(builder.MakeInput<float>(std::vector<int64_t>{}, {2.0f}));
+      }
+      builder.AddNode("Pad", inputs, {pad_output});
+      auto* weight = builder.MakeInitializer<float>({1, 1, 3}, {0.25f, 0.5f, 0.25f});
+      auto* output = builder.MakeOutput<float>(std::nullopt);
+      auto& conv = builder.AddNode("Conv", {pad_output, weight}, {output});
+      conv.AddAttribute("kernel_shape", std::vector<int64_t>{3});
+      conv.AddAttribute("pads", std::vector<int64_t>{0, 0});
+    };
+    auto check_transformed_graph = [expect_fusion](InferenceSessionWrapper& session) {
+      const auto counts = CountOpsInGraph(session.GetGraph());
+      ASSERT_EQ(counts.at("Conv"), 1);
+      const auto pad = counts.find("Pad");
+      ASSERT_EQ(pad == counts.end() ? 0 : pad->second, expect_fusion ? 0 : 1);
+      for (const auto& node : session.GetGraph().Nodes()) {
+        if (node.OpType() == "Conv") {
+          const auto& pads = node.GetAttributes().at("pads").ints();
+          ASSERT_EQ(pads.size(), 2);
+          EXPECT_EQ(pads[0], expect_fusion ? 1 : 0);
+          EXPECT_EQ(pads[1], expect_fusion ? 1 : 0);
+        }
+      }
+    };
+
+    auto rule_transformer = std::make_unique<RuleBasedGraphTransformer>("RuleTransformerL1");
+    ASSERT_STATUS_OK(rule_transformer->Register(std::make_unique<PadFusion>()));
+    TransformerTester(build_test_case,
+                      check_transformed_graph,
+                      TransformerLevel::Default,
+                      TransformerLevel::Level1,
+                      17,
+                      0.0,
+                      0.0,
+                      std::move(rule_transformer));
+  }
+}
+
 struct PadMaxPoolFusionTestConfig {
   std::vector<int64_t> pad_pads{0, 0, 1, 0, 0, 0};
   std::vector<int64_t> max_pool_pads{0, 1};
