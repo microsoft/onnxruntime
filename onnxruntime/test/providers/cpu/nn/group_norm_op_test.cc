@@ -7,6 +7,7 @@
 #include "test/common/tensor_op_test_utils.h"
 #include "test/util/include/default_providers.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -116,6 +117,7 @@ struct GroupNormCase {
   double offset = 0.0;
   int64_t stash_type = 1;   // 1, 10, 11 or 16; the default (1) is not written as an attribute
   float tolerance = -1.0f;  // < 0: use the default for T
+  double ramp = 0.0;        // added linearly over X, so that the mean differs between parts of a group
 };
 
 template <typename T>
@@ -131,7 +133,10 @@ void RunGroupNormCase(const GroupNormCase& c) {
   std::vector<T> scale(static_cast<size_t>(channels));
   std::vector<T> bias(static_cast<size_t>(channels));
   std::vector<double> x_ref(x.size()), scale_ref(scale.size()), bias_ref(bias.size());
-  const auto x_values = GnMakeValues(x.size(), c.amplitude, c.offset, 1);
+  auto x_values = GnMakeValues(x.size(), c.amplitude, c.offset, 1);
+  for (size_t i = 0; i < x_values.size(); ++i) {
+    x_values[i] += c.ramp * static_cast<double>(i) / static_cast<double>(x_values.size());
+  }
   const auto scale_values = GnMakeValues(scale.size(), 0.75, 1.25, 2);
   const auto bias_values = GnMakeValues(bias.size(), 1.0, 0.0, 3);
   for (size_t i = 0; i < x.size(); ++i) {
@@ -209,6 +214,18 @@ TYPED_TEST(GroupNormalizationTypedOpTest, Epsilon) {
 TYPED_TEST(GroupNormalizationTypedOpTest, LargeGroups) {
   RunGroupNormCase<TypeParam>({{1, 4, 70001}, 2});
   RunGroupNormCase<TypeParam>({{2, 2, 33, 129}, 1});
+}
+
+// All but the first shape are groups that the CUDA kernel splits across several thread blocks. The odd sizes give group
+// starts that are not aligned for vector loads, partial last blocks, and channel boundaries inside a vector.
+TYPED_TEST(GroupNormalizationTypedOpTest, GroupsSplitAcrossBlocks) {
+  for (double ramp : {0.0, 20.0}) {
+    SCOPED_TRACE(ramp);
+    RunGroupNormCase<TypeParam>({{2, 3002, 3}, 2, 1e-5f, 1.0, 0.0, 1, -1.0f, ramp});
+    RunGroupNormCase<TypeParam>({{1, 4, 128, 256}, 2, 1e-5f, 1.0, 0.0, 1, -1.0f, ramp});
+    RunGroupNormCase<TypeParam>({{1, 3, 70001}, 3, 1e-5f, 1.0, 0.0, 1, -1.0f, ramp});
+    RunGroupNormCase<TypeParam>({{2, 50002, 3}, 2, 1e-5f, 1.0, 0.0, 1, -1.0f, ramp});
+  }
 }
 
 // With a constant input the variance is zero: the output is bias for every epsilon > 0.
@@ -303,6 +320,34 @@ TEST(GroupNormalizationNativeOpTest, LeadingOutlierGroup) {
   RunLeadingOutlierGroup<MLFloat16>(1e-3f, 1e-4f);
 }
 
+// The first values are far from the mean of the group. The CUDA kernel uses them as the first estimate of the mean.
+TEST(GroupNormalizationNativeOpTest, LeadingValuesFarFromMean) {
+  for (int64_t group_size : {600, 20000, 100003}) {
+    for (double shift : {30.0, 3000.0}) {
+      SCOPED_TRACE(testing::Message() << "group_size=" << group_size << " shift=" << shift);
+      const std::vector<int64_t> dims{2, 1, group_size};
+      const auto values = GnMakeValues(static_cast<size_t>(2 * group_size), 1.0, 0.0, 1);
+      std::vector<float> x(values.size());
+      for (size_t i = 0; i < x.size(); ++i) {
+        x[i] = static_cast<float>(values[i] + (i % static_cast<size_t>(group_size) < 512 ? shift : 0.0));
+      }
+      const auto y_ref = ReferenceGroupNorm(std::vector<double>(x.begin(), x.end()), dims, {1.0}, {0.0}, 1, 1e-5);
+      std::vector<float> y(y_ref.size());
+      std::transform(y_ref.begin(), y_ref.end(), y.begin(), [](double v) { return static_cast<float>(v); });
+
+      OpTester test("GroupNormalization", 21);
+      test.AddAttribute<float>("epsilon", 1e-5f);
+      test.AddAttribute<int64_t>("num_groups", 1);
+      test.AddInput<float>("X", dims, x);
+      test.AddInput<float>("scale", {1}, {1.f});
+      test.AddInput<float>("bias", {1}, {0.f});
+      test.AddOutput<float>("Y", dims, y);
+      test.SetOutputTolerance(1e-5f, 1e-5f);
+      RunOnCpuAndCuda(test);
+    }
+  }
+}
+
 // Small hand-checked example: X = [1, 2, 3, 4] in one group of two channels with two elements each.
 // mean = 2.5, var = 1.25, (x - mean) / sqrt(var + 1e-5) = [-1.341635, -0.447212, 0.447212, 1.341635].
 // scale = [2, 1] and bias = [0, 10] are applied per channel.
@@ -371,6 +416,23 @@ TEST(GroupNormalizationNativeOpTest, NaNAndInfPropagateWithinGroup) {
     test.SetOutputTolerance(1e-4f);
     RunOnCpuAndCuda(test);
   }
+}
+
+// Same as above for a group that the CUDA kernel splits across several thread blocks.
+TEST(GroupNormalizationNativeOpTest, NaNPropagatesWithinLargeGroup) {
+  constexpr size_t group_size = 100003;
+  std::vector<float> x(2 * group_size, 3.f);
+  x[2 * group_size - 1] = std::numeric_limits<float>::quiet_NaN();
+  std::vector<float> y(2 * group_size, 0.f);
+  std::fill(y.begin() + group_size, y.end(), std::numeric_limits<float>::quiet_NaN());
+
+  OpTester test("GroupNormalization", 21);
+  test.AddAttribute<int64_t>("num_groups", 2);
+  test.AddInput<float>("X", {1, 2, static_cast<int64_t>(group_size)}, x);
+  test.AddInput<float>("scale", {2}, {1.f, 1.f});
+  test.AddInput<float>("bias", {2}, {0.f, 0.f});
+  test.AddOutput<float>("Y", {1, 2, static_cast<int64_t>(group_size)}, y);
+  RunOnCpuAndCuda(test);
 }
 
 TEST(GroupNormalizationNativeOpTest, ChannelsNotDivisibleByNumGroups) {
