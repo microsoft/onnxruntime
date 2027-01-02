@@ -1,6 +1,9 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <algorithm>
+#include <unordered_set>
+
 #include "gtest/gtest.h"
 #include "test/providers/provider_test_utils.h"
 #include "core/framework/tensorprotoutils.h"
@@ -682,6 +685,25 @@ TEST(MLOpTest, TreeEnsembleRejectsInMemoryExternalDataInTensorAttribute) {
 }
 
 #endif  // !defined(ORT_NO_EXCEPTIONS)
+
+// 32-bit libstdc++ still cuts the node id off, so only MSVC is checked.
+#ifdef _MSC_VER
+TEST(MLOpTest, TreeNodeElementIdHashSpreadsNodesOfOneTree) {
+  using ml::detail::TreeNodeElementId;
+  constexpr int64_t num_nodes = 10000;
+  std::unordered_set<TreeNodeElementId, TreeNodeElementId::hash_fn> ids;
+  ids.reserve(num_nodes);
+  for (int64_t i = 0; i < num_nodes; ++i) {
+    ids.insert(TreeNodeElementId{0, i});
+  }
+
+  size_t largest_bucket = 0;
+  for (size_t b = 0; b < ids.bucket_count(); ++b) {
+    largest_bucket = std::max(largest_bucket, ids.bucket_size(b));
+  }
+  EXPECT_LT(largest_bucket, size_t{100});
+}
+#endif
 
 }  // namespace test
 }  // namespace onnxruntime
