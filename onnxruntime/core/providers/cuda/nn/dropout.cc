@@ -55,7 +55,16 @@ ONNX_OPERATOR_VERSIONED_KERNEL_EX(Dropout, kOnnxDomain, 12, 12, kCudaExecutionPr
                                       .InputMemoryType(OrtMemTypeCPUInput, 2),
                                   Dropout<false>);
 
-ONNX_OPERATOR_KERNEL_EX(Dropout, kOnnxDomain, 13, kCudaExecutionProvider,
+ONNX_OPERATOR_VERSIONED_KERNEL_EX(Dropout, kOnnxDomain, 13, 21, kCudaExecutionProvider,
+                                  (*KernelDefBuilder::Create())
+                                      .TypeConstraint("T", BuildKernelDefConstraints<MLFloat16, float, double, BFloat16>())
+                                      .TypeConstraint("T1", BuildKernelDefConstraints<MLFloat16, float, double, BFloat16>())
+                                      .TypeConstraint("T2", DataTypeImpl::GetTensorType<bool>())
+                                      .InputMemoryType(OrtMemTypeCPUInput, 1)
+                                      .InputMemoryType(OrtMemTypeCPUInput, 2),
+                                  Dropout<false>);
+
+ONNX_OPERATOR_KERNEL_EX(Dropout, kOnnxDomain, 22, kCudaExecutionProvider,
                         (*KernelDefBuilder::Create())
                             .TypeConstraint("T", BuildKernelDefConstraints<MLFloat16, float, double, BFloat16>())
                             .TypeConstraint("T1", BuildKernelDefConstraints<MLFloat16, float, double, BFloat16>())
