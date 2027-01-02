@@ -419,6 +419,56 @@ TEST(CoreMLExecutionProviderTest, MatMulDynamicKOnAStaticKOnB) {
                         ExpectedEPNodeAssignment::None);
 }
 
+// The dynamic K can also come from a node that CoreML takes. Its default is then derived from the default input shapes
+// (Concat(X, X) of X[m, k] gives K = 2), which still doesn't match the static K of a real model, so the MatMul must
+// fall back here as well. Only the Concat runs on CoreML.
+TEST(CoreMLExecutionProviderTest, MatMulDynamicKFromCoreMLNodeStaticKOnB) {
+  std::unordered_map<std::string, int> domain_to_version{{kOnnxDomain, 17}};
+  onnxruntime::Model model("matmul_dynamic_k_from_concat", false, ModelMetaData(), PathString(),
+                           IOnnxRuntimeOpSchemaRegistryList(), domain_to_version, {},
+                           DefaultLoggingManager().DefaultLogger());
+  auto& graph = model.MainGraph();
+
+  ONNX_NAMESPACE::TypeProto x_type;
+  x_type.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+  x_type.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_param("m");
+  x_type.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_param("k");
+  ONNX_NAMESPACE::TypeProto b_type;
+  b_type.mutable_tensor_type()->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+  b_type.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(192);
+  b_type.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_param("n");
+
+  auto& x = graph.GetOrCreateNodeArg("X", &x_type);
+  auto& b = graph.GetOrCreateNodeArg("B", &b_type);
+  auto& a = graph.GetOrCreateNodeArg("A", nullptr);
+  auto& y = graph.GetOrCreateNodeArg("Y", nullptr);
+  graph.AddNode("concat", "Concat", "", {&x, &x}, {&a}).AddAttribute("axis", int64_t{1});
+  graph.AddNode("matmul", "MatMul", "", {&a, &b}, {&y});
+  ASSERT_STATUS_OK(graph.Resolve());
+
+  std::string model_data;
+  model.ToProto().SerializeToString(&model_data);
+  gsl::span<const std::byte> span{reinterpret_cast<const std::byte*>(model_data.data()), model_data.size()};
+#if defined(__APPLE__)
+  std::vector<float> x_data(3 * 96);
+  std::vector<float> b_data(192 * 5);
+  for (size_t i = 0; i < x_data.size(); ++i) x_data[i] = std::sin(0.07f * static_cast<float>(i));
+  for (size_t i = 0; i < b_data.size(); ++i) b_data[i] = std::sin(0.13f * static_cast<float>(i));
+  OrtValue x_value;
+  OrtValue b_value;
+  CreateMLValue<float>(CPUAllocator::DefaultInstance(), {3, 96}, x_data, &x_value);
+  CreateMLValue<float>(CPUAllocator::DefaultInstance(), {192, 5}, b_data, &b_value);
+  NameMLValMap feeds;
+  feeds.insert(std::make_pair("X", x_value));
+  feeds.insert(std::make_pair("B", b_value));
+  EPVerificationParams params{ExpectedEPNodeAssignment::Some};
+  params.fp32_abs_err = 1e-3f;
+  RunAndVerifyOutputsWithEP(span, CurrentTestName(), MakeCoreMLExecutionProvider("MLProgram"), feeds, params);
+#else
+  ORT_UNUSED_PARAMETER(span);
+#endif
+}
+
 TEST(CoreMLExecutionProviderTest, MatMulDynamicKSupportedCases) {
   // K dynamic on both inputs
   RunMatMulDynamicKTest({-1, 2, -1, -1}, {-1, -1, -1, -1}, {1, 2, 5, 96}, {1, 1, 96, 9}, false,
