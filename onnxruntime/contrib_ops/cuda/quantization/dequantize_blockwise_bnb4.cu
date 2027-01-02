@@ -62,7 +62,9 @@ __global__ void kDequantizeBlockwise(
     valid_items_load = (n + 1) / 2 - i > TILE_SIZE ? TILE_SIZE : (n + 1) / 2 - i;
     valid_items_store = n - i * 2 > TILE_SIZE * 2 ? TILE_SIZE * 2 : n - i * 2;
 
-    local_abs_max = absmax[(i + threadIdx.x * NUM_PER_TH) / (block_size)];
+    // Threads past the last valid byte of the final tile must not index past the end of absmax.
+    const int last_absmax_idx = ((n + 1) / 2 - 1) / block_size;
+    local_abs_max = absmax[min(static_cast<int>((i + threadIdx.x * NUM_PER_TH) / block_size), last_absmax_idx)];
 
     __syncthreads();
     LoadChar(loadchar).Load(&(quant_data[i]), qvals, valid_items_load, 128);

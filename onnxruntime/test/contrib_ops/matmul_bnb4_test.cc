@@ -226,6 +226,24 @@ TEST(MatMulBnb4, RejectsUndersizedAbsmaxTensorCuda) {
   execution_providers.push_back(DefaultCudaExecutionProvider());
   test.Run(OpTester::ExpectResult::kExpectFailure, "absmax tensor size", {}, nullptr, &execution_providers);
 }
+
+// N * K is not a multiple of the 1024-value dequantization tile, and N is not a multiple of the
+// 4 rows per block of the fused GEMV (M == 1), so both kernels have threads past the end of absmax.
+TEST(MatMulBnb4, PartialTileCuda) {
+  for (auto qt : {0, 1}) {
+    for (int64_t M : {1, 2}) {
+      for (bool use_float16 : {false, true}) {
+        std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+        execution_providers.push_back(DefaultCudaExecutionProvider());
+        RunTest(qt, M, /*N*/ 17, /*K*/ 64, /*block_size*/ 64, use_float16, std::move(execution_providers));
+
+        execution_providers.clear();
+        execution_providers.push_back(DefaultCudaExecutionProvider());
+        RunTest(qt, M, /*N*/ 5, /*K*/ 256, /*block_size*/ 256, use_float16, std::move(execution_providers));
+      }
+    }
+  }
+}
 #endif
 
 TEST(MatMulBnb4, DISABLED_Float32) {

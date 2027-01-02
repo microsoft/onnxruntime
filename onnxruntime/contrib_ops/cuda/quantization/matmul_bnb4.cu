@@ -78,7 +78,7 @@ __global__ void kgemm_4bit_inference_naive(
   __shared__ T quant_map[16];
   T local_absmax = T(0.0f);
 
-  for (int i = threadIdx.x; i < 16; i++) quant_map[i] = T(datatype[i]);
+  if (threadIdx.x < 16) quant_map[threadIdx.x] = T(datatype[threadIdx.x]);
   __syncthreads();
 
   // A: [1, K]
@@ -86,10 +86,11 @@ __global__ void kgemm_4bit_inference_naive(
   for (int inner_idx = warp_lane * num_values_4bit; inner_idx < K; inner_idx += 32 * num_values_4bit) {
     int inner_idx_halved = inner_idx / 2;
     int offset_B = ldb * row_B;
-    int absidx = ((2 * offset_B) + inner_idx) / block_size;
-    local_absmax = absmax[absidx];
 
     if (row_B < N) {
+      // Rows past N in the last block have no absmax entry, so only load it for valid rows.
+      local_absmax = absmax[((2 * offset_B) + inner_idx) / block_size];
+
       if ((inner_idx_halved + num_values_8bit) < (K / 2)) {
         // this is the most important for performance considerations
         reinterpret_cast<int4(&)[num_values_8bit]>(local_B_4bit)[0] =
