@@ -16,6 +16,8 @@ Abstract:
 
 #ifndef ORT_MINIMAL_BUILD
 
+#include <vector>
+
 #include "test_util.h"
 #include "mlas_q4.h"
 #include "core/mlas/lib/mlasi.h"
@@ -240,6 +242,42 @@ static UNUSED_VARIABLE bool added_to_main = AddTestRegister([](bool is_short_exe
   }
   return count;
 });
+
+TEST(MlasBlockwiseQdqTest, ColumnwiseBytesUsePerBlockMetadata) {
+  constexpr int columns = 7;
+  for (int block_size : {16, 32, 64, 128, 256}) {
+    for (int rows : {block_size, 3 * block_size, 3 * block_size - 1}) {
+      const int blocks_per_column = (rows + block_size - 1) / block_size;
+      const int blocks = columns * blocks_per_column;
+      std::vector<uint8_t> weights(blocks * block_size);
+      std::vector<float> scales(blocks);
+      std::vector<uint8_t> zero_points(blocks);
+      for (int i = 0; i < blocks; ++i) {
+        scales[i] = (i % 2 == 0 ? 0.013f : -0.021f) * (i + 1);
+        zero_points[i] = static_cast<uint8_t>(i * 51);
+        for (int k = 0; k < block_size; ++k) {
+          weights[i * block_size + k] = static_cast<uint8_t>(i * 17 + k * 29);
+        }
+      }
+
+      for (bool symmetric : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << rows << " rows, block " << block_size << ", symmetric " << symmetric);
+        std::vector<float> actual(rows * columns, 0.0f);
+        MlasDequantizeBlockwise<float, 8>(actual.data(), weights.data(), scales.data(),
+                                          symmetric ? nullptr : zero_points.data(), block_size, true,
+                                          rows, columns, GetMlasThreadPool());
+        for (int col = 0; col < columns; ++col) {
+          for (int row = 0; row < rows; ++row) {
+            const int block = col * blocks_per_column + row / block_size;
+            const int zp = symmetric ? 128 : zero_points[block];
+            const int value = weights[block * block_size + row % block_size];
+            ASSERT_EQ(actual[col * rows + row], (value - zp) * scales[block]);
+          }
+        }
+      }
+    }
+  }
+}
 
 TEST(MlasBlockwiseQdqTest, RejectsShapesOutsideInt32IndexDomain) {
   float value = 0.0f;
