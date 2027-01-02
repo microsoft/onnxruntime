@@ -255,7 +255,13 @@ QNBitGemmPerGemmWorkspaceStride(
 {
     const auto Size = QNBitGemmPerGemmWorkspaceSize(M, N, K, BlkBitWidth, BlkLen, HasZeroPoint, ComputeType, BackendKernelSelectorConfig);
     const auto Alignment = QNBitGemmPerGemmWorkspaceAlignment(BlkBitWidth, BlkLen, ComputeType);
-    return MlasDivRoundup(Size, Alignment) * Alignment;
+
+    size_t PaddedSize;
+    if (MlasAddOverflowsSizeT(Size, Alignment - 1, &PaddedSize)) {
+        MLAS_THROW_EX(std::overflow_error, "QNBitGemm per-GEMM workspace size overflow.");
+    }
+
+    return PaddedSize / Alignment * Alignment;
 }
 
 }  // namespace
@@ -292,9 +298,13 @@ MlasQNBitGemmBatchWorkspaceSize(
 
     const size_t Alignment = QNBitGemmPerGemmWorkspaceAlignment(BlkBitWidth, BlkLen, ComputeType);
 
-    const size_t WorkspaceSize = BatchN * PerGemmWorkspaceStride;
+    size_t WorkspaceSize;
+    if (MlasMultiplyOverflowsSizeT(BatchN, PerGemmWorkspaceStride, &WorkspaceSize) ||
+        MlasAddOverflowsSizeT(WorkspaceSize, Alignment - 1, &WorkspaceSize)) {
+        MLAS_THROW_EX(std::overflow_error, "QNBitGemm batch workspace size overflow.");
+    }
 
-    return WorkspaceSize + Alignment - 1;
+    return WorkspaceSize;
 }
 
 size_t MLASCALL
@@ -1306,6 +1316,66 @@ SQ2BitGemm_CompInt8(
     }
 }
 
+#if defined(MLAS_TARGET_WASM_SIMD)
+
+// For several rows, converting B to float can be faster than quantizing A for the int8 kernel: with few inputs, with a
+// single group of columns, or with short blocks. Compares the approximate numbers of vector operations per row.
+bool
+UseCompFp32ForCompInt8(size_t M, size_t N, size_t K, size_t BlkLen)
+{
+    // A longer K would need a large buffer for the converted columns.
+    constexpr size_t MaxCountK = size_t{1} << 20;
+    if (M == 1 || K > MaxCountK) {
+        return false;
+    }
+
+    const double Groups = double(MlasDivRoundup(N, MLAS_QGEMM_STRIDEN_THREAD_ALIGN));
+    const double PaddedK = double(MlasDivRoundup(K, size_t{16}) * 16);
+
+    // Converting B costs about as much as eight more rows.
+    const double Fp32 = 2.0 * double(K) * Groups * (1.0 + 8.0 / double(M));
+    // The int8 kernel has extra work for every block of B, and for quantizing A.
+    const double Int8 = (PaddedK + 10.0 * double(MlasDivRoundup(K, BlkLen) + 1)) * Groups + 0.875 * double(K);
+    return Fp32 <= Int8;
+}
+
+// Splits the work along the dimension that gives the smaller largest part. Returns the number of rows for every task,
+// or 0 to split the columns.
+size_t
+GetTaskCountM(size_t M, size_t N, size_t K, size_t BatchN, bool Int8, MLAS_THREADPOOL* ThreadPool)
+{
+    // The int8 kernel computes four rows and 16 columns at a time. For the float kernel, every task converts its columns
+    // of B, which costs about as much as eight more rows.
+    constexpr size_t GroupN = MLAS_QGEMM_STRIDEN_THREAD_ALIGN;
+    const size_t Groups = MlasDivRoundup(N, GroupN);
+    const size_t PaddedN = Int8 ? Groups * GroupN : N;
+    const size_t RowAlign = Int8 ? 4 : 1;
+    const size_t ExtraRows = Int8 ? 0 : 8;
+
+    const double Tasks = double(M) * double(N) * double(K) / double(MLAS_QGEMM_THREAD_COMPLEXITY) + 1.0;
+    const size_t MaxThreads = MlasDivRoundup(size_t(MlasGetMaximumThreadCount(ThreadPool)), BatchN);
+    const size_t Threads = size_t(std::min(Tasks, double(MaxThreads)));
+
+    const size_t CountM = MlasDivRoundup(MlasDivRoundup(M, Threads), RowAlign) * RowAlign;
+    const size_t CountN = std::min(MlasDivRoundup(Groups, Threads) * GroupN, PaddedN);
+    if (CountM >= M || double(CountM + ExtraRows) * double(PaddedN) >= double(M + ExtraRows) * double(CountN)) {
+        return 0;
+    }
+
+    if (!Int8) {
+        return MlasDivRoundup(CountM, std::max(CountM / 256, size_t{1}));
+    }
+
+    // Several equal tasks for every thread, because the threads can have different speeds.
+    size_t TasksPerThread = std::min({CountM / RowAlign, size_t{8}, size_t(Tasks / double(Threads))});
+    while (CountM % (TasksPerThread * RowAlign) != 0) {
+        --TasksPerThread;
+    }
+    return CountM / TasksPerThread;
+}
+
+#endif
+
 template <typename T>
 void
 InitializeWorkspace_CompInt8(
@@ -1367,6 +1437,27 @@ InitializeWorkspace_CompInt8<float>(
         // W8), force W2 down the W8-compatible branch.
         const bool prefer_compute_blksum = (BlkBitWidth == 2);
         if (QuantizeARow && !prefer_compute_blksum) {
+#if defined(MLAS_TARGET_WASM_SIMD)
+            if (GetTaskCountM(M, N, K, BatchN, true, ThreadPool) > 0) {
+                return;  // Every task quantizes its own rows.
+            }
+            // Split the rows of all batches between the threads. Small inputs are quantized on one thread.
+            constexpr size_t MinValuesPerThread = 16384;
+            const size_t RowCount = BatchN * M;
+            const size_t ThreadCount = std::min({
+                RowCount, RowCount * K / MinValuesPerThread + 1, size_t(MlasGetMaximumThreadCount(ThreadPool))
+            });
+            MlasTrySimpleParallel(ThreadPool, ptrdiff_t(ThreadCount), [&](ptrdiff_t tid) {
+                size_t RangeStart, RangeCount;
+                MlasPartitionWork(tid, ptrdiff_t(ThreadCount), RowCount, &RangeStart, &RangeCount);
+                for (size_t i = RangeStart; i < RangeStart + RangeCount; ++i) {
+                    const auto& data = DataParams[i / M];
+                    const size_t m = i % M;
+                    std::byte* PerGemmWorkspace = static_cast<std::byte*>(Workspace) + i / M * PerGemmWorkspaceStride;
+                    QuantizeARow(BlkLen, data.A + m * data.lda, K, PerGemmWorkspace + m * QuantAStride);
+                }
+            });
+#else
             MlasTrySimpleParallel(ThreadPool, BatchN, [&](ptrdiff_t gemm_idx) {
                 const auto& data = DataParams[gemm_idx];
 
@@ -1379,6 +1470,7 @@ InitializeWorkspace_CompInt8<float>(
                     QuantARowPtr += QuantAStride;
                 }
             });
+#endif
         } else if (QuantizeARow2) {
             // W2 needs SIGNED int8 A (NEON DotProd-only hosts wire the
             // shared QuantizeARowComputeBlkSum_CompInt8 to the UNSIGNED
@@ -1567,8 +1659,15 @@ MlasQNBitGemmBatch(
         }
     }
 
-    const auto Variant = GetQNBitGemmVariant(BlkBitWidth, BlkLen, ComputeType);
+    auto Variant = GetQNBitGemmVariant(BlkBitWidth, BlkLen, ComputeType);
     assert(Variant != SQNBitGemmVariantInvalid);
+
+#if defined(MLAS_TARGET_WASM_SIMD)
+    // Both variants use the same packed data.
+    if (Variant == SQ4BitGemmVariant_CompInt8 && UseCompFp32ForCompInt8(M, N, K, BlkLen)) {
+        Variant = SQ4BitGemmVariant_CompFp32;
+    }
+#endif
 
     //
     // Ensure `Workspace` has correct alignment.
@@ -1651,9 +1750,19 @@ MlasQNBitGemmBatch(
         ThreadsPerGemm = 1;
     }
 
-    constexpr size_t StrideM = kQNBitGemmComputeStrideM;
-
     constexpr size_t StrideNThreadAlign = MLAS_QGEMM_STRIDEN_THREAD_ALIGN;
+
+#if defined(MLAS_TARGET_WASM_SIMD)
+    const bool Int8 = Variant == SQ4BitGemmVariant_CompInt8;
+    const size_t TaskCountM = GetTaskCountM(M, N, K, BatchN, Int8, ThreadPool);
+    size_t StrideM = TaskCountM > 0 ? TaskCountM : kQNBitGemmComputeStrideM;
+    // The float kernel for a single row rounds differently, so don't leave one over.
+    while (!Int8 && M > 1 && (StrideM == 1 || M % StrideM == 1)) {
+        ++StrideM;
+    }
+#else
+    constexpr size_t StrideM = kQNBitGemmComputeStrideM;
+#endif
 
     size_t nc = N;
     if (ThreadsPerGemm > 1) {
@@ -1667,6 +1776,11 @@ MlasQNBitGemmBatch(
             );
         }
     }
+#if defined(MLAS_TARGET_WASM_SIMD)
+    if (Int8 && TaskCountM > 0) {
+        nc = N;
+    }
+#endif
     const size_t StrideN = nc;
 
     const size_t ThreadCountM = MlasDivRoundup(M, StrideM);
@@ -1689,6 +1803,18 @@ MlasQNBitGemmBatch(
 
         void* PerGemmWorkspace =
             reinterpret_cast<std::byte*>(Workspace) + gemm_i * PerGemmWorkspaceStride;
+#if defined(MLAS_TARGET_WASM_SIMD)
+        if constexpr (std::is_same_v<T, float>) {
+            if (Int8 && TaskCountM > 0) {
+                for (size_t m = RangeStartM; m < RangeStartM + RangeCountM; ++m) {
+                    GetMlasPlatform().QNBitGemmDispatch->QuantizeARow_CompInt8(
+                        BlkLen, Data->A + m * Data->lda, K,
+                        static_cast<std::byte*>(PerGemmWorkspace) + m * BlockCountK * Q8BlkSize(BlkLen)
+                    );
+                }
+            }
+        }
+#endif
         if (Variant == SQ4BitGemmVariant_CompInt8 && GetMlasPlatform().QNBitGemmDispatch->SQ4BitGemmKernel_BlkSum_CompInt8 != nullptr) {
             PackedQuantBDataStruct<T, 4> packed_quant_b(const_cast<void*>(Data->QuantBDataWorkspace), N, BlockCountK, BlkLen, false);
             const_cast<MLAS_QNBIT_GEMM_DATA_PARAMS<T>*>(Data)->PackedQuantBData = packed_quant_b.PackedQuantBData;

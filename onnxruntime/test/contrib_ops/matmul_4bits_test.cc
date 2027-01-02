@@ -32,6 +32,7 @@
 #include "core/session/onnxruntime_cxx_api.h"
 #include "core/session/ort_env.h"
 #include "core/util/qmath.h"
+#include "core/util/thread_utils.h"
 #include "core/providers/webgpu/webgpu_provider_options.h"
 #include "core/framework/prepacked_weights_container.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
@@ -562,6 +563,227 @@ TEST(MatMulNBits, Float32_4b_Accuracy4_ForceFp32DynamicMetadata) {
   RunTest<float>(opts);
 #endif
 }
+
+// The int8 kernels accumulate products in 16 bits. Use the largest products, all with the same sign, so that an
+// accumulator that is widened too late overflows.
+TEST(MatMulNBits, Float32_4b_Accuracy4_ExtremeValues) {
+  constexpr int64_t M = 5, N = 17;
+  for (int64_t block_size : {16, 32, 64, 128, 256}) {
+    for (bool max_weight : {false, true}) {
+      SCOPED_TRACE(MakeString("block_size:", block_size, ", max_weight:", max_weight));
+      const int64_t K = 2 * block_size + 3;
+      constexpr int64_t k_blocks = 3;
+      const uint8_t weights = max_weight ? 0xFF : 0x00;
+      const uint8_t zero_points = max_weight ? 0x00 : 0xFF;
+
+      std::vector<float> a(M * K), expected(M * N);
+      for (int64_t m = 0; m < M; ++m) {
+        const float sign = m % 2 == 0 ? 1.0f : -1.0f;
+        std::fill_n(a.begin() + m * K, K, sign);
+        std::fill_n(expected.begin() + m * N, N, sign * (max_weight ? 15.0f : -15.0f) * static_cast<float>(K));
+      }
+
+      OpTester test("MatMulNBits", 1, kMSDomain);
+      test.AddAttribute<int64_t>("K", K);
+      test.AddAttribute<int64_t>("N", N);
+      test.AddAttribute<int64_t>("block_size", block_size);
+      test.AddAttribute<int64_t>("bits", QBits);
+      test.AddAttribute<int64_t>("accuracy_level", 4);
+      test.AddInput<float>("A", {M, K}, a);
+      test.AddInput<uint8_t>("B", {N, k_blocks, block_size / 2},
+                             std::vector<uint8_t>(N * k_blocks * block_size / 2, weights), true);
+      test.AddInput<float>("scales", {N, k_blocks}, std::vector<float>(N * k_blocks, 1.0f), true);
+      test.AddInput<uint8_t>("zero_points", {N, (k_blocks + 1) / 2},
+                             std::vector<uint8_t>(N * ((k_blocks + 1) / 2), zero_points), true);
+      test.AddOutput<float>("Y", {M, N}, expected);
+      test.SetOutputRelErr("Y", 1e-4f);
+      test.ConfigEp(DefaultCpuExecutionProvider());
+      test.RunWithConfig();
+    }
+  }
+}
+
+#if defined(MLAS_TARGET_WASM_SIMD)
+// The tests of these cases further below are only built for x64 and ARM64.
+static void RunWasmSimdTests(int64_t accuracy_level, int64_t M) {
+  for (bool has_zero_point : {false, true}) {
+    TestOptions base_opts{};
+    base_opts.M = M;
+    base_opts.N = 33;
+    base_opts.K = 1030;
+    base_opts.accuracy_level = accuracy_level;
+    base_opts.has_zero_point = has_zero_point;
+    base_opts.output_abs_error = 0.1f;
+    base_opts.output_rel_error = 0.02f;
+
+    {
+      TestOptions opts = base_opts;
+      RunTest<MLFloat16>(opts);
+    }
+
+    {
+      TestOptions opts = base_opts;
+      opts.scales_are_initializers = false;
+      opts.zero_points_are_initializers = false;
+      RunTest<float>(opts);
+      RunTest<MLFloat16>(opts);
+    }
+
+#ifndef ENABLE_TRAINING
+    {
+      TestOptions opts = base_opts;
+      opts.prepack_sharing_mode = PrepackSharingMode::kAddInitializer;
+      RunTest<float>(opts);
+      RunTest<MLFloat16>(opts);
+    }
+#endif
+  }
+}
+
+TEST(MatMulNBits, WasmSimd_4b_Accuracy0) {
+  RunWasmSimdTests(/*accuracy_level*/ 0, /*M*/ 1);
+  RunWasmSimdTests(/*accuracy_level*/ 0, /*M*/ 5);
+}
+
+TEST(MatMulNBits, WasmSimd_4b_Accuracy4) {
+  RunWasmSimdTests(/*accuracy_level*/ 4, /*M*/ 5);
+}
+
+// The sum of a block without the scale does not fit in a float, but the result does. Infinity and NaN in A must stay.
+TEST(MatMulNBits, WasmSimd_4b_Accuracy0_LargeValues) {
+  constexpr int64_t K = 64, N = 17, block_size = 32;
+  constexpr float inf = std::numeric_limits<float>::infinity();
+  constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+  // The first value of A, and the result.
+  const std::pair<float, float> cases[] = {{1e37f, 3.5e37f}, {inf, inf}, {-inf, -inf}, {nan, nan}};
+  for (const auto& [first, expected] : cases) {
+    std::vector<float> a(K, 1e37f);
+    a[0] = first;
+
+    OpTester test("MatMulNBits", 1, kMSDomain);
+    test.AddAttribute<int64_t>("K", K);
+    test.AddAttribute<int64_t>("N", N);
+    test.AddAttribute<int64_t>("block_size", block_size);
+    test.AddAttribute<int64_t>("bits", QBits);
+    test.AddInput<float>("A", {1, K}, a);
+    // Every weight is (15 - 8) / 128.
+    test.AddInput<uint8_t>("B", {N, K / block_size, block_size / 2}, std::vector<uint8_t>(N * K / 2, 0xFF), true);
+    test.AddInput<float>("scales", {N, K / block_size}, std::vector<float>(N * K / block_size, 1.0f / 128), true);
+    test.AddOutput<float>("Y", {1, N}, std::vector<float>(N, expected));
+    test.SetOutputRelErr("Y", 1e-5f);
+    test.ConfigEp(DefaultCpuExecutionProvider());
+    test.RunWithConfig();
+  }
+}
+
+// The float compute type converts whole columns of B. With this K they would not fit in memory.
+TEST(MatMulNBits, WasmSimd_4b_Accuracy0_HugeK) {
+  const auto packed_size = [](size_t K) {
+    return MlasQNBitGemmPackQuantBDataSize(/*N*/ 1, K, QBits, /*BlkLen*/ 32, /*HasZeroPoint*/ false, SQNBIT_CompFp32,
+                                           nullptr);
+  };
+  EXPECT_EQ(packed_size(size_t{1} << 20), size_t{1} << 23);
+  EXPECT_EQ(packed_size(size_t{1} << 25), size_t{0});
+}
+
+// The int8 kernel divides A by a scale that is so small here that its reciprocal is infinite.
+TEST(MatMulNBits, WasmSimd_4b_Accuracy4_TinyValues) {
+  constexpr int64_t K = 16, N = 17;
+  std::vector<float> a(K, 1.26e-38f);
+  a[0] = 1e-37f;
+  // With the zero point of 8, the first weight of every column is 0 and the others are 1.
+  std::vector<uint8_t> b(N * K / 2, 0x99);
+  for (int64_t n = 0; n < N; ++n) {
+    b[n * K / 2] = 0x98;
+  }
+
+  OpTester test("MatMulNBits", 1, kMSDomain);
+  test.AddAttribute<int64_t>("K", K);
+  test.AddAttribute<int64_t>("N", N);
+  test.AddAttribute<int64_t>("block_size", K);
+  test.AddAttribute<int64_t>("bits", QBits);
+  test.AddAttribute<int64_t>("accuracy_level", 4);
+  test.AddInput<float>("A", {1, K}, a);
+  test.AddInput<uint8_t>("B", {N, 1, K / 2}, b, true);
+  test.AddInput<float>("scales", {N, 1}, std::vector<float>(N, 1e35f), true);
+  test.AddOutput<float>("Y", {1, N}, std::vector<float>(N, 15 * 0.00126f));
+  test.SetOutputRelErr("Y", 0.01f);
+  test.ConfigEp(DefaultCpuExecutionProvider());
+  test.RunWithConfig();
+}
+
+#if defined(__EMSCRIPTEN_PTHREADS__)
+// One group of columns is split by rows, and the rows of several batches are split too. The results must not change.
+TEST(MatMulNBits, WasmSimd_4b_NarrowLayer) {
+  // In groups of 4 rows the last row would be alone, and the float kernel for a single row rounds differently.
+  constexpr size_t M = 13, K = 2048, BlkLen = 32;
+  OrtThreadPoolParams params;
+  params.thread_pool_size = 4;
+  const auto pool = concurrency::CreateThreadPool(&Env::Default(), params, concurrency::ThreadPoolType::INTRA_OP);
+
+  for (const auto type : {SQNBIT_CompInt8, SQNBIT_CompFp32}) {
+    for (const auto [BatchN, N] : {std::pair<size_t, size_t>{1, 8}, {3, 32}}) {
+      SCOPED_TRACE(MakeString("type:", static_cast<int>(type), ", batches:", BatchN));
+      RandomValueGenerator random{1234};
+      const auto a = random.Uniform<float>(AsSpan<int64_t>({BatchN, M, K}), -1.0f, 1.0f);
+      const auto scales = random.Uniform<float>(AsSpan<int64_t>({N, K / BlkLen}), 0.01f, 0.02f);
+      const auto b = random.Uniform<uint8_t>(AsSpan<int64_t>({N, K / 2}), 0, 255);
+      std::vector<std::byte> packed(MlasQNBitGemmPackQuantBDataSize(N, K, QBits, BlkLen, false, type, nullptr));
+      MlasQNBitGemmPackQuantBData(N, K, QBits, BlkLen, type, b.data(), packed.data(), scales.data(), false, nullptr,
+                                  nullptr, nullptr);
+
+      const auto run = [&, N = N](size_t first, size_t count, MLAS_THREADPOOL* thread_pool) {
+        std::vector<std::byte> workspace(
+            MlasQNBitGemmBatchWorkspaceSize(M, N, K, count, QBits, BlkLen, false, type, nullptr));
+        std::vector<float> c(count * M * N);
+        std::vector<MLAS_QNBIT_GEMM_DATA_PARAMS<float>> data(count);
+        for (size_t i = 0; i < count; ++i) {
+          data[i].A = a.data() + (first + i) * M * K;
+          data[i].lda = K;
+          data[i].QuantBDataWorkspace = data[i].PackedQuantBData = packed.data();
+          data[i].QuantBScale = scales.data();
+          data[i].C = c.data() + i * M * N;
+          data[i].ldc = N;
+        }
+        MlasQNBitGemmBatch(M, N, K, count, QBits, BlkLen, type, data.data(), workspace.data(), thread_pool, nullptr);
+        return c;
+      };
+      std::vector<float> expected;
+      for (size_t i = 0; i < BatchN; ++i) {
+        const auto one_batch = run(i, 1, nullptr);
+        expected.insert(expected.end(), one_batch.begin(), one_batch.end());
+      }
+      EXPECT_EQ(run(0, BatchN, pool.get()), expected);
+    }
+  }
+}
+#endif
+
+#ifndef ORT_NO_EXCEPTIONS
+// size_t has 32 bits. The sizes of the quantized copy of A and of the packed B must not wrap around.
+TEST(MatMulNBits, WasmSimd_4b_BufferSizeOverflow) {
+  const auto workspace_size = [](size_t M, size_t BlkLen, size_t BatchN = 1) {
+    return MlasQNBitGemmBatchWorkspaceSize(M, /*N*/ 1, /*K*/ 1, BatchN, QBits, BlkLen,
+                                           /*HasZeroPoint*/ false, SQNBIT_CompInt8, nullptr);
+  };
+  EXPECT_GE(workspace_size(1, 256), size_t{256});
+  EXPECT_ANY_THROW(workspace_size(size_t{1} << 24, 256));
+  // 4 bytes below 4 GB, so it only overflows when it is rounded up to the alignment.
+  EXPECT_ANY_THROW(workspace_size(32537631, 128));
+  // One GEMM needs a bit more than 2 GB, so two need more than 4 GB.
+  EXPECT_GT(workspace_size(8259553, 256), size_t{1} << 31);
+  EXPECT_ANY_THROW(workspace_size(8259553, 256, /*BatchN*/ 2));
+
+  // One column is padded to 16, so 256 MB of weights need 4 GB.
+  const auto packed_size = [](size_t K) {
+    return MlasQNBitGemmPackQuantBDataSize(/*N*/ 1, K, QBits, /*BlkLen*/ 32, /*HasZeroPoint*/ false, SQNBIT_CompInt8,
+                                           nullptr);
+  };
+  EXPECT_EQ(packed_size(32), size_t{256});
+  EXPECT_ANY_THROW(packed_size(size_t{1} << 29));
+}
+#endif
+#endif  // defined(MLAS_TARGET_WASM_SIMD)
 
 #if defined(MLAS_TARGET_AMD64_IX86) || defined(MLAS_TARGET_ARM64)
 #if !defined(USE_DML)

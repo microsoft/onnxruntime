@@ -472,6 +472,10 @@ Return Value:
     //
     this->LinearAttentionDispatch = &MlasLinearAttentionDispatchDefault;
 
+#if defined(MLAS_TARGET_WASM_SIMD)
+    this->QNBitGemmDispatch = &MlasSQNBitGemmDispatchWasmSimd;
+#endif
+
 #if defined(MLAS_TARGET_RISCV64)
     this->GemmFloatKernel = nullptr;
     this->GemmU8S8Dispatch = &MlasGemmQuantDispatchDefault;
