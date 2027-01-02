@@ -109,6 +109,15 @@ TEST(PluginEpLifetime, WebGpuLibraryRegisteredTwice) {
     registrations.first = false;
 
     ASSERT_NO_FATAL_FAILURE(RunMul1(session));
+
+    // The env-level shared allocator, created from the first registration, must be recreated from the second.
+    Ort::ConstMemoryInfo device_memory_info = second_device.GetMemoryInfo(OrtDeviceMemoryType_DEFAULT);
+    ASSERT_NE(device_memory_info, nullptr);
+    auto shared_allocator = ort_env->GetSharedAllocator(device_memory_info);
+    ASSERT_NE(shared_allocator, nullptr);
+    std::array<int64_t, 2> shape{3, 2};
+    Ort::Value device_tensor = Ort::Value::CreateTensor<float>(shared_allocator, shape.data(), shape.size());
+    ASSERT_TRUE(device_tensor.IsTensor());
   }
 
   {

@@ -831,6 +831,8 @@ Status Environment::UnregisterExecutionProviderLibrary(const std::string& regist
       internal_ep_factories_.erase(internal_factory);
     }
 
+    std::vector<const OrtMemoryInfo*> removed_allocator_memory_infos;
+
     for (const auto& ed : ep_info->execution_devices) {
       // remove from global list of OrtEpDevices
       if (auto it = std::find(execution_devices_.begin(), execution_devices_.end(), ed.get());
@@ -840,13 +842,38 @@ Status Environment::UnregisterExecutionProviderLibrary(const std::string& regist
 
       // unregister any shared allocators.
       // match only the OrtEpDevice allocator in case the user registered a custom allocator with matching info.
-      const bool error_if_not_found = false;
-      if (ed->device_memory_info != nullptr) {
-        ORT_RETURN_IF_ERROR(UnregisterAllocatorImpl(*ed->device_memory_info, error_if_not_found));
-      }
+      for (const OrtMemoryInfo* memory_info : {ed->device_memory_info, ed->host_accessible_memory_info}) {
+        if (memory_info == nullptr) {
+          continue;
+        }
 
-      if (ed->host_accessible_memory_info != nullptr) {
-        ORT_RETURN_IF_ERROR(UnregisterAllocatorImpl(*ed->host_accessible_memory_info, error_if_not_found));
+        if (FindExistingAllocator(shared_allocators_, *memory_info) != shared_allocators_.end()) {
+          removed_allocator_memory_infos.push_back(memory_info);
+        }
+
+        ORT_RETURN_IF_ERROR(UnregisterAllocatorImpl(*memory_info, /*error_if_not_found*/ false));
+      }
+    }
+
+    // Another registration may provide an OrtEpDevice with the same memory, e.g. when the same EP library is
+    // registered under two names. Registering it skipped creating a shared allocator because one already existed, so
+    // recreate the allocator from the remaining OrtEpDevice. The removed allocator came from a factory of the library
+    // being unregistered and can't be kept because the factory is released below.
+    for (const OrtMemoryInfo* removed_memory_info : removed_allocator_memory_infos) {
+      for (const OrtEpDevice* ed : execution_devices_) {
+        for (const OrtMemoryInfo* memory_info : {ed->device_memory_info, ed->host_accessible_memory_info}) {
+          if (memory_info == nullptr || !AreOrtMemoryInfosEquivalent(*memory_info, *removed_memory_info)) {
+            continue;
+          }
+
+          // No-op if an allocator for the memory was already recreated from an earlier OrtEpDevice.
+          if (auto recreate_status = CreateSharedAllocatorImpl(*ed, *memory_info, OrtDeviceAllocator, nullptr,
+                                                               nullptr, /*replace_existing*/ false);
+              !recreate_status.IsOK()) {
+            LOGS_DEFAULT(WARNING) << "Failed to recreate the shared allocator for " << *memory_info
+                                  << " from EP '" << ed->ep_name << "': " << recreate_status.ErrorMessage();
+          }
+        }
       }
     }
 
