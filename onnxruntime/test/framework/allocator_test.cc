@@ -11,7 +11,15 @@
 
 #include "test/unittest_util/framework_test_utils.h"
 #include "gtest/gtest.h"
+#include <algorithm>
 #include <limits>
+#include <memory>
+#include <utility>
+#include <vector>
+
+#if defined(__wasm__)
+#include <unistd.h>
+#endif
 
 namespace onnxruntime {
 namespace test {
@@ -46,6 +54,66 @@ TEST(AllocatorTest, CPUAllocatorRejectsOverrunPaddingOverflow) {
   const size_t size = std::numeric_limits<size_t>::max() - MLAS_SYMM_QGEMM_BUF_OVERRUN / 2;
   EXPECT_THROW(allocator.Alloc(size), OnnxRuntimeException);
 }
+
+TEST(AllocatorTest, CPUAllocatorAlignment) {
+  for (OrtDevice::Alignment alignment = 1; alignment <= 4096; alignment *= 2) {
+    SCOPED_TRACE(alignment);
+    CPUAllocator allocator(OrtMemoryInfo(CPU, OrtAllocatorType::OrtDeviceAllocator,
+                                         OrtDevice(OrtDevice::CPU, OrtDevice::MemType::DEFAULT,
+                                                   OrtDevice::VendorIds::NONE, 0, alignment)));
+    EXPECT_EQ(allocator.Alloc(0), nullptr);
+    allocator.Free(nullptr);
+
+    // keep all blocks until the end, so that they would overwrite each other if they overlapped
+    std::vector<std::pair<uint8_t*, size_t>> blocks;
+    for (size_t size : std::initializer_list<size_t>{1, 15, 64, 1000, 65537}) {
+      auto* p = static_cast<uint8_t*>(allocator.Alloc(size));
+      EXPECT_EQ(reinterpret_cast<uintptr_t>(p) % std::max<size_t>(alignment, MlasGetPreferredBufferAlignment()), 0u);
+      memset(p, static_cast<int>(blocks.size() + 1), size);
+      blocks.emplace_back(p, size);
+    }
+    for (size_t i = 0; i < blocks.size(); ++i) {
+      const auto [p, size] = blocks[i];
+      EXPECT_EQ(std::count(p, p + size, static_cast<uint8_t>(i + 1)), static_cast<ptrdiff_t>(size));
+      allocator.Free(p);
+    }
+  }
+}
+
+#if defined(__wasm__)
+// The WebAssembly memory never shrinks, so a buffer has to reuse the memory of a freed one of the same size.
+TEST(AllocatorTest, CPUAllocatorReusesFreedBlockOfSameSize) {
+  CPUAllocator allocator;
+  constexpr size_t size = 16 * 1024 * 1024;
+
+  // weights with small allocations between them, so that a freed block can't merge with free space next to it
+  std::vector<void*> weights;
+  std::vector<std::unique_ptr<char[]>> small;
+  for (int i = 0; i < 8; ++i) {
+    weights.push_back(allocator.Alloc(size));
+    small.push_back(std::make_unique<char[]>(32));
+  }
+
+  // pre-packing allocates the packed copy of each weight before it frees the original
+  void* packed = allocator.Alloc(size);
+  const void* heap_end = sbrk(0);
+  for (void*& weight : weights) {
+    void* freed = std::exchange(weight, packed);
+    allocator.Free(freed);
+    packed = allocator.Alloc(size);
+    EXPECT_EQ(packed, freed);
+  }
+  EXPECT_EQ(sbrk(0), heap_end);
+
+  allocator.Free(packed);
+  for (void* weight : weights) allocator.Free(weight);
+}
+
+TEST(AllocatorTest, CPUAllocatorRejectsAlignmentOverflow) {
+  CPUAllocator allocator;
+  EXPECT_THROW(allocator.Alloc(std::numeric_limits<size_t>::max() - 1), OnnxRuntimeException);
+}
+#endif
 
 #if defined(_MSC_VER) && !defined(__clang__)
 #pragma warning(disable : 26400)

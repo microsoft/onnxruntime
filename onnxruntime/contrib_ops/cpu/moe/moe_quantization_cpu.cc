@@ -1047,9 +1047,10 @@ QMoECPU<T>::QMoECPU(const OpKernelInfo& op_kernel_info)
     const bool fp32_available = MlasIsQNBitGemmAvailable(nbits, blk, SQNBIT_CompFp32);
     const bool int8_available = MlasIsQNBitGemmAvailable(nbits, blk, SQNBIT_CompInt8);
     // int8 is taken when asked for (accuracy_level 4 or the env override), like MatMulNBits, and
-    // also where MLAS has no fp32 kernel for the bit width (8-bit) unless fp32 was forced, since
-    // int8 is then the only way onto these kernels. fp32 is the fallback whenever it is allowed.
-    const bool want_int8 = allow_int8_compute || (!fp32_available && !fp32_compute_forced);
+    // also for 8-bit, where MLAS has no fp32 kernel, unless fp32 was forced, since int8 is then the
+    // only way onto these kernels. 4-bit without an fp32 kernel (WebAssembly) keeps the dequantize
+    // path. fp32 is the fallback whenever it is allowed.
+    const bool want_int8 = allow_int8_compute || (nbits == 8 && !fp32_available && !fp32_compute_forced);
     if (want_int8 && int8_available) {
       qnbit_compute_type_ = SQNBIT_CompInt8;
     } else if (allow_fp32_compute && fp32_available) {
