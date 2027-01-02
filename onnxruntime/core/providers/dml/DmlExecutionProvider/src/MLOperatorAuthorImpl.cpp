@@ -1068,10 +1068,8 @@ namespace Windows::AI::MachineLearning::Adapter
                 const auto* inputType = m_impl->GetInputType(inputIndex);
                 ML_CHECK_BOOL(inputType->has_tensor_type());
 
-                // Shape inference is only done when all dimensions of all inputs have known values,
-                // so the input tensors will always have shapes at this point.
-                assert(inputType->tensor_type().has_shape());
-
+                // Shape inference is only done when all dimensions of all inputs have known values, so the input
+                // tensors always have shapes there. Support queries can see inputs without a shape, which return 0.
                 *dimensionCount = inputType->tensor_type().shape().dim_size();
             }
 

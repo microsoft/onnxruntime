@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include "gtest/gtest.h"
+#include "core/providers/dml/dml_session_options_config_keys.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/common/tensor_op_test_utils.h"
@@ -12,6 +13,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -95,6 +97,40 @@ void RunOnCpuAndCuda(OpTester& test, OpTester::ExpectResult expect_result = OpTe
   }
 }
 
+// DirectML takes float and float16 (stash_type != 11). It gets its own session with CPU fallback disabled, so that
+// the test fails if DML does not take the node.
+template <typename T>
+constexpr bool kGroupNormRunsOnDml = std::is_same_v<T, float> || std::is_same_v<T, MLFloat16>;
+
+void RunOnDml(OpTester& test) {
+  // With graph fusion disabled, the kernel compiles and runs its own DML graph.
+  for (const char* disable_fusion : {"0", "1"}) {
+    SCOPED_TRACE(testing::Message() << "disable_graph_fusion=" << disable_fusion);
+    if (auto dml_ep = DefaultDmlExecutionProvider()) {
+      SessionOptions options;
+      ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+      ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsConfigDisableDmlGraphFusion, disable_fusion));
+      test.Config(options).ConfigEp(std::move(dml_ep)).RunWithConfig();
+    }
+  }
+}
+
+// For what the DML kernel leaves to the CPU kernel: a DML session computes it on the CPU, and does not load when CPU
+// fallback is disabled.
+void RunCpuFallbackFromDml(OpTester& test) {
+  for (const char* disable_fallback : {"0", "1"}) {
+    SCOPED_TRACE(testing::Message() << "disable_cpu_ep_fallback=" << disable_fallback);
+    if (auto dml_ep = DefaultDmlExecutionProvider()) {
+      SessionOptions options;
+      ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, disable_fallback));
+      if (std::string_view(disable_fallback) == "1") {
+        test.Config(OpTester::ExpectResult::kExpectFailure, "fallback to CPU EP has been explicitly disabled");
+      }
+      test.Config(options).ConfigEp(std::move(dml_ep)).RunWithConfig();
+    }
+  }
+}
+
 template <typename T>
 struct GroupNormTolerance {
   static constexpr float value = 2e-5f;
@@ -163,6 +199,11 @@ void RunGroupNormCase(const GroupNormCase& c) {
   test.SetOutputAbsErr("Y", tolerance);
   test.SetOutputRelErr("Y", tolerance);
   RunOnCpuAndCuda(test);
+  if (kGroupNormRunsOnDml<T> && c.stash_type != 11) {
+    RunOnDml(test);
+  } else {
+    RunCpuFallbackFromDml(test);
+  }
 }
 
 }  // namespace
@@ -172,7 +213,7 @@ class GroupNormalizationTypedOpTest : public ::testing::Test {};
 using GroupNormalizationTypedOpTestTypes = ::testing::Types<float, double, MLFloat16, BFloat16>;
 TYPED_TEST_SUITE(GroupNormalizationTypedOpTest, GroupNormalizationTypedOpTestTypes);
 
-// Rank 2, 3, 4 and 5 inputs; one group (LayerNormalization-like), several groups and one channel per group
+// Rank 2, 3, 4, 5 and 8 inputs; one group (LayerNormalization-like), several groups and one channel per group
 // (InstanceNormalization-like).
 TYPED_TEST(GroupNormalizationTypedOpTest, Ranks_And_NumGroups) {
   RunGroupNormCase<TypeParam>({{2, 6}, 2});
@@ -183,6 +224,7 @@ TYPED_TEST(GroupNormalizationTypedOpTest, Ranks_And_NumGroups) {
   RunGroupNormCase<TypeParam>({{3, 8, 4, 5}, 4});
   RunGroupNormCase<TypeParam>({{3, 8, 4, 5}, 8});
   RunGroupNormCase<TypeParam>({{2, 4, 3, 2, 5}, 2});
+  RunGroupNormCase<TypeParam>({{2, 4, 1, 2, 1, 3, 1, 2}, 2});
   RunGroupNormCase<TypeParam>({{1, 4, 1, 1}, 2});
   RunGroupNormCase<TypeParam>({{1, 1, 7}, 1});
 }
@@ -231,6 +273,11 @@ TYPED_TEST(GroupNormalizationTypedOpTest, ConstantInput) {
   test.SetOutputAbsErr("Y", 0.0f);
   test.SetOutputRelErr("Y", 0.0f);
   RunOnCpuAndCuda(test);
+  if constexpr (kGroupNormRunsOnDml<TypeParam>) {
+    // DML's mean of a constant group is not exact on every GPU.
+    test.SetOutputAbsErr("Y", 1e-5f);
+    RunOnDml(test);
+  }
 }
 
 // stash_type=11 (DOUBLE) computes in double: tight tolerance for double.
@@ -254,6 +301,20 @@ TEST(GroupNormalizationNativeOpTest, EmptyBatch) {
   test.AddInput<float>("bias", {4}, {0.f, 0.f, 0.f, 0.f});
   test.AddOutput<float>("Y", {0, 4, 3}, std::vector<float>());
   RunOnCpuAndCuda(test);
+  RunOnDml(test);
+}
+
+// DML tensors have at most 8 dimensions, so a rank 9 input has to fall back to the CPU kernel.
+TEST(GroupNormalizationNativeOpTest, Rank9FallsBackFromDml) {
+  const std::vector<int64_t> dims{1, 4, 1, 1, 1, 1, 1, 1, 2};
+  OpTester test("GroupNormalization", 21);
+  test.AddAttribute<float>("epsilon", 0.0f);
+  test.AddAttribute<int64_t>("num_groups", 2);
+  test.AddInput<float>("X", dims, {1.f, 1.f, 3.f, 3.f, 2.f, 2.f, 6.f, 6.f});
+  test.AddInput<float>("scale", {4}, {1.f, 2.f, 3.f, 4.f});
+  test.AddInput<float>("bias", {4}, {0.f, 1.f, 0.f, 1.f});
+  test.AddOutput<float>("Y", dims, {-1.f, -1.f, 3.f, 3.f, -3.f, -3.f, 5.f, 5.f});
+  RunCpuFallbackFromDml(test);
 }
 
 TEST(GroupNormalizationNativeOpTest, LargeConstantGroup) {
@@ -268,6 +329,7 @@ TEST(GroupNormalizationNativeOpTest, LargeConstantGroup) {
   test.AddOutput<float>("Y", dims, std::vector<float>(count, 0.f));
   test.SetOutputTolerance(1e-5f, 1e-5f);
   RunOnCpuAndCuda(test);
+  RunOnDml(test);
 }
 
 namespace {
@@ -295,6 +357,7 @@ void RunLeadingOutlierGroup(float abs_error, float rel_error) {
   test.SetOutputAbsErr("Y", abs_error);
   test.SetOutputRelErr("Y", rel_error);
   RunOnCpuAndCuda(test);
+  RunOnDml(test);
 }
 }  // namespace
 
@@ -315,6 +378,7 @@ TEST(GroupNormalizationNativeOpTest, HandChecked) {
   test.AddOutput<float>("Y", {1, 2, 2}, {-2.683271f, -0.894424f, 10.447212f, 11.341635f});
   test.SetOutputTolerance(1e-4f);
   RunOnCpuAndCuda(test);
+  RunOnDml(test);
 }
 
 TEST(GroupNormalizationNativeOpTest, Opset18FunctionBody) {
@@ -370,6 +434,7 @@ TEST(GroupNormalizationNativeOpTest, NaNAndInfPropagateWithinGroup) {
     test.AddOutput<float>("Y", dims, y);
     test.SetOutputTolerance(1e-4f);
     RunOnCpuAndCuda(test);
+    RunOnDml(test);
   }
 }
 
