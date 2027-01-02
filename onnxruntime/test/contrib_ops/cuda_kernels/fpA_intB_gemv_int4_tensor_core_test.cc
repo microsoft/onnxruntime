@@ -9,6 +9,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
+#include <gsl/span>
 
 #include "contrib_ops/cuda/llm/fpA_intB_gemv/fpA_intB_gemv.h"
 
@@ -20,6 +21,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace wo = onnxruntime::llm::kernels::fpA_intB_gemv;
@@ -181,7 +183,9 @@ class Int4TensorCoreGemvTest : public ::testing::Test {
     try {
       if (rows > 16) {
         // MatMulNBits calls the 17..32-row kernels itself.
-        if (!wo::LaunchBf16Int4TcGemvWide(params, stream_)) {
+        const bool launched = std::is_same_v<T, f16> ? wo::LaunchFp16Int4TcGemvWide(params, stream_)
+                                                     : wo::LaunchBf16Int4TcGemvWide(params, stream_);
+        if (!launched) {
           throw std::runtime_error("the wide tensor-core GEMV did not launch");
         }
       } else {
@@ -227,17 +231,19 @@ class Int4TensorCoreGemvTest : public ::testing::Test {
   }
 
   // The dequantized weights [n][k] as the scalar kernel reads the weight bytes: a one-hot activation row makes an
-  // output the single product T((q - 8) * scale), so probing every K position recovers the whole matrix.
+  // output the single product T((q - 8) * scale), so probing every K position recovers the requested columns.
   template <typename T>
-  std::vector<float> ProbeWeights(ProblemT<T>& p) {
+  std::vector<float> ProbeWeights(ProblemT<T>& p, gsl::span<const int> columns = {}) {
     const std::vector<T> saved = p.act;
-    std::vector<float> w(static_cast<size_t>(p.n) * p.k);
+    const size_t column_count = columns.empty() ? p.n : columns.size();
+    std::vector<float> w(column_count * p.k);
     for (int first = 0; first < p.k; first += p.m) {
       p.SetOneHotActivations(first);
       const std::vector<T> out = RunScalar(p, p.m);
       for (int t = 0; t < p.m; ++t) {
-        for (int c = 0; c < p.n; ++c) {
-          w[static_cast<size_t>(c) * p.k + first + t] = Act<T>::ToFloat(out[static_cast<size_t>(t) * p.n + c]);
+        for (size_t i = 0; i < column_count; ++i) {
+          const size_t c = columns.empty() ? i : static_cast<size_t>(columns[i]);
+          w[i * p.k + first + t] = Act<T>::ToFloat(out[static_cast<size_t>(t) * p.n + c]);
         }
       }
     }
@@ -272,21 +278,23 @@ class Int4TensorCoreGemvTest : public ::testing::Test {
 
   // The tensor-core output of `rows` rows against a double-precision reference of the probed weights `w`.
   template <typename T>
-  void ExpectMatchesReference(ProblemT<T>& p, const std::vector<float>& w, int rows) {
+  void ExpectMatchesReference(ProblemT<T>& p, const std::vector<float>& w, int rows, gsl::span<const int> columns = {}) {
     std::string log;
     const std::vector<T> out = Run(p, rows, 0, true, kTensorCoreSm, &log);
     ASSERT_TRUE(rows > 16 || UsedTensorCore(log)) << log;
-    ExpectOutputMatchesReference(p, w, rows, out);
+    ExpectOutputMatchesReference(p, w, rows, out, columns);
   }
 
   template <typename T>
   void ExpectOutputMatchesReference(const ProblemT<T>& p, const std::vector<float>& w, int rows,
-                                    const std::vector<T>& out) {
+                                    const std::vector<T>& out, gsl::span<const int> columns = {}) {
+    const size_t column_count = columns.empty() ? p.n : columns.size();
     int bad = 0;
     for (int t = 0; t < rows; ++t) {
       const T* a = &p.act[static_cast<size_t>(t) * p.k];
-      for (int c = 0; c < p.n; ++c) {
-        const float* wc = &w[static_cast<size_t>(c) * p.k];
+      for (size_t col = 0; col < column_count; ++col) {
+        const size_t c = columns.empty() ? col : static_cast<size_t>(columns[col]);
+        const float* wc = &w[col * p.k];
         double ref = 0.0;
         double abs_sum = 0.0;
         for (int i = 0; i < p.k; ++i) {
@@ -303,6 +311,21 @@ class Int4TensorCoreGemvTest : public ::testing::Test {
       }
     }
     ASSERT_EQ(bad, 0) << "rows=" << rows;
+  }
+
+  template <typename T>
+  void ExpectWideMatchesReference(ProblemT<T>& p, std::initializer_list<int> row_counts) {
+    // Keep the full dispatch shape, but check tile boundaries and interiors in the first, middle and last blocks.
+    std::vector<int> columns;
+    for (int start : {0, (p.n / 128) * 64, p.n - 64}) {
+      for (int offset : {0, 7, 15, 16, 31, 32, 43, 47, 48, 63}) {
+        columns.push_back(start + offset);
+      }
+    }
+    const std::vector<float> w = ProbeWeights(p, columns);
+    for (int rows : row_counts) {
+      ASSERT_NO_FATAL_FAILURE(ExpectMatchesReference(p, w, rows, columns));
+    }
   }
 
   // Whether the short GEMM must overlap the previous kernel here if that is requested: with up to 16 rows, and only if its
@@ -369,9 +392,10 @@ TEST_F(Int4TensorCoreGemvTest, RandomActivationsMatchReference) {
 }
 
 // 9..16 rows pick the tile configuration by shape (wide N, deep K, mid K with a narrow N); each against the reference,
-// for BF16 and FP16 activations. The deep K (K = 16384) takes the two-way cluster split-K on SM 9.x.
+// for BF16 and FP16 activations. The deep K (K = 16384) takes the two-way cluster split-K on SM 9.x, a deeper and narrow one
+// (K = 32768) the four-way one.
 TEST_F(Int4TensorCoreGemvTest, TwoRowTileShapeConfigurationsMatchReference) {
-  for (const Shape& shape : {Shape{32832, 256}, Shape{512, 16384}, Shape{1024, 4224}}) {
+  for (const Shape& shape : {Shape{32832, 256}, Shape{512, 16384}, Shape{512, 32768}, Shape{1024, 4224}}) {
     SCOPED_TRACE(testing::Message() << "n=" << shape.n << " k=" << shape.k);
     Problem p(16, shape.n, shape.k, 5);
     const std::vector<float> w = ProbeWeights(p);
@@ -385,10 +409,11 @@ TEST_F(Int4TensorCoreGemvTest, TwoRowTileShapeConfigurationsMatchReference) {
 }
 
 // 2..8 rows pick the tile configuration by shape too (N >= 65536 like an LM head, N >= 32768 like gate/up,
-// 4096 < K < 16384, and K >= 16384 with the two-way cluster split-K on SM 9.x); each against the reference, for BF16
-// and FP16 activations.
+// 4096 < K < 16384, and K >= 16384 and K >= 32768 with the cluster split-K on SM 9.x); each against the reference, for
+// BF16 and FP16 activations.
 TEST_F(Int4TensorCoreGemvTest, OneRowTileShapeConfigurationsMatchReference) {
-  for (const Shape& shape : {Shape{65536, 256}, Shape{32832, 256}, Shape{512, 4224}, Shape{512, 16384}}) {
+  for (const Shape& shape :
+       {Shape{65536, 256}, Shape{32832, 256}, Shape{512, 4224}, Shape{512, 16384}, Shape{512, 32768}}) {
     SCOPED_TRACE(testing::Message() << "n=" << shape.n << " k=" << shape.k);
     Problem p(8, shape.n, shape.k, 7);
     const std::vector<float> w = ProbeWeights(p);
@@ -488,20 +513,35 @@ TEST_F(Int4TensorCoreGemvTest, ShortScalesDequantizeToTheSameWeights) {
   }
 }
 
-// 17..32 rows of a narrow, mid-K projection (LaunchBf16Int4TcGemvWide): three and four row tiles.
+// 17..32 rows (LaunchBf16Int4TcGemvWide), three and four row tiles, with the tile configurations of a mid-K projection, narrow and
+// wide, of a drafter's narrow ones, a gate/up, an LM head, a deep K and a deeper one in four parts.
 TEST_F(Int4TensorCoreGemvTest, WideRowCountsMatchReference) {
-  if (prop_.major != 9) {
+  if (prop_.major != 9 || prop_.minor != 0) {
     GTEST_SKIP() << "The 17..32-row kernels run on SM 9.0";
   }
   for (bool short_scales : {false, true}) {
     Problem p(32, 512, 4224, 14, short_scales);
-    const std::vector<float> w = ProbeWeights(p);
-    for (int rows : {17, 24, 25, 32}) {
-      ASSERT_NO_FATAL_FAILURE(ExpectMatchesReference(p, w, rows));
-    }
+    ASSERT_NO_FATAL_FAILURE(ExpectWideMatchesReference(p, {17, 24, 25, 32}));
   }
-  Problem p(32, 512, 4096, 15);
-  EXPECT_THROW(Run(p, 32, 0, true), std::runtime_error);  // K is not above 4096: left to CUTLASS
+  for (const Shape& shape : {Shape{4096, 2048}, Shape{12288, 2048}, Shape{6144, 4224}, Shape{8704, 4224},
+                             Shape{32832, 2048}, Shape{65536, 2048}, Shape{512, 16384}, Shape{512, 32768}}) {
+    SCOPED_TRACE(testing::Message() << "n=" << shape.n << " k=" << shape.k);
+    Problem p(32, shape.n, shape.k, 16);
+    ASSERT_NO_FATAL_FAILURE(ExpectWideMatchesReference(p, {19, shape.n >= 65536 ? 24 : 32}));
+  }
+  for (int k : {4224, 16384, 32768}) {
+    SCOPED_TRACE(testing::Message() << "fp16 n=512 k=" << k);
+    ProblemT<f16> p(32, 512, k, 17);
+    ASSERT_NO_FATAL_FAILURE(ExpectWideMatchesReference(p, {19, 32}));
+  }
+  {
+    SCOPED_TRACE("LM head, fp16");
+    ProblemT<f16> p(32, 65536, 2048, 17);
+    ASSERT_NO_FATAL_FAILURE(ExpectWideMatchesReference(p, {17, 24}));
+    EXPECT_THROW(Run(p, 32, 0, true), std::runtime_error);  // left to CUTLASS
+  }
+  Problem p(32, 512, 1024, 15);
+  EXPECT_THROW(Run(p, 32, 0, true), std::runtime_error);  // K is below 2048: left to CUTLASS
 }
 
 // Every route overlaps the previous kernel on request, with the same output: the scalar kernel, one and two row tiles,
@@ -664,17 +704,19 @@ TEST_F(Int4TensorCoreGemvTest, RowResultsDoNotDependOnRowCount) {
 // and two (N = 512) column tiles.
 TEST_F(Int4TensorCoreGemvTest, FusedSwiGluMatchesUnfusedOutputs) {
   for (int n : {480, 512}) {
-    Problem p(16, n, 1024, 6);
+    Problem p(32, n, 2048, 6);
     for (bool tensor_core : {false, true}) {
-      for (int rows : {1, 2, 5, 8, 9, 15, 16}) {
-        if (!tensor_core && rows > 15) {
-          continue;  // the scalar kernel serves at most 15 rows
+      for (int rows : {1, 2, 5, 8, 9, 15, 16, 20, 32}) {
+        if ((!tensor_core && rows > 15) || (rows > 16 && (n % 64 != 0 || prop_.major != 9))) {
+          continue;  // the scalar kernel serves at most 15 rows, and the kernels for more than 16 run on SM 9.0
         }
         SCOPED_TRACE(testing::Message() << "n=" << n << " tensor_core=" << tensor_core << " rows=" << rows);
         const std::vector<bf16> plain = Run(p, rows, 0, tensor_core);
         std::string log;
         const std::vector<bf16> fused = Run(p, rows, 0, tensor_core, kTensorCoreSm, &log, /*swiglu=*/true);
-        EXPECT_EQ(UsedTensorCore(log), tensor_core && rows >= 2) << log;
+        if (rows <= 16) {
+          EXPECT_EQ(UsedTensorCore(log), tensor_core && rows >= 2) << log;
+        }
         int bad = 0;
         for (int t = 0; t < rows; ++t) {
           for (int j = 0; j < n / 8; ++j) {
