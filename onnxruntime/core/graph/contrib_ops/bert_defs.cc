@@ -48,9 +48,12 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                 "the outputs to those buffers, otherwise the updated state is lost. Callers must serialize access to "
                 "the state buffers. The result ring is described by ptrs and holds ptrs[1] records of eight int64 "
                 "words for each batch item, laid out consecutively per batch item starting at ptrs[0]; it must be a "
-                "device-accessible, 8-byte aligned allocation. Each record is published by writing its sequence word "
-                "last, after a system-scope fence. A request whose ctl[3] muted flag is set (for example during "
-                "prefill) does not commit state or touch the ring, and may use any number of rows. Invalid device "
+                "device-accessible, 8-byte aligned allocation that lies entirely within the allocation bound by the "
+                "caller through the CUDA run config entry ep.cuda.speculative_result_ring (\"<address>:<bytes>\"); "
+                "otherwise, or without that entry, the ring is not written and the request is muted. Each record is "
+                "published by writing its sequence word last, after a system-scope fence. A request whose ctl[3] "
+                "muted flag is set (for example during prefill) does not commit state or touch the ring, and may use "
+                "any number of rows. Invalid device "
                 "metadata sets error bits in ctl[5] (4: invalid row count or state, 16: invalid result ring) and mutes "
                 "the request. The status words are OR-ed together and a non-zero value sets bit 2 of ctl[5].")
         .Attr("head_rows",
@@ -78,7 +81,10 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "Context pairs per batch item: pair k (words 2k and 2k+1) is committed when k tokens are accepted. "
                "At least 2 * head_rows words per batch item.",
                "I64")
-        .Input(6, "ptrs", "Result ring address and number of records per batch item (must be positive).", "I64")
+        .Input(6, "ptrs",
+               "Result ring address and number of records per batch item (must be positive). The ring must lie "
+               "within the allocation bound by the ep.cuda.speculative_result_ring run config entry.",
+               "I64")
         .Output(0, "head_c", "Cache length before the commit [batch]; zero for muted or invalid requests.", "I32")
         .Output(1, "updated_ctl", "Updated control state, same shape as ctl. May alias ctl.", "I64")
         .Output(2, "updated_ctx_commit", "Updated committed context, same shape as ctx_commit. May alias ctx_commit.",

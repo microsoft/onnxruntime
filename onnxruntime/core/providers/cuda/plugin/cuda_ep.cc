@@ -30,6 +30,7 @@
 #include "core/graph/constants.h"
 #include "core/providers/cuda/cuda_nhwc_ops.h"
 #include "core/providers/cuda/decode_active_rows.h"
+#include "core/providers/cuda/speculative_result_ring.h"
 #include "contrib_ops/cuda/quantization/matmul_nbits_tactic_cache.h"
 
 namespace onnxruntime {
@@ -744,12 +745,19 @@ OrtStatus* ORT_API_CALL CudaEp::OnRunStartImpl(
 
   auto* ep = static_cast<CudaEp*>(this_ptr);
   onnxruntime::cuda::ThreadCaptureDecodeActiveRows() = nullptr;
+  onnxruntime::cuda::ThreadSpeculativeResultRing() = {};
   const int64_t* decode_active_rows = nullptr;
+  onnxruntime::cuda::SpeculativeResultRing result_ring{};
   if (run_options != nullptr) {
     const char* entry =
         ep->factory_.GetOrtApi().GetRunConfigEntry(run_options, onnxruntime::cuda::kDecodeActiveRowsRunConfig);
     std::string error;
     if (entry != nullptr && !onnxruntime::cuda::ParseDecodeActiveRowsAddress(entry, decode_active_rows, error)) {
+      return ep->factory_.GetOrtApi().CreateStatus(ORT_INVALID_ARGUMENT, error.c_str());
+    }
+    const char* ring_entry =
+        ep->factory_.GetOrtApi().GetRunConfigEntry(run_options, onnxruntime::cuda::kSpeculativeResultRingRunConfig);
+    if (ring_entry != nullptr && !onnxruntime::cuda::ParseSpeculativeResultRing(ring_entry, result_ring, error)) {
       return ep->factory_.GetOrtApi().CreateStatus(ORT_INVALID_ARGUMENT, error.c_str());
     }
   }
@@ -792,6 +800,7 @@ OrtStatus* ORT_API_CALL CudaEp::OnRunStartImpl(
   if (!ep->config_.enable_cuda_graph) {
     ep->factory_.ShrinkEligibleDeviceArenas(ep->config_.device_id, ep->config_.budget_account.get(),
                                             qmoe_controller.get());
+    onnxruntime::cuda::ThreadSpeculativeResultRing() = result_ring;
     controller_rollback.Release();
     return nullptr;
   }
@@ -833,6 +842,7 @@ OrtStatus* ORT_API_CALL CudaEp::OnRunStartImpl(
     onnxruntime::cuda::ThreadCaptureDecodeActiveRows() = decode_active_rows;
   }
 
+  onnxruntime::cuda::ThreadSpeculativeResultRing() = result_ring;
   controller_rollback.Release();
   return nullptr;
 
@@ -845,6 +855,7 @@ OrtStatus* ORT_API_CALL CudaEp::OnRunEndImpl(
   EXCEPTION_TO_STATUS_BEGIN
 
   onnxruntime::cuda::ThreadCaptureDecodeActiveRows() = nullptr;
+  onnxruntime::cuda::ThreadSpeculativeResultRing() = {};
   auto* ep = static_cast<CudaEp*>(this_ptr);
   std::shared_ptr<onnxruntime::cuda::QMoESessionController> qmoe_controller;
   if (ep->EpImpl() != nullptr) {

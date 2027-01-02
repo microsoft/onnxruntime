@@ -95,6 +95,8 @@ struct Fixture {
     prefixes.Upload(prefix_values);
     ptrs.Upload({reinterpret_cast<int64_t>(ring.data), kRecords});
     ring.Upload(std::vector<int64_t>(batch * kRecords * 8, kUntouched));
+    bound_begin = reinterpret_cast<int64_t>(ring.data);
+    bound_bytes = static_cast<int64_t>(ring.count * sizeof(int64_t));
     status.Upload({0, 0});
   }
 
@@ -108,8 +110,8 @@ struct Fixture {
     return fold::LaunchPrefixCommit(tokens.data, ids.data, status.data, 2, ctl.data,
                                     in_place ? ctl.data : ctl_out.data, context.data,
                                     in_place ? context.data : context_out.data, prefixes.data, ptrs.data,
-                                    head_c.data, rows, head_rows, batch, ids_stride, kCtlWords, 2 * kMaxRows,
-                                    use_active_verify_rows, active_rows_ptr, stream);
+                                    bound_begin, bound_bytes, head_c.data, rows, head_rows, batch, ids_stride,
+                                    kCtlWords, 2 * kMaxRows, use_active_verify_rows, active_rows_ptr, stream);
   }
 
   std::vector<int64_t> Ctl() const { return in_place_ ? ctl.Read() : ctl_out.Read(); }
@@ -118,6 +120,9 @@ struct Fixture {
   int batch;
   int ids_stride{kMaxRows};
   bool in_place_{true};
+  // The allocation that the caller bound for the ring; Reset binds `ring`.
+  int64_t bound_begin{};
+  int64_t bound_bytes{};
   Buffer<int64_t> tokens, ids, ctl, ctl_out, context, context_out, prefixes, ptrs, ring;
   Buffer<int32_t> status, head_c;
 };
@@ -257,6 +262,62 @@ TEST_F(FoldContribTest, InvalidDeviceMetadataMutesBeforeRingAccess) {
     EXPECT_EQ(f.Context(), (std::vector<int64_t>{-1, -2}));
     EXPECT_EQ(f.ring.Read(), std::vector<int64_t>(kRecords * 8, kUntouched));
   }
+}
+
+// The graph-provided ring address and record count must describe a ring inside the allocation bound by the caller.
+// Every rejected ring below lies inside `outer`, so a missing check shows up as a modified word, not a fault.
+TEST_F(FoldContribTest, RingOutsideBoundAllocationIsRejected) {
+  constexpr int64_t kRingBytes = kRecords * 8 * sizeof(int64_t);
+  Fixture f;
+  // Four ring-sized slots; the caller binds slots 1 and 2.
+  Buffer<int64_t> outer(4 * kRecords * 8);
+  const int64_t outer_address = reinterpret_cast<int64_t>(outer.data);
+  const int64_t bound_begin = outer_address + kRingBytes;
+  const int64_t bound_bytes = 2 * kRingBytes;
+  struct Case {
+    int64_t address;
+    int64_t records;
+    int64_t bound_bytes;
+  };
+  const std::vector<Case> cases{
+      {bound_begin + bound_bytes, kRecords, bound_bytes},      // starts at the end of the allocation
+      {bound_begin - kRingBytes, kRecords, bound_bytes},       // before the allocation
+      {bound_begin + kRingBytes + 64, kRecords, bound_bytes},  // ends past the allocation
+      {bound_begin, 2 * kRecords + 1, bound_bytes},            // more records than the allocation holds
+      {bound_begin, kRecords, 0},                              // no allocation bound
+  };
+  for (size_t i = 0; i < cases.size(); ++i) {
+    SCOPED_TRACE(i);
+    f.Reset(4, 3);
+    outer.Upload(std::vector<int64_t>(outer.count, kUntouched));
+    f.ptrs.Upload({cases[i].address, cases[i].records});
+    f.bound_begin = bound_begin;
+    f.bound_bytes = cases[i].bound_bytes;
+    ASSERT_TRUE(f.Run(4, 4).IsOK());
+    Check(cudaDeviceSynchronize());
+    EXPECT_EQ(f.head_c.Read()[0], 0);
+    EXPECT_EQ(f.Ctl()[5] & 16, 16);
+    EXPECT_EQ(f.Ctl()[3], 1);
+    EXPECT_EQ(f.Ctl()[4], 0);
+    EXPECT_EQ(f.Context(), (std::vector<int64_t>{-1, -2}));
+    EXPECT_EQ(outer.Read(), std::vector<int64_t>(outer.count, kUntouched));
+    EXPECT_EQ(f.ring.Read(), std::vector<int64_t>(kRecords * 8, kUntouched));
+  }
+
+  // A ring that ends exactly at the end of the bound allocation is accepted.
+  f.Reset(4, 3);
+  outer.Upload(std::vector<int64_t>(outer.count, kUntouched));
+  f.ptrs.Upload({bound_begin + kRingBytes, kRecords});
+  f.bound_begin = bound_begin;
+  f.bound_bytes = bound_bytes;
+  ASSERT_TRUE(f.Run(4, 4).IsOK());
+  Check(cudaDeviceSynchronize());
+  EXPECT_EQ(f.Ctl()[5], 0);
+  EXPECT_EQ(f.Ctl()[4], 1);
+  const auto values = outer.Read();
+  EXPECT_EQ(values[2 * kRecords * 8], 1);
+  EXPECT_EQ(Low(values[2 * kRecords * 8 + 3]), 3);
+  EXPECT_EQ(std::count(values.begin(), values.end(), kUntouched), static_cast<std::ptrdiff_t>(outer.count - 8));
 }
 
 // With use_active_verify_rows enabled, ctl[14] in 1 through rows - 1 caps acceptance to that many rows and zeroes

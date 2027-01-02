@@ -16,15 +16,21 @@ constexpr int64_t kStatusFlag = 2;
 constexpr int64_t kInvalidStateFlag = 4;
 constexpr int64_t kInvalidRingFlag = 16;
 
-__device__ bool RingBase(const int64_t* ptrs, int b, int batch_size, int64_t* base) {
+// The ring of `batch_size * records` records at `address` must lie within the bound allocation
+// [ring_begin, ring_begin + ring_bytes); the graph-provided address and record count are never trusted on their own.
+__device__ bool RingBase(const int64_t* ptrs, int b, int batch_size, int64_t ring_begin, int64_t ring_bytes,
+                         int64_t* base, int64_t* ring_records) {
+  if (ring_begin <= 0 || ring_bytes <= 0 || ring_bytes > LLONG_MAX - ring_begin) return false;
   const int64_t address = ptrs[0];
   const int64_t records = ptrs[1];
   if (address <= 0 || address % alignof(int64_t) != 0 || records <= 0 ||
       records > LLONG_MAX / (kRecordBytes * batch_size)) {
     return false;
   }
-  if (address > LLONG_MAX - records * kRecordBytes * batch_size) return false;
+  const int64_t ring_size = records * kRecordBytes * batch_size;
+  if (address < ring_begin || ring_size > ring_bytes || address - ring_begin > ring_bytes - ring_size) return false;
   *base = address + static_cast<int64_t>(b) * records * kRecordBytes;
+  *ring_records = records;
   return true;
 }
 
@@ -36,7 +42,8 @@ __device__ int64_t Pack(int64_t low, int64_t high) {
 // One thread per batch item: the work is a short sequential compare/commit and a ring write.
 __global__ void PrefixCommitKernel(const int64_t* tokens, const int64_t* ids, const int32_t* status, int status_count,
                                    const int64_t* ctl, int64_t* ctl_out, const int64_t* ctx, int64_t* ctx_out,
-                                   const int64_t* prefixes, const int64_t* ptrs, int32_t* head_c,
+                                   const int64_t* prefixes, const int64_t* ptrs, int64_t ring_begin,
+                                   int64_t ring_bytes, int32_t* head_c,
                                    int rows, int head_rows, int batch_size, int ids_stride, int ctl_stride,
                                    int prefix_stride, bool use_active_verify_rows, const int64_t* active_rows_ptr) {
   const int b = static_cast<int>(blockIdx.x);
@@ -66,7 +73,9 @@ __global__ void PrefixCommitKernel(const int64_t* tokens, const int64_t* ids, co
     errors |= kInvalidStateFlag;
   }
   int64_t ring = 0;
-  if (!muted && (!RingBase(ptrs, b, batch_size, &ring) || ctl_b[4] < 0 || ctl_b[4] == LLONG_MAX)) {
+  int64_t ring_records = 0;
+  if (!muted && (!RingBase(ptrs, b, batch_size, ring_begin, ring_bytes, &ring, &ring_records) || ctl_b[4] < 0 ||
+                 ctl_b[4] == LLONG_MAX)) {
     errors |= kInvalidRingFlag;
   }
   if (errors) {
@@ -101,7 +110,7 @@ __global__ void PrefixCommitKernel(const int64_t* tokens, const int64_t* ids, co
   // Record words (low | high << 32): [1] pred0|pred4, [2] pred1|pred5, [3] accepted|pred6, [5] pending|pred7,
   // [7] pred2|pred3, [4] validation, [6] new length, [0] sequence (published last).
   volatile int64_t* record =
-      reinterpret_cast<int64_t*>(ring) + kRecordWords * ((ctl_b[4] - 1) % ptrs[1]);
+      reinterpret_cast<int64_t*>(ring) + kRecordWords * ((ctl_b[4] - 1) % ring_records);
   record[1] = Pack(tokens_b[0], eff_rows > 4 ? tokens_b[4] : 0);
   record[2] = Pack(eff_rows > 1 ? tokens_b[1] : 0, eff_rows > 5 ? tokens_b[5] : 0);
   record[3] = Pack(accepted, eff_rows > 6 ? tokens_b[6] : 0);
@@ -121,13 +130,14 @@ Status LaunchStatus(cudaError_t error) {
 
 Status LaunchPrefixCommit(const int64_t* tokens, const int64_t* ids, const int32_t* status, int status_count,
                           const int64_t* ctl, int64_t* ctl_out, const int64_t* ctx, int64_t* ctx_out,
-                          const int64_t* prefixes, const int64_t* ptrs, int32_t* head_c,
+                          const int64_t* prefixes, const int64_t* ptrs, int64_t ring_begin, int64_t ring_bytes,
+                          int32_t* head_c,
                           int rows, int head_rows, int batch_size, int ids_stride, int ctl_stride,
                           int prefix_stride, bool use_active_verify_rows, const int64_t* active_rows_ptr,
                           cudaStream_t stream) {
   if (batch_size <= 0) return Status::OK();
   PrefixCommitKernel<<<static_cast<unsigned int>(batch_size), 1, 0, stream>>>(
-      tokens, ids, status, status_count, ctl, ctl_out, ctx, ctx_out, prefixes, ptrs, head_c,
+      tokens, ids, status, status_count, ctl, ctl_out, ctx, ctx_out, prefixes, ptrs, ring_begin, ring_bytes, head_c,
       rows, head_rows, batch_size, ids_stride, ctl_stride, prefix_stride, use_active_verify_rows, active_rows_ptr);
   return LaunchStatus(cudaGetLastError());
 }
