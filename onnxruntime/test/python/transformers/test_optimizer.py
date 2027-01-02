@@ -186,6 +186,58 @@ class TestModelOptimization(unittest.TestCase):
                 self.assertEqual([i.name for i in model.model.graph.input], ["x"])
                 checker.check_model(model.model)
 
+    def test_prune_graph_keeps_tensors_read_by_nested_branches(self):
+        def make_if(output_name, depth):
+            def make_branch(name, op_type):
+                if depth > 1:
+                    nodes = [make_if(name, depth - 1)]
+                else:
+                    nodes = [
+                        helper.make_node(op_type, ["hidden"], [name + "_local"]),
+                        helper.make_node("Add", [name + "_local", "weight"], [name]),
+                    ]
+                return helper.make_graph(
+                    nodes, name, [], [helper.make_tensor_value_info(name, TensorProto.FLOAT, ["batch", 4])]
+                )
+
+            return helper.make_node(
+                "If",
+                ["cond"],
+                [output_name],
+                then_branch=make_branch(output_name + "_then", "Identity"),
+                else_branch=make_branch(output_name + "_else", "Neg"),
+            )
+
+        # Only the innermost branches read "hidden" and "weight". An unused If that reads them too makes no difference.
+        for depth in (1, 2, 3):
+            for has_unused_if in (False, True):
+                with self.subTest(depth=depth, has_unused_if=has_unused_if):
+                    graph = helper.make_graph(
+                        [
+                            helper.make_node("Abs", ["x"], ["hidden"]),
+                            *([make_if("unused", 1)] if has_unused_if else []),
+                            make_if("y", depth),
+                        ],
+                        "graph",
+                        [
+                            helper.make_tensor_value_info("cond", TensorProto.BOOL, []),
+                            helper.make_tensor_value_info("x", TensorProto.FLOAT, ["batch", 4]),
+                        ],
+                        [helper.make_tensor_value_info("y", TensorProto.FLOAT, ["batch", 4])],
+                        [
+                            helper.make_tensor("weight", TensorProto.FLOAT, [4], [1, 2, 3, 4]),
+                            helper.make_tensor("unused_weight", TensorProto.FLOAT, [4], [1, 2, 3, 4]),
+                        ],
+                    )
+                    model = OnnxModel(helper.make_model(graph))
+                    checker.check_model(model.model)
+
+                    model.prune_graph()
+
+                    self.assertEqual([node.output[0] for node in model.model.graph.node], ["hidden", "y"])
+                    self.assertEqual([i.name for i in model.model.graph.initializer], ["weight"])
+                    checker.check_model(model.model)
+
     def test_gpt2_past(self):
         for enable_skip_layer_norm_fusion in [False, True]:
             input_path = _get_test_model_path("gpt2_past")

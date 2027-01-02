@@ -938,16 +938,19 @@ class OnnxModel:
 
     def _get_subgraph_inputs_of_node(self, node):
         """
-        Get inputs to all nodes in all subgraphs of a node
+        Get names of the tensors that the subgraphs of a node, at any depth, read from outside of the node
         """
-        # Note: This function only handles one-level subgraphs of child nodes.
-        subgraph_nodes_inputs = set()
+        outer_names = set()
         for attr in node.attribute:
             if attr.type == AttributeProto.GRAPH:
-                child_nodes = attr.g.node
-                for child_node in child_nodes:
-                    subgraph_nodes_inputs.update(child_node.input)
-        return subgraph_nodes_inputs
+                names_read = set()
+                local_names = {value.name for value in itertools.chain(attr.g.input, attr.g.initializer)}
+                for child_node in attr.g.node:
+                    names_read.update(child_node.input)
+                    names_read.update(self._get_subgraph_inputs_of_node(child_node))
+                    local_names.update(child_node.output)
+                outer_names.update(names_read - local_names)
+        return outer_names
 
     def prune_graph(self, outputs=None, allow_remove_graph_inputs=True):
         """
