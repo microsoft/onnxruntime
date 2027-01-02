@@ -84,6 +84,15 @@ bool launch_moe_gemv_int8_fused_finalize_decode(
     const int* permuted_row_to_expert, const float* final_scales, int num_experts, int64_t experts_per_token,
     int64_t n, int64_t k, cudaStream_t stream);
 
+// INT4 counterpart of launch_moe_gemv_int8_fused_finalize_decode, for the same shapes, with group-wise
+// (group_size 32 / 64 / 128) or per-channel (group_size <= 0) scales. weight is the prepacked uint4
+// buffer viewed as bytes.
+template <typename T>
+bool launch_moe_gemv_int4_fused_finalize_decode(
+    const T* act, const uint8_t* weight, const T* scales, T* out, const int* permuted_row_to_unpermuted_row,
+    const int* permuted_row_to_expert, const float* final_scales, int num_experts, int64_t experts_per_token,
+    int64_t n, int64_t k, int group_size, cudaStream_t stream);
+
 // Launches symmetric INT MoE GEMV and fuses interleaved SwiGLU activation.
 // weight/bias use raw FC1 output width n = 2 * inter_size. Scales are
 // [num_experts, n] for group_size <= 0 and [num_experts, k_blocks, n] for

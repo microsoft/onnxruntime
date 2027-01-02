@@ -125,7 +125,7 @@ inline bool MoeFusedRoutingDisabledByEnv() {
 }
 
 // Switch for the QMoE single-token decode fast paths: the fused routing prologue for
-// 64 < num_experts <= 256 and the expert-parallel INT8 FC2 fused-finalize GEMV. Enabled by
+// 64 < num_experts <= 256 and the expert-parallel INT8 / INT4 FC2 fused-finalize GEMVs. Enabled by
 // default; set ORT_QMOE_DECODE_FAST=0 to run the previous kernels instead (A/B comparison).
 inline bool QMoeDecodeFastEnabled() {
   static const bool enabled =
@@ -253,6 +253,17 @@ bool tryLaunchMoeGemvIntSymmetricFusedFinalize(
           onnxruntime::llm::kernels::moe_gemv::launch_moe_gemv_int8_fused_finalize_decode<T>(
               input, weights, scales, final_output, permuted_row_to_unpermuted_row, permuted_row_to_expert,
               unpermuted_final_scales, num_experts_per_node, experts_per_token, n, k, stream)) {
+        return true;
+      }
+    }
+    // INT4 weights: the same, with group-wise or per-channel scales.
+    if constexpr (std::is_same_v<T, half> && std::is_same_v<WeightType, cutlass::uint4b_t>) {
+      if (QMoeDecodeFastEnabled() && num_rows == 1 && biases == nullptr &&
+          permuted_row_to_unpermuted_row != nullptr &&
+          onnxruntime::llm::kernels::moe_gemv::launch_moe_gemv_int4_fused_finalize_decode<T>(
+              input, reinterpret_cast<const uint8_t*>(weights), scales, final_output, permuted_row_to_unpermuted_row,
+              permuted_row_to_expert, unpermuted_final_scales, num_experts_per_node, experts_per_token, n, k,
+              group_size, stream)) {
         return true;
       }
     }
