@@ -610,6 +610,26 @@ TEST(XnnpackEP, Resize) {
   RunModelTestWithPath(ort_model_path, "test_resize", nullptr);
 }
 
+// XNNPACK samples with output_size / input_size. When upsampling by a scale that does not give a whole number of
+// rows, e.g. 3 * 3.3333333, that ratio (3) differs from the ONNX scale, so the node must stay on the CPU EP.
+TEST(XnnpackEP, ResizeUpsampleWithScaleNotEqualToSizeRatio) {
+  auto build_test_case = [](float scale_h) {
+    return [scale_h](ModelTestBuilder& builder) {
+      auto* input_arg = builder.MakeInput<float>({1, 1, 3, 2}, -1.f, 1.f);
+      auto* roi_arg = builder.MakeInitializer<float>({0}, {});
+      auto* scales_arg = builder.MakeInitializer<float>({4}, {1.0f, 1.0f, scale_h, 1.0f});
+      auto* output_arg = builder.MakeOutput();
+      builder.AddNode("Resize", {input_arg, roi_arg, scales_arg}, {output_arg})
+          .AddAttribute("mode", "linear");
+    };
+  };
+
+  RunModelTest(build_test_case(3.3333333f), "xnnpack_test_graph_resize_inexact_upsample",
+               {ExpectedEPNodeAssignment::None, 1e-5f /* fp32_abs_err */});
+  RunModelTest(build_test_case(3.0f), "xnnpack_test_graph_resize_exact_upsample",
+               {ExpectedEPNodeAssignment::Some, 1e-5f /* fp32_abs_err */});
+}
+
 TEST(XnnpackEP, DISABLED_TestResize_u8_and_s8_NCWH_asymmetric_no_node_assiged) {  // [ONNXRuntimeError] : 9 : NOT_IMPLEMENTED : Could not find an implementation for Resize(19) node with name 'node_token_5'
   // NCHW
   RunModelTest(BuildQDQResizeTestCase({1, 3, 64, 64} /* input_shape */,
