@@ -248,7 +248,8 @@ class ArenaImpl {
   // Allocate memory directly. Used for initializers so they don't affect arena growth patterns.
   void* Reserve(size_t size);
 
-  // Release unused memory. Frees all allocation regions where every chunk is free.
+  // Release unused memory. Frees all allocation regions where every chunk is free, except the regions that a captured
+  // CUDA graph uses: a replay accesses the buffers of the captured run at their addresses, although that run freed them.
   // Resets growth to initial_growth_chunk_size_bytes_.
   OrtStatus* Shrink();
 
@@ -367,6 +368,8 @@ class ArenaImpl {
     void* end_ptr() const { return end_ptr_; }
     size_t memory_size() const { return memory_size_; }
     int64_t id() const { return id_; }
+    bool used_by_graph() const { return used_by_graph_; }
+    void set_used_by_graph() { used_by_graph_ = true; }
 
     ChunkHandle get_handle(const void* p) const {
       return handles_[IndexFor(p)];
@@ -386,6 +389,7 @@ class ArenaImpl {
       std::swap(memory_size_, other.memory_size_);
       std::swap(end_ptr_, other.end_ptr_);
       std::swap(id_, other.id_);
+      std::swap(used_by_graph_, other.used_by_graph_);
       std::swap(handles_, other.handles_);
     }
 
@@ -401,6 +405,7 @@ class ArenaImpl {
     size_t memory_size_ = 0;
     void* end_ptr_ = nullptr;
     int64_t id_ = -1;
+    bool used_by_graph_ = false;  // a chunk was allocated while the thread captured a CUDA graph
     std::unique_ptr<ChunkHandle[]> handles_;
 
     AllocationRegion& operator=(const AllocationRegion&) = delete;
@@ -432,6 +437,8 @@ class ArenaImpl {
     }
 
     void erase(const void* p) { return MutableRegionFor(p)->erase(p); }
+
+    void set_used_by_graph(const void* p) { MutableRegionFor(p)->set_used_by_graph(); }
 
     const std::vector<AllocationRegion>& regions() const { return regions_; }
 

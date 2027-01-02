@@ -136,6 +136,7 @@ CUDA graph capture requires that all memory allocations happen during warmup, no
 - `CudaSyncStream::OnSessionRunEndImpl()` resets arena chunk-to-stream assignments via `factory_.ResetDeviceArenaChunksUsingStream()` at the end of each run, even for graph-enabled runs. `OnSessionRunEnd` executes before the stream collection is recycled into the current thread's pool bucket.
 - The plugin allocator's `OrtMemoryInfo::alloc_type` stays as `OrtDeviceAllocator`; the arena remains opaque to ORT core.
 - Each session owns its device arena. Chunks that a captured graph reads and writes are freed back to the arena after capture, so they must never be handed to another session whose work would overwrite them between replays.
+- Arena shrinkage (`memory.enable_memory_arena_shrinkage` / `OrtAllocator::Shrink`) preserves every allocation region from which a thread allocated chunks while capturing a CUDA graph, because graph replay continues to access those buffers at their captured addresses even after the captured run frees them back to the arena. Unused regions allocated only outside graph capture (for example, by eager runs with `gpu_graph_id=-1`) are still freed normally.
 
 ### Concurrent Run Support
 
@@ -157,6 +158,7 @@ Concurrent `Session::Run()` is advertised by the CUDA plugin EP when the host OR
    - `test_cuda_graph_annotation_id` — multiple graphs via `gpu_graph_id` run config
    - `test_cuda_graph_add_model` — graph capture with Add op (arena-backed)
 4. `onnxruntime/test/providers/cuda/plugin/cuda_plugin_user_stream_graph_test.cc` is a C++ test (gated by `ORT_UNIT_TEST_HAS_CUDA_PLUGIN_EP`) covering `user_compute_stream` combined with `enable_cuda_graph`: it verifies session creation succeeds with both options set (regression for the removed validation), capture + replay on the user stream produce correct results, and replay after an in-place input update on the user stream is correct.
+5. `onnxruntime/test/providers/cuda/plugin/cuda_plugin_arena_test.cc` covers arena shrinkage with captured CUDA graphs (`DeviceAllocator_ShrinkKeepsRegionsOfCapturedGraphs` and `DeviceAllocator_ShrinkFreesRegionsWhenCaptureSkipped`): verifying that `memory.enable_memory_arena_shrinkage` and direct `Shrink()` preserve regions allocated during graph capture so replays remain valid, while still freeing non-captured eager regions.
 
 ## Future Work
 

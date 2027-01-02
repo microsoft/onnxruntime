@@ -22,8 +22,10 @@
 #include <gtest/gtest.h>
 #include <gsl/gsl>
 
+#include "core/graph/onnx_protobuf.h"
 #include "core/session/abi_devices.h"
 #include "core/session/onnxruntime_cxx_api.h"
+#include "core/session/onnxruntime_run_options_config_keys.h"
 #include "test/util/include/file_util.h"
 
 extern std::unique_ptr<Ort::Env> ort_env;
@@ -112,6 +114,34 @@ Ort::ConstEpDevice FindCudaPluginDevice(Ort::Env& env) {
     }
   }
   return Ort::ConstEpDevice{nullptr};
+}
+
+// Build a simple Y = (X + X) * X model with a dynamic 1D float input/output
+// so an intermediate tensor ("sum") is allocated from the device arena per run.
+std::string BuildAddMulModel() {
+  ONNX_NAMESPACE::ModelProto model;
+  model.set_ir_version(ONNX_NAMESPACE::IR_VERSION);
+  model.add_opset_import()->set_version(13);
+  auto* graph = model.mutable_graph();
+  graph->set_name("add_mul");
+  graph->add_input()->set_name("X");
+  graph->add_output()->set_name("Y");
+  for (auto* value : {graph->mutable_input(0), graph->mutable_output(0)}) {
+    auto* type = value->mutable_type()->mutable_tensor_type();
+    type->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+    type->mutable_shape()->add_dim()->set_dim_param("N");
+  }
+  const std::array<std::array<const char*, 4>, 2> nodes{{{"Add", "X", "X", "sum"}, {"Mul", "sum", "X", "Y"}}};
+  for (const auto& [op_type, a, b, output] : nodes) {
+    auto* node = graph->add_node();
+    node->set_op_type(op_type);
+    node->add_input(a);
+    node->add_input(b);
+    node->add_output(output);
+  }
+  std::string serialized;
+  EXPECT_TRUE(model.SerializeToString(&serialized));
+  return serialized;
 }
 
 }  // namespace
@@ -1536,6 +1566,148 @@ TEST_F(CudaPluginArenaTest, DeviceAllocator_ShrinkKeepsLiveRegions) {
 
   auto stats_after = allocator.GetStats();
   EXPECT_EQ(GetStatInt(stats_after, "TotalAllocated"), total_before);
+}
+
+// A replay of a captured CUDA graph uses the buffers that the captured run took from the arena and freed again.
+TEST_F(CudaPluginArenaTest, DeviceAllocator_ShrinkKeepsRegionsOfCapturedGraphs) {
+  const std::string serialized = BuildAddMulModel();
+  ASSERT_FALSE(serialized.empty());
+
+  const char* device_id_str = cuda_device_.EpMetadata().GetValue("cuda_device_id");
+  ASSERT_NE(device_id_str, nullptr);
+  const std::string shrink_list = std::string("gpu:") + device_id_str;
+
+  Ort::SessionOptions so;
+  so.SetGraphOptimizationLevel(ORT_DISABLE_ALL);
+  so.DisableMemPattern();
+  const std::unordered_map<std::string, std::string> provider_options = {
+      {"enable_cuda_graph", "1"},
+      {"arena_extend_strategy", "kSameAsRequested"},
+  };
+  so.AppendExecutionProvider_V2(*ort_env, {cuda_device_}, provider_options);
+  Ort::Session session(*ort_env, serialized.data(), serialized.size(), so);
+
+  auto device_memory_info = cuda_device_.GetMemoryInfo(OrtDeviceMemoryType_DEFAULT);
+  Ort::Allocator session_allocator(session, device_memory_info);
+  constexpr int64_t kCapturedSmall = 1 << 20;
+  constexpr int64_t kCapturedLarge = 1 << 21;
+  constexpr int64_t kEager = 1 << 22;
+  void* buffers = nullptr;
+  ASSERT_EQ(cudaSuccess, cudaMalloc(&buffers, 2 * kEager * sizeof(float)));
+  auto free_buffers = gsl::finally([&]() { cudaFree(buffers); });
+  float* const x = static_cast<float*>(buffers);
+  float* const y = x + kEager;
+
+  const auto run = [&](int64_t count, float value, const Ort::RunOptions& run_options) {
+    const std::vector<float> host(static_cast<size_t>(count), value);
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(x, host.data(), host.size() * sizeof(float), cudaMemcpyHostToDevice));
+    ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+    Ort::IoBinding binding(session);
+    binding.BindInput("X", Ort::Value::CreateTensor(device_memory_info, x, host.size(), &count, 1));
+    binding.BindOutput("Y", Ort::Value::CreateTensor(device_memory_info, y, host.size(), &count, 1));
+    session.Run(run_options, binding);
+    ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+    std::array<float, 2> ends{};
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(&ends[0], y, sizeof(float), cudaMemcpyDeviceToHost));
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(&ends[1], y + count - 1, sizeof(float), cudaMemcpyDeviceToHost));
+    EXPECT_FLOAT_EQ(ends[0], 2.0f * value * value);
+    EXPECT_FLOAT_EQ(ends[1], 2.0f * value * value);
+  };
+
+  // Capture two graphs with different sizes so they occupy distinct arena regions.
+  run(kCapturedSmall, 3.0f, Ort::RunOptions{});
+  const int64_t captured_small_bytes = GetStatInt(session_allocator.GetStats(), "TotalAllocated");
+  ASSERT_GE(captured_small_bytes, kCapturedSmall * static_cast<int64_t>(sizeof(float)));
+
+  Ort::RunOptions graph1;
+  graph1.AddConfigEntry("gpu_graph_id", "1");
+  run(kCapturedLarge, 4.0f, graph1);
+  const int64_t captured_bytes = GetStatInt(session_allocator.GetStats(), "TotalAllocated");
+  ASSERT_GE(captured_bytes, captured_small_bytes + kCapturedLarge * static_cast<int64_t>(sizeof(float)));
+
+  // An eager run allocates a larger region outside graph capture.
+  Ort::RunOptions eager;
+  eager.AddConfigEntry("gpu_graph_id", "-1");
+  run(kEager, 5.0f, eager);
+  ASSERT_GE(GetStatInt(session_allocator.GetStats(), "TotalAllocated"),
+            captured_bytes + kEager * static_cast<int64_t>(sizeof(float)));
+
+  // Shrinking frees the non-captured eager region while keeping both captured regions.
+  eager.AddConfigEntry(kOrtRunOptionsConfigEnableMemoryArenaShrinkage, shrink_list.c_str());
+  run(kEager, 7.0f, eager);
+  auto stats_after_shrink = session_allocator.GetStats();
+  ASSERT_EQ(GetStatInt(stats_after_shrink, "TotalAllocated"), captured_bytes);
+  EXPECT_GE(GetStatInt(stats_after_shrink, "NumArenaShrinkages"), 1);
+
+  // Direct Shrink() also preserves captured regions.
+  session_allocator.Shrink();
+  ASSERT_EQ(GetStatInt(session_allocator.GetStats(), "TotalAllocated"), captured_bytes);
+
+  // Both captured graphs must still replay cleanly with updated inputs.
+  run(kCapturedSmall, 11.0f, Ort::RunOptions{});
+  run(kCapturedLarge, 13.0f, graph1);
+}
+
+// Regions allocated only during non-captured runs still shrink normally even when enable_cuda_graph=1.
+TEST_F(CudaPluginArenaTest, DeviceAllocator_ShrinkFreesRegionsWhenCaptureSkipped) {
+  const std::string serialized = BuildAddMulModel();
+  ASSERT_FALSE(serialized.empty());
+
+  const char* device_id_str = cuda_device_.EpMetadata().GetValue("cuda_device_id");
+  ASSERT_NE(device_id_str, nullptr);
+  const std::string shrink_list = std::string("gpu:") + device_id_str;
+
+  Ort::SessionOptions so;
+  so.SetGraphOptimizationLevel(ORT_DISABLE_ALL);
+  so.DisableMemPattern();
+  const std::unordered_map<std::string, std::string> provider_options = {
+      {"enable_cuda_graph", "1"},
+      {"arena_extend_strategy", "kSameAsRequested"},
+  };
+  so.AppendExecutionProvider_V2(*ort_env, {cuda_device_}, provider_options);
+  Ort::Session session(*ort_env, serialized.data(), serialized.size(), so);
+
+  auto device_memory_info = cuda_device_.GetMemoryInfo(OrtDeviceMemoryType_DEFAULT);
+  Ort::Allocator session_allocator(session, device_memory_info);
+  constexpr int64_t kCount = 1 << 20;
+  void* buffers = nullptr;
+  ASSERT_EQ(cudaSuccess, cudaMalloc(&buffers, 2 * kCount * sizeof(float)));
+  auto free_buffers = gsl::finally([&]() { cudaFree(buffers); });
+  float* const x = static_cast<float*>(buffers);
+  float* const y = x + kCount;
+
+  const auto run_eager = [&](int64_t count, float value, const Ort::RunOptions& run_options) {
+    const std::vector<float> host(static_cast<size_t>(count), value);
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(x, host.data(), host.size() * sizeof(float), cudaMemcpyHostToDevice));
+    ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+    Ort::IoBinding binding(session);
+    binding.BindInput("X", Ort::Value::CreateTensor(device_memory_info, x, host.size(), &count, 1));
+    binding.BindOutput("Y", Ort::Value::CreateTensor(device_memory_info, y, host.size(), &count, 1));
+    session.Run(run_options, binding);
+    ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+    std::array<float, 2> ends{};
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(&ends[0], y, sizeof(float), cudaMemcpyDeviceToHost));
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(&ends[1], y + count - 1, sizeof(float), cudaMemcpyDeviceToHost));
+    EXPECT_FLOAT_EQ(ends[0], 2.0f * value * value);
+    EXPECT_FLOAT_EQ(ends[1], 2.0f * value * value);
+  };
+
+  Ort::RunOptions eager;
+  eager.AddConfigEntry("gpu_graph_id", "-1");
+  run_eager(kCount, 3.0f, eager);
+  ASSERT_GE(GetStatInt(session_allocator.GetStats(), "TotalAllocated"),
+            kCount * static_cast<int64_t>(sizeof(float)));
+
+  eager.AddConfigEntry(kOrtRunOptionsConfigEnableMemoryArenaShrinkage, shrink_list.c_str());
+  run_eager(kCount, 5.0f, eager);
+  auto stats_after_shrink = session_allocator.GetStats();
+  EXPECT_EQ(GetStatInt(stats_after_shrink, "TotalAllocated"), 0);
+  EXPECT_GE(GetStatInt(stats_after_shrink, "NumArenaShrinkages"), 1);
+
+  // Arena can re-allocate normally after shrinking to zero.
+  Ort::RunOptions eager_no_shrink;
+  eager_no_shrink.AddConfigEntry("gpu_graph_id", "-1");
+  run_eager(kCount, 7.0f, eager_no_shrink);
 }
 
 // Verify that Shrink on the pinned arena works.
