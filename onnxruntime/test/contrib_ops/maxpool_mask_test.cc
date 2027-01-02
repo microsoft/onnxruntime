@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <limits>
+
 #include "gtest/gtest.h"
 #include "test/providers/provider_test_utils.h"
 
@@ -78,6 +80,37 @@ TEST(ContribOpTest, MaxPoolWithMask) {
   test.AddInput<int32_t>("M", x_dims, m_vals);
   test.AddOutput<float>("Y", expected_dims, expected_vals);
   test.Run();
+}
+
+// With a unit-sized pooling window, every zero mask must suppress its input,
+// including the first element of the spatial tensor.
+static void TestMaxPoolWithMaskFirstElement(const std::vector<int64_t>& dims, bool mask_first) {
+  OpTester test("MaxpoolWithMask", 1, onnxruntime::kMSDomain);
+  test.AddAttribute("kernel_shape", std::vector<int64_t>(dims.size() - 2, 1));
+
+  const float lowest = std::numeric_limits<float>::lowest();
+  test.AddInput<float>("X", dims, {5.0f, 6.0f, 7.0f, 8.0f});
+  test.AddInput<int32_t>("M", dims, {mask_first ? 0 : 1, 0, 1, 1});
+  test.AddOutput<float>("Y", dims, {mask_first ? lowest : 5.0f, lowest, 7.0f, 8.0f});
+  test.Run();
+}
+
+TEST(ContribOpTest, MaxPoolWithMask_FirstElement1D) {
+  TestMaxPoolWithMaskFirstElement({1, 1, 4}, true);
+}
+
+TEST(ContribOpTest, MaxPoolWithMask_FirstElement2D) {
+  TestMaxPoolWithMaskFirstElement({1, 1, 2, 2}, true);
+}
+
+TEST(ContribOpTest, MaxPoolWithMask_FirstElement3D) {
+  TestMaxPoolWithMaskFirstElement({1, 1, 1, 2, 2}, true);
+}
+
+TEST(ContribOpTest, MaxPoolWithMask_FirstElementUnmasked) {
+  TestMaxPoolWithMaskFirstElement({1, 1, 4}, false);
+  TestMaxPoolWithMaskFirstElement({1, 1, 2, 2}, false);
+  TestMaxPoolWithMaskFirstElement({1, 1, 1, 2, 2}, false);
 }
 
 TEST(ContribOpTest, MaxPoolWithMask_SpatialDimMismatch) {
