@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <type_traits>
@@ -1503,6 +1504,11 @@ Status MatMulNBits<float>::ComputeBUnpacked(const Tensor* a,
   const size_t lda = helper.Lda(false);
   const size_t ldb = helper.Ldb(true);
 
+  // The dequantize helpers below take K and N as int32_t.
+  ORT_RETURN_IF(K_ > static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
+                    N_ > static_cast<size_t>(std::numeric_limits<int32_t>::max()),
+                "MatMulNBits: K and N must fit in int32 for unpacked computation. K: ", K_, ", N: ", N_);
+
   // TODO(fajin): move B dequant to prepack
   auto tmp_b_data_ptr = IAllocator::MakeUniquePtr<float>(allocator, SafeInt<size_t>(K_) * N_, true);
 
@@ -1665,6 +1671,11 @@ Status MatMulNBits<MLFloat16>::ComputeBUnpacked(const Tensor* a,
   } else {
     scales_ptr = scales_fp32_.get();
   }
+
+  // The dequantize helpers below take K and N as int32_t.
+  ORT_RETURN_IF(K_ > static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
+                    N_ > static_cast<size_t>(std::numeric_limits<int32_t>::max()),
+                "MatMulNBits: K and N must fit in int32 for unpacked computation. K: ", K_, ", N: ", N_);
 
   // TODO(fajin): move B dequant to prepack
   auto tmp_b_data_ptr = IAllocator::MakeUniquePtr<float>(allocator, SafeInt<size_t>(K_) * N_, true);
