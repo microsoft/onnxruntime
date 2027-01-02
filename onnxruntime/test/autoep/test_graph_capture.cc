@@ -20,7 +20,8 @@ extern std::unique_ptr<Ort::Env> ort_env;
 namespace onnxruntime {
 namespace test {
 
-#if defined(USE_WEBGPU) && defined(ORT_USE_EP_API_ADAPTERS)
+// Requires path-based registration, so static-plugin builds, which link the EP into ORT, are excluded.
+#if defined(USE_WEBGPU) && defined(ORT_USE_EP_API_ADAPTERS) && !defined(ORT_WEBGPU_STATIC_PLUGIN)
 
 // Test that the graph capture/replay path works end-to-end for the WebGPU plugin EP.
 //
@@ -121,7 +122,7 @@ TEST(PluginEpGraphCapture, WebGpuGraphCaptureAndReplay) {
     }
   }
 }
-#endif  // defined(USE_WEBGPU) && defined(ORT_USE_EP_API_ADAPTERS)
+#endif  // defined(USE_WEBGPU) && defined(ORT_USE_EP_API_ADAPTERS) && !defined(ORT_WEBGPU_STATIC_PLUGIN)
 
 }  // namespace test
 }  // namespace onnxruntime

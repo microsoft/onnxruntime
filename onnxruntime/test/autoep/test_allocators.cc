@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include <algorithm>
+#include <array>
 #include <gsl/gsl>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -130,6 +131,51 @@ TEST(SharedAllocators, CustomAllocatorRemainsActiveDuringEpRegistration) {
   auto allocation = allocator.GetAllocation(256);
   ASSERT_NE(allocation.get(), nullptr);
   EXPECT_EQ(custom_allocator.NumAllocations(), 1u);
+
+  // Unregistering the EP must only remove allocators created by the EP.
+  example_ep.reset();
+  allocator = env.GetSharedAllocator(custom_memory_info);
+  ASSERT_EQ(static_cast<OrtAllocator*>(allocator), &custom_allocator);
+}
+
+// The same EP library can be registered under more than one name. Only the first registration creates the shared
+// allocators, so unregistering it must recreate them from the remaining registration.
+TEST(SharedAllocators, SharedAllocatorSurvivesUnregisteringOneOfTwoRegistrations) {
+  const Utils::ExamplePluginInfo first_info(Utils::example_ep_info.library_path, "example_ep_first",
+                                            "example_ep_first");
+  const Utils::ExamplePluginInfo second_info(Utils::example_ep_info.library_path, "example_ep_second",
+                                             "example_ep_second");
+
+  RegisteredEpDeviceUniquePtr first_ep;
+  ASSERT_NO_FATAL_FAILURE(Utils::RegisterAndGetExampleEp(*ort_env, first_info, first_ep));
+  RegisteredEpDeviceUniquePtr second_ep;
+  ASSERT_NO_FATAL_FAILURE(Utils::RegisterAndGetExampleEp(*ort_env, second_info, second_ep));
+
+  // Owned copies of the example EP's memory infos, as the OrtEpDevice's instances are freed on unregistration.
+  const std::array<Ort::MemoryInfo, 2> memory_infos{
+      Ort::MemoryInfo{"ExampleEP GPU", OrtMemoryInfoDeviceType_GPU, /*vendor_id*/ 0xBE57, /*device_id*/ 0,
+                      OrtDeviceMemoryType_DEFAULT, /*alignment*/ 0, OrtDeviceAllocator},
+      Ort::MemoryInfo{"ExampleEP GPU pinned", OrtMemoryInfoDeviceType_GPU, /*vendor_id*/ 0xBE57, /*device_id*/ 0,
+                      OrtDeviceMemoryType_HOST_ACCESSIBLE, /*alignment*/ 0, OrtDeviceAllocator}};
+  for (const auto& memory_info : memory_infos) {
+    ASSERT_NE(ort_env->GetSharedAllocator(memory_info), nullptr);
+  }
+
+  first_ep.reset();
+
+  for (const auto& memory_info : memory_infos) {
+    auto allocator = ort_env->GetSharedAllocator(memory_info);
+    ASSERT_NE(allocator, nullptr) << "Shared allocator was removed with the first registration.";
+    void* mem = allocator.Alloc(16);
+    ASSERT_NE(mem, nullptr);
+    allocator.Free(mem);
+  }
+
+  second_ep.reset();
+
+  for (const auto& memory_info : memory_infos) {
+    EXPECT_EQ(ort_env->GetSharedAllocator(memory_info), nullptr);
+  }
 }
 
 TEST(SharedAllocators, GetSharedAllocator) {
