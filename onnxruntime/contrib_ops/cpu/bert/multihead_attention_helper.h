@@ -118,7 +118,7 @@ Status Check_Q_K_V(const T* query, const T* key, const T* value, int num_heads, 
 
 template <typename T>
 Status CheckPast(const T* past_key, const T* past_value, const T* past_seq_len,
-                 int batch_size, int num_heads, int head_size, bool past_present_share_buffer,
+                 int batch_size, int num_heads, int head_size, int v_hidden_size, bool past_present_share_buffer,
                  int& past_sequence_length, int& max_sequence_length) {
   const auto& past_key_dims = past_key->Shape().GetDims();
   const auto& past_value_dims = past_value->Shape().GetDims();
@@ -169,6 +169,12 @@ Status CheckPast(const T* past_key, const T* past_value, const T* past_seq_len,
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                            "Input 'past_value' dimension 3 should be same as head_size, got ",
                            past_value_dims[3]);
+  }
+  // present_value is laid out with v_head_size, so the past/present state requires value to use head_size too.
+  if (v_hidden_size != head_size * num_heads) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                           "Input 'value' hidden size (", v_hidden_size, ") should be num_heads * head_size (",
+                           num_heads, " * ", head_size, ") when 'past_key' and 'past_value' are provided");
   }
   past_sequence_length = static_cast<int>(past_key_dims[2]);
   if (past_present_share_buffer) {
@@ -404,7 +410,7 @@ Status CheckInputs(const T* query,
   int max_sequence_length = 0;
   if (past_key != nullptr && past_value != nullptr) {
     ORT_RETURN_IF_ERROR(CheckPast(past_key, past_value, past_seq_len,
-                                  batch_size, num_heads, head_size, past_present_share_buffer,
+                                  batch_size, num_heads, head_size, v_hidden_size, past_present_share_buffer,
                                   past_sequence_length, max_sequence_length));
   } else if (past_key != nullptr || past_value != nullptr) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
