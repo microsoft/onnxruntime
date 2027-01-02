@@ -7,7 +7,10 @@
 #import <Foundation/Foundation.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <optional>
 #include <unordered_map>
 #include <utility>
@@ -20,7 +23,6 @@
 #include "core/common/narrow.h"
 #include "core/common/span_utils.h"
 #include "core/graph/onnx_protobuf.h"
-#include "core/platform/env.h"
 #include "core/providers/coreml/builders/helper.h"
 #include "core/providers/coreml/coreml_provider_factory.h"
 #include "core/providers/coreml/model/host_utils.h"
@@ -426,30 +428,32 @@ void ConfigureOptimizationHints(MLModelConfiguration* config, const CoreMLOption
 #endif
 }
 
-Status CompileOrReadCachedModel(NSURL* modelUrl, const CoreMLOptions& coreml_options,
+Status CompileOrReadCachedModel(NSURL* modelUrl, NSURL* cached_model_url,
                                 NSMutableString* compiled_model_path) {
-  NSURL* cached_model_base_url = modelUrl;
-  if (!coreml_options.CreateMLProgram()) {
-    cached_model_base_url = [cached_model_base_url URLByDeletingLastPathComponent];
+  // to pass clang-tidy static analyzer
+  if (compiled_model_path == nil) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Error creating compiled model path");
   }
 
-  NSURL* cached_model_url = [cached_model_base_url URLByAppendingPathComponent:@"compiled_model.mlmodelc"];
+  NSFileManager* file_manager = [NSFileManager defaultManager];
   // if cached_model_url is existed, just return
-  NSError* error = nil;
   NSString* cached_model_path = [cached_model_url path];
-  // to pass clang-tidy static analyzer
-  if (compiled_model_path == nil || cached_model_path == nil) {
-    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Error creating cached model URL");
-  }
-  if ([[NSFileManager defaultManager] fileExistsAtPath:cached_model_path]) {
+  BOOL cached_model_is_directory = NO;
+  if (cached_model_path != nil &&
+      [file_manager fileExistsAtPath:cached_model_path
+                         isDirectory:&cached_model_is_directory] &&
+      cached_model_is_directory) {
     [compiled_model_path appendString:cached_model_path];
     return Status::OK();
   }
+
+  ORT_RETURN_IF(modelUrl == nil, "Error creating CoreML model URL");
 
   // TODO: Update this to version with callback handler as the API used here is deprecated.
   // https://developer.apple.com/documentation/coreml/mlmodel/3929553-compilemodelaturl
   // As we call loadModel during EP Compile there shouldn't be an issue letting the actual compile run in the
   // background. We will have to check for completion in `predict` and block until it is done.
+  NSError* error = nil;
   NSURL* compiled_model_url = [MLModel compileModelAtURL:modelUrl error:&error];
   if (error != nil) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Error compiling model: ",
@@ -458,25 +462,52 @@ Status CompileOrReadCachedModel(NSURL* modelUrl, const CoreMLOptions& coreml_opt
 
   // to pass clang-tidy static analyzer
   NSString* compiled_model_path_from_url = [compiled_model_url path];
-  if (compiled_model_url == nil || cached_model_url == nil || compiled_model_path_from_url == nil) {
-    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, " compiled_model_url is nil or cached_model_url is nil");
+  if (compiled_model_url == nil || compiled_model_path_from_url == nil) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "CoreML returned an invalid compiled model URL");
   }
-  if (coreml_options.ModelCacheDirectory().empty()) {
+
+  if (cached_model_url == nil || cached_model_path == nil) {
     [compiled_model_path appendString:compiled_model_path_from_url];
     return Status::OK();
   }
 
+  NSString* staging_name = [[cached_model_url lastPathComponent]
+      stringByAppendingFormat:@".%@", [[NSProcessInfo processInfo] globallyUniqueString]];
+  NSURL* staging_model_url = [[cached_model_url URLByDeletingLastPathComponent]
+      URLByAppendingPathComponent:staging_name];
+  NSString* staging_model_path = [staging_model_url path];
+  auto cleanup_models = gsl::finally([&]() {
+    if (staging_model_path != nil && [file_manager fileExistsAtPath:staging_model_path]) {
+      [file_manager removeItemAtURL:staging_model_url error:nil];
+    }
+    if ([file_manager fileExistsAtPath:compiled_model_path_from_url]) {
+      [file_manager removeItemAtURL:compiled_model_url error:nil];
+    }
+  });
+  if (staging_model_path == nil) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Error creating compiled model cache staging path");
+  }
+
   // save the compiled model if user has set a cache path
-  if (![[NSFileManager defaultManager] moveItemAtURL:compiled_model_url toURL:cached_model_url error:&error]) {
-    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Error copying compiled model to cache path: ",
-                           [[cached_model_url path] UTF8String], ", reason: ", [[error localizedDescription] UTF8String]);
+  // Core ML may compile on a different volume. Move to a sibling staging path before the atomic rename.
+  if (![file_manager moveItemAtURL:compiled_model_url toURL:staging_model_url error:&error]) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Failed to move compiled model to cache staging path: ",
+                           [staging_model_path UTF8String], ", reason: ",
+                           [[error localizedDescription] UTF8String]);
   }
-  // clang-tidy
-  NSString* cached_model_path_from_url = [cached_model_url path];
-  if (cached_model_path_from_url == nil) {
-    return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "cached_model_path_from_url is nil");
+
+  if (::rename([staging_model_path fileSystemRepresentation], [cached_model_path fileSystemRepresentation]) != 0) {
+    const int rename_error = errno;
+    cached_model_is_directory = NO;
+    if (![file_manager fileExistsAtPath:cached_model_path isDirectory:&cached_model_is_directory] ||
+        !cached_model_is_directory) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Failed to publish compiled model to cache path: ",
+                             [cached_model_path UTF8String], ", reason: ", std::strerror(rename_error));
+    }
+    // rename cannot replace a non-empty directory, so another session won publication.
   }
-  [compiled_model_path appendString:cached_model_path_from_url];
+
+  [compiled_model_path appendString:cached_model_path];
   return Status::OK();
 }
 
@@ -487,7 +518,8 @@ Status CompileOrReadCachedModel(NSURL* modelUrl, const CoreMLOptions& coreml_opt
 // 3. The compiled model will be removed in dealloc or removed using cleanup function
 class Execution {
  public:
-  Execution(const std::string& path, const logging::Logger& logger, const CoreMLOptions& coreml_options);
+  Execution(const std::string& path, const std::string& compiled_model_cache_path,
+            const logging::Logger& logger, const CoreMLOptions& coreml_options);
   ~Execution();
 
   Status LoadModel();
@@ -498,17 +530,22 @@ class Execution {
  private:
   void cleanup();
   NSString* coreml_model_path_{nil};
+  NSString* compiled_model_cache_path_{nil};
   NSURL* compiled_model_url_{nil};
   const logging::Logger& logger_;
   CoreMLOptions coreml_options_;
   MLModel* model_{nil};
 };
 
-Execution::Execution(const std::string& path, const logging::Logger& logger, const CoreMLOptions& coreml_options)
+Execution::Execution(const std::string& path, const std::string& compiled_model_cache_path,
+                     const logging::Logger& logger, const CoreMLOptions& coreml_options)
     : logger_(logger),
       coreml_options_(coreml_options) {
   @autoreleasepool {
     coreml_model_path_ = util::Utf8StringToNSString(path.c_str());
+    if (!compiled_model_cache_path.empty()) {
+      compiled_model_cache_path_ = util::Utf8StringToNSString(compiled_model_cache_path.c_str());
+    }
   }
 }
 
@@ -519,36 +556,15 @@ Execution::~Execution() {
 }
 
 void Execution::cleanup() {
-  // we keep the compiled model if the user has set a cache path
-  if (coreml_options_.ModelCacheDirectory().size()) {
-    return;
-  }
   NSString* compiled_model_path = [compiled_model_url_ path];
   NSError* error = nil;
-  if (compiled_model_path != nil) {
+  // A cached compiled model is shared and must outlive this Execution instance.
+  if (compiled_model_cache_path_ == nil && compiled_model_path != nil) {
     [[NSFileManager defaultManager] removeItemAtPath:compiled_model_path error:&error];
     if (error != nil) {
       LOGS(logger_, ERROR) << "Failed cleaning up the compiled model: " << [compiled_model_path UTF8String]
                            << ", error message: " << [[error localizedDescription] UTF8String];
     }
-  }
-
-#if !defined(NDEBUG)
-  std::string path_override = Env::Default().GetEnvironmentVar(util::kOverrideModelOutputDirectoryEnvVar);
-  if (!path_override.empty()) {
-    // don't cleanup
-    coreml_model_path_ = nil;
-  }
-#endif
-
-  if (coreml_model_path_ != nil) {
-    error = nil;
-    [[NSFileManager defaultManager] removeItemAtPath:coreml_model_path_ error:&error];
-    if (error != nil) {
-      LOGS(logger_, ERROR) << "Failed cleaning up the coreml model: " << [coreml_model_path_ UTF8String]
-                           << ", error message: " << [[error localizedDescription] UTF8String];
-    }
-    coreml_model_path_ = nil;
   }
 }
 
@@ -567,8 +583,11 @@ Status Execution::LoadModel() {
       }
 
       NSMutableString* compiled_model_path = [[NSMutableString alloc] init];
+      NSURL* cached_model_url = compiled_model_cache_path_ != nil
+                                    ? [NSURL fileURLWithPath:compiled_model_cache_path_]
+                                    : nil;
       ORT_RETURN_IF_ERROR(CompileOrReadCachedModel(
-          [NSURL fileURLWithPath:coreml_model_path_], coreml_options_, compiled_model_path));
+          [NSURL fileURLWithPath:coreml_model_path_], cached_model_url, compiled_model_path));
       compiled_model_url_ = [NSURL fileURLWithPath:compiled_model_path];
 
       MLModelConfiguration* config = [[MLModelConfiguration alloc] init];
@@ -714,6 +733,7 @@ Status Execution::Predict(const std::unordered_map<std::string, OnnxTensorData>&
 }
 
 Model::Model(const std::string& path,
+             const std::string& compiled_model_cache_path,
              std::vector<std::string>&& model_input_names,
              std::vector<std::string>&& model_output_names,
              std::unordered_map<std::string, OnnxTensorInfo>&& input_output_info,
@@ -721,7 +741,7 @@ Model::Model(const std::string& path,
              std::unordered_set<std::string>&& int64_outputs,
              const logging::Logger& logger,
              const CoreMLOptions& coreml_options)
-    : execution_(std::make_unique<Execution>(path, logger, coreml_options)),
+    : execution_(std::make_unique<Execution>(path, compiled_model_cache_path, logger, coreml_options)),
       model_input_names_(std::move(model_input_names)),
       model_output_names_(std::move(model_output_names)),
       input_output_info_(std::move(input_output_info)),

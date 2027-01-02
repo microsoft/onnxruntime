@@ -2,13 +2,20 @@
 // Licensed under the MIT License.
 
 #include <algorithm>
+#include <array>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include "core/common/logging/logging.h"
+#include "core/common/narrow.h"
 #include "core/graph/constants.h"
 #include "core/graph/graph.h"
 #include "core/graph/graph_viewer.h"
@@ -487,6 +494,195 @@ TEST(CoreMLExecutionProviderTest, TestModelCache) {
   TestModelLoad(model_data, MakeCoreMLExecutionProvider(), ExpectedEPNodeAssignment::All);
 #endif
 }
+
+#if defined(__APPLE__)
+namespace {
+
+struct CoreMLCacheTestCase {
+  const char* model_format;
+  const char* entry_suffix;
+  bool is_mlprogram;
+};
+
+constexpr std::array<CoreMLCacheTestCase, 2> kCoreMLCacheTestCases{{
+    {"MLProgram", "0_dynamic_mlprogram", true},
+    {"NeuralNetwork", "0_dynamic_nn", false},
+}};
+
+std::string MakeCoreMLCacheTestModel(std::string_view cache_key) {
+  std::ifstream input(ORT_TSTR("testdata/coreml_argmax_cast_test.onnx"), std::ios_base::binary);
+  ORT_ENFORCE(input.is_open());
+
+  onnx::ModelProto model;
+  ORT_ENFORCE(model.ParseFromIstream(&input));
+  auto* metadata = model.add_metadata_props();
+  metadata->set_key(kCOREML_CACHE_KEY);
+  metadata->set_value(std::string(cache_key));
+
+  std::string model_data;
+  ORT_ENFORCE(model.SerializeToString(&model_data));
+  return model_data;
+}
+
+Status InitializeCoreMLCacheTestSession(const std::string& model_data,
+                                        const CoreMLCacheTestCase& test_case,
+                                        const std::filesystem::path& cache_directory) {
+  SessionOptions session_options;
+  InferenceSessionWrapper session{session_options, GetEnvironment()};
+  ORT_RETURN_IF_ERROR(session.RegisterExecutionProvider(
+      MakeCoreMLExecutionProvider(test_case.model_format, "CPUOnly", cache_directory.string())));
+  ORT_RETURN_IF_ERROR(session.Load(model_data.data(), narrow<int>(model_data.size())));
+  return session.Initialize();
+}
+
+std::filesystem::path GetCoreMLCacheEntryPath(const std::filesystem::path& cache_directory,
+                                              std::string_view cache_key,
+                                              const CoreMLCacheTestCase& test_case) {
+  return cache_directory / cache_key / test_case.entry_suffix;
+}
+
+std::filesystem::path GetCoreMLCompiledModelPath(const std::filesystem::path& cache_entry,
+                                                 const CoreMLCacheTestCase& test_case) {
+  return test_case.is_mlprogram ? cache_entry / "model" / "compiled_model.mlmodelc"
+                                : cache_entry / "compiled_model.mlmodelc";
+}
+
+void ExpectOnlyCompiledModelInNewCacheEntry(const std::filesystem::path& cache_entry,
+                                            const CoreMLCacheTestCase& test_case) {
+  const auto compiled_model_path = GetCoreMLCompiledModelPath(cache_entry, test_case);
+  ASSERT_TRUE(std::filesystem::is_directory(compiled_model_path));
+
+  const auto contents_path = test_case.is_mlprogram ? cache_entry / "model" : cache_entry;
+  size_t entry_count = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(contents_path)) {
+    ++entry_count;
+    EXPECT_EQ(entry.path(), compiled_model_path);
+  }
+  EXPECT_EQ(entry_count, 1u);
+}
+
+}  // namespace
+
+TEST(CoreMLExecutionProviderTest, ModelCacheRecoversInterruptedEntry) {
+  for (const auto& test_case : kCoreMLCacheTestCases) {
+    const std::string cache_key = MakeString("interrupted", test_case.is_mlprogram ? "mlprogram" : "nn");
+    const std::string model_data = MakeCoreMLCacheTestModel(cache_key);
+    const std::string cache_name = MakeString("coreml_cache_interrupted_", test_case.model_format);
+    TemporaryDirectory cache_directory{cache_name};
+    const std::filesystem::path cache_path{cache_directory.Path()};
+    const auto cache_entry = GetCoreMLCacheEntryPath(cache_path, cache_key, test_case);
+
+    std::filesystem::create_directories(cache_entry);
+    const auto model_path = cache_entry / "model";
+    if (test_case.is_mlprogram) {
+      std::filesystem::create_directory(model_path);
+      std::ofstream partial_file(model_path / "partial-package-data");
+      ASSERT_TRUE(partial_file.is_open());
+      partial_file << "partial";
+    } else {
+      std::ofstream partial_file(model_path);
+      ASSERT_TRUE(partial_file.is_open());
+    }
+
+    const Status status = InitializeCoreMLCacheTestSession(model_data, test_case, cache_path);
+    ASSERT_TRUE(status.IsOK()) << test_case.model_format << ": " << status.ErrorMessage();
+    EXPECT_TRUE(std::filesystem::is_directory(GetCoreMLCompiledModelPath(cache_entry, test_case)));
+  }
+}
+
+TEST(CoreMLExecutionProviderTest, ModelCacheConcurrentSessionsPublishAtomically) {
+  constexpr size_t kThreadCount = 8;
+  constexpr size_t kRoundCount = 3;
+
+  for (const auto& test_case : kCoreMLCacheTestCases) {
+    const std::string cache_key = MakeString("concurrent", test_case.is_mlprogram ? "mlprogram" : "nn");
+    const std::string model_data = MakeCoreMLCacheTestModel(cache_key);
+
+    for (size_t round = 0; round < kRoundCount; ++round) {
+      const std::string cache_name = MakeString("coreml_cache_concurrent_", test_case.model_format, "_", round);
+      TemporaryDirectory cache_directory{cache_name};
+      const std::filesystem::path cache_path{cache_directory.Path()};
+      std::vector<Status> statuses(kThreadCount);
+      std::vector<std::thread> threads;
+      threads.reserve(kThreadCount);
+
+      std::mutex start_mutex;
+      std::condition_variable start_condition;
+      size_t ready_count = 0;
+      bool start = false;
+      for (size_t index = 0; index < kThreadCount; ++index) {
+        threads.emplace_back([&, index]() {
+          {
+            std::unique_lock<std::mutex> lock(start_mutex);
+            ++ready_count;
+            start_condition.notify_all();
+            start_condition.wait(lock, [&]() { return start; });
+          }
+
+          try {
+            statuses[index] = InitializeCoreMLCacheTestSession(model_data, test_case, cache_path);
+          } catch (const std::exception& ex) {
+            statuses[index] = ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Exception: ", ex.what());
+          } catch (...) {
+            statuses[index] = ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Unknown exception");
+          }
+        });
+      }
+
+      {
+        std::unique_lock<std::mutex> lock(start_mutex);
+        start_condition.wait(lock, [&]() { return ready_count == kThreadCount; });
+        start = true;
+      }
+      start_condition.notify_all();
+
+      for (auto& thread : threads) {
+        thread.join();
+      }
+
+      for (size_t index = 0; index < statuses.size(); ++index) {
+        EXPECT_TRUE(statuses[index].IsOK())
+            << test_case.model_format << " round " << round << " thread " << index << ": "
+            << statuses[index].ErrorMessage();
+      }
+
+      size_t compiled_model_count = 0;
+      size_t staging_model_count = 0;
+      for (const auto& entry : std::filesystem::recursive_directory_iterator(cache_path)) {
+        const std::string filename = entry.path().filename().string();
+        if (filename == "compiled_model.mlmodelc") {
+          ++compiled_model_count;
+        } else if (filename.rfind("compiled_model.mlmodelc.", 0) == 0) {
+          ++staging_model_count;
+        }
+      }
+      EXPECT_EQ(compiled_model_count, 1u) << test_case.model_format << " round " << round;
+      EXPECT_EQ(staging_model_count, 0u) << test_case.model_format << " round " << round;
+    }
+  }
+}
+
+TEST(CoreMLExecutionProviderTest, ModelCacheHitReusesCompiledModel) {
+  for (const auto& test_case : kCoreMLCacheTestCases) {
+    const std::string cache_key = MakeString("reuse", test_case.is_mlprogram ? "mlprogram" : "nn");
+    const std::string model_data = MakeCoreMLCacheTestModel(cache_key);
+    const std::string cache_name = MakeString("coreml_cache_reuse_", test_case.model_format);
+    TemporaryDirectory cache_directory{cache_name};
+    const std::filesystem::path cache_path{cache_directory.Path()};
+    const auto cache_entry = GetCoreMLCacheEntryPath(cache_path, cache_key, test_case);
+
+    ASSERT_STATUS_OK(InitializeCoreMLCacheTestSession(model_data, test_case, cache_path));
+    ExpectOnlyCompiledModelInNewCacheEntry(cache_entry, test_case);
+    const auto compiled_model_path = GetCoreMLCompiledModelPath(cache_entry, test_case);
+    const auto initial_write_time = std::filesystem::last_write_time(compiled_model_path) - std::chrono::hours(24);
+    std::filesystem::last_write_time(compiled_model_path, initial_write_time);
+
+    ASSERT_STATUS_OK(InitializeCoreMLCacheTestSession(model_data, test_case, cache_path));
+    EXPECT_EQ(std::filesystem::last_write_time(compiled_model_path), initial_write_time);
+    ExpectOnlyCompiledModelInNewCacheEntry(cache_entry, test_case);
+  }
+}
+#endif  // defined(__APPLE__)
 
 // Test that CoreML EP can load a model with initializers stored in an external data file.
 // Regression test for https://github.com/microsoft/onnxruntime/issues/28005

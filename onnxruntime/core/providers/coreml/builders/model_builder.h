@@ -224,8 +224,9 @@ class ModelBuilder {
   const logging::Logger& logger_;
   const int32_t coreml_version_;
   CoreMLOptions coreml_options_;
-  const bool create_ml_program_;   // ML Program (CoreML5, iOS 15+, macOS 12+) or NeuralNetwork (old)
-  std::string model_output_path_;  // create_ml_program_ ? dir for mlpackage : filename for mlmodel
+  const bool create_ml_program_;           // ML Program (CoreML5, iOS 15+, macOS 12+) or NeuralNetwork (old)
+  std::string model_output_path_;          // create_ml_program_ ? dir for mlpackage : filename for mlmodel
+  std::string compiled_model_cache_path_;  // empty if model caching is disabled
   bool is_model_cached_{false};
 
   std::vector<std::string> onnx_input_names_;
