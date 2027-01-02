@@ -19,12 +19,19 @@ Abstract:
 #include "sqnbitgemm_q8_block.h"
 
 #include <cassert>
+#include <cstring>
 #include <vector>
 
 // N-strip width the CompInt8 compute path tiles by, and the M-tile height
 // MlasQNBitGemmBatch's StrideM is derived from.
 constexpr size_t kQNBitGemmComputeStrideM = 128;
 constexpr size_t kQNBitGemmComputeStrideN = 128;
+
+// Number of columns SQ8BitGemm_CompFp32 processes at a time.
+constexpr size_t kSQ8BitGemmCompFp32StrideN = 128;
+
+// Column alignment of the tiles SQ8BitGemm_CompFp32 is given when there is more than one row.
+constexpr size_t kSQ8BitGemmCompFp32ThreadAlignN = 32;
 
 namespace
 {
@@ -37,6 +44,7 @@ enum QNBitGemmVariant {
     SQ4BitGemmVariant_CompFp32 = 0,
     SQ4BitGemmVariant_CompInt8,
     HQ4BitGemmVariant_CompFp16,
+    SQ8BitGemmVariant_CompFp32,
     SQ8BitGemmVariant_CompInt8,
     HQ8BitGemmVariant_CompFp16,
     SQ2BitGemmVariant_CompInt8,
@@ -71,7 +79,9 @@ GetQNBitGemmVariant(
                 return SQ4BitGemmVariant_CompInt8;
             }
         } else if (BlkBitWidth == 8) {
-            if (ComputeType == SQNBIT_CompInt8) {
+            if (ComputeType == SQNBIT_CompFp32) {
+                return SQ8BitGemmVariant_CompFp32;
+            } else if (ComputeType == SQNBIT_CompInt8) {
                 return SQ8BitGemmVariant_CompInt8;
             } else if (ComputeType == HQNBIT_CompFp16) {
                 return HQ8BitGemmVariant_CompFp16;
@@ -139,6 +149,10 @@ MlasIsQNBitGemmAvailable(
             return (Dispatch->SQ4BitGemmKernel_CompInt8 != nullptr && Dispatch->QuantizeARow_CompInt8 != nullptr) ||
                    (Dispatch->SQ4BitGemmKernel_BlkSum_CompInt8 != nullptr &&
                     Dispatch->QuantizeARowComputeBlkSum_CompInt8 != nullptr);
+        }
+        case SQ8BitGemmVariant_CompFp32: {
+            return Dispatch->SQ8BitGemmM1Kernel_CompFp32 != nullptr &&
+                   Dispatch->SQ8BitDequantB_CompFp32 != nullptr;
         }
         case SQ8BitGemmVariant_CompInt8: {
             return Dispatch->SQ8BitGemmPackQuantBDataAndBlkSum != nullptr &&
@@ -464,6 +478,17 @@ MlasQNBitGemmPackQuantBData(
                 ThreadPool,
                 BackendKernelSelectorConfig
             );
+        } else if (ComputeType == SQNBIT_CompFp32 && QuantBData != nullptr) {
+            // The kernels read the blocks in their original layout.
+            const size_t BlockCountK = MlasDivRoundup(K, BlkLen);
+            const size_t ColumnSize = BlockCountK * MlasQNBitBlkDataSizeInBytes(BlkBitWidth, BlkLen);
+            MlasTrySimpleParallel(ThreadPool, static_cast<ptrdiff_t>(N), [&](ptrdiff_t n) {
+                std::memcpy(
+                    static_cast<std::byte*>(PackedQuantBDataAndOrBlkSumWorkspace) + n * ColumnSize,
+                    static_cast<const std::byte*>(QuantBData) + n * ColumnSize,
+                    ColumnSize
+                );
+            });
         }
     } else if (BlkBitWidth == 2) {
         if (ComputeType == SQNBIT_CompInt8 && Dispatch->SQ2BitGemmPackQuantBDataAndBlkSum != nullptr) {
@@ -733,6 +758,82 @@ SQ4BitGemm_CompFp32(
             c_blk += ldc * RowsHandled;
             a_row += lda * RowsHandled;
             RowsRemaining -= RowsHandled;
+        }
+    }
+}
+
+void
+SQ8BitGemm_CompFp32(
+    const size_t BlkLen,
+    const size_t K,
+    const MLAS_QNBIT_GEMM_DATA_PARAMS<float>* const DataParams,
+    void* const PerGemmWorkspace,
+    const size_t RangeStartM,
+    const size_t RangeCountM,
+    const size_t RangeStartN,
+    const size_t RangeCountN,
+    const MLAS_BACKEND_KERNEL_SELECTOR_CONFIG* BackendKernelSelectorConfig
+)
+{
+    MLAS_UNREFERENCED_PARAMETER(PerGemmWorkspace);
+
+    const auto* Dispatch = GetMlasPlatform().QNBitGemmDispatch;
+
+    const size_t lda = DataParams->lda;
+    const size_t ldc = DataParams->ldc;
+    const size_t k_blks = MlasDivRoundup(K, BlkLen);
+    const size_t ldb = k_blks * BlkLen;
+
+    const float* A = DataParams->A + RangeStartM * lda;
+    const std::byte* QuantBData = static_cast<const std::byte*>(DataParams->PackedQuantBData) + RangeStartN * ldb;
+    const float* QuantBScale = DataParams->QuantBScale + RangeStartN * k_blks;
+    const std::byte* QuantBZeroPoint =
+        (DataParams->QuantBZeroPoint == nullptr)
+            ? nullptr
+            : static_cast<const std::byte*>(DataParams->QuantBZeroPoint) + RangeStartN * k_blks;
+    float* C = DataParams->C + RangeStartM * ldc + RangeStartN;
+    const float* Bias = (DataParams->Bias == nullptr) ? nullptr : DataParams->Bias + RangeStartN;
+
+    // With more than one row, dequantize a few columns at a time and use the float GEMM.
+    constexpr size_t StrideN = kSQ8BitGemmCompFp32StrideN;
+
+    float* dequant_b = nullptr;
+    if (RangeCountM > 1) {
+        const size_t bufsize = std::min(RangeCountN, StrideN) * K * sizeof(float);
+        MlasThreadedBufAlloc(bufsize);
+        dequant_b = reinterpret_cast<float*>(ThreadedBufHolder.get());
+    }
+
+    size_t CountN;
+    for (size_t n = 0; n < RangeCountN; n += CountN) {
+        CountN = std::min(RangeCountN - n, StrideN);
+
+        const std::byte* b_col = QuantBData + n * ldb;
+        const float* b_col_scale = QuantBScale + n * k_blks;
+        const std::byte* b_col_zp = (QuantBZeroPoint == nullptr) ? nullptr : QuantBZeroPoint + n * k_blks;
+        const float* bias = (Bias == nullptr) ? nullptr : Bias + n;
+
+        if (RangeCountM == 1) {
+            Dispatch->SQ8BitGemmM1Kernel_CompFp32(
+                BlkLen, A, b_col, b_col_scale, b_col_zp, C + n, CountN, K, k_blks, bias
+            );
+        } else {
+            Dispatch->SQ8BitDequantB_CompFp32(
+                BlkLen, dequant_b, b_col, b_col_scale, b_col_zp, CountN, K, k_blks
+            );
+            MlasGemm(
+                CblasNoTrans, CblasTrans, RangeCountM, CountN, K, 1.0f, A, lda, dequant_b, K, 0.0f, C + n, ldc,
+                nullptr, BackendKernelSelectorConfig
+            );
+            if (bias != nullptr) {
+                AddBiasForGemm(bias, C + n, RangeCountM, CountN, ldc);
+            }
+        }
+
+        if (DataParams->PostProcessor != nullptr) {
+            DataParams->PostProcessor->Process(
+                DataParams->C, RangeStartM, RangeStartN + n, RangeCountM, CountN, ldc
+            );
         }
     }
 }
@@ -1508,6 +1609,8 @@ GetQNBitGemm(QNBitGemmVariant variant)
     switch (variant) {
         case SQ4BitGemmVariant_CompFp32:
             return SQ4BitGemm_CompFp32;
+        case SQ8BitGemmVariant_CompFp32:
+            return SQ8BitGemm_CompFp32;
         case SQ4BitGemmVariant_CompInt8:
             return SQ4BitGemm_CompInt8;
         case SQ8BitGemmVariant_CompInt8:
@@ -1667,6 +1770,12 @@ MlasQNBitGemmBatch(
             );
         }
     }
+
+    // Narrow tiles make the float GEMM used by SQ8BitGemm_CompFp32 inefficient.
+    if (Variant == SQ8BitGemmVariant_CompFp32 && M > 1) {
+        nc = std::min(N, MlasDivRoundup(nc, kSQ8BitGemmCompFp32ThreadAlignN) * kSQ8BitGemmCompFp32ThreadAlignN);
+    }
+
     const size_t StrideN = nc;
 
     const size_t ThreadCountM = MlasDivRoundup(M, StrideM);

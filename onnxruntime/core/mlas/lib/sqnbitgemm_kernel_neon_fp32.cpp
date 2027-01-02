@@ -19,7 +19,9 @@ Abstract:
 
 #include <arm_neon.h>
 
+#include <algorithm>
 #include <cassert>
+#include <type_traits>
 
 #include "qnbitgemm.h"
 #include "qnbitgemm_kernel_neon.h"
@@ -642,6 +644,227 @@ SQ4BitBlkDequantBForSgemm_CompFp32(
             BlockCountK
         );
     }
+}
+
+namespace
+{
+
+// Convert 16 8-bit values to float after subtracting the zero point.
+MLAS_FORCEINLINE void
+LoadQ8AsFloat_x16(const std::byte* Src, uint8x8_t ZeroPoint, float32x4_t (&Dst)[4])
+{
+    const uint8x16_t v = vld1q_u8(reinterpret_cast<const uint8_t*>(Src));
+    const int16x8_t lo = vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(v), ZeroPoint));
+    const int16x8_t hi = vreinterpretq_s16_u16(vsubl_u8(vget_high_u8(v), ZeroPoint));
+
+    Dst[0] = vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo)));
+    Dst[1] = vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo)));
+    Dst[2] = vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi)));
+    Dst[3] = vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi)));
+}
+
+template <bool HasZeroPoint>
+MLAS_FORCEINLINE uint8x8_t
+LoadQ8ZeroPoint([[maybe_unused]] const std::byte* ZeroPointPtr)
+{
+    if constexpr (HasZeroPoint) {
+        return vdup_n_u8(std::to_integer<uint8_t>(*ZeroPointPtr));
+    } else {
+        return vdup_n_u8(128);
+    }
+}
+
+template <size_t NCols, bool HasZeroPoint>
+MLAS_FORCEINLINE void
+ComputeDotProducts_BlkBitWidth8_CompFp32(
+    size_t BlkLen,
+    const float* ARowPtr,
+    const std::byte* QuantBData,
+    const float* QuantBScale,
+    const std::byte* QuantBZeroPoint,
+    float* SumPtr,
+    size_t CountK,
+    size_t BlockCountK,
+    const float* BiasPtr
+)
+{
+    constexpr size_t SubBlkLen = 16;
+
+    static_assert(NCols == 1 || NCols == 4, "NCols must be 1 or 4");
+
+    assert(BlkLen >= SubBlkLen && BlkLen % SubBlkLen == 0);
+
+    float32x4_t acc[NCols][4]{};
+
+    for (size_t k = 0, k_blk = 0; k < CountK; k += BlkLen, ++k_blk) {
+        const size_t k_blk_len = std::min(CountK - k, BlkLen);
+
+        uint8x8_t zp[NCols];
+        UnrolledLoop<NCols>([&](size_t i) {
+            zp[i] = LoadQ8ZeroPoint<HasZeroPoint>(
+                HasZeroPoint ? QuantBZeroPoint + i * BlockCountK + k_blk : nullptr
+            );
+        });
+
+        for (size_t kk = 0; kk < k_blk_len; kk += SubBlkLen) {
+            // load `SubBlkLen` elements from A, padded with 0's if there aren't enough
+            float32x4_t av[4]{};
+            const float* a = ARowPtr + k + kk;
+            if (const size_t count = k_blk_len - kk; count >= SubBlkLen) {
+                UnrolledLoop<4>([&](size_t j) { av[j] = vld1q_f32(a + j * 4); });
+            } else {
+                LoadFloatData<SubBlkLen>(a, count, av);
+            }
+
+            UnrolledLoop<NCols>([&](size_t i) {
+                float32x4_t bv[4];
+                LoadQ8AsFloat_x16(QuantBData + (i * BlockCountK + k_blk) * BlkLen + kk, zp[i], bv);
+                // scale B before multiplying by A so that the intermediate values do not overflow
+                const float scale = QuantBScale[i * BlockCountK + k_blk];
+                UnrolledLoop<4>([&](size_t j) {
+                    acc[i][j] = vfmaq_f32(acc[i][j], av[j], vmulq_n_f32(bv[j], scale));
+                });
+            });
+        }
+    }
+
+    float32x4_t col_acc[NCols];
+    UnrolledLoop<NCols>([&](size_t i) {
+        col_acc[i] = vaddq_f32(vaddq_f32(acc[i][0], acc[i][1]), vaddq_f32(acc[i][2], acc[i][3]));
+    });
+
+    if constexpr (NCols == 4) {
+        float32x4_t sum = FoldAccumulators(col_acc[0], col_acc[1], col_acc[2], col_acc[3]);
+
+        if (BiasPtr != nullptr) {
+            sum = vaddq_f32(sum, vld1q_f32(BiasPtr));
+        }
+
+        vst1q_f32(SumPtr, sum);
+    } else {
+        *SumPtr = vaddvq_f32(col_acc[0]) + (BiasPtr != nullptr ? *BiasPtr : 0.0f);
+    }
+}
+
+template <bool HasZeroPoint>
+void
+SQ8BitGemmM1Kernel_CompFp32_Impl(
+    size_t BlkLen,
+    const float* A,
+    const std::byte* QuantBData,
+    const float* QuantBScale,
+    const std::byte* QuantBZeroPoint,
+    float* C,
+    size_t CountN,
+    size_t CountK,
+    size_t BlockCountK,
+    const float* Bias
+)
+{
+    size_t n = 0;
+    const auto compute = [&](auto ncols) {
+        constexpr size_t NCols = decltype(ncols)::value;
+        ComputeDotProducts_BlkBitWidth8_CompFp32<NCols, HasZeroPoint>(
+            BlkLen,
+            A,
+            QuantBData + n * BlockCountK * BlkLen,
+            QuantBScale + n * BlockCountK,
+            HasZeroPoint ? QuantBZeroPoint + n * BlockCountK : nullptr,
+            C + n,
+            CountK,
+            BlockCountK,
+            Bias != nullptr ? Bias + n : nullptr
+        );
+        n += NCols;
+    };
+
+    while (n + 4 <= CountN) {
+        compute(std::integral_constant<size_t, 4>{});
+    }
+
+    while (n < CountN) {
+        compute(std::integral_constant<size_t, 1>{});
+    }
+}
+
+template <bool HasZeroPoint>
+void
+SQ8BitDequantB_CompFp32_Impl(
+    size_t BlkLen,
+    float* FpData,
+    const std::byte* QuantBData,
+    const float* QuantBScale,
+    const std::byte* QuantBZeroPoint,
+    size_t CountN,
+    size_t CountK,
+    size_t BlockCountK
+)
+{
+    constexpr size_t SubBlkLen = 16;
+
+    float* Dst = FpData;
+
+    for (size_t n = 0; n < CountN; ++n) {
+        for (size_t k = 0, blk = n * BlockCountK; k < CountK; k += BlkLen, ++blk) {
+            const size_t k_blk_len = std::min(CountK - k, BlkLen);
+            const uint8x8_t zp = LoadQ8ZeroPoint<HasZeroPoint>(HasZeroPoint ? QuantBZeroPoint + blk : nullptr);
+            const float scale = QuantBScale[blk];
+
+            for (size_t kk = 0; kk < k_blk_len; kk += SubBlkLen) {
+                float32x4_t bv[4];
+                LoadQ8AsFloat_x16(QuantBData + blk * BlkLen + kk, zp, bv);
+                UnrolledLoop<4>([&](size_t j) { bv[j] = vmulq_n_f32(bv[j], scale); });
+
+                const size_t count = std::min(k_blk_len - kk, SubBlkLen);
+                if (count == SubBlkLen) {
+                    UnrolledLoop<4>([&](size_t j) { vst1q_f32(Dst + j * 4, bv[j]); });
+                } else {
+                    float values[SubBlkLen];
+                    UnrolledLoop<4>([&](size_t j) { vst1q_f32(values + j * 4, bv[j]); });
+                    std::copy_n(values, count, Dst);
+                }
+                Dst += count;
+            }
+        }
+    }
+}
+
+}  // namespace
+
+void
+SQ8BitGemmM1Kernel_CompFp32(
+    size_t BlkLen,
+    const float* A,
+    const std::byte* QuantBData,
+    const float* QuantBScale,
+    const std::byte* QuantBZeroPoint,
+    float* C,
+    size_t CountN,
+    size_t CountK,
+    size_t BlockCountK,
+    const float* Bias
+)
+{
+    const auto impl = QuantBZeroPoint != nullptr ? SQ8BitGemmM1Kernel_CompFp32_Impl<true>
+                                                 : SQ8BitGemmM1Kernel_CompFp32_Impl<false>;
+    impl(BlkLen, A, QuantBData, QuantBScale, QuantBZeroPoint, C, CountN, CountK, BlockCountK, Bias);
+}
+
+void
+SQ8BitDequantB_CompFp32(
+    size_t BlkLen,
+    float* FpData,
+    const std::byte* QuantBData,
+    const float* QuantBScale,
+    const std::byte* QuantBZeroPoint,
+    size_t CountN,
+    size_t CountK,
+    size_t BlockCountK
+)
+{
+    const auto impl = QuantBZeroPoint != nullptr ? SQ8BitDequantB_CompFp32_Impl<true>
+                                                 : SQ8BitDequantB_CompFp32_Impl<false>;
+    impl(BlkLen, FpData, QuantBData, QuantBScale, QuantBZeroPoint, CountN, CountK, BlockCountK);
 }
 
 }  // namespace sqnbitgemm_neon
