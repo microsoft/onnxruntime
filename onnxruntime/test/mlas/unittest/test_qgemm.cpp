@@ -1,6 +1,15 @@
 #include "test_qgemm.h"
 #include "test_qgemm_fixture.h"
 
+TEST(QGemmBatch, ZeroBatch) {
+  MLAS_GEMM_QUANT_SHAPE_PARAMS GemmShape{};
+  GemmShape.M = 1;
+  GemmShape.N = 1;
+  GemmShape.K = 1;
+
+  MlasGemmBatch(GemmShape, nullptr, 0, nullptr);
+}
+
 TEST(QGemmPackB, SizeDoesNotIncludeDynamicQGemmPacking) {
   MLAS_BACKEND_KERNEL_SELECTOR_CONFIG selector_config{};
   selector_config.use_kleidiai = false;
