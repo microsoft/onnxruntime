@@ -127,6 +127,38 @@ TEST(QDQTransformerTests, Conv_U8X8U8) {
   QDQTransformerConvTests<uint8_t, int8_t, int32_t, uint8_t>();
 }
 
+template <typename InputType, typename WeightType>
+static void CheckUnsupportedQLinearConvTypes(int opset_version) {
+  auto build_test_case = [](ModelTestBuilder& builder) {
+    auto* input = builder.MakeInput<float>({1, 1, 2, 2}, {1.f, 2.f, 3.f, 4.f});
+    auto* dq_input = AddQDQNodePair<InputType>(builder, input, 1.f);
+    auto* weight = builder.MakeInitializer<WeightType>({1, 1, 1, 1}, {1});
+    auto* dq_weight = builder.MakeIntermediate();
+    builder.AddDequantizeLinearNode<WeightType>(weight, 1.f, 0, dq_weight);
+    auto* conv_output = builder.MakeIntermediate();
+    builder.AddConvNode(dq_input, dq_weight, conv_output);
+    AddQDQNodePairWithOutputAsGraphOutput<InputType>(builder, conv_output, 1.f);
+  };
+
+  auto check_graph = [](InferenceSessionWrapper& session) {
+    auto op_to_count = CountOpsInGraph(session.GetGraph());
+    EXPECT_EQ(op_to_count["Conv"], 1);
+    EXPECT_EQ(op_to_count["QLinearConv"], 0);
+  };
+
+  TransformerTester(build_test_case, check_graph, TransformerLevel::Level1, TransformerLevel::Level2,
+                    opset_version, 0.0, 0.0,
+                    std::make_unique<QDQSelectorActionTransformer>(QDQIsInt8Allowed()));
+}
+
+TEST(QDQTransformerTests, Conv_U8S32U8) {
+  CheckUnsupportedQLinearConvTypes<uint8_t, int32_t>(13);
+}
+
+TEST(QDQTransformerTests, Conv_S4S8S4) {
+  CheckUnsupportedQLinearConvTypes<Int4x2, int8_t>(21);
+}
+
 TEST(QDQTransformerTests, Conv_U8X8U8_Bias_Not_i32) {
   // bias not int32_t
   QDQTransformerConvTests<uint8_t, uint8_t, int8_t, uint8_t>();
