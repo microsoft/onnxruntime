@@ -21,6 +21,23 @@ constexpr char kSkipReason[] = "ARM64 FEAT_DotProd is not available, so MLAS doe
 // the tests below instead of skipping or unregistering them.
 bool HasSdotSymmQgemmDispatch() { return MLAS_CPUIDINFO::GetCPUIDInfo().HasArmNeonDot(); }
 
+constexpr size_t kInputStrides[] = {0, 19};
+
+template <bool Threaded>
+void TestStridedInput(size_t lda, MlasSymmQgemmForcedOperation operation = nullptr, size_t row_block = 0) {
+  constexpr size_t M = 16, N = 17, K = 17;
+  MatrixGuardBuffer<int8_t> buffer_a;
+  MatrixGuardBuffer<int8_t> buffer_b;
+  MatrixGuardBuffer<int32_t> buffer_c;
+  MatrixGuardBuffer<int32_t> buffer_ref;
+  const auto* a = reinterpret_cast<const uint8_t*>(buffer_a.GetBuffer((M - 1) * lda + K));
+  const auto* b = buffer_b.GetBuffer(K * N);
+
+  MlasSymmQgemmTest<int8_t, int32_t, Threaded> tester;
+  tester.Test(M, N, K, 1, a, lda, -13, b, N, buffer_c.GetBuffer(M * N), buffer_ref.GetBuffer(M * N), N,
+              operation, row_block);
+}
+
 }  // namespace
 
 TEST(SymmQgemmArm64Dispatch, DistinctSdotLitAndBigKernels) {
@@ -34,6 +51,35 @@ TEST(SymmQgemmArm64Dispatch, DistinctSdotLitAndBigKernels) {
   ASSERT_NE(dispatch->LitOperation, nullptr);
   ASSERT_NE(dispatch->BigOperation, nullptr);
   ASSERT_NE(dispatch->LitOperation, dispatch->BigOperation);
+}
+
+TEST(SymmQgemmArm64Dispatch, StridedInputSdot) {
+  if (!HasSdotSymmQgemmDispatch()) {
+    GTEST_SKIP() << kSkipReason;
+  }
+  const auto* dispatch = GetMlasPlatform().SymmQgemmDispatch;
+  ASSERT_NE(dispatch, nullptr);
+  ASSERT_NE(dispatch->LitOperation, nullptr);
+  ASSERT_NE(dispatch->BigOperation, nullptr);
+  constexpr size_t row_blocks[] = {0, 7};
+  for (size_t lda : kInputStrides) {
+    SCOPED_TRACE(lda);
+    for (size_t row_block : row_blocks) {
+      SCOPED_TRACE(row_block);
+      TestStridedInput<false>(lda, dispatch->LitOperation, row_block);
+      TestStridedInput<false>(lda, dispatch->BigOperation, row_block);
+    }
+  }
+}
+
+TEST(SymmQgemmArm64Dispatch, StridedInputThreaded) {
+  if (GetMlasThreadPool() == nullptr) {
+    GTEST_SKIP() << "MLAS test thread pool is not available";
+  }
+  for (size_t lda : kInputStrides) {
+    SCOPED_TRACE(lda);
+    TestStridedInput<true>(lda);
+  }
 }
 
 class SymmQgemmArm64DispatchTest : public MlasTestFixture<MlasSymmQgemmTest<int8_t, int32_t, false>> {
@@ -64,10 +110,7 @@ class SymmQgemmArm64DispatchTest : public MlasTestFixture<MlasSymmQgemmTest<int8
     // Same int8 extremes as SymmQgemmS8SignedInputTest.
     static const int8_t a_values[] = {-128, -1, 0, 1, 127, -64, 64, -33};
     static const int8_t b_values[] = {-128, -1, 0, 1, 127, -100, 100, 42};
-    // Symmetric kernels may read up to 15 bytes past the logical end of A.
-    constexpr size_t OVERRUN = 15;
-
-    uint8_t* A = BufferA.GetFilledBuffer(M_ * K_ * Batch_ + OVERRUN, [](uint8_t* p, size_t n) {
+    uint8_t* A = BufferA.GetFilledBuffer(M_ * K_ * Batch_, [](uint8_t* p, size_t n) {
       for (size_t i = 0; i < n; i++) {
         p[i] = uint8_t(a_values[i % _countof(a_values)]);
       }

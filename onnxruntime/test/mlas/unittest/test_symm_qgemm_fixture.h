@@ -95,9 +95,7 @@ class SymmQgemmS8SignedInputTest : public MlasTestFixture<MlasSymmQgemmTest<int8
     static const int8_t a_values[] = {-128, -1, 0, 1, 127, -64, 64, -33};
     static const int8_t b_values[] = {-128, -1, 0, 1, 127, -100, 100, 42};
 
-    // Symmetric kernels may read up to 15 bytes past the logical end of A.
-    constexpr size_t OVERRUN = 15;
-    uint8_t* A = BufferA.GetFilledBuffer(M_ * K_ + OVERRUN, [](uint8_t* p, size_t n) {
+    uint8_t* A = BufferA.GetFilledBuffer(M_ * K_, [](uint8_t* p, size_t n) {
       for (size_t i = 0; i < n; i++) {
         p[i] = uint8_t(a_values[i % _countof(a_values)]);
       }
