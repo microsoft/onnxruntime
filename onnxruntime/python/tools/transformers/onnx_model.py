@@ -708,10 +708,18 @@ class OnnxModel:
             graph_output_names = set(self.get_graphs_output_names())
             for node in nodes_to_remove:
                 if bool(set(node.output) & graph_output_names):
-                    if (not bool(set(node.input) & graph_input_names)) and len(
-                        self.input_name_to_nodes()[node.input[0]]
-                    ) == 1:
-                        self.replace_output_of_all_nodes(node.input[0], node.output[0])
+                    # Renaming the producer must not orphan another graph output.
+                    # Initializers and captured values may not have a producer in this graph.
+                    input_name = node.input[0]
+                    graph = self.get_graph_by_node(node)
+                    if (
+                        input_name not in graph_input_names
+                        and input_name not in graph_output_names
+                        and graph is not None
+                        and any(input_name in parent.output for parent in graph.node)
+                        and len(self.input_name_to_nodes()[input_name]) == 1
+                    ):
+                        self.replace_output_of_all_nodes(input_name, node.output[0])
                     else:
                         continue
                 else:
