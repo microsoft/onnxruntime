@@ -28,6 +28,7 @@ else:
     from onnxruntime.tools.symbolic_shape_infer import SymbolicShapeInference
 
 import unittest
+from unittest import mock
 
 
 def unique_element(lst):
@@ -1775,6 +1776,53 @@ class TestSymbolicShapeInferenceForSlice(unittest.TestCase):
 
     def test_flip_of_concat(self):
         self.check_slice_of_concat(["N", "N", "N"], "-one", "-intmax", "-one", "3*N")
+
+    def test_broadcast_slice_length(self):
+        for op in ("Add", "Mul", "Equal", "Max", "MatMul", "MatMulInteger", "Expand", "Where"):
+            for reverse in (False, True):
+                with self.subTest(op=op, reverse=reverse):
+                    dtype = TensorProto.INT8 if op == "MatMulInteger" else TensorProto.FLOAT
+                    inputs = [
+                        helper.make_tensor_value_info("x", dtype, ["s", 2, 2]),
+                        helper.make_tensor_value_info("table", dtype, [2, 2, 2]),
+                        helper.make_tensor_value_info("condition", TensorProto.BOOL, [1]),
+                    ]
+                    nodes = [
+                        helper.make_node("Shape", ["x"], ["length"], end=1),
+                        helper.make_node("Slice", ["table", "zero", "length"], ["slice"]),
+                    ]
+                    args = ["slice", "x"] if reverse else ["x", "slice"]
+                    if op == "Expand":
+                        nodes.append(helper.make_node("Shape", [args[1]], ["target"]))
+                        args[1] = "target"
+                    elif op == "Where":
+                        args.insert(0, "condition")
+                    nodes.append(helper.make_node(op, args, ["y"]))
+                    output_type = {"Equal": TensorProto.BOOL, "MatMulInteger": TensorProto.INT32}.get(op, dtype)
+                    output = helper.make_tensor_value_info("y", output_type, None)
+                    graph = helper.make_graph(
+                        nodes, op, inputs, [output], [helper.make_tensor("zero", TensorProto.INT64, [1], [0])]
+                    )
+                    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 15)])
+                    inferred = SymbolicShapeInference.infer_shapes(model)
+                    dims = inferred.graph.output[0].type.tensor_type.shape.dim
+                    self.assertEqual([d.dim_param or d.dim_value for d in dims], ["s", 2, 2])
+
+    @mock.patch("onnx.save_model")
+    def test_broadcast_unrelated_dimensions(self, _save_model):
+        for other in ("S", "Min(512, s)"):
+            with self.subTest(other=other):
+                graph = helper.make_graph(
+                    [helper.make_node("Add", ["x", "y"], ["out"])],
+                    "unrelated",
+                    [
+                        helper.make_tensor_value_info(name, TensorProto.FLOAT, [dim])
+                        for name, dim in (("x", "s"), ("y", other))
+                    ],
+                    [helper.make_tensor_value_info("out", TensorProto.FLOAT, None)],
+                )
+                with self.assertRaisesRegex(Exception, "Incomplete symbolic shape inference"):
+                    SymbolicShapeInference.infer_shapes(helper.make_model(graph))
 
     def test_slice_of_min(self):
         graph_input = onnx.helper.make_tensor_value_info("input", TensorProto.FLOAT, ["N"])
