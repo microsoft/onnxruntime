@@ -1,7 +1,12 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <limits>
+#include <type_traits>
+#include <vector>
+
 #include "gtest/gtest.h"
+#include "test/common/random_generator.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/util/include/default_providers.h"
 
@@ -906,6 +911,150 @@ TEST(ConvIntegerTest, Rank2InputAndWeightRejected) {
   std::vector<std::unique_ptr<IExecutionProvider>> eps;
   eps.push_back(DefaultCpuExecutionProvider());
   test.Run(OpTester::ExpectResult::kExpectFailure, "X num_dims must be >= 3", {}, nullptr, &eps);
+}
+
+// Compares a depthwise convolution with a direct evaluation of the definition, over the whole range of the types.
+template <typename XType, typename WType>
+void TestDepthwise(int64_t batch, int64_t channels, const std::vector<int64_t>& input_shape,
+                   const std::vector<int64_t>& kernel_shape, const std::vector<int64_t>& strides,
+                   const std::vector<int64_t>& dilations, const std::vector<int64_t>& pads,
+                   bool constant_filter = true, int64_t multiplier = 1) {
+  const size_t rank = input_shape.size();
+  const int64_t output_channels = channels * multiplier;
+
+  std::vector<int64_t> x_dims{batch, channels};
+  std::vector<int64_t> w_dims{output_channels, 1};
+  std::vector<int64_t> y_dims{batch, output_channels};
+  for (size_t i = 0; i < rank; ++i) {
+    const int64_t kernel_extent = dilations[i] * (kernel_shape[i] - 1) + 1;
+    x_dims.push_back(input_shape[i]);
+    w_dims.push_back(kernel_shape[i]);
+    y_dims.push_back((input_shape[i] + pads[i] + pads[rank + i] - kernel_extent) / strides[i] + 1);
+  }
+
+  RandomValueGenerator random{};
+  const auto generate = [&random](const std::vector<int64_t>& dims, auto type) {
+    using T = decltype(type);
+    const auto values = random.Uniform<int32_t>(dims, std::numeric_limits<T>::min(),
+                                                std::numeric_limits<T>::max() + 1);
+    std::vector<T> result;
+    result.reserve(values.size());
+    for (int32_t value : values) {
+      result.push_back(static_cast<T>(value));
+    }
+    return result;
+  };
+  const std::vector<XType> x = generate(x_dims, XType{});
+  const std::vector<WType> w = generate(w_dims, WType{});
+  const XType x_zero_point = static_cast<XType>(std::is_signed_v<XType> ? -7 : 119);
+  const WType w_zero_point = static_cast<WType>(std::is_signed_v<WType> ? 5 : 131);
+
+  const int64_t input_size = TensorShape(input_shape).Size();
+  const int64_t output_size = TensorShape(y_dims).SizeFromDimension(2);
+  const int64_t kernel_size = TensorShape(kernel_shape).Size();
+
+  std::vector<int32_t> y;
+  y.reserve(static_cast<size_t>(TensorShape(y_dims).Size()));
+  for (int64_t n = 0; n < batch; ++n) {
+    for (int64_t m = 0; m < output_channels; ++m) {
+      const XType* x_image = x.data() + (n * channels + m / multiplier) * input_size;
+      const WType* filter = w.data() + m * kernel_size;
+      for (int64_t o = 0; o < output_size; ++o) {
+        int32_t sum = 0;
+        for (int64_t k = 0; k < kernel_size; ++k) {
+          // Find the input element, starting at the last dimension.
+          int64_t output_index = o, kernel_index = k, offset = 0, pitch = 1;
+          bool is_padding = false;
+          for (size_t i = rank; i-- > 0;) {
+            const int64_t position = (output_index % y_dims[i + 2]) * strides[i] +
+                                     (kernel_index % kernel_shape[i]) * dilations[i] - pads[i];
+            is_padding |= position < 0 || position >= input_shape[i];
+            offset += position * pitch;
+            pitch *= input_shape[i];
+            output_index /= y_dims[i + 2];
+            kernel_index /= kernel_shape[i];
+          }
+          if (!is_padding) {
+            sum += (x_image[offset] - x_zero_point) * (filter[k] - w_zero_point);
+          }
+        }
+        y.push_back(sum);
+      }
+    }
+  }
+
+  OpTester test("ConvInteger", 10);
+  test.AddInput<XType>("x", x_dims, x);
+  test.AddInput<WType>("w", w_dims, w, constant_filter);
+  test.AddInput<XType>("x_zero_point", {}, {x_zero_point});
+  test.AddInput<WType>("w_zero_point", {}, {w_zero_point});
+  test.AddAttribute("group", channels);
+  test.AddAttribute("strides", strides);
+  test.AddAttribute("dilations", dilations);
+  test.AddAttribute("pads", pads);
+  test.AddOutput<int32_t>("y", y_dims, y);
+
+  std::vector<std::unique_ptr<IExecutionProvider>> eps;
+  eps.push_back(DefaultCpuExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+}
+
+// MlasConvDepthwise computes 16 or 8 channels at a time, 40 channels need both. The 2D input and output have more than
+// one block of elements.
+template <typename XType, typename WType>
+void TestDepthwiseShapes() {
+  TestDepthwise<XType, WType>(2, 40, {19, 33}, {3, 5}, {2, 1}, {1, 2}, {1, 3, 0, 2});
+  TestDepthwise<XType, WType>(1, 40, {6, 5, 7}, {2, 3, 3}, {1, 2, 1}, {2, 1, 1}, {1, 0, 1, 0, 2, 1});
+}
+
+TEST(ConvIntegerTest, Depthwise_u8u8) {
+  TestDepthwiseShapes<uint8_t, uint8_t>();
+}
+
+TEST(ConvIntegerTest, Depthwise_u8s8) {
+  TestDepthwiseShapes<uint8_t, int8_t>();
+}
+
+// On 32-bit x86 this uses MlasGemm, which can saturate for int8 input and uint8 weights.
+#if !defined(_M_IX86)
+TEST(ConvIntegerTest, Depthwise_s8u8) {
+  TestDepthwiseShapes<int8_t, uint8_t>();
+}
+#endif
+
+TEST(ConvIntegerTest, Depthwise_s8s8) {
+  TestDepthwiseShapes<int8_t, int8_t>();
+}
+
+TEST(ConvIntegerTest, Depthwise_NonConstantFilter) {
+  TestDepthwise<uint8_t, uint8_t>(1, 40, {12, 12}, {3, 3}, {1, 1}, {1, 1}, {1, 1, 1, 1}, false);
+}
+
+// These use one MlasGemm per group.
+TEST(ConvIntegerTest, Depthwise_Fallback) {
+  TestDepthwise<uint8_t, uint8_t>(1, 40, {300}, {9}, {1}, {2}, {3, 1});
+  TestDepthwise<uint8_t, uint8_t>(1, 43, {12, 12}, {3, 3}, {1, 1}, {1, 1}, {1, 1, 1, 1});
+  TestDepthwise<uint8_t, uint8_t>(1, 40, {12, 12}, {3, 3}, {1, 1}, {1, 1}, {1, 1, 1, 1}, true, /*multiplier*/ 2);
+}
+
+// These have as many output channels as input channels or groups, but two input channels per group.
+TEST(ConvIntegerTest, Grouped_NotDepthwise) {
+  const auto run = [](int64_t input_channels, int64_t output_channels, int64_t group) {
+    OpTester test("ConvInteger", 10);
+    test.AddInput<uint8_t>("x", {1, input_channels, 4, 4},
+                           std::vector<uint8_t>(static_cast<size_t>(input_channels * 16), 1));
+    test.AddInput<uint8_t>("w", {output_channels, 2, 3, 3},
+                           std::vector<uint8_t>(static_cast<size_t>(output_channels * 18), 1));
+    test.AddAttribute("group", group);
+    test.AddOutput<int32_t>("y", {1, output_channels, 2, 2},
+                            std::vector<int32_t>(static_cast<size_t>(output_channels * 4), 18));
+
+    std::vector<std::unique_ptr<IExecutionProvider>> eps;
+    eps.push_back(DefaultCpuExecutionProvider());
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+  };
+  run(/*input_channels*/ 40, /*output_channels*/ 40, /*group*/ 20);
+  run(/*input_channels*/ 80, /*output_channels*/ 40, /*group*/ 40);
 }
 
 }  // namespace test
