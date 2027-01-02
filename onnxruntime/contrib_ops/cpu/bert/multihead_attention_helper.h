@@ -383,6 +383,9 @@ Status CheckInputs(const T* query,
                         ? (dmmha_packing ? (static_cast<int>(query_dims[2]) / 3) : static_cast<int>(query_dims[2]))
                         : (num_heads * static_cast<int>(query_dims[4]));
   int head_size = static_cast<int>(hidden_size) / num_heads;
+  if (hidden_size <= 0 || head_size <= 0) {
+    return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "Input 'query' hidden_size and head_size must be positive");
+  }
   int kv_sequence_length = sequence_length;
 
   int v_hidden_size = hidden_size;
