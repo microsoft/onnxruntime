@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <string>
 #include <string_view>
@@ -25,7 +26,7 @@ namespace {
 
 template <typename T>
 void RunRouterCase(const std::vector<float>& bias, int64_t n_group, int64_t group_topk,
-                   const std::vector<int64_t>& selected_experts) {
+                   const std::vector<int64_t>& selected_experts, int64_t top_k = -1) {
   constexpr int64_t rows = 3;
   const int64_t experts = static_cast<int64_t>(bias.size());
   const size_t count = static_cast<size_t>(rows * experts);
@@ -45,8 +46,13 @@ void RunRouterCase(const std::vector<float>& bias, int64_t n_group, int64_t grou
   for (auto& provider : providers) {
     SCOPED_TRACE(provider->Type());
     SCOPED_TRACE("experts=" + std::to_string(experts) + ", group_topk=" + std::to_string(group_topk));
+    SessionOptions options;
+    options.use_per_session_threads = false;
+    if (provider->Type() != kCpuExecutionProvider) {
+      ORT_THROW_IF_ERROR(options.config_options.AddConfigEntry("session.disable_cpu_ep_fallback", "1"));
+    }
     OpTester tester("MoEGroupRouter", 1, kMSDomain);
-    tester.AddAttribute("top_k", static_cast<int64_t>(selected_experts.size()));
+    tester.AddAttribute("top_k", top_k < 0 ? static_cast<int64_t>(selected_experts.size()) : top_k);
     tester.AddAttribute("n_group", n_group);
     tester.AddAttribute("topk_group", int64_t{1});
     tester.AddAttribute("group_topk", group_topk);
@@ -55,7 +61,39 @@ void RunRouterCase(const std::vector<float>& bias, int64_t n_group, int64_t grou
     tester.AddOutput<T>("router_probs", {rows, experts}, expected, false, 0.001f, 0.001f);
     std::vector<std::unique_ptr<IExecutionProvider>> eps;
     eps.push_back(std::move(provider));
-    tester.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+    tester.Run(options, OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &eps);
+  }
+}
+
+template <typename T>
+void RunRouterExhaustedCandidates() {
+  std::vector<float> bias(128);
+  for (int64_t e = 0; e < 128; ++e) {
+    bias[static_cast<size_t>(e)] = (e >= 112 ? 1.0f : 0.0f) + static_cast<float>(e) / 1024.0f;
+  }
+  for (int64_t top_k : {8, 16, 17, 128}) {
+    SCOPED_TRACE("top_k=" + std::to_string(top_k));
+    std::vector<int64_t> selected;
+    for (int64_t e = top_k < 16 ? 128 - top_k : 112; e < 128; ++e) {
+      selected.push_back(e);
+    }
+    RunRouterCase<T>(bias, 8, 2, selected, top_k);
+  }
+}
+
+// The lowest finite score is a valid score, not a mark of an excluded expert: such experts can be selected, and a group
+// of them ranks last. 128 experts in 8 groups take the specialized CUDA kernel, 12 in 3 groups the general one.
+template <typename T>
+void RunRouterLowestScores() {
+  for (auto [n_group, experts_per_group] : {std::pair<int64_t, int64_t>{8, 16}, {3, 4}}) {
+    const int64_t experts = n_group * experts_per_group;
+    std::vector<float> bias(static_cast<size_t>(experts), std::numeric_limits<float>::lowest());
+    RunRouterCase<T>(bias, n_group, 2, {0});
+
+    bias[static_cast<size_t>(experts_per_group)] = bias[static_cast<size_t>(experts_per_group + 1)] = -2.0f;
+    std::vector<int64_t> second_group(static_cast<size_t>(experts_per_group));
+    std::iota(second_group.begin(), second_group.end(), experts_per_group);
+    RunRouterCase<T>(bias, n_group, 2, second_group, experts);
   }
 }
 
@@ -251,6 +289,18 @@ TEST(MoEGroupRouterTest, ProjectionRequiresFullScoreOutputs) {
 
 TEST(MoEGroupRouterTest, GeneralAndSpecializedPathsFloat) {
   RunRouterPaths<float>();
+}
+
+TEST(MoEGroupRouterTest, SpecializedPathExhaustedCandidates) {
+  RunRouterExhaustedCandidates<float>();
+  RunRouterExhaustedCandidates<MLFloat16>();
+  RunRouterExhaustedCandidates<BFloat16>();
+}
+
+TEST(MoEGroupRouterTest, LowestFiniteScoresAreCandidates) {
+  RunRouterLowestScores<float>();
+  RunRouterLowestScores<MLFloat16>();
+  RunRouterLowestScores<BFloat16>();
 }
 
 TEST(MoEGroupRouterTest, GeneralAndSpecializedPathsFloat16) {

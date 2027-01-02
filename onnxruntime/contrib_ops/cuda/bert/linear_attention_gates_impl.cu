@@ -253,20 +253,17 @@ __global__ void MoEGroupRouterWarp128Kernel(
       ++better_groups;
     }
   }
-  if (better_groups >= topk_group) {
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      b[j] = -FLT_MAX;
-    }
-  }
-
+  // Every float is a valid score, so excluded experts are flagged instead of marked by their score. best_idx stays
+  // invalid when no candidate is left.
+  const bool group_active = better_groups < topk_group;
   bool selected[4] = {false, false, false, false};
   for (int round = 0; round < top_k; ++round) {
-    float best_val = -FLT_MAX;
+    float best_val = -std::numeric_limits<float>::infinity();
     int best_idx = 2147483647;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const int idx = base_e + j;
+      if (!group_active || selected[j]) continue;
       if (b[j] > best_val || (b[j] == best_val && idx < best_idx)) {
         best_val = b[j];
         best_idx = idx;
@@ -285,7 +282,6 @@ __global__ void MoEGroupRouterWarp128Kernel(
     for (int j = 0; j < 4; ++j) {
       if (base_e + j == best_idx) {
         selected[j] = true;
-        b[j] = -FLT_MAX;
       }
     }
   }
@@ -342,13 +338,13 @@ __global__ void MoEGroupRouterGeneralKernel(
   for (int g = tid; g < n_group; g += blockDim.x) {
     float sum = 0.0f;
     for (int k = 0; k < eff_group_k; ++k) {
-      float best_v = -FLT_MAX;
+      float best_v = -std::numeric_limits<float>::infinity();
       int best_i = -1;
       for (int i = 0; i < experts_per_group; ++i) {
         const int e = g * experts_per_group + i;
         if (s_expert_used[e]) continue;
         const float v = s_biased[e];
-        if (v > best_v) {
+        if (v > best_v || (best_i < 0 && v == best_v)) {
           best_v = v;
           best_i = e;
         }
@@ -375,25 +371,24 @@ __global__ void MoEGroupRouterGeneralKernel(
   __syncthreads();
 
   for (int e = tid; e < num_experts; e += blockDim.x) {
-    if (!s_grp_active[e / experts_per_group]) {
-      s_biased[e] = -FLT_MAX;
-    }
+    s_expert_used[e] = !s_grp_active[e / experts_per_group];
   }
   __syncthreads();
 
   if (tid == 0) {
     for (int k = 0; k < top_k; ++k) {
-      float best_v = -FLT_MAX;
+      float best_v = -std::numeric_limits<float>::infinity();
       int best_e = -1;
       for (int e = 0; e < num_experts; ++e) {
-        if (s_biased[e] > best_v) {
+        if (s_expert_used[e]) continue;
+        if (s_biased[e] > best_v || (best_e < 0 && s_biased[e] == best_v)) {
           best_v = s_biased[e];
           best_e = e;
         }
       }
       if (best_e >= 0) {
         row_out[best_e] = from_float<T>(logf(fmaxf(s_scores[best_e], 1e-20f)));
-        s_biased[best_e] = -FLT_MAX;
+        s_expert_used[best_e] = true;
       }
     }
   }
