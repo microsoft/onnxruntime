@@ -94,7 +94,7 @@ Each test has one long-term owner:
 | Class | Long-term owner | Examples |
 | --- | --- | --- |
 | Portable operator conformance | ORT, through this workstream | ONNX and contrib operator semantics, type and shape combinations |
-| WebGPU-specific implementation | WebGPU repository, through `provider-isolation` | Shaders, Dawn behavior, device limits, caches, provider options, and EP-specific operator behavior |
+| WebGPU-specific implementation | WebGPU EP repository, through `provider-isolation` | Shaders, Dawn behavior, device limits, caches, provider options, and EP-specific operator behavior |
 | ORT/plugin integration | ORT | Registration, session integration, loading errors, generic lifecycle |
 | Host integration | Owning host repository | ORT Web module assembly, generic Node loading, package-host behavior |
 
@@ -124,8 +124,9 @@ removal rather than this extraction.
 
 The EP op conformance
 [migration guide](../../../../onnxruntime/test/ep_op_conformance/docs/MIGRATING_TESTS.md)
-describes how to migrate a generic C++ test and what a reviewer checks. A migration pull request adds the JSON definitions and
-deletes the C++ test in the same change, under the [coverage continuity rules](#coverage-continuity-rules).
+describes how to migrate a generic C++ test and what a reviewer checks. A migration pull request adds the JSON
+definitions and deletes the C++ test in the same change, under the
+[coverage continuity rules](#coverage-continuity-rules).
 
 ## Coverage continuity rules
 
