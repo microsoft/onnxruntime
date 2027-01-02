@@ -3,6 +3,7 @@
 
 #include "cuda_stream_plugin.h"
 #include "cuda_ep_factory.h"
+#include "core/providers/cuda/cu_inc/stream_launch_order.h"
 #include "core/providers/cuda/cudnn_loader.h"
 #include <atomic>
 #include <mutex>
@@ -91,6 +92,9 @@ CudaSyncStream::~CudaSyncStream() {
   // invalidations in other threads.
   if (registered_) {
     UnregisterStream(cuda_stream_);
+  }
+  if (cuda_stream_ != nullptr) {
+    onnxruntime::cuda::StreamLaunchOrder::ForgetStream(cuda_stream_);
   }
 
   if (owns_stream_ && cuda_stream_ != nullptr) {
@@ -420,6 +424,9 @@ bool CudaSyncStream::DrainOnOwningDevice() noexcept {
   if (stream->registered_) {
     UnregisterStream(stream->cuda_stream_);
     stream->registered_ = false;
+  }
+  if (stream->cuda_stream_ != nullptr) {
+    onnxruntime::cuda::StreamLaunchOrder::ForgetStream(stream->cuda_stream_);
   }
 }
 
